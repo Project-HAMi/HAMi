@@ -478,6 +478,10 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		}
 	}
 	if fit {
+		if !device.FitPodQuota(pod, allocated, RemoteGPUDevice, tmpDevs[request.Type]) {
+			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "devices", tmpDevs[request.Type])
+			return false, map[string]device.ContainerDevices{}, common.GenReason(map[string]int{common.ResourceQuotaNotFit: len(devices)}, len(devices))
+		}
 		return true, tmpDevs, ""
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
