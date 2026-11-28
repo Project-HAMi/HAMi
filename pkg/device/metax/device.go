@@ -126,9 +126,14 @@ func (dev *MetaxDevices) checkUUID(annos map[string]string, d device.DeviceUsage
 }
 
 func (dev *MetaxDevices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
-	count, _ := n.Status.Capacity.Name(corev1.ResourceName(MetaxResourceCount), resource.DecimalSI).AsInt64()
-
-	return count > 0, true
+	if n == nil {
+		return false, false
+	}
+	countQty := n.Status.Allocatable[corev1.ResourceName(MetaxResourceCount)]
+	capacityQty := n.Status.Capacity[corev1.ResourceName(MetaxResourceCount)]
+	count := countQty.Value()
+	capacity := capacityQty.Value()
+	return device.AllocatableHealth(devType, n.Name, count, count, fmt.Sprintf("%d", capacity))
 }
 
 func (dev *MetaxDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
