@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 
 	"gotest.tools/v3/assert"
@@ -1188,4 +1189,61 @@ func TestNodeCleanUpRemovesHandshake(t *testing.T) {
 	assert.NilError(t, err)
 	_, ok := got.Annotations[dev.handshakeAnno]
 	assert.Equal(t, ok, false)
+}
+
+func TestInitIluvatarDevice(t *testing.T) {
+	prevEnable := enableIluvatar
+	t.Cleanup(func() { enableIluvatar = prevEnable })
+
+	t.Run("disabled returns empty slice", func(t *testing.T) {
+		enableIluvatar = false
+		devs := InitIluvatarDevice([]IluvatarConfig{{CommonWord: "MR-V100-disabled"}})
+		assert.Equal(t, len(devs), 0)
+	})
+
+	t.Run("enabled registers device configs and annotations", func(t *testing.T) {
+		enableIluvatar = true
+		configs := []IluvatarConfig{
+			{
+				CommonWord:         "TestIluvatar-A",
+				ChipName:           "MR-V100",
+				ResourceCountName:  "iluvatar.ai/TestIluvatar-A-vgpu",
+				ResourceMemoryName: "iluvatar.ai/TestIluvatar-A.vMem",
+				ResourceCoreName:   "iluvatar.ai/TestIluvatar-A.vCore",
+			},
+			{
+				CommonWord:         "TestIluvatar-B",
+				ChipName:           "BI-V100",
+				ResourceCountName:  "iluvatar.ai/TestIluvatar-B-vgpu",
+				ResourceMemoryName: "iluvatar.ai/TestIluvatar-B.vMem",
+				ResourceCoreName:   "iluvatar.ai/TestIluvatar-B.vCore",
+			},
+		}
+		t.Cleanup(func() {
+			for _, cfg := range configs {
+				delete(device.InRequestDevices, cfg.CommonWord)
+				delete(device.SupportDevices, cfg.CommonWord)
+				delete(util.HandshakeAnnos, cfg.CommonWord)
+			}
+		})
+
+		devs := InitIluvatarDevice(configs)
+		assert.Equal(t, len(devs), 2)
+		for i, cfg := range configs {
+			assert.Equal(t, devs[i].CommonWord(), cfg.CommonWord)
+			assert.Equal(t, devs[i].nodeRegisterAnno, fmt.Sprintf("hami.io/node-%s-register", cfg.CommonWord))
+			assert.Equal(t, devs[i].useUUIDAnno, fmt.Sprintf("hami.io/use-%s-uuid", cfg.CommonWord))
+			assert.Equal(t, devs[i].noUseUUIDAnno, fmt.Sprintf("hami.io/no-use-%s-uuid", cfg.CommonWord))
+			assert.Equal(t, devs[i].handshakeAnno, fmt.Sprintf("hami.io/node-handshake-%s", cfg.CommonWord))
+			assert.Equal(t, device.InRequestDevices[cfg.CommonWord], fmt.Sprintf("hami.io/%s-devices-to-allocate", cfg.CommonWord))
+			assert.Equal(t, device.SupportDevices[cfg.CommonWord], fmt.Sprintf("hami.io/%s-devices-allocated", cfg.CommonWord))
+			assert.Equal(t, util.HandshakeAnnos[cfg.CommonWord], devs[i].handshakeAnno)
+		}
+	})
+}
+
+func TestScoreNode(t *testing.T) {
+	dev := &IluvatarDevices{}
+	assert.Equal(t, dev.ScoreNode(nil, nil, nil, ""), float32(0))
+	assert.Equal(t, dev.ScoreNode(&corev1.Node{}, device.PodSingleDevice{}, []*device.DeviceUsage{}, "binpack"), float32(0))
 }
