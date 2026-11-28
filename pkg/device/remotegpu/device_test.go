@@ -409,6 +409,69 @@ func TestFit_MemoryRequestTakesItsShare(t *testing.T) {
 	assert.Equal(t, allocated[RemoteGPUCommonWord][0].Usedmem, int64(40000))
 }
 
+// TestFit_RespectsMemoryQuota checks that Fit enforces a namespace
+// ResourceQuota on the remote GPU memory resource. A request without memory
+// takes the card whole and is booked at the card's full memory.
+func TestFit_RespectsMemoryQuota(t *testing.T) {
+	oldDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = oldDevices })
+	dev := InitRemoteGPUDevice(testConfig())
+	device.DevicesMap = map[string]device.Devices{RemoteGPUCommonWord: dev}
+
+	// An earlier container of the same pod already holds a 2000 MiB share.
+	earlierContainer := device.PodDevices{RemoteGPUCommonWord: device.PodSingleDevice{
+		{{UUID: deviceID("gpu-a", "GPU-1"), Type: RemoteGPUCommonWord, Usedmem: 2000}},
+	}}
+
+	tests := []struct {
+		name      string
+		memLimit  int64
+		memreq    int64
+		allocated device.PodDevices
+		wantFit   bool
+	}{
+		{name: "whole card fits the quota", memLimit: 40000, memreq: 0, wantFit: true},
+		{name: "whole card exceeds the quota", memLimit: 2000, memreq: 0, wantFit: false},
+		{name: "memory share fits the quota", memLimit: 2000, memreq: 2000, wantFit: true},
+		{name: "memory share exceeds the quota", memLimit: 1000, memreq: 2000, wantFit: false},
+		{name: "earlier container uses up the quota", memLimit: 3000, memreq: 2000, allocated: earlierContainer, wantFit: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "remotegpu-quota-" + strings.ReplaceAll(tt.name, " ", "-")}}
+			quota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "memory-quota", Namespace: pod.Namespace},
+				Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+					corev1.ResourceName("limits." + RemoteGPUResourceMemory): *resource.NewQuantity(tt.memLimit, resource.DecimalSI),
+				}},
+			}
+			device.NewQuotaManager().AddQuota(quota)
+			t.Cleanup(func() { device.GetLocalCache().DelQuota(quota) })
+
+			// Count 4 lets containers of the pod share the card.
+			shared := card("gpu-a", "GPU-1", 40000)
+			shared.Count = 4
+			devices := []*device.DeviceUsage{shared}
+			registerFitDevices(dev, devices)
+
+			var prior *device.PodDevices
+			if tt.allocated != nil {
+				prior = &tt.allocated
+			}
+			fit, allocated, reason := dev.Fit(devices, request(1, tt.memreq), pod, nil, prior)
+			var gotMem int64
+			if len(allocated[RemoteGPUCommonWord]) > 0 {
+				gotMem = allocated[RemoteGPUCommonWord][0].Usedmem
+			}
+			t.Logf("memory quota limit=%d, memreq=%d, booked memory=%d, fit=%v, reason=%q", tt.memLimit, tt.memreq, gotMem, fit, reason)
+			assert.Equal(t, fit, tt.wantFit, "reason: %q", reason)
+			if !tt.wantFit {
+				assert.Assert(t, strings.Contains(reason, common.ResourceQuotaNotFit), "reason: %q", reason)
+			}
+		})
+	}
+}
+
 func TestFit_RejectsUnfitCards(t *testing.T) {
 	dev := InitRemoteGPUDevice(testConfig())
 
