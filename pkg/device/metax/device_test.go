@@ -996,3 +996,47 @@ func TestFit_CoresValidation(t *testing.T) {
 		assert.Equal(t, reason, "core limit out of range")
 	})
 }
+
+func Test_MetaxDevices_CheckHealth(t *testing.T) {
+	MetaxResourceCount = "metax-tech.com/gpu"
+	dev := &MetaxDevices{}
+
+	node := func(name string, allocatable, capacity int64) *corev1.Node {
+		n := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{},
+				Capacity:    corev1.ResourceList{},
+			},
+		}
+		if allocatable > 0 {
+			n.Status.Allocatable[corev1.ResourceName(MetaxResourceCount)] = *resource.NewQuantity(allocatable, resource.DecimalSI)
+		}
+		if capacity > 0 {
+			n.Status.Capacity[corev1.ResourceName(MetaxResourceCount)] = *resource.NewQuantity(capacity, resource.DecimalSI)
+		}
+		return n
+	}
+
+	healthy, needUpdate := dev.CheckHealth(MetaxGPUDevice, nil)
+	assert.Equal(t, healthy, false)
+	assert.Equal(t, needUpdate, false)
+
+	// All Metax GPUs unhealthy: present in Capacity, dropped from Allocatable.
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUDevice, node("metax-health-absent", 0, 4))
+	assert.Equal(t, healthy, false)
+	assert.Equal(t, needUpdate, false)
+
+	present := node("metax-health-present", 4, 4)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUDevice, present)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, needUpdate, true)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUDevice, present)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, needUpdate, false)
+
+	resized := node("metax-health-present", 4, 2)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUDevice, resized)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, needUpdate, true)
+}
