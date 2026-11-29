@@ -559,6 +559,61 @@ func addQuota(t *testing.T, qm *device.QuotaManager, ns, resourceName, limit str
 	})
 }
 
+// A quota scoped to one PriorityClass used to be skipped, so admission let
+// pods of that class past its limit.
+func TestFitResourceQuotaScopedQuota(t *testing.T) {
+	config.SchedulerName = "hami-scheduler"
+	sConfig := &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName:            "nvidia.com/gpu",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			DefaultGPUNum:                1,
+			MemoryFactor:                 1,
+		},
+	}
+	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	ns := "scoped-quota"
+	qm := device.NewQuotaManager()
+	rq := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "high", Namespace: ns},
+		Spec: corev1.ResourceQuotaSpec{
+			Hard: corev1.ResourceList{"limits.nvidia.com/gpumem": resource.MustParse("2000")},
+			ScopeSelector: &corev1.ScopeSelector{MatchExpressions: []corev1.ScopedResourceSelectorRequirement{{
+				ScopeName: corev1.ResourceQuotaScopePriorityClass, Operator: corev1.ScopeSelectorOpIn, Values: []string{"high"},
+			}}},
+		},
+	}
+	qm.AddQuota(rq)
+	t.Cleanup(func() { qm.DelQuota(rq) })
+
+	pod := func(priorityClass string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns},
+			Spec: corev1.PodSpec{
+				PriorityClassName: priorityClass,
+				Containers: []corev1.Container{{
+					Name: "main",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+						"nvidia.com/gpu":    resource.MustParse("1"),
+						"nvidia.com/gpumem": resource.MustParse("8000"),
+					}},
+				}},
+			},
+		}
+	}
+	if err := fitResourceQuota(pod("high")); err == nil {
+		t.Error("a high pod asking for 8000 MiB passed a 2000 MiB quota scoped to high")
+	}
+	if err := fitResourceQuota(pod("low")); err != nil {
+		t.Errorf("a low pod was denied by a quota scoped to high: %v", err)
+	}
+}
+
 // Quota used to be checked for NVIDIA only, so a namespace limit on any other
 // vendor's memory or cores was silently ignored.
 func TestFitResourceQuotaNonNvidia(t *testing.T) {
@@ -2095,6 +2150,86 @@ func remoteGPUWebhookPod(resourceName string, annotations map[string]string) *co
 				corev1.ResourceName(resourceName): resource.MustParse("1"),
 			}},
 		}}},
+	}
+}
+
+func TestPrivilegedContainerName(t *testing.T) {
+	privileged := true
+	plain := corev1.Container{Name: "plain"}
+
+	testCases := []struct {
+		name     string
+		pod      *corev1.Pod
+		wantName string
+		wantOK   bool
+	}{
+		{
+			name: "privileged init container is found",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{
+					{Name: "init-a"},
+					{Name: "init-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+				Containers: []corev1.Container{plain},
+			}},
+			wantName: "init-priv",
+			wantOK:   true,
+		},
+		{
+			name: "privileged regular container is found",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "app-a"},
+					{Name: "app-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+			}},
+			wantName: "app-priv",
+			wantOK:   true,
+		},
+		{
+			name: "first privileged container wins",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{
+					{Name: "init-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+				Containers: []corev1.Container{
+					{Name: "app-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+			}},
+			wantName: "init-priv",
+			wantOK:   true,
+		},
+		{
+			name: "no privileged containers",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init-a"}},
+				Containers:     []corev1.Container{plain},
+			}},
+			wantName: "",
+			wantOK:   false,
+		},
+		{
+			name: "explicitly unprivileged security context is ignored",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "app", SecurityContext: &corev1.SecurityContext{Privileged: new(bool)}},
+				},
+			}},
+			wantName: "",
+			wantOK:   false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotName, gotOK := privilegedContainerName(tc.pod)
+			if gotOK != tc.wantOK {
+				t.Fatalf("privilegedContainerName() ok = %v, want %v", gotOK, tc.wantOK)
+			}
+			if gotName != tc.wantName {
+				t.Errorf("privilegedContainerName() name = %q, want %q", gotName, tc.wantName)
+			}
+		})
 	}
 }
 

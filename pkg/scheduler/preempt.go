@@ -212,6 +212,8 @@ type disruptionBudgets struct {
 func newDisruptionBudgets(pdbs []*policyv1.PodDisruptionBudget) *disruptionBudgets {
 	budgets := &disruptionBudgets{pdbs: pdbs, selectors: make([]labels.Selector, len(pdbs))}
 	for i, pdb := range pdbs {
+		// As in policy/v1 and kube-scheduler 1.38, a nil selector matches no
+		// pod and an empty one matches every pod of the namespace.
 		selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
 		if err != nil {
 			// An invalid selector matches no pod.
