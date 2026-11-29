@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
@@ -58,6 +59,22 @@ type topologyPlan struct {
 	placed  []string
 	mode    string
 	highest int
+	// gangSize is the number of Pods that must be placed together. It is 1
+	// unless the Pod opts in with the gang size annotation, in which case the
+	// hard filter proves that one allowed domain can hold the whole gang.
+	gangSize int
+	// placedMembers counts the members of the group already bound or reserved
+	// by this scheduler. A count rather than a node count matters when a node
+	// hosts more than one member of the group.
+	placedMembers int
+	// pending holds the group members that still wait for a node, in name
+	// order. The gang filter scores each of them with its own device request,
+	// so that a heterogeneous gang is not measured with the request of the Pod
+	// being scheduled first.
+	pending []*corev1.Pod
+	// placedPods are the bound or reserved group members, used by the gang
+	// filter to apply hostname anti-affinity against siblings already on a node.
+	placedPods []*corev1.Pod
 }
 
 // topologyRequirement reads the per-pod topology requirement. The feature is
@@ -130,13 +147,16 @@ func topologyGroupKey(pod *corev1.Pod) string {
 	return ""
 }
 
-// topologyGroupPlacement collects the nodes the other members of group already
-// occupy. Reservations made by this scheduler count too: a Pod of a group placed
-// in this same scheduling round has to constrain its siblings before the API
-// server has observed it as bound. UIDs deduplicate the informer and the
-// reservation cache.
-func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) []string {
+// topologyGroupPlacement collects the nodes and the number of Pods the other
+// members of group already occupy. Reservations made by this scheduler count
+// too: a Pod of a gang placed in this same scheduling round has to constrain
+// its siblings before the API server has observed it as bound. UIDs deduplicate
+// the informer and the reservation cache.
+func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]string, int, []*corev1.Pod, []*corev1.Pod) {
 	placed := make(map[string]struct{})
+	active := make(map[types.UID]*corev1.Pod)
+	activeNode := make(map[types.UID]string)
+	pending := make(map[types.UID]*corev1.Pod)
 	if s.podLister != nil {
 		pods, err := s.podLister.Pods(task.Namespace).List(labels.Everything())
 		if err != nil {
@@ -153,8 +173,11 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) []str
 				continue
 			}
 			if pod.Spec.NodeName == "" {
+				pending[pod.UID] = pod
 				continue
 			}
+			active[pod.UID] = pod
+			activeNode[pod.UID] = pod.Spec.NodeName
 			placed[pod.Spec.NodeName] = struct{}{}
 		}
 	}
@@ -165,18 +188,65 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) []str
 		if info.DeletionTimestamp != nil {
 			continue
 		}
+		if info.Pod.Status.Phase == corev1.PodSucceeded || info.Pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
 		if topologyGroupKey(info.Pod) != group {
 			continue
 		}
 		if info.NodeID == "" {
+			if _, ok := active[info.UID]; !ok {
+				pending[info.UID] = info.Pod
+			}
 			continue
 		}
+		delete(pending, info.UID)
+		active[info.UID] = info.Pod
+		activeNode[info.UID] = info.NodeID
 		placed[info.NodeID] = struct{}{}
 	}
-	if len(placed) == 0 {
-		return nil
+	pendingPods := make([]*corev1.Pod, 0, len(pending))
+	for _, pod := range pending {
+		pendingPods = append(pendingPods, pod)
 	}
-	return slices.Sorted(maps.Keys(placed))
+	slices.SortFunc(pendingPods, func(a, b *corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	placedPods := make([]*corev1.Pod, 0, len(active))
+	for uid, pod := range active {
+		p := pod.DeepCopy()
+		if p.Spec.NodeName == "" {
+			p.Spec.NodeName = activeNode[uid]
+		}
+		placedPods = append(placedPods, p)
+	}
+	slices.SortFunc(placedPods, func(a, b *corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	if len(placed) == 0 {
+		return nil, len(active), pendingPods, placedPods
+	}
+	return slices.Sorted(maps.Keys(placed)), len(active), pendingPods, placedPods
+}
+
+// topologyGangSize reads the optional gang size. A missing or malformed value,
+// including one above maxTopologyGangSize, keeps the previous incremental
+// behavior instead of turning a typo into a cluster-wide scheduling outage or
+// an unbounded capacity simulation.
+func topologyGangSize(task *corev1.Pod) int {
+	if task == nil {
+		return 1
+	}
+	raw := strings.TrimSpace(task.Annotations[util.TopologyGangSizeAnnotationKey])
+	if raw == "" {
+		return 1
+	}
+	size, err := strconv.Atoi(raw)
+	if err != nil || size < 1 || size > maxTopologyGangSize {
+		klog.ErrorS(nil, "Ignoring invalid topology gang size", "pod", klog.KObj(task), "gangSize", raw)
+		return 1
+	}
+	return size
 }
 
 // topologyPlanFor resolves the placement rules that apply to task, or nil when
@@ -199,12 +269,17 @@ func (s *Scheduler) topologyPlanFor(task *corev1.Pod) *topologyPlan {
 	if group == "" {
 		return nil
 	}
+	placed, placedMembers, pending, placedPods := s.topologyGroupPlacement(task, group)
 	return &topologyPlan{
-		view:    view,
-		group:   group,
-		placed:  s.topologyGroupPlacement(task, group),
-		mode:    mode,
-		highest: highest,
+		view:          view,
+		group:         group,
+		placed:        placed,
+		mode:          mode,
+		highest:       highest,
+		gangSize:      topologyGangSize(task),
+		placedMembers: placedMembers,
+		pending:       pending,
+		placedPods:    placedPods,
 	}
 }
 

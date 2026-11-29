@@ -71,6 +71,7 @@ const (
 	SuperpodInsufficientCapacity      = "SuperpodInsufficientCapacity"
 	SuperpodNotBestFit                = "SuperpodNotBestFit"
 	HyperNodeTierNotFit               = "HyperNodeTierNotFit"
+	GangTopologyNotFit                = "GangTopologyNotFit"
 )
 
 func GenReason(reasons map[string]int, cards int) string {

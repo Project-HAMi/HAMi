@@ -98,9 +98,10 @@ type Scheduler struct {
 	superpodInformersSynced bool
 	superpodInformerTimeout time.Duration
 	// topology caches the interconnect hierarchy rebuilt from node labels.
-	// Placement that consumes it lands in later PRs; this field only keeps the
-	// model warm.
 	topology atomic.Pointer[topologyView]
+	// topologyDomainLease keeps Domain Lease claims so two topology gangs
+	// cannot both pass a read-only capacity check and then strand each other.
+	topologyDomainLease *topologyDomainLeaseStore
 	//Node Overview
 	overviewstatus map[string]*NodeUsage
 	// printedLog records the nodes whose devices have already been logged at
@@ -164,6 +165,7 @@ func NewScheduler() *Scheduler {
 	}
 	s.nodeManager = newNodeManager()
 	s.podManager = device.NewPodManager()
+	s.topologyDomainLease = newTopologyDomainLeaseStore(defaultTopologyDomainLeaseTTL)
 	s.quotaManager = device.NewQuotaManager()
 	s.leaderManager = leaderelection.NewDummyLeaderManager(true)
 	if config.LeaderElect {
@@ -1834,6 +1836,15 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 	bindSpan.End()
 
+	if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
+		size := topologyGangSize(current)
+		_, placed, _, _ := s.topologyGroupPlacement(current, group)
+		if placed >= size {
+			s.topologyDomainLease.Release(group)
+		} else {
+			s.topologyDomainLease.Confirm(group)
+		}
+	}
 	s.GetAllocationMetrics().ObserveAllocation("bind", s.podAllocationType(current))
 	s.recordScheduleBindingResultEvent(current, EventReasonBindingSucceed, []string{args.Node}, nil)
 	klog.InfoS("Successfully bound pod to node", tracing.WithTraceID(span, "pod", args.PodName, "namespace", args.PodNamespace, "node", args.Node)...)

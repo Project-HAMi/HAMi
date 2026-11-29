@@ -1,0 +1,1005 @@
+/*
+Copyright 2026 The HAMi Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package scheduler
+
+import (
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
+	"k8s.io/klog/v2"
+
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/topology"
+	"github.com/Project-HAMi/HAMi/pkg/util"
+)
+
+const (
+	// maxTopologyGangSize bounds the capacity simulation performed for one
+	// gang. Larger values are treated as malformed annotations so a typo cannot
+	// turn one Filter call into an unbounded amount of device scoring.
+	maxTopologyGangSize = 1024
+
+	// maxTopologyGangSearchStates bounds the fallback search used when the
+	// fast capacity match produces a concrete set that the device simulation
+	// rejects. The fast path handles the ordinary case; the fallback only
+	// explores alternative placements after a heterogeneous conflict.
+	maxTopologyGangSearchStates = 65536
+)
+
+func topologyGangNeedsDistinctNodes(task *corev1.Pod) bool {
+	if task == nil || task.Spec.Affinity == nil || task.Spec.Affinity.PodAntiAffinity == nil {
+		return false
+	}
+	own := labels.Set(task.Labels)
+	for _, term := range task.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		if term.TopologyKey != corev1.LabelHostname || term.LabelSelector == nil {
+			continue
+		}
+		selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+		if err != nil {
+			continue
+		}
+		if selector.Matches(own) {
+			return true
+		}
+	}
+	return false
+}
+
+// topologyGangDomainContainsPlaced reports whether domain is the domain that
+// holds every member already placed. A placed member outside the model, or one
+// whose chain stops below level, cannot belong to that domain, so the domain is
+// not a candidate.
+func topologyGangDomainContainsPlaced(tree *topology.Tree, domain *topology.HyperNode, level int, placed []string) bool {
+	for _, placedNode := range placed {
+		// A gang anchored on a node outside the model has no domain that can
+		// be proven to hold it. Fail closed instead of treating the node's own
+		// tier 0 domain as a fit, which would let an unlabeled member anchor a
+		// gang anywhere in the cluster.
+		if !tree.InModel(placedNode) {
+			return false
+		}
+		chain := tree.Chain(placedNode)
+		if level >= len(chain) || chain[level] != domain {
+			return false
+		}
+	}
+	return true
+}
+
+// topologyGangMember is one member of a gang that still needs a node, with
+// everything the capacity simulation needs to score it exactly as Filter will:
+// its own device request, node policy, preferred node affinity and scoring weights.
+type topologyGangMember struct {
+	pod          *corev1.Pod
+	resourceReqs device.PodDeviceRequests
+	nodePolicy   string
+	nodeAffinity *policy.PreferredNodeAffinity
+	weights      util.DeviceScoringWeights
+	distinct     bool
+}
+
+// topologyGangMembers resolves one member per slot the gang still has to place.
+// A gang is not required to be homogeneous, so every member is described by its
+// own Pod and device.Resourcereqs result instead of the request of the Pod that
+// happens to be scheduled first. Hard mode waits until every remaining member is
+// visible: using the current Pod's request as a stand-in for an unknown sibling
+// can prove a fit that the real sibling later fails.
+func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.PodDeviceRequests, pending []*corev1.Pod, remaining int) ([]topologyGangMember, bool) {
+	members := make([]topologyGangMember, 0, remaining)
+	add := func(pod *corev1.Pod, reqs device.PodDeviceRequests) bool {
+		weights, err := util.GetDeviceScoringWeightsByPod(pod)
+		if err != nil {
+			klog.ErrorS(err, "topology gang check skipped: invalid device scoring weights", "pod", klog.KObj(pod))
+			return false
+		}
+		members = append(members, topologyGangMember{
+			pod:          pod,
+			resourceReqs: reqs,
+			nodePolicy:   resolveNodeSchedulerPolicy(pod),
+			nodeAffinity: resolvePreferredNodeAffinity(pod),
+			weights:      weights,
+			distinct:     topologyGangNeedsDistinctNodes(pod),
+		})
+		return true
+	}
+	if remaining <= 0 || !add(task, resourceReqs) {
+		return nil, false
+	}
+	for _, pod := range pending {
+		if len(members) >= remaining {
+			break
+		}
+		if pod == nil || pod.UID == task.UID {
+			continue
+		}
+		reqs, err := device.Resourcereqs(pod)
+		if err != nil {
+			klog.ErrorS(err, "topology gang check skipped: cannot read a gang member's device request", "pod", klog.KObj(pod))
+			return nil, false
+		}
+		if !add(pod, reqs) {
+			return nil, false
+		}
+	}
+	if len(members) < remaining {
+		klog.V(4).InfoS("topology gang waiting for all members",
+			"pod", klog.KObj(task), "have", len(members), "need", remaining)
+		return nil, false
+	}
+	return members, true
+}
+
+// topologyGangNodeFit describes two different properties of one node:
+// admits lists the members that fit on the node on their own, while capacity
+// is how many members fit together when their allocations share the node.
+// Keeping them separate matters for a heterogeneous gang: a 40-core member and
+// an 80-core sibling can each fit on either of two 100-core nodes, but not both
+// on one node. Matching must be able to put them on separate nodes even though
+// the greedy simulation records only one shared-node slot.
+type topologyGangNodeFit struct {
+	admits   []int
+	capacity int
+}
+
+// topologyGangMemberMatchesNode applies a sibling Pod runner's required
+// node affinity, node selector, and hard taints to a candidate node. scoreNode
+// does not evaluate these fields because the apiserver normally prefilters the
+// Pod being scheduled; a pending sibling has not gone through that path yet.
+func topologyGangMemberMatchesNode(pod *corev1.Pod, node *corev1.Node) bool {
+	if pod == nil {
+		return false
+	}
+	if node == nil {
+		required := pod.Spec.Affinity
+		return len(pod.Spec.NodeSelector) == 0 &&
+			(required == nil || required.NodeAffinity == nil ||
+				required.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil)
+	}
+	match, err := nodeaffinity.GetRequiredNodeAffinity(pod).Match(node)
+	if err != nil || !match {
+		return false
+	}
+	if _, untolerated := corev1helpers.FindMatchingUntoleratedTaint(
+		klog.Background(),
+		node.Spec.Taints,
+		pod.Spec.Tolerations,
+		func(taint *corev1.Taint) bool {
+			return taint.Effect == corev1.TaintEffectNoSchedule ||
+				taint.Effect == corev1.TaintEffectNoExecute
+		},
+		true,
+	); untolerated {
+		return false
+	}
+	return true
+}
+
+// topologyGangAntiAffinityMatches reports whether pod's required hostname
+// anti-affinity selects other.
+func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
+	if pod == nil || other == nil || pod.Spec.Affinity == nil || pod.Spec.Affinity.PodAntiAffinity == nil {
+		return false
+	}
+	otherLabels := labels.Set(other.Labels)
+	for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		if term.TopologyKey != corev1.LabelHostname || term.LabelSelector == nil {
+			continue
+		}
+		selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+		if err != nil {
+			continue
+		}
+		if selector.Matches(otherLabels) {
+			return true
+		}
+	}
+	return false
+}
+
+// topologyGangAntiAffinityConflicts is true when either Pod's required
+// hostname anti-affinity selects the other.
+func topologyGangAntiAffinityConflicts(a, b *corev1.Pod) bool {
+	if a == nil || b == nil || a == b {
+		return false
+	}
+	return topologyGangAntiAffinityMatches(a, b) || topologyGangAntiAffinityMatches(b, a)
+}
+
+// topologyGangNodeAssignment computes the fit information for one node. Each
+// member is scored with its own request and Pod context, exactly as Filter will
+// score it, on private deep copies so the scheduler's live node cache is never
+// modified. The admission pass scores each member against fresh usage; the
+// capacity pass then greedily shares one simulated copy. Failed fits are
+// remembered per Pod: slots the job controller has not created yet reuse the
+// current Pod, and repeating the same failed placeholder cannot make it fit.
+func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, members []topologyGangMember, placedPods []*corev1.Pod) topologyGangNodeFit {
+	if len(members) == 0 || usage == nil {
+		return topologyGangNodeFit{}
+	}
+	placedOnNode := make([]*corev1.Pod, 0)
+	for _, pod := range placedPods {
+		if pod != nil && pod.Spec.NodeName == nodeID {
+			placedOnNode = append(placedOnNode, pod)
+		}
+	}
+
+	fit := topologyGangNodeFit{admits: make([]int, 0, len(members))}
+	admitted := make([]bool, len(members))
+	fitsAlone := make(map[*corev1.Pod]bool, len(members))
+	for i := range members {
+		member := &members[i]
+		if !topologyGangMemberMatchesNode(member.pod, usage.Node) {
+			continue
+		}
+		blocked := false
+		for _, placed := range placedOnNode {
+			if topologyGangAntiAffinityConflicts(member.pod, placed) {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			continue
+		}
+		if len(member.resourceReqs) == 0 {
+			fit.admits = append(fit.admits, i)
+			admitted[i] = true
+			continue
+		}
+		canFit, seen := fitsAlone[member.pod]
+		if !seen {
+			result := s.scoreNode(nodeID, usage.DeepCopy(), member.resourceReqs, member.pod, member.nodePolicy, member.nodeAffinity, member.weights)
+			canFit = result.err == nil && result.score != nil
+			fitsAlone[member.pod] = canFit
+		}
+		if canFit {
+			fit.admits = append(fit.admits, i)
+			admitted[i] = true
+		}
+	}
+
+	simulated := usage.DeepCopy()
+	failed := make(map[*corev1.Pod]struct{}, len(members))
+	packed := make([]*corev1.Pod, 0, len(members))
+	packed = append(packed, placedOnNode...)
+	for i := range members {
+		member := &members[i]
+		if len(member.resourceReqs) == 0 {
+			conflict := false
+			for _, other := range packed {
+				if topologyGangAntiAffinityConflicts(member.pod, other) {
+					conflict = true
+					break
+				}
+			}
+			if conflict {
+				continue
+			}
+			fit.capacity++
+			packed = append(packed, member.pod)
+			continue
+		}
+		if !admitted[i] {
+			failed[member.pod] = struct{}{}
+			continue
+		}
+		if _, ok := failed[member.pod]; ok {
+			continue
+		}
+		conflict := false
+		for _, other := range packed {
+			if topologyGangAntiAffinityConflicts(member.pod, other) {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			continue
+		}
+		result := s.scoreNode(nodeID, simulated, member.resourceReqs, member.pod, member.nodePolicy, member.nodeAffinity, member.weights)
+		if result.err != nil || result.score == nil {
+			failed[member.pod] = struct{}{}
+			continue
+		}
+		fit.capacity++
+		packed = append(packed, member.pod)
+		// scoreNode applies the allocation to simulated through applyPeakUsage,
+		// so the next member already sees the reduced capacity.
+	}
+	return fit
+}
+
+// topologyGangNodeSetFits re-simulates one concrete assignment on a node. The
+// greedy capacity count is useful for pruning, but a heterogeneous match can
+// assign a different subset whose combined request does not fit. Verifying the
+// actual set keeps hard mode all-or-nothing.
+func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, members []topologyGangMember, assigned []int, placedPods []*corev1.Pod) bool {
+	if usage == nil {
+		return false
+	}
+	seen := make(map[int]struct{}, len(assigned))
+	assignedPods := make([]*corev1.Pod, 0, len(assigned))
+	for _, index := range assigned {
+		if index < 0 || index >= len(members) {
+			return false
+		}
+		if !topologyGangMemberMatchesNode(members[index].pod, usage.Node) {
+			return false
+		}
+		if _, duplicate := seen[index]; duplicate {
+			return false
+		}
+		seen[index] = struct{}{}
+		assignedPods = append(assignedPods, members[index].pod)
+	}
+	for i := 0; i < len(assignedPods); i++ {
+		for j := i + 1; j < len(assignedPods); j++ {
+			if topologyGangAntiAffinityConflicts(assignedPods[i], assignedPods[j]) {
+				return false
+			}
+		}
+		for _, placed := range placedPods {
+			if placed != nil && placed.Spec.NodeName == nodeID &&
+				topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
+				return false
+			}
+		}
+	}
+	simulated := usage.DeepCopy()
+	for _, index := range assigned {
+		member := &members[index]
+		if len(member.resourceReqs) == 0 {
+			continue
+		}
+		result := s.scoreNode(nodeID, simulated, member.resourceReqs, member.pod, member.nodePolicy, member.nodeAffinity, member.weights)
+		if result.err != nil || result.score == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// applyTopologyGangFilter enforces all-or-nothing placement for a gang whose
+// members must share one allowed topology domain. The incremental hard filter
+// only looks at members that are already placed, so without this check the
+// first Pod of a gang binds before anyone knows whether the rest can follow it.
+// When no domain of tier <= highest can hold every remaining member, every
+// candidate is rejected, which leaves the whole gang Pending instead of
+// splitting it into Running and Pending members.
+//
+// A node is kept only when it belongs to at least one domain that contains all
+// placed members and has enough remaining capacity for the whole gang. That is
+// what stops the first Pod from landing in a domain that looks locally free but
+// cannot hold the gang, for example a lone node in another rack when only one
+// rack has room for both members.
+func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod, resourceReqs device.PodDeviceRequests, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool, claimLease bool) {
+	if plan == nil || plan.mode != util.TopologyModeHard || plan.gangSize <= 1 || nodes == nil || len(*nodes) == 0 {
+		return
+	}
+	remaining := plan.gangSize - plan.placedMembers
+	if remaining <= 1 {
+		// The incremental filter already checks the last member against the
+		// placed ones; a single member has no group-wide choice left to make.
+		return
+	}
+	tree := plan.view.tree
+	if tree == nil {
+		return
+	}
+	highest := plan.highest
+	if highest == unlimitedTier {
+		highest = tree.MaxTier()
+	}
+	members, ok := s.topologyGangMembers(task, resourceReqs, plan.pending, remaining)
+	if !ok {
+		// Incomplete membership or an invalid sibling must fail closed: leaving
+		// candidates open would let the current Pod bind without a proven gang.
+		rejected := make([]string, 0, len(*nodes))
+		for nodeID := range *nodes {
+			delete(*nodes, nodeID)
+			failedNodes[nodeID] = common.GenReason(map[string]int{common.GangTopologyNotFit: 1}, 1)
+			rejected = append(rejected, nodeID)
+		}
+		if recordEvents {
+			s.recordFilteringFailures(task, map[string][]string{common.GangTopologyNotFit: rejected})
+		}
+		return
+	}
+
+	anchors := make(map[string]struct{}, len(*nodes))
+	for nodeID := range *nodes {
+		anchors[nodeID] = struct{}{}
+	}
+	searchNodes := s.topologyGangSearchNodes(plan, *nodes, highest)
+	assignments := make(map[string]topologyGangNodeFit, len(searchNodes))
+	for nodeID, usage := range searchNodes {
+		assignments[nodeID] = s.topologyGangNodeAssignment(nodeID, usage, members, plan.placedPods)
+	}
+
+	var reserved map[string]int
+	if s.topologyDomainLease != nil {
+		reserved = s.topologyDomainLease.ReservedByDomain(plan.group)
+	}
+	feasible, fittingDomains := topologyGangFeasibleNodes(tree, searchNodes, assignments, plan.placed, highest, remaining, reserved,
+		func(nodeID string, assigned []int) bool {
+			return s.topologyGangNodeSetFits(nodeID, searchNodes[nodeID], members, assigned, plan.placedPods)
+		})
+	// Only extender-provided anchors may be returned to kube-scheduler.
+	for nodeID := range feasible {
+		if _, ok := anchors[nodeID]; !ok {
+			delete(feasible, nodeID)
+		}
+	}
+	fittingDomains = topologyGangLowestTierDomains(fittingDomains)
+
+	rejected := make([]string, 0, len(*nodes))
+	for nodeID := range *nodes {
+		if _, ok := feasible[nodeID]; ok {
+			continue
+		}
+		delete(*nodes, nodeID)
+		failedNodes[nodeID] = common.GenReason(map[string]int{common.GangTopologyNotFit: 1}, 1)
+		rejected = append(rejected, nodeID)
+		klog.V(4).InfoS("topology gang rejects node", "pod", klog.KObj(task), "node", nodeID,
+			"highestTierAllowed", plan.highest, "gangSize", plan.gangSize, "remaining", remaining)
+	}
+	if claimLease && len(*nodes) > 0 {
+		claimed := s.claimFittingGangDomains(plan.group, remaining, fittingDomains)
+		if len(claimed) == 0 {
+			// A lost lease race must not return nodes the gang no longer holds.
+			for nodeID := range *nodes {
+				delete(*nodes, nodeID)
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.GangTopologyNotFit: 1}, 1)
+				rejected = append(rejected, nodeID)
+			}
+		} else {
+			for nodeID := range *nodes {
+				if topologyGangNodeInDomains(tree, nodeID, claimed) {
+					continue
+				}
+				delete(*nodes, nodeID)
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.GangTopologyNotFit: 1}, 1)
+				rejected = append(rejected, nodeID)
+			}
+		}
+	}
+	if len(rejected) == 0 {
+		return
+	}
+	klog.InfoS("topology gang constraint rejected nodes", "pod", klog.KObj(task), "group", plan.group,
+		"highestTierAllowed", plan.highest, "gangSize", plan.gangSize, "remaining", remaining,
+		"rejected", len(rejected), "remainingNodes", len(*nodes))
+	// Only a rejection that leaves nothing to schedule is worth an event. The
+	// all-or-nothing guarantee itself comes from the empty candidate set: the
+	// caller then returns FailedNodes and reserves nothing.
+	if recordEvents && len(*nodes) == 0 {
+		s.recordFilteringFailures(task, map[string][]string{common.GangTopologyNotFit: rejected})
+	}
+}
+
+// topologyGangSearchNodes expands the extender candidate set with other nodes
+// that share an allowed topology domain, so siblings can be scored against
+// nodes kube-scheduler did not offer as anchors for the current Pod.
+func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, candidates map[string]*NodeUsage, highest int) map[string]*NodeUsage {
+	out := make(map[string]*NodeUsage, len(candidates))
+	for nodeID, usage := range candidates {
+		out[nodeID] = usage
+	}
+	if s == nil || plan == nil || plan.view == nil || plan.view.tree == nil {
+		return out
+	}
+	tree := plan.view.tree
+	siblingIDs := make(map[string]struct{})
+	for nodeID := range candidates {
+		chain := tree.Chain(nodeID)
+		limit := min(highest, len(chain)-1)
+		for level := 0; level <= limit; level++ {
+			domain := chain[level]
+			if domain == nil {
+				continue
+			}
+			for _, peer := range domain.Nodes {
+				if _, ok := candidates[peer]; ok {
+					continue
+				}
+				siblingIDs[peer] = struct{}{}
+			}
+		}
+	}
+	if len(siblingIDs) == 0 {
+		return out
+	}
+	need := slices.Sorted(maps.Keys(siblingIDs))
+	var podsInfo []*device.PodInfo
+	if s.podManager != nil {
+		podsInfo = s.podManager.ListPodsInfo()
+	}
+	extra, _, _, err := s.nodesUsageFrom(&need, nil, podsInfo, nil)
+	if err != nil || extra == nil {
+		klog.V(4).InfoS("topology gang sibling usage unavailable", "err", err, "siblings", len(need))
+		return out
+	}
+	for nodeID, usage := range *extra {
+		if usage == nil {
+			continue
+		}
+		out[nodeID] = usage
+	}
+	return out
+}
+
+// claimFittingGangDomains records Domain Lease claims so a second gang cannot
+// pass the same read-only capacity check and strand the first. It returns the
+// domains successfully claimed so callers can drop anchors that lost the race.
+func (s *Scheduler) claimFittingGangDomains(gangKey string, remaining int, fittingDomains []string) []string {
+	if s == nil || s.topologyDomainLease == nil || remaining <= 0 {
+		return nil
+	}
+	claimed := make([]string, 0, len(fittingDomains))
+	for _, domain := range fittingDomains {
+		if !s.topologyDomainLease.TryClaim(domain, gangKey, remaining) {
+			klog.V(4).InfoS("Topology domain lease claim lost a race", "domain", domain, "group", gangKey)
+			continue
+		}
+		claimed = append(claimed, domain)
+	}
+	return claimed
+}
+
+// topologyGangLowestTierDomains keeps only the most specific (lowest tier)
+// fitting domains so a gang that fits in a ToR does not also lock the fabric.
+func topologyGangLowestTierDomains(domains []string) []string {
+	if len(domains) <= 1 {
+		return domains
+	}
+	minTier := int(^uint(0) >> 1)
+	tiers := make([]int, len(domains))
+	for i, domain := range domains {
+		tier := topologyGangDomainTier(domain)
+		tiers[i] = tier
+		if tier < minTier {
+			minTier = tier
+		}
+	}
+	out := make([]string, 0, len(domains))
+	for i, domain := range domains {
+		if tiers[i] == minTier {
+			out = append(out, domain)
+		}
+	}
+	return out
+}
+
+func topologyGangDomainTier(domain string) int {
+	// Domain keys look like "tier1/switch-1".
+	if !strings.HasPrefix(domain, "tier") {
+		return 0
+	}
+	rest := strings.TrimPrefix(domain, "tier")
+	end := strings.IndexByte(rest, '/')
+	if end <= 0 {
+		return 0
+	}
+	tier, err := strconv.Atoi(rest[:end])
+	if err != nil {
+		return 0
+	}
+	return tier
+}
+
+func topologyGangNodeInDomains(tree *topology.Tree, nodeID string, domains []string) bool {
+	if tree == nil || len(domains) == 0 {
+		return false
+	}
+	wanted := make(map[string]struct{}, len(domains))
+	for _, domain := range domains {
+		wanted[domain] = struct{}{}
+	}
+	for _, domain := range tree.Chain(nodeID) {
+		if domain == nil {
+			continue
+		}
+		if _, ok := wanted[domain.String()]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// topologyGangFeasibleNodes returns the candidate nodes that belong to at
+// least one domain which contains every placed member and can assign every
+// remaining member to a node in that domain. It is the pure core of the
+// all-or-nothing check: assignments are supplied by the caller so that the
+// domain arithmetic can be tested without a device inventory.
+//
+// Member 0 is the Pod currently being scheduled, so a candidate is retained
+// only when pinning member 0 to that candidate still leaves a complete
+// assignment for members 1..remaining-1. Summing per-node counts is not enough:
+// two nodes that can each host only member 0 would otherwise appear to have
+// room for a two-member gang even though member 1 fits nowhere.
+//
+// Levels are visited from the node upwards, but a domain of a deeper level is
+// not automatically preferred: the result is a union, and a node survives when
+// any allowed domain can hold the gang. The hard tier filter that runs next
+// still rejects a node that is too far from the members already placed.
+func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeUsage, assignments map[string]topologyGangNodeFit, placed []string, highest, remaining int, reserved map[string]int, verifiers ...func(string, []int) bool) (map[string]struct{}, []string) {
+	feasible := make(map[string]struct{})
+	var fittingDomains []string
+	if tree == nil || remaining <= 0 {
+		return feasible, nil
+	}
+	var verify func(string, []int) bool
+	if len(verifiers) > 0 {
+		verify = topologyGangMemoizedVerifier(verifiers[0])
+	}
+	// One budget covers the unpinned check and every anchor in this filter
+	// call, so a wide domain cannot multiply the fallback search by its nodes.
+	budget := &topologyGangSearchBudget{}
+	highest = min(highest, tree.MaxTier())
+	for level := 0; level <= highest; level++ {
+		domains := make(map[*topology.HyperNode][]string)
+		for nodeID := range candidates {
+			chain := tree.Chain(nodeID)
+			if level >= len(chain) || chain[level] == nil {
+				continue
+			}
+			domains[chain[level]] = append(domains[chain[level]], nodeID)
+		}
+		for domain, domainNodes := range domains {
+			if !topologyGangDomainContainsPlaced(tree, domain, level, placed) {
+				continue
+			}
+			// Use an upper bound (members admitted somewhere in the domain),
+			// not the greedy capacity sum. Greedy capacity is a lower bound and
+			// would drop domains the verified search can still place.
+			admitted := make([]bool, remaining)
+			for _, nodeID := range domainNodes {
+				for _, member := range assignments[nodeID].admits {
+					if member >= 0 && member < remaining {
+						admitted[member] = true
+					}
+				}
+			}
+			upper := 0
+			for _, ok := range admitted {
+				if ok {
+					upper++
+				}
+			}
+			if upper-reserved[domain.String()] < remaining {
+				continue
+			}
+			domainFits := topologyGangBuildDomainFits(assignments, domainNodes, remaining)
+			// An unpinned match is a necessary condition: when even the
+			// whole domain cannot place every member, no anchor in it can.
+			if _, ok := topologyGangDomainCanAssignWithin(domainNodes, domainFits, "", remaining, budget, verify); !ok {
+				continue
+			}
+			hasAnchor := false
+			for _, nodeID := range domainNodes {
+				if !domainFits[nodeID].admits[0] {
+					continue
+				}
+				if _, ok := topologyGangDomainCanAssignWithin(domainNodes, domainFits, nodeID, remaining, budget, verify); !ok {
+					continue
+				}
+				feasible[nodeID] = struct{}{}
+				hasAnchor = true
+			}
+			if hasAnchor {
+				fittingDomains = append(fittingDomains, domain.String())
+			}
+		}
+	}
+	return feasible, fittingDomains
+}
+
+// topologyGangMemoizedVerifier canonicalizes member sets before both caching
+// and verification. Device allocation is simulated in member-index order, which
+// is the order the scheduler places a gang, so arriving at the same set through
+// a different search order must not change the result.
+func topologyGangMemoizedVerifier(verify func(string, []int) bool) func(string, []int) bool {
+	cache := make(map[string]bool)
+	return func(nodeID string, members []int) bool {
+		canonical := slices.Clone(members)
+		slices.Sort(canonical)
+		key := topologyGangMemberSetKey(nodeID, canonical)
+		if result, seen := cache[key]; seen {
+			return result
+		}
+		result := verify(nodeID, canonical)
+		cache[key] = result
+		return result
+	}
+}
+
+// topologyGangDomainFit is the per-domain form of topologyGangNodeFit. The
+// admission flags are built once per domain so matching does not repeatedly
+// scan the original member index slices.
+type topologyGangDomainFit struct {
+	admits   []bool
+	capacity int
+}
+
+func topologyGangBuildDomainFits(assignments map[string]topologyGangNodeFit, nodes []string, members int) map[string]topologyGangDomainFit {
+	fits := make(map[string]topologyGangDomainFit, len(nodes))
+	for _, nodeID := range nodes {
+		nodeFit := assignments[nodeID]
+		admits := make([]bool, members)
+		for _, member := range nodeFit.admits {
+			if member >= 0 && member < members {
+				admits[member] = true
+			}
+		}
+		fits[nodeID] = topologyGangDomainFit{admits: admits, capacity: nodeFit.capacity}
+	}
+	return fits
+}
+
+// topologyGangAssignmentFits re-simulates every node assignment produced by the
+// capacity matching. capacity is only a greedy count, so a heterogeneous match
+// must not be accepted until its concrete member set has been checked.
+func topologyGangAssignmentFits(assigned map[string][]int, verify func(string, []int) bool) bool {
+	for nodeID, members := range assigned {
+		if !verify(nodeID, members) {
+			return false
+		}
+	}
+	return true
+}
+
+// topologyGangDomainCanAssign returns the member assignment for a domain. An
+// empty pinnedNode performs the unpinned feasibility check. A non-empty one
+// reserves member 0 on that node first, then matches the remaining members.
+// The fast matcher is a capacity-only bipartite match. If its concrete
+// assignment does not pass the optional device verification, search alternative
+// placements for the same anchor rather than rejecting a domain that can still
+// hold the gang in a different partition.
+func topologyGangDomainCanAssign(nodes []string, fits map[string]topologyGangDomainFit, pinnedNode string, remaining int, verifiers ...func(string, []int) bool) (map[string][]int, bool) {
+	return topologyGangDomainCanAssignWithin(nodes, fits, pinnedNode, remaining, nil, verifiers...)
+}
+
+// topologyGangDomainCanAssignWithin is topologyGangDomainCanAssign with a
+// caller-owned search budget. topologyGangFeasibleNodes shares one budget
+// across all domains and anchors of a filter call.
+func topologyGangDomainCanAssignWithin(nodes []string, fits map[string]topologyGangDomainFit, pinnedNode string, remaining int, budget *topologyGangSearchBudget, verifiers ...func(string, []int) bool) (map[string][]int, bool) {
+	var verify func(string, []int) bool
+	if len(verifiers) > 0 {
+		verify = verifiers[0]
+	}
+	if budget == nil {
+		budget = &topologyGangSearchBudget{}
+	}
+	assigned, matched := topologyGangDomainMatch(nodes, fits, pinnedNode, remaining)
+	if matched && (verify == nil || topologyGangAssignmentFits(assigned, verify)) {
+		return assigned, true
+	}
+	if verify == nil {
+		return nil, false
+	}
+	// The fast matcher uses a greedy per-node capacity count, which is only
+	// a lower bound for heterogeneous members. A capacity miss can therefore
+	// still have a valid partition; let the verified search decide.
+	return topologyGangDomainSearch(nodes, fits, pinnedNode, remaining, verify, budget)
+}
+
+// topologyGangDomainMatch is the fast capacity matcher. Each node may host at
+// most the number of members its shared-usage simulation admitted, and an
+// augmenting path lets a member displace another member from a node that is
+// already full. Member 0 is pinned to its anchor and cannot be displaced.
+func topologyGangDomainMatch(nodes []string, fits map[string]topologyGangDomainFit, pinnedNode string, remaining int) (map[string][]int, bool) {
+	if remaining <= 0 {
+		return nil, false
+	}
+	assigned := make(map[string][]int, len(nodes))
+	capacity := make(map[string]int, len(nodes))
+	for _, nodeID := range nodes {
+		capacity[nodeID] = fits[nodeID].capacity
+	}
+	start := 0
+	if pinnedNode != "" {
+		pinned, ok := fits[pinnedNode]
+		if !ok || pinned.capacity == 0 || !pinned.admits[0] {
+			return nil, false
+		}
+		assigned[pinnedNode] = []int{0}
+		start = 1
+	}
+	if remaining == 1 && pinnedNode != "" {
+		return assigned, true
+	}
+	var assign func(member int, visited []bool) bool
+	assign = func(member int, visited []bool) bool {
+		for index, nodeID := range nodes {
+			nodeFit := fits[nodeID]
+			if visited[index] || member >= len(nodeFit.admits) || !nodeFit.admits[member] {
+				continue
+			}
+			visited[index] = true
+			if len(assigned[nodeID]) < capacity[nodeID] {
+				assigned[nodeID] = append(assigned[nodeID], member)
+				return true
+			}
+			for _, displaced := range slices.Clone(assigned[nodeID]) {
+				if pinnedNode != "" && displaced == 0 {
+					// Member 0 is the current Pod. It must stay on the anchor.
+					continue
+				}
+				if !assign(displaced, visited) {
+					continue
+				}
+				assigned[nodeID] = slices.DeleteFunc(assigned[nodeID], func(existing int) bool {
+					return existing == displaced
+				})
+				assigned[nodeID] = append(assigned[nodeID], member)
+				return true
+			}
+		}
+		return false
+	}
+	for member := start; member < remaining; member++ {
+		if !assign(member, make([]bool, len(nodes))) {
+			return nil, false
+		}
+	}
+	return assigned, true
+}
+
+// topologyGangDomainSearch explores alternative member-to-node assignments
+// after concrete device verification rejects the fast match. Members are tried
+// fewest-candidates-first to prune early, while each node set is verified in
+// member-index order because that is the order the scheduler will place them.
+func topologyGangDomainSearch(nodes []string, fits map[string]topologyGangDomainFit, pinnedNode string, remaining int, verify func(string, []int) bool, budget *topologyGangSearchBudget) (map[string][]int, bool) {
+	if remaining <= 0 {
+		return nil, false
+	}
+	if budget == nil {
+		budget = &topologyGangSearchBudget{}
+	}
+	assigned := make(map[string][]int, len(nodes))
+	start := 0
+	if pinnedNode != "" {
+		pinned, ok := fits[pinnedNode]
+		if !ok || pinned.capacity == 0 || !pinned.admits[0] {
+			return nil, false
+		}
+		assigned[pinnedNode] = []int{0}
+		if !verify(pinnedNode, assigned[pinnedNode]) {
+			return nil, false
+		}
+		start = 1
+	}
+	if start >= remaining {
+		return assigned, true
+	}
+
+	type memberChoice struct {
+		member int
+		nodes  []string
+	}
+	choices := make([]memberChoice, 0, remaining-start)
+	for member := start; member < remaining; member++ {
+		candidateNodes := make([]string, 0, len(nodes))
+		for _, nodeID := range nodes {
+			nodeFit := fits[nodeID]
+			if nodeFit.capacity > 0 && member < len(nodeFit.admits) && nodeFit.admits[member] {
+				candidateNodes = append(candidateNodes, nodeID)
+			}
+		}
+		if len(candidateNodes) == 0 {
+			return nil, false
+		}
+		choices = append(choices, memberChoice{member: member, nodes: candidateNodes})
+	}
+	slices.SortStableFunc(choices, func(a, b memberChoice) int {
+		if len(a.nodes) != len(b.nodes) {
+			return len(a.nodes) - len(b.nodes)
+		}
+		return a.member - b.member
+	})
+
+	maxMembers := make(map[string]int, len(nodes))
+	for _, nodeID := range nodes {
+		maxMembers[nodeID] = topologyGangAdmittedCount(fits[nodeID])
+	}
+
+	var search func(index int) bool
+	search = func(index int) bool {
+		if index == len(choices) {
+			return true
+		}
+		choice := choices[index]
+		for _, nodeID := range choice.nodes {
+			// capacity is a greedy lower bound, not an upper bound. The
+			// verified search must be able to place a larger heterogeneous
+			// subset, so bound by the number of members that node admits.
+			if len(assigned[nodeID]) >= maxMembers[nodeID] {
+				continue
+			}
+			if !budget.spend() {
+				return false
+			}
+			previous := assigned[nodeID]
+			next := append(slices.Clip(previous), choice.member)
+			slices.Sort(next)
+			if !verify(nodeID, next) {
+				continue
+			}
+			assigned[nodeID] = next
+			if search(index + 1) {
+				return true
+			}
+			assigned[nodeID] = previous
+		}
+		return false
+	}
+	if !search(0) {
+		return nil, false
+	}
+	return assigned, true
+}
+
+// topologyGangSearchBudget bounds the fallback searches of one gang filter
+// call. Sharing it keeps a wide domain from multiplying the exponential search
+// by its number of anchors. Once exhausted the search fails closed.
+type topologyGangSearchBudget struct {
+	attempts int
+}
+
+func (b *topologyGangSearchBudget) spend() bool {
+	b.attempts++
+	return b.attempts <= maxTopologyGangSearchStates
+}
+
+// topologyGangMemberSetKey builds a verifier cache key from a node and an
+// already sorted member set. The caller sorts the set before verification so
+// the cached result is independent of the order a search reached it.
+func topologyGangMemberSetKey(nodeID string, members []int) string {
+	var key strings.Builder
+	key.WriteString(nodeID)
+	for _, member := range members {
+		key.WriteByte('|')
+		key.WriteString(strconv.Itoa(member))
+	}
+	return key.String()
+}
+
+func topologyGangAdmittedCount(fit topologyGangDomainFit) int {
+	count := 0
+	for _, admitted := range fit.admits {
+		if admitted {
+			count++
+		}
+	}
+	return count
+}
+
+// applyTopologyScore ranks the fitting nodes by how close they are to the nodes
+// the group already occupies, so that a job stays inside the smallest domain
+// that has room for it. The bonus follows the node policy's direction: binpack
+// picks the highest score and spread the lowest, and both have to prefer the
+// closer node for the group to stay together.
