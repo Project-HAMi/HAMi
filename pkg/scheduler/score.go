@@ -538,6 +538,7 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	// then do nothing, unless the pod opted in and belongs to a group.
 	topoPlan := s.topologyPlanFor(task)
 	s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
+	s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents)
 
 	wg := sync.WaitGroup{}
 	fitNodesMutex := sync.Mutex{}

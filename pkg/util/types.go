@@ -117,6 +117,9 @@ const (
 	// identified; without it the scheduler derives the group from job labels
 	// or the controlling owner.
 	TopologyGroupAnnotationKey = "hami.io/topology-group"
+	// TopologyGangSizeAnnotationKey is the number of Pods that must fit
+	// together in one allowed topology domain before the first Pod binds.
+	TopologyGangSizeAnnotationKey = "hami.io/topology-gang-size"
 )
 
 // Topology modes accepted by TopologyModeAnnotationKey and --topology-mode.
