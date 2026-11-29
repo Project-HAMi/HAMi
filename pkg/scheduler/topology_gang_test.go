@@ -103,7 +103,7 @@ func TestTopologyGangFilterFailsClosedOnUnknownPlacedNode(t *testing.T) {
 	nodes := candidateNodes("node0", "node1", "node-unlabeled")
 	failedNodes := map[string]string{}
 
-	scheduler.applyTopologyGangFilter(plan, task, nil, &nodes, failedNodes, false)
+	scheduler.applyTopologyGangFilter(plan, task, nil, &nodes, failedNodes, false, false)
 
 	assert.Empty(t, nodes)
 	assert.Len(t, failedNodes, 3)
@@ -439,6 +439,19 @@ func gangTestPod(name string, cores int64) *corev1.Pod {
 	return pod
 }
 
+// TestTopologyGangMembersWaitsForAllMembers verifies hard mode does not stand
+// in for unknown siblings with the current Pod's request.
+func TestTopologyGangMembersWaitsForAllMembers(t *testing.T) {
+	task := gangTestPod("train-0", 40)
+	scheduler := NewScheduler()
+	resourceReqs, err := device.Resourcereqs(task)
+	require.NoError(t, err)
+
+	members, ok := scheduler.topologyGangMembers(task, resourceReqs, nil, 2)
+	assert.False(t, ok)
+	assert.Nil(t, members)
+}
+
 // TestTopologyGangMembersUseEachPodsRequest verifies that every gang member
 // keeps its own device request instead of inheriting the first Pod's.
 func TestTopologyGangMembersUseEachPodsRequest(t *testing.T) {
@@ -500,7 +513,7 @@ func TestTopologyGangFilterRejectsDuplicateAssignments(t *testing.T) {
 		pending:  []*corev1.Pod{gangTestPod("train-1", 120)},
 	}
 
-	scheduler.applyTopologyGangFilter(plan, task, resourceReqs, &nodes, failedNodes, false)
+	scheduler.applyTopologyGangFilter(plan, task, resourceReqs, &nodes, failedNodes, false, false)
 
 	assert.Empty(t, nodes)
 	assert.Len(t, failedNodes, 2)

@@ -538,7 +538,10 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	// then do nothing, unless the pod opted in and belongs to a group.
 	topoPlan := s.topologyPlanFor(task)
 	s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
-	s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents)
+	// claimLease is separate from recordEvents inside the gang filter. Live
+	// Filter is currently the only caller with recordEvents=true; simulation
+	// and preemption keep both false so they never write Domain Lease claims.
+	s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents)
 
 	wg := sync.WaitGroup{}
 	fitNodesMutex := sync.Mutex{}

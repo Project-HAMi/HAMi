@@ -26,7 +26,7 @@ import (
 
 // TestTopologyDomainLeaseDualGangRace covers the dual-gang case: the first
 // gang that fits a domain claims it, and a second gang cannot steal the same
-// slots until the first Confirm/Release or TTL expiry.
+// slots until the first Release.
 func TestTopologyDomainLeaseDualGangRace(t *testing.T) {
 	store := newTopologyDomainLeaseStore(time.Minute)
 	domain := "tier1/switch-1"
@@ -41,18 +41,20 @@ func TestTopologyDomainLeaseDualGangRace(t *testing.T) {
 		"a second gang must not claim a live foreign domain")
 
 	require.True(t, store.TryClaim(domain, "gang-a", 1),
-		"the owning gang may refresh its own claim")
+		"the owning gang may refresh its absolute remaining demand")
 	assert.Equal(t, 1, store.ForeignRemaining("gang-b", domain))
 
 	store.Confirm("gang-a")
-	assert.Empty(t, store.ReservedByDomain("gang-b"),
-		"Confirm of the last remaining slot releases the claim")
+	assert.Equal(t, 1, store.ForeignRemaining("gang-b", domain),
+		"Confirm must not decrement remaining; Filter owns the absolute count")
+
+	store.Release("gang-a")
 	require.True(t, store.TryClaim(domain, "gang-b", 2),
 		"after release the domain is free for another gang")
 }
 
-// TestTopologyDomainLeaseConfirmAndRelease checks that Confirm decrements
-// remaining slots and Release drops every claim owned by a gang.
+// TestTopologyDomainLeaseConfirmAndRelease checks that Confirm makes claims
+// sticky and Release drops every claim owned by a gang.
 func TestTopologyDomainLeaseConfirmAndRelease(t *testing.T) {
 	store := newTopologyDomainLeaseStore(time.Minute)
 	require.True(t, store.TryClaim("tier1/a", "gang-a", 3))
@@ -60,12 +62,14 @@ func TestTopologyDomainLeaseConfirmAndRelease(t *testing.T) {
 	require.True(t, store.TryClaim("tier1/c", "gang-b", 2))
 
 	store.Confirm("gang-a")
-	assert.Equal(t, 2, store.ForeignRemaining("gang-b", "tier1/a"))
-	assert.Equal(t, 2, store.ForeignRemaining("gang-b", "tier2/b"))
+	assert.Equal(t, 3, store.ForeignRemaining("gang-b", "tier1/a"))
+	assert.Equal(t, 3, store.ForeignRemaining("gang-b", "tier2/b"))
 	assert.Equal(t, 2, store.ForeignRemaining("gang-a", "tier1/c"))
 
-	store.Confirm("gang-a")
-	store.Confirm("gang-a")
+	require.True(t, store.TryClaim("tier1/a", "gang-a", 1))
+	assert.Equal(t, 1, store.ForeignRemaining("gang-b", "tier1/a"))
+
+	store.Release("gang-a")
 	assert.Empty(t, store.ReservedByDomain("gang-b"))
 	assert.Equal(t, 2, store.ForeignRemaining("gang-a", "tier1/c"))
 
@@ -73,8 +77,8 @@ func TestTopologyDomainLeaseConfirmAndRelease(t *testing.T) {
 	assert.Empty(t, store.ReservedByDomain("gang-a"))
 }
 
-// TestTopologyDomainLeaseTTLExpiry verifies that an expired claim is garbage
-// collected and no longer blocks a foreign TryClaim.
+// TestTopologyDomainLeaseTTLExpiry verifies that an unconfirmed claim expires,
+// while a sticky confirmed claim survives TTL GC.
 func TestTopologyDomainLeaseTTLExpiry(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	store := newTopologyDomainLeaseStore(time.Minute)
@@ -89,6 +93,12 @@ func TestTopologyDomainLeaseTTLExpiry(t *testing.T) {
 	require.True(t, store.TryClaim("tier1/switch-1", "gang-b", 2),
 		"expired claims must be dropped before a new TryClaim")
 	assert.Equal(t, 0, store.ForeignRemaining("gang-b", "tier1/switch-1"))
+
+	store.Confirm("gang-b")
+	now = now.Add(2 * time.Minute)
+	require.False(t, store.TryClaim("tier1/switch-1", "gang-a", 2),
+		"sticky confirmed claims must not expire while the gang is unfinished")
+	assert.Equal(t, 2, store.ForeignRemaining("gang-a", "tier1/switch-1"))
 }
 
 // TestTopologyGangFeasibleNodesHonorsReservedCapacity verifies that Domain
@@ -108,11 +118,45 @@ func TestTopologyGangFeasibleNodesHonorsReservedCapacity(t *testing.T) {
 	require.NotEmpty(t, domains)
 
 	// Reserve enough slots that every previously fitting domain fails
-	// domainCap-reserved < remaining (switch-1 has cap 4, switch-2 has cap 2).
+	// upper-reserved < remaining (each member is admitted, so upper is 2).
 	reserved := map[string]int{}
 	for _, domain := range domains {
-		reserved[domain] = 4
+		reserved[domain] = 2
 	}
 	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, reserved)
 	assert.Empty(t, feasible, "foreign reserved slots must make the domain look full")
+}
+
+// TestTopologyGangFeasibleNodesUsesAdmitUpperBound covers the case where greedy
+// capacity is too low (2+2 for five members) but every member is admitted
+// somewhere and the verified search can still place the gang.
+func TestTopologyGangFeasibleNodesUsesAdmitUpperBound(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	tree := scheduler.topologySnapshot().tree
+	candidates := candidateNodes("gang-a", "gang-b")
+	assignments := map[string]topologyGangNodeFit{
+		"gang-a": gangNodeFit([]int{0, 1, 2, 3, 4}, 2),
+		"gang-b": gangNodeFit([]int{0, 1, 2, 3, 4}, 2),
+	}
+	verify := func(_ string, members []int) bool {
+		used := 0
+		for _, member := range members {
+			if member == 0 {
+				used += 80
+				continue
+			}
+			used += 20
+		}
+		return used <= 100
+	}
+
+	feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 5, nil, verify)
+	assert.Len(t, feasible, 2, "greedy capacity 4 must not drop a domain the search can place")
+
+	assignmentsReject := map[string]topologyGangNodeFit{
+		"gang-a": gangNodeFit([]int{0, 1, 2, 3}, 2),
+		"gang-b": gangNodeFit([]int{0, 1, 2, 3}, 2),
+	}
+	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignmentsReject, nil, 1, 5, nil, verify)
+	assert.Empty(t, feasible, "a member admitted nowhere must still reject the domain")
 }

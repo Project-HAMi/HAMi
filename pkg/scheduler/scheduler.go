@@ -1837,7 +1837,13 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	bindSpan.End()
 
 	if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
-		s.topologyDomainLease.Confirm(group)
+		size := topologyGangSize(current)
+		_, placed, _, _ := s.topologyGroupPlacement(current, group)
+		if placed >= size {
+			s.topologyDomainLease.Release(group)
+		} else {
+			s.topologyDomainLease.Confirm(group)
+		}
 	}
 	s.GetAllocationMetrics().ObserveAllocation("bind", s.podAllocationType(current))
 	s.recordScheduleBindingResultEvent(current, EventReasonBindingSucceed, []string{args.Node}, nil)

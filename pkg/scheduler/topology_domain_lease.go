@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	// defaultTopologyDomainLeaseTTL is how long a domain claim lasts when a
-	// gang has anchored but has not yet placed every remaining member.
+	// defaultTopologyDomainLeaseTTL is how long an unconfirmed domain claim
+	// lasts when a gang has filtered but has not yet bound a member. Claims
+	// that survive at least one Bind become sticky and are only cleared by
+	// Release once the gang is fully placed or abandoned.
 	defaultTopologyDomainLeaseTTL = 5 * time.Minute
 )
 
@@ -38,6 +40,10 @@ type topologyDomainClaim struct {
 	gangKey   string
 	remaining int
 	expireAt  time.Time
+	// sticky marks a claim that has survived at least one successful Bind.
+	// Sticky claims are not dropped by TTL GC so an unfinished admitted gang
+	// cannot lose its reserved slots to another gang.
+	sticky bool
 }
 
 // topologyDomainLeaseStore is the in-memory Domain Lease for topology gangs.
@@ -94,7 +100,9 @@ func (s *topologyDomainLeaseStore) ReservedByDomain(gangKey string) map[string]i
 }
 
 // TryClaim reserves remaining member slots on domainKey for gangKey. It fails
-// when another live claim already holds the domain.
+// when another live claim already holds the domain. remaining is absolute: the
+// number of gang members still unbound. Filter owns that number so Bind does
+// not decrement the same member twice.
 func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining int) bool {
 	if s == nil || domainKey == "" || gangKey == "" || remaining <= 0 {
 		return false
@@ -106,9 +114,10 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 		if existing.gangKey != gangKey {
 			return false
 		}
-		// Refresh our own claim to the latest remaining demand.
 		existing.remaining = remaining
-		existing.expireAt = s.now().Add(s.ttl)
+		if !existing.sticky {
+			existing.expireAt = s.now().Add(s.ttl)
+		}
 		return true
 	}
 	s.claims[domainKey] = &topologyDomainClaim{
@@ -121,8 +130,9 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 	return true
 }
 
-// Confirm places one member of gangKey: every claim owned by the gang loses one
-// remaining slot, and empty claims are released.
+// Confirm marks every claim owned by gangKey as sticky after a successful Bind.
+// It does not change remaining: Filter's TryClaim already refreshed that count
+// from placedMembers, so Confirm must not decrement the same member again.
 func (s *topologyDomainLeaseStore) Confirm(gangKey string) {
 	if s == nil || gangKey == "" {
 		return
@@ -134,14 +144,8 @@ func (s *topologyDomainLeaseStore) Confirm(gangKey string) {
 		if claim.gangKey != gangKey {
 			continue
 		}
-		claim.remaining--
-		if claim.remaining <= 0 {
-			delete(s.claims, domain)
-			klog.V(4).InfoS("Topology domain lease released after full placement",
-				"domain", domain, "group", gangKey)
-			continue
-		}
-		claim.expireAt = s.now().Add(s.ttl)
+		claim.sticky = true
+		klog.V(4).InfoS("Topology domain lease confirmed", "domain", domain, "group", gangKey, "remaining", claim.remaining)
 	}
 }
 
@@ -164,6 +168,9 @@ func (s *topologyDomainLeaseStore) Release(gangKey string) {
 func (s *topologyDomainLeaseStore) gcLocked() {
 	now := s.now()
 	for domain, claim := range s.claims {
+		if claim.sticky {
+			continue
+		}
 		if !claim.expireAt.After(now) {
 			delete(s.claims, domain)
 			klog.V(4).InfoS("Topology domain lease expired", "domain", domain, "group", claim.gangKey)
