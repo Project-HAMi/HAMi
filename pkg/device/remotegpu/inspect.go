@@ -17,6 +17,9 @@ limitations under the License.
 package remotegpu
 
 import (
+	"sort"
+	"time"
+
 	"github.com/Project-HAMi/HAMi/pkg/device"
 )
 
@@ -27,10 +30,14 @@ type PoolDevice struct {
 	Server   string
 	Endpoint string
 	Device   device.DeviceInfo
-	// Reserved is true when a pod anywhere in the cluster holds the card, or
-	// this scheduler booked it since the last refresh. It is the same answer
-	// Fit gets, so the metric agrees with what the next pod would be offered.
+	// Reserved is true when a pod anywhere in the cluster holds the card, this
+	// scheduler booked it since the last refresh, or the server reports a
+	// client nothing accounts for. It is the same answer Fit gets, so the
+	// metric agrees with what the next pod would be offered.
 	Reserved bool
+	// Usedmem is the memory, in MiB, given out on the card: the whole card
+	// when it is taken whole or held by an unaccounted client.
+	Usedmem int64
 }
 
 // Inspect reports the fleet as the pool last saw it, without refreshing it.
@@ -55,7 +62,43 @@ func (p *pool) inspect() []PoolDevice {
 	// reserved takes the lock itself; a card changing hands between the two
 	// reads is one scrape out of date, which the next scrape corrects.
 	for i := range out {
-		out[i].Reserved = p.reserved(out[i].Device.ID)
+		u := p.usage(out[i].Device.ID, "")
+		out[i].Reserved = u.users > 0 || u.foreign
+		out[i].Usedmem = min(u.mem, out[i].Device.Devmem)
+		if u.foreign {
+			out[i].Usedmem = out[i].Device.Devmem
+		}
 	}
+	return out
+}
+
+// PoolServer is one Lupine server the pool hands out cards from, with the
+// outcome of the scheduler's last read of its /metrics endpoint.
+type PoolServer struct {
+	Server   string
+	Endpoint string
+	// Up is false when the last read failed, or the server could not read its
+	// GPUs. The pool then keeps the usage the server reported before, so a
+	// server down for long means stale data.
+	Up bool
+	// LastSuccess is zero until a read has worked.
+	LastSuccess time.Time
+}
+
+// InspectServers reports the servers the pool last saw, sorted by name, without
+// refreshing it.
+func (dev *RemoteGPUDevices) InspectServers() []PoolServer {
+	return dev.pool.inspectServers()
+}
+
+func (p *pool) inspectServers() []PoolServer {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]PoolServer, 0, len(p.endpoints))
+	for server, endpoint := range p.endpoints {
+		s := p.scrapes[server]
+		out = append(out, PoolServer{Server: server, Endpoint: endpoint, Up: s.up, LastSuccess: s.lastSuccess})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Server < out[j].Server })
 	return out
 }

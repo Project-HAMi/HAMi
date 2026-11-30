@@ -38,6 +38,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/scheduler"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/routes"
+	"github.com/Project-HAMi/HAMi/pkg/tracing"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 	"github.com/Project-HAMi/HAMi/pkg/util/flag"
@@ -85,6 +86,8 @@ func init() {
 	rootCmd.Flags().StringVar(&config.MetricsBindAddress, "metrics-bind-address", ":9395", "The TCP address that the scheduler should bind to for serving prometheus metrics(e.g. 127.0.0.1:9395, :9395)")
 	rootCmd.Flags().StringToStringVar(&config.NodeLabelSelector, "node-label-selector", nil, "key=value pairs separated by commas")
 	rootCmd.Flags().StringVar(&config.TopologyTierLabels, "topology-tier-labels", "", "comma-separated node label keys describing the interconnect hierarchy, from the smallest domain to the largest, e.g. 'hami.io/rackid,hami.io/superpodid'. Use key=N to pin an explicit tier level. Only node labels are accepted. Empty disables the topology model.")
+	rootCmd.Flags().StringVar(&config.TopologyMode, "topology-mode", util.TopologyModeSoft, "default mode for Pods that opt into topology-aware scheduling without naming one: 'hard' rejects nodes outside the allowed tier, 'soft' only ranks closer nodes higher")
+	rootCmd.Flags().Float32Var(&config.TopologyScoreWeight, "topology-score-weight", config.DefaultTopologyScoreWeight, "weight of the locality bonus the topology scorer adds to a node's score (0 disables)")
 
 	rootCmd.Flags().Float32Var(&config.QPS, "kube-qps", client.DefaultQPS, "QPS to use while talking with kube-apiserver.")
 	rootCmd.Flags().IntVar(&config.Burst, "kube-burst", client.DefaultBurst, "Burst to use while talking with kube-apiserver.")
@@ -178,6 +181,20 @@ func start(ctx context.Context) error {
 	if config.HostName == "" {
 		return fmt.Errorf("empty hostname returned")
 	}
+
+	shutdownTracing, err := tracing.Setup(ctx, "hami-scheduler")
+	if err != nil {
+		klog.ErrorS(err, "Failed to set up tracing, running without it")
+		shutdownTracing = func(context.Context) error { return nil }
+	}
+	defer func() {
+		// ctx is canceled by now, so the last spans get their own deadline.
+		flush, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(flush); err != nil {
+			klog.ErrorS(err, "Failed to shut down tracing")
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
