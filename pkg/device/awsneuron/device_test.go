@@ -1169,7 +1169,8 @@ func Test_AWSNeuronDevices_CheckHealth(t *testing.T) {
 	// A partial allocatable drop stays healthy; the changed count re-registers the node.
 	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{2, 4}, [2]int64{4, 16}), true, true)
 
-	// Allocatable going to 0 forgets the registration, so its return re-registers.
+	// Allocatable going to 0 forgets the registration, so the same observation coming back
+	// re-registers even though nothing in the fingerprint changed.
 	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{0, 0}, [2]int64{4, 16}), false, false)
-	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{4, 8}, [2]int64{4, 16}), true, true)
+	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{2, 4}, [2]int64{4, 16}), true, true)
 }
