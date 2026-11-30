@@ -667,20 +667,25 @@ func topologyGangDomainNodeIndex(tree *topology.Tree) map[string][]string {
 	return out
 }
 
+// topologyGangSameNodes reports whether two node lists cover the same set.
+func topologyGangSameNodes(a, b []string) bool {
+	left := append([]string(nil), a...)
+	right := append([]string(nil), b...)
+	slices.Sort(left)
+	left = slices.Compact(left)
+	slices.Sort(right)
+	right = slices.Compact(right)
+	return slices.Equal(left, right)
+}
+
 // topologyGangRemapDomain finds a domain key in index that covers the same
 // node set a claim previously protected.
 func topologyGangRemapDomain(index map[string][]string, nodes []string) string {
 	if len(index) == 0 || len(nodes) == 0 {
 		return ""
 	}
-	want := append([]string(nil), nodes...)
-	slices.Sort(want)
-	want = slices.Compact(want)
 	for key, have := range index {
-		got := append([]string(nil), have...)
-		slices.Sort(got)
-		got = slices.Compact(got)
-		if slices.Equal(want, got) {
+		if topologyGangSameNodes(nodes, have) {
 			return key
 		}
 	}

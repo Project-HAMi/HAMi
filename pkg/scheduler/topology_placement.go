@@ -249,6 +249,30 @@ func topologyGangSize(task *corev1.Pod) int {
 	return size
 }
 
+// topologyHardGangLease reports whether pod requires Domain Lease protection.
+// Soft mode is ranking-only and must not claim, protect, or release leases.
+func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
+	if pod == nil {
+		return "", 0, false
+	}
+	size = topologyGangSize(pod)
+	if size <= 1 {
+		return "", size, false
+	}
+	group = topologyGroupKey(pod)
+	if group == "" {
+		return "", size, false
+	}
+	_, mode, reqOK := topologyRequirement(pod)
+	if !reqOK {
+		return group, size, false
+	}
+	if mode == "" {
+		mode = config.TopologyMode
+	}
+	return group, size, mode == util.TopologyModeHard
+}
+
 // topologyPlanFor resolves the placement rules that apply to task, or nil when
 // the feature is off, the pod did not opt in, or the pod is part of no group.
 func (s *Scheduler) topologyPlanFor(task *corev1.Pod) *topologyPlan {

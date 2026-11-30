@@ -102,6 +102,10 @@ type Scheduler struct {
 	// topologyDomainLease keeps Domain Lease claims so two topology gangs
 	// cannot both pass a read-only capacity check and then strand each other.
 	topologyDomainLease *topologyDomainLeaseStore
+	// topologyGangBound records hard-gang members that Bound successfully on
+	// this replica before the informer reflects Spec.NodeName. Guarded by
+	// allocLock. Values are topology group keys.
+	topologyGangBound map[k8stypes.UID]string
 	//Node Overview
 	overviewstatus map[string]*NodeUsage
 	// printedLog records the nodes whose devices have already been logged at
@@ -166,6 +170,7 @@ func NewScheduler() *Scheduler {
 	s.nodeManager = newNodeManager()
 	s.podManager = device.NewPodManager()
 	s.topologyDomainLease = newTopologyDomainLeaseStore(defaultTopologyDomainLeaseTTL)
+	s.topologyGangBound = make(map[k8stypes.UID]string)
 	s.quotaManager = device.NewQuotaManager()
 	s.leaderManager = leaderelection.NewDummyLeaderManager(true)
 	if config.LeaderElect {
@@ -754,6 +759,7 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 		s.quotaManager.RmUsage(pod, pi.Devices)
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
+		delete(s.topologyGangBound, pod.UID)
 		s.reconcileTopologyGangLease(pod)
 	}
 }
@@ -765,9 +771,8 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	if s == nil || s.topologyDomainLease == nil || pod == nil {
 		return
 	}
-	group := topologyGroupKey(pod)
-	size := topologyGangSize(pod)
-	if group == "" || size <= 1 {
+	group, size, hard := topologyHardGangLease(pod)
+	if !hard {
 		return
 	}
 	bound, reserved, pending := s.topologyGangMemberCounts(pod, group)
@@ -776,6 +781,32 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	}
 	if bound == 0 || (bound < size && pending == 0) {
 		s.topologyDomainLease.Release(group)
+		s.clearTopologyGangBound(group)
+	}
+}
+
+// recordTopologyGangBound remembers a successful Bind before the informer
+// shows Spec.NodeName. Caller must hold allocLock.
+func (s *Scheduler) recordTopologyGangBound(uid k8stypes.UID, group string) {
+	if s == nil || uid == "" || group == "" {
+		return
+	}
+	if s.topologyGangBound == nil {
+		s.topologyGangBound = make(map[k8stypes.UID]string)
+	}
+	s.topologyGangBound[uid] = group
+}
+
+// clearTopologyGangBound drops every recorded Bind for group. Caller must hold
+// allocLock.
+func (s *Scheduler) clearTopologyGangBound(group string) {
+	if s == nil || group == "" || len(s.topologyGangBound) == 0 {
+		return
+	}
+	for uid, g := range s.topologyGangBound {
+		if g == group {
+			delete(s.topologyGangBound, uid)
+		}
 	}
 }
 
@@ -812,6 +843,7 @@ func (s *Scheduler) topologyGangHasOutstandingAdmission(task *corev1.Pod, group 
 
 // topologyGangMemberCounts separates successful binds from Filter reservations
 // and still-pending siblings for lease completion and abandon cleanup.
+// Caller must hold allocLock when mutating topologyGangBound via this path.
 func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bound, reserved, pending int) {
 	if s == nil || task == nil || group == "" {
 		return 0, 0, 0
@@ -836,10 +868,19 @@ func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bo
 			}
 			if pod.Spec.NodeName != "" {
 				boundUIDs[pod.UID] = struct{}{}
+				delete(s.topologyGangBound, pod.UID)
 				continue
 			}
 			pendingUIDs[pod.UID] = struct{}{}
 		}
+	}
+	for uid, g := range s.topologyGangBound {
+		if g != group || uid == task.UID {
+			continue
+		}
+		boundUIDs[uid] = struct{}{}
+		delete(pendingUIDs, uid)
+		delete(reservedUIDs, uid)
 	}
 	if s.podManager != nil {
 		for _, info := range s.podManager.ListPodsInfo() {
@@ -859,6 +900,14 @@ func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bo
 				boundUIDs[info.UID] = struct{}{}
 				delete(pendingUIDs, info.UID)
 				delete(reservedUIDs, info.UID)
+				delete(s.topologyGangBound, info.UID)
+				continue
+			}
+			if _, alreadyBound := boundUIDs[info.UID]; alreadyBound {
+				// Lister (or a recorded Bind) already counted this sibling as
+				// bound; do not also treat a lagging PodManager NodeID as a
+				// live Filter reservation.
+				delete(pendingUIDs, info.UID)
 				continue
 			}
 			if info.NodeID != "" {
@@ -1888,7 +1937,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		// Drop unconfirmed Domain Lease claims only when no other admitted
 		// sibling can still bind. Serialize with Filter's claim/reservation
 		// publication under allocLock. Sticky claims stay until Release.
-		if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
+		if group, _, hard := topologyHardGangLease(current); hard {
 			s.allocLock.Lock()
 			if !s.topologyGangHasOutstandingAdmission(current, group) {
 				s.topologyDomainLease.ReleaseUnconfirmed(group)
@@ -1951,13 +2000,15 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		}
 	}
 
-	group := topologyGroupKey(current)
-	gangSize := topologyGangSize(current)
-	if group != "" && gangSize > 1 {
+	group, gangSize, hardGang := topologyHardGangLease(current)
+	if hardGang {
 		s.allocLock.Lock()
 		ok := s.topologyDomainLease.ProtectBind(group)
 		s.allocLock.Unlock()
 		if !ok {
+			if remoteReserved {
+				remote.StopServer(context.Background(), current)
+			}
 			return fail(fmt.Errorf("topology domain lease expired for group %s; reschedule required", group))
 		}
 	}
@@ -1974,13 +2025,15 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 	bindSpan.End()
 
-	if group != "" && gangSize > 1 {
+	if hardGang {
 		// Count only successful binds by Spec.NodeName / UID, not Filter
-		// reservations. Include the current Bind before the informer catches up.
+		// reservations. Record the current Bind before the informer catches up.
 		s.allocLock.Lock()
+		s.recordTopologyGangBound(current.UID, group)
 		bound, _, _ := s.topologyGangMemberCounts(current, group)
 		if bound+1 >= gangSize {
 			s.topologyDomainLease.Release(group)
+			s.clearTopologyGangBound(group)
 		} else {
 			s.topologyDomainLease.Confirm(group)
 		}

@@ -313,10 +313,21 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 	}
 	var moves []move
 	for domain, claim := range s.claims {
-		if _, ok := index[domain]; ok {
+		if currentNodes, ok := index[domain]; ok {
 			if len(claim.nodes) == 0 {
-				claim.nodes = append([]string(nil), index[domain]...)
+				claim.nodes = append([]string(nil), currentNodes...)
+				continue
 			}
+			if !topologyGangSameNodes(claim.nodes, currentNodes) {
+				// Key survived but membership changed (for example one node
+				// moved to another switch). Keep only admissions whose domain
+				// still covers the same nodes.
+				delete(s.claims, domain)
+				klog.V(4).InfoS("Topology domain lease dropped after membership change",
+					"domain", domain, "group", claim.gangKey)
+				continue
+			}
+			claim.nodes = append([]string(nil), currentNodes...)
 			continue
 		}
 		remapped := topologyGangRemapDomain(index, claim.nodes)
@@ -330,6 +341,9 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 	for _, m := range moves {
 		delete(s.claims, m.from)
 		m.claim.domainKey = m.to
+		if nodes := index[m.to]; len(nodes) > 0 {
+			m.claim.nodes = append([]string(nil), nodes...)
+		}
 		if existing := s.claims[m.to]; existing != nil && existing.gangKey != m.claim.gangKey {
 			// A foreign claim already occupies the remapped key; drop the stale one.
 			klog.V(4).InfoS("Topology domain lease remap conflict after rebuild", "from", m.from, "to", m.to, "group", m.claim.gangKey)

@@ -119,6 +119,52 @@ func TestTopologyGangHasOutstandingAdmission(t *testing.T) {
 	assert.False(t, scheduler.topologyGangHasOutstandingAdmission(task, group))
 }
 
+// TestTopologyHardGangLease gates Domain Lease on hard mode only.
+func TestTopologyHardGangLease(t *testing.T) {
+	hard := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+		util.TopologyHighestTierAnnotationKey: "1",
+		util.TopologyGangSizeAnnotationKey:    "2",
+	}, map[string]string{"job-name": "train"})
+	group, size, ok := topologyHardGangLease(hard)
+	assert.True(t, ok)
+	assert.Equal(t, 2, size)
+	assert.Equal(t, topologyGroupKey(hard), group)
+
+	soft := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:        util.TopologyModeSoft,
+		util.TopologyHighestTierAnnotationKey: "1",
+		util.TopologyGangSizeAnnotationKey:    "2",
+	}, map[string]string{"job-name": "train"})
+	_, _, ok = topologyHardGangLease(soft)
+	assert.False(t, ok, "soft mode must not require Domain Lease")
+}
+
+// TestTopologyGangMemberCountsPrefersBoundOverReservation covers informer lag:
+// a sibling already bound by Spec.NodeName must not also count as reserved.
+func TestTopologyGangMemberCountsPrefersBoundOverReservation(t *testing.T) {
+	scheduler := NewScheduler()
+	task := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:     util.TopologyModeHard,
+		util.TopologyGangSizeAnnotationKey: "2",
+	}, map[string]string{"job-name": "train"})
+	sibling := task.DeepCopy()
+	sibling.Name = "sibling"
+	sibling.UID = "sibling-uid"
+	sibling.Spec.NodeName = "node0"
+
+	// Simulate a lagging PodManager entry without Spec.NodeName.
+	stale := sibling.DeepCopy()
+	stale.Spec.NodeName = ""
+	require.True(t, scheduler.podManager.AddPod(stale, "node0", nil))
+	scheduler.recordTopologyGangBound(sibling.UID, topologyGroupKey(task))
+
+	bound, reserved, pending := scheduler.topologyGangMemberCounts(task, topologyGroupKey(task))
+	assert.Equal(t, 1, bound)
+	assert.Equal(t, 0, reserved)
+	assert.Equal(t, 0, pending)
+}
+
 // TestTopologyDomainLeaseConfirmAndRelease checks that Confirm makes claims
 // sticky and Release drops every claim owned by a gang.
 func TestTopologyDomainLeaseConfirmAndRelease(t *testing.T) {
@@ -196,12 +242,47 @@ func TestTopologyDomainLeaseReconcileRemapsDomainKeys(t *testing.T) {
 	require.True(t, store.TryClaim(oldKey, "gang-a", 2, nil, nodes))
 	require.Equal(t, []string{oldKey}, store.OwnedDomains("gang-a"))
 
-	// Rebuild with the same fabric remaps to an identical key; claim stays.
+	// Stable key rebuild: claim stays on the same domain.
 	scheduler.rebuildTopology(gangFabric())
 	require.Equal(t, []string{oldKey}, store.OwnedDomains("gang-a"))
 	require.True(t, store.Owns("gang-a"))
 	require.False(t, store.TryClaim(oldKey, "gang-b", 2, nil, nodes),
 		"remapped claim must still block a foreign gang on the same nodes")
+
+	t.Run("renames switch without changing nodes", func(t *testing.T) {
+		renamed := gangFabricRenamedSwitch("switch-1", "switch-1b")
+		scheduler.rebuildTopology(renamed)
+		newKey := scheduler.topologySnapshot().tree.Chain("gang-a")[1].String()
+		require.NotEqual(t, oldKey, newKey)
+		assert.NotContains(t, store.OwnedDomains("gang-a"), oldKey,
+			"old domain key must disappear after rename")
+		require.Equal(t, []string{newKey}, store.OwnedDomains("gang-a"))
+		require.False(t, store.TryClaim(newKey, "gang-b", 2, nil, nodes),
+			"foreign gang must not claim the remapped domain")
+	})
+
+	t.Run("membership change invalidates claim", func(t *testing.T) {
+		scheduler := topologyTestScheduler(t, gangFabric())
+		tree := scheduler.topologySnapshot().tree
+		key := tree.Chain("gang-a")[1].String()
+		nodes := append([]string(nil), tree.Chain("gang-a")[1].Nodes...)
+		store := scheduler.topologyDomainLease
+		require.True(t, store.TryClaim(key, "gang-a", 2, nil, nodes))
+
+		// Move gang-b onto switch-2; switch-1 still exists with only gang-a.
+		split := gangFabric()
+		for _, node := range split {
+			if node.Name == "gang-b" {
+				node.Labels["test-tier-1"] = "switch-2"
+				node.Labels["test-tier-2"] = "row-2"
+			}
+		}
+		scheduler.rebuildTopology(split)
+		assert.Empty(t, store.OwnedDomains("gang-a"),
+			"a claim whose domain membership changed must be dropped")
+		require.True(t, store.TryClaim(scheduler.topologySnapshot().tree.Chain("gang-a")[1].String(), "gang-b", 1, nil, []string{"gang-a"}),
+			"another gang may claim the reduced domain after invalidation")
+	})
 }
 
 // TestTopologyGangFeasibleNodesHonorsReservedCapacity verifies that Domain

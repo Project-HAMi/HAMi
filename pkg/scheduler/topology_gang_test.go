@@ -55,6 +55,18 @@ func gangFabric() []*corev1.Node {
 	return nodes
 }
 
+// gangFabricRenamedSwitch returns gangFabric with fromSwitch renamed to
+// toSwitch while keeping the same node membership.
+func gangFabricRenamedSwitch(fromSwitch, toSwitch string) []*corev1.Node {
+	nodes := gangFabric()
+	for _, node := range nodes {
+		if node.Labels["test-tier-1"] == fromSwitch {
+			node.Labels["test-tier-1"] = toSwitch
+		}
+	}
+	return nodes
+}
+
 // gangNodeFit is shorthand for the two properties returned by the per-node
 // simulation: the members that fit alone and the number that fit together.
 func gangNodeFit(admits []int, capacity int) topologyGangNodeFit {
