@@ -989,9 +989,9 @@ func TestApiNudgePods(t *testing.T) {
 
 	t.Run("does not annotate a replacement pod", func(t *testing.T) {
 		live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Namespace:   w.namespace,
-			Name:        w.name,
-			UID:         "uid-2",
+			Namespace: w.namespace,
+			Name:      w.name,
+			UID:       "uid-2",
 			Annotations: map[string]string{
 				"pre-existing": "untouched",
 			},
@@ -1009,7 +1009,10 @@ func TestApiNudgePods(t *testing.T) {
 			assert.Equal(t, body.Metadata.UID, w.uid, "retry patch must pin the waiting pod UID")
 			return true, nil, apierrors.NewInvalid(
 				schema.GroupKind{Kind: "Pod"}, patch.GetName(),
-				field.ErrorList{field.Invalid(field.NewPath("metadata", "uid"), body.Metadata.UID, "field is immutable")},
+				field.ErrorList{
+					field.Invalid(field.NewPath("metadata", "annotations"), nil, "invalid annotations"),
+					field.Invalid(field.NewPath("metadata", "uid"), body.Metadata.UID, "field is immutable"),
+				},
 			)
 		})
 		client.KubeClient = cs
@@ -1020,6 +1023,20 @@ func TestApiNudgePods(t *testing.T) {
 		assert.Equal(t, got.Annotations["pre-existing"], "untouched")
 		_, annotated := got.Annotations[RetryAnno]
 		assert.Assert(t, !annotated, "the replacement pod received the retry annotation")
+	})
+
+	t.Run("keeps waiter after unrelated validation failure", func(t *testing.T) {
+		cs := fake.NewClientset()
+		cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInvalid(
+				schema.GroupKind{Kind: "Pod"}, w.name,
+				field.ErrorList{field.TooLong(field.NewPath("metadata", "annotations"), "", 262144)},
+			)
+		})
+		client.KubeClient = cs
+		failed := apiNudgePods([]waiter{w}, 4)
+		assert.Equal(t, len(failed), 1)
+		assert.Equal(t, failed[0], w)
 	})
 
 	t.Run("keeps waiter after a temporary patch failure", func(t *testing.T) {
