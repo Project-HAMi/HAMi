@@ -1117,49 +1117,59 @@ func Test_AWSNeuronDevices_CheckHealth(t *testing.T) {
 	const countName, coreName = "aws.amazon.com/neuron", "aws.amazon.com/neuroncore"
 	dev := &AWSNeuronDevices{resourceCountName: countName, resourceCoreName: coreName}
 
-	node := func(name string, allocatable, capacity, cores int64) *corev1.Node {
+	set := func(l corev1.ResourceList, name string, v int64) {
+		if v > 0 {
+			l[corev1.ResourceName(name)] = *resource.NewQuantity(v, resource.DecimalSI)
+		}
+	}
+	// allocatable/capacity are {neuron count, neuroncore count}.
+	node := func(name, instanceType string, allocatable, capacity [2]int64) *corev1.Node {
 		n := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{}},
 			Status: corev1.NodeStatus{
 				Allocatable: corev1.ResourceList{},
 				Capacity:    corev1.ResourceList{},
 			},
 		}
-		if allocatable > 0 {
-			n.Status.Allocatable[corev1.ResourceName(countName)] = *resource.NewQuantity(allocatable, resource.DecimalSI)
+		if instanceType != "" {
+			n.Labels["node.kubernetes.io/instance-type"] = instanceType
 		}
-		if capacity > 0 {
-			n.Status.Capacity[corev1.ResourceName(countName)] = *resource.NewQuantity(capacity, resource.DecimalSI)
-		}
-		if cores > 0 {
-			n.Status.Capacity[corev1.ResourceName(coreName)] = *resource.NewQuantity(cores, resource.DecimalSI)
-		}
+		set(n.Status.Allocatable, countName, allocatable[0])
+		set(n.Status.Allocatable, coreName, allocatable[1])
+		set(n.Status.Capacity, countName, capacity[0])
+		set(n.Status.Capacity, coreName, capacity[1])
 		return n
 	}
+	check := func(n *corev1.Node, wantHealthy, wantUpdate bool) {
+		t.Helper()
+		healthy, needUpdate := dev.CheckHealth(AWSNeuronDevice, n)
+		assert.Equal(t, healthy, wantHealthy)
+		assert.Equal(t, needUpdate, wantUpdate)
+	}
 
-	healthy, needUpdate := dev.CheckHealth(AWSNeuronDevice, nil)
-	assert.Equal(t, healthy, false)
-	assert.Equal(t, needUpdate, false)
+	check(nil, false, false)
 
 	// Devices still in Capacity but gone from Allocatable must not stay schedulable.
-	healthy, needUpdate = dev.CheckHealth(AWSNeuronDevice, node("neuron-health-unallocatable", 0, 4, 8))
-	assert.Equal(t, healthy, false)
-	assert.Equal(t, needUpdate, false)
+	check(node("neuron-health-unallocatable", "inf2.xlarge", [2]int64{0, 0}, [2]int64{4, 8}), false, false)
+	check(node("neuron-health-absent", "", [2]int64{}, [2]int64{}), false, false)
+	// Neuron count still allocatable but every neuroncore gone: not usable either.
+	check(node("neuron-health-nocores", "inf2.xlarge", [2]int64{4, 0}, [2]int64{4, 8}), false, false)
 
-	healthy, needUpdate = dev.CheckHealth(AWSNeuronDevice, node("neuron-health-absent", 0, 0, 0))
-	assert.Equal(t, healthy, false)
-	assert.Equal(t, needUpdate, false)
-
-	present := node("neuron-health-present", 4, 4, 8)
-	healthy, needUpdate = dev.CheckHealth(AWSNeuronDevice, present)
-	assert.Equal(t, healthy, true)
-	assert.Equal(t, needUpdate, true)
-	healthy, needUpdate = dev.CheckHealth(AWSNeuronDevice, present)
-	assert.Equal(t, healthy, true)
-	assert.Equal(t, needUpdate, false)
+	present := node("neuron-health-present", "inf2.xlarge", [2]int64{4, 8}, [2]int64{4, 8})
+	check(present, true, true)
+	check(present, true, false)
 
 	// The device list is built from both capacities, so a core-count change re-registers.
-	healthy, needUpdate = dev.CheckHealth(AWSNeuronDevice, node("neuron-health-present", 4, 4, 16))
-	assert.Equal(t, healthy, true)
-	assert.Equal(t, needUpdate, true)
+	check(node("neuron-health-present", "inf2.xlarge", [2]int64{4, 8}, [2]int64{4, 16}), true, true)
+	// graphSelect reads the instance-type label, so a label-only change re-registers too.
+	relabeled := node("neuron-health-present", "inf2.48xlarge", [2]int64{4, 8}, [2]int64{4, 16})
+	check(relabeled, true, true)
+	check(relabeled, true, false)
+
+	// A partial allocatable drop stays healthy; the changed count re-registers the node.
+	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{2, 4}, [2]int64{4, 16}), true, true)
+
+	// Allocatable going to 0 forgets the registration, so its return re-registers.
+	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{0, 0}, [2]int64{4, 16}), false, false)
+	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{4, 8}, [2]int64{4, 16}), true, true)
 }

@@ -255,13 +255,18 @@ func (dev *AWSNeuronDevices) CheckHealth(devType string, n *corev1.Node) (bool, 
 	if n == nil {
 		return false, false
 	}
-	countQty := n.Status.Allocatable[corev1.ResourceName(dev.resourceCountName)]
-	count := countQty.Value()
-	// GetNodeDevices builds the device list from both capacities, so either one changing
-	// must re-register the node.
+	countAlloc := n.Status.Allocatable[corev1.ResourceName(dev.resourceCountName)]
+	coreAlloc := n.Status.Allocatable[corev1.ResourceName(dev.resourceCoreName)]
+	count := countAlloc.Value()
+	// Either resource dropping to 0 allocatable means the node cannot serve neuron pods.
+	// A partial drop (still > 0) stays schedulable.
+	usable := min(count, coreAlloc.Value())
+	// GetNodeDevices builds the device list from both capacities and graphSelect reads the
+	// instance-type label, so a change in any of the three must re-register the node.
 	countCap := n.Status.Capacity[corev1.ResourceName(dev.resourceCountName)]
 	coreCap := n.Status.Capacity[corev1.ResourceName(dev.resourceCoreName)]
-	return device.AllocatableHealth(devType, n.Name, count, count, fmt.Sprintf("%d/%d", countCap.Value(), coreCap.Value()))
+	fingerprint := fmt.Sprintf("%d/%d/%s", countCap.Value(), coreCap.Value(), n.Labels["node.kubernetes.io/instance-type"])
+	return device.AllocatableHealth(devType, n.Name, usable, count, fingerprint)
 }
 
 func (dev *AWSNeuronDevices) GetResourceNames() device.ResourceNames {
