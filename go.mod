@@ -36,13 +36,13 @@ require (
 	golang.org/x/tools v0.53.0
 	google.golang.org/grpc v1.85.0
 	gotest.tools/v3 v3.5.2
-	k8s.io/api v0.37.2
-	k8s.io/apimachinery v0.37.2
-	k8s.io/client-go v0.37.2
-	k8s.io/component-helpers v0.37.2
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
+	k8s.io/client-go v0.37.3
+	k8s.io/component-helpers v0.37.3
 	k8s.io/klog/v2 v2.140.0
-	k8s.io/kube-scheduler v0.37.2
-	k8s.io/kubelet v0.37.2
+	k8s.io/kube-scheduler v0.37.3
+	k8s.io/kubelet v0.37.3
 	sigs.k8s.io/controller-runtime v0.25.3
 	sigs.k8s.io/yaml v1.6.0
 	tags.cncf.io/container-device-interface v1.1.2
