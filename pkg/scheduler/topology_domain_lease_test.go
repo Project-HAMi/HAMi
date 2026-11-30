@@ -53,6 +53,36 @@ func TestTopologyDomainLeaseDualGangRace(t *testing.T) {
 		"after release the domain is free for another gang")
 }
 
+// TestTopologyDomainLeaseClaimOneDomain verifies Filter keeps a single domain
+// claim and releases unused peer domains for other gangs.
+func TestTopologyDomainLeaseClaimOneDomain(t *testing.T) {
+	scheduler := NewScheduler()
+	scheduler.topologyDomainLease = newTopologyDomainLeaseStore(time.Minute)
+
+	claimed := scheduler.claimFittingGangDomains("gang-a", 2, []string{"tier1/b", "tier1/a"})
+	require.Equal(t, []string{"tier1/a"}, claimed, "claims must be deterministic and singular")
+	assert.Equal(t, []string{"tier1/a"}, scheduler.topologyDomainLease.OwnedDomains("gang-a"))
+	assert.Equal(t, 0, scheduler.topologyDomainLease.ForeignRemaining("gang-b", "tier1/b"),
+		"unused peer domains must stay free")
+	assert.Equal(t, 2, scheduler.topologyDomainLease.ForeignRemaining("gang-b", "tier1/a"))
+
+	require.True(t, scheduler.topologyDomainLease.TryClaim("tier1/b", "gang-b", 2))
+}
+
+// TestTopologyDomainLeaseReleaseUnconfirmedKeepsSticky covers Bind failure
+// cleanup: only unconfirmed claims are dropped.
+func TestTopologyDomainLeaseReleaseUnconfirmedKeepsSticky(t *testing.T) {
+	store := newTopologyDomainLeaseStore(time.Minute)
+	require.True(t, store.TryClaim("tier1/a", "gang-a", 2))
+	store.Confirm("gang-a")
+	require.True(t, store.TryClaim("tier1/b", "gang-a", 1))
+
+	store.ReleaseUnconfirmed("gang-a")
+	assert.Equal(t, []string{"tier1/a"}, store.OwnedDomains("gang-a"))
+	assert.Equal(t, 2, store.ForeignRemaining("gang-b", "tier1/a"))
+	assert.Equal(t, 0, store.ForeignRemaining("gang-b", "tier1/b"))
+}
+
 // TestTopologyDomainLeaseConfirmAndRelease checks that Confirm makes claims
 // sticky and Release drops every claim owned by a gang.
 func TestTopologyDomainLeaseConfirmAndRelease(t *testing.T) {

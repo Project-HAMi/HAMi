@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -163,6 +164,57 @@ func (s *topologyDomainLeaseStore) Release(gangKey string) {
 		delete(s.claims, domain)
 		klog.V(4).InfoS("Topology domain lease released", "domain", domain, "group", gangKey)
 	}
+}
+
+// ReleaseUnconfirmed drops non-sticky claims owned by gangKey. Sticky claims
+// from earlier successful binds are preserved until Release or abandon cleanup.
+func (s *topologyDomainLeaseStore) ReleaseUnconfirmed(gangKey string) {
+	if s == nil || gangKey == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for domain, claim := range s.claims {
+		if claim.gangKey != gangKey || claim.sticky {
+			continue
+		}
+		delete(s.claims, domain)
+		klog.V(4).InfoS("Topology domain lease unconfirmed release", "domain", domain, "group", gangKey)
+	}
+}
+
+// ReleaseExcept drops every claim owned by gangKey except keepDomain.
+func (s *topologyDomainLeaseStore) ReleaseExcept(gangKey, keepDomain string) {
+	if s == nil || gangKey == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for domain, claim := range s.claims {
+		if claim.gangKey != gangKey || domain == keepDomain {
+			continue
+		}
+		delete(s.claims, domain)
+		klog.V(4).InfoS("Topology domain lease released unused domain", "domain", domain, "group", gangKey, "keep", keepDomain)
+	}
+}
+
+// OwnedDomains returns the live domain keys claimed by gangKey.
+func (s *topologyDomainLeaseStore) OwnedDomains(gangKey string) []string {
+	if s == nil || gangKey == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	out := make([]string, 0)
+	for domain, claim := range s.claims {
+		if claim.gangKey == gangKey {
+			out = append(out, domain)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (s *topologyDomainLeaseStore) gcLocked() {

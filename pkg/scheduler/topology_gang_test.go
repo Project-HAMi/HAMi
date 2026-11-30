@@ -91,6 +91,9 @@ func TestTopologyGangFilterFailsClosedOnUnknownPlacedNode(t *testing.T) {
 	unlabeled := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-unlabeled"}}
 	scheduler := topologyTestScheduler(t, append(cceTopologyNodes(), unlabeled))
 	task := topologyPod(nil, nil)
+	sibling := topologyPod(nil, nil)
+	sibling.Name = "topology-sibling"
+	sibling.UID = "topology-sibling-uid"
 	plan := &topologyPlan{
 		view:          scheduler.topologySnapshot(),
 		group:         "default/job-name/train",
@@ -99,6 +102,7 @@ func TestTopologyGangFilterFailsClosedOnUnknownPlacedNode(t *testing.T) {
 		gangSize:      3,
 		placedMembers: 1,
 		placed:        []string{"node-unlabeled"},
+		pending:       []*corev1.Pod{sibling},
 	}
 	nodes := candidateNodes("node0", "node1", "node-unlabeled")
 	failedNodes := map[string]string{}
@@ -365,6 +369,48 @@ func TestTopologyGangNeedsDistinctNodes(t *testing.T) {
 	assert.True(t, topologyGangNeedsDistinctNodes(affinity(map[string]string{"job": "train"})))
 	assert.False(t, topologyGangNeedsDistinctNodes(affinity(map[string]string{"job": "other"})))
 	assert.False(t, topologyGangNeedsDistinctNodes(topologyPod(nil, nil)))
+}
+
+// TestTopologyGangAntiAffinityNamespaceScope verifies Namespaces /
+// NamespaceSelector gating so a term aimed at another namespace does not
+// separate same-namespace siblings.
+func TestTopologyGangAntiAffinityNamespaceScope(t *testing.T) {
+	makePod := func(ns string, labels map[string]string, namespaces []string, nsSelector *metav1.LabelSelector) *corev1.Pod {
+		pod := topologyPod(nil, labels)
+		pod.Namespace = ns
+		pod.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				TopologyKey:       corev1.LabelHostname,
+				Namespaces:        namespaces,
+				NamespaceSelector: nsSelector,
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"job": "train"}},
+			}},
+		}}
+		return pod
+	}
+	a := makePod("train", map[string]string{"job": "train"}, nil, nil)
+	b := makePod("train", map[string]string{"job": "train"}, nil, nil)
+	assert.True(t, topologyGangAntiAffinityConflicts(a, b), "default scope is the pod namespace")
+
+	otherNS := makePod("train", map[string]string{"job": "train"}, []string{"other"}, nil)
+	sameNS := makePod("train", map[string]string{"job": "train"}, nil, nil)
+	assert.False(t, topologyGangAntiAffinityMatches(otherNS, sameNS),
+		"a term scoped to another namespace must not match train siblings")
+
+	allNS := makePod("train", map[string]string{"job": "train"}, nil, &metav1.LabelSelector{})
+	assert.True(t, topologyGangAntiAffinityMatches(allNS, sameNS),
+		"an empty NamespaceSelector matches every namespace")
+}
+
+// TestTopologyGangDomainsWithAnchors drops peer-only domains before lowest-tier
+// selection so a surviving extender anchor is not erased.
+func TestTopologyGangDomainsWithAnchors(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	tree := scheduler.topologySnapshot().tree
+	domains := []string{"tier0/gang-b", "tier1/switch-1"}
+	anchors := map[string]struct{}{"gang-a": {}}
+	kept := topologyGangDomainsWithAnchors(tree, domains, anchors)
+	assert.Equal(t, []string{"tier1/switch-1"}, kept)
 }
 
 const gangTestDeviceType = "gang-test"

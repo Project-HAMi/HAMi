@@ -209,6 +209,9 @@ func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 		if term.TopologyKey != corev1.LabelHostname || term.LabelSelector == nil {
 			continue
 		}
+		if !topologyGangAntiAffinityTermApplies(term, pod.Namespace, other.Namespace) {
+			continue
+		}
 		selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
 		if err != nil {
 			continue
@@ -218,6 +221,30 @@ func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// topologyGangAntiAffinityTermApplies mirrors kube-scheduler namespace scoping
+// for PodAffinityTerm: empty Namespaces with a nil NamespaceSelector defaults
+// to the pod's own namespace; otherwise Namespaces and NamespaceSelector are
+// unioned. A non-empty NamespaceSelector without namespace labels available
+// here is treated as non-matching so we do not invent false conflicts.
+func topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, otherNS string) bool {
+	if len(term.Namespaces) == 0 && term.NamespaceSelector == nil {
+		return otherNS == podNS
+	}
+	for _, ns := range term.Namespaces {
+		if ns == otherNS {
+			return true
+		}
+	}
+	if term.NamespaceSelector == nil {
+		return false
+	}
+	selector, err := metav1.LabelSelectorAsSelector(term.NamespaceSelector)
+	if err != nil {
+		return false
+	}
+	return selector.Empty()
 }
 
 // topologyGangAntiAffinityConflicts is true when either Pod's required
@@ -356,7 +383,7 @@ func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, mem
 		seen[index] = struct{}{}
 		assignedPods = append(assignedPods, members[index].pod)
 	}
-	for i := 0; i < len(assignedPods); i++ {
+	for i := range len(assignedPods) {
 		for j := i + 1; j < len(assignedPods); j++ {
 			if topologyGangAntiAffinityConflicts(assignedPods[i], assignedPods[j]) {
 				return false
@@ -454,6 +481,10 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 			delete(feasible, nodeID)
 		}
 	}
+	// Drop domains that contain no surviving extender anchor before picking
+	// the lowest tier, otherwise a peer-only domain can win and then erase
+	// the only anchor that still fits.
+	fittingDomains = topologyGangDomainsWithAnchors(tree, fittingDomains, feasible)
 	fittingDomains = topologyGangLowestTierDomains(fittingDomains)
 
 	rejected := make([]string, 0, len(*nodes))
@@ -506,9 +537,7 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 // nodes kube-scheduler did not offer as anchors for the current Pod.
 func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, candidates map[string]*NodeUsage, highest int) map[string]*NodeUsage {
 	out := make(map[string]*NodeUsage, len(candidates))
-	for nodeID, usage := range candidates {
-		out[nodeID] = usage
-	}
+	maps.Copy(out, candidates)
 	if s == nil || plan == nil || plan.view == nil || plan.view.tree == nil {
 		return out
 	}
@@ -552,22 +581,60 @@ func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, candidates map[s
 	return out
 }
 
-// claimFittingGangDomains records Domain Lease claims so a second gang cannot
-// pass the same read-only capacity check and strand the first. It returns the
-// domains successfully claimed so callers can drop anchors that lost the race.
+// claimFittingGangDomains claims exactly one fitting domain for the gang so
+// unused peer domains stay free for other gangs. Already-owned domains are
+// preferred so a partially bound gang keeps its sticky domain. It returns the
+// claimed domain so callers can drop anchors outside it.
 func (s *Scheduler) claimFittingGangDomains(gangKey string, remaining int, fittingDomains []string) []string {
-	if s == nil || s.topologyDomainLease == nil || remaining <= 0 {
+	if s == nil || s.topologyDomainLease == nil || remaining <= 0 || len(fittingDomains) == 0 {
 		return nil
 	}
-	claimed := make([]string, 0, len(fittingDomains))
-	for _, domain := range fittingDomains {
+	domains := append([]string(nil), fittingDomains...)
+	slices.Sort(domains)
+	owned := s.topologyDomainLease.OwnedDomains(gangKey)
+	if len(owned) > 0 {
+		ownedSet := make(map[string]struct{}, len(owned))
+		for _, domain := range owned {
+			ownedSet[domain] = struct{}{}
+		}
+		prefer := make([]string, 0, len(domains))
+		rest := make([]string, 0, len(domains))
+		for _, domain := range domains {
+			if _, ok := ownedSet[domain]; ok {
+				prefer = append(prefer, domain)
+			} else {
+				rest = append(rest, domain)
+			}
+		}
+		domains = append(prefer, rest...)
+	}
+	for _, domain := range domains {
 		if !s.topologyDomainLease.TryClaim(domain, gangKey, remaining) {
 			klog.V(4).InfoS("Topology domain lease claim lost a race", "domain", domain, "group", gangKey)
 			continue
 		}
-		claimed = append(claimed, domain)
+		s.topologyDomainLease.ReleaseExcept(gangKey, domain)
+		return []string{domain}
 	}
-	return claimed
+	return nil
+}
+
+// topologyGangDomainsWithAnchors keeps domains that contain at least one
+// surviving extender anchor after the anchor intersection.
+func topologyGangDomainsWithAnchors(tree *topology.Tree, domains []string, anchors map[string]struct{}) []string {
+	if tree == nil || len(domains) == 0 || len(anchors) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(domains))
+	for _, domain := range domains {
+		for nodeID := range anchors {
+			if topologyGangNodeInDomains(tree, nodeID, []string{domain}) {
+				out = append(out, domain)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // topologyGangLowestTierDomains keeps only the most specific (lowest tier)

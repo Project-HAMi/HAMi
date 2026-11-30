@@ -188,7 +188,7 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]st
 		if info.DeletionTimestamp != nil {
 			continue
 		}
-		if info.Pod.Status.Phase == corev1.PodSucceeded || info.Pod.Status.Phase == corev1.PodFailed {
+		if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
 			continue
 		}
 		if topologyGroupKey(info.Pod) != group {

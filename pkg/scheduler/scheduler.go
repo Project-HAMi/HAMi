@@ -754,6 +754,27 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 		s.quotaManager.RmUsage(pod, pi.Devices)
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
+		s.reconcileTopologyGangLease(pod)
+	}
+}
+
+// reconcileTopologyGangLease drops Domain Lease claims when a gang can no
+// longer complete: every member is gone, or bound members remain with no
+// pending siblings left to finish the gang. Sticky claims otherwise survive
+// until the final successful Bind calls Release.
+func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
+	if s == nil || s.topologyDomainLease == nil || pod == nil {
+		return
+	}
+	group := topologyGroupKey(pod)
+	size := topologyGangSize(pod)
+	if group == "" || size <= 1 {
+		return
+	}
+	// Exclude the removed Pod so placement reflects remaining siblings only.
+	_, placed, pending, _ := s.topologyGroupPlacement(pod, group)
+	if placed == 0 || (placed < size && len(pending) == 0) {
+		s.topologyDomainLease.Release(group)
 	}
 }
 
@@ -1768,6 +1789,11 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
+		// Drop only unconfirmed Domain Lease claims for this gang. Sticky
+		// claims from earlier successful binds stay until Release or abandon.
+		if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
+			s.topologyDomainLease.ReleaseUnconfirmed(group)
+		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind
 		if e != nil {
@@ -1838,8 +1864,10 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 
 	if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
 		size := topologyGangSize(current)
+		// topologyGroupPlacement excludes the current Pod (sibling-only), so
+		// the successful bind in hand must be counted separately.
 		_, placed, _, _ := s.topologyGroupPlacement(current, group)
-		if placed >= size {
+		if placed+1 >= size {
 			s.topologyDomainLease.Release(group)
 		} else {
 			s.topologyDomainLease.Confirm(group)
