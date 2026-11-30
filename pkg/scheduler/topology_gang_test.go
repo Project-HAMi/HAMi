@@ -402,15 +402,37 @@ func TestTopologyGangAntiAffinityNamespaceScope(t *testing.T) {
 		"an empty NamespaceSelector matches every namespace")
 }
 
-// TestTopologyGangDomainsWithAnchors drops peer-only domains before lowest-tier
-// selection so a surviving extender anchor is not erased.
-func TestTopologyGangDomainsWithAnchors(t *testing.T) {
+// TestTopologyGangRelatedDomainsIncludesAncestors verifies Domain Lease
+// conflict scope spans parent and child domains that share nodes.
+func TestTopologyGangRelatedDomainsIncludesAncestors(t *testing.T) {
 	scheduler := topologyTestScheduler(t, gangFabric())
 	tree := scheduler.topologySnapshot().tree
-	domains := []string{"tier0/gang-b", "tier1/switch-1"}
-	anchors := map[string]struct{}{"gang-a": {}}
-	kept := topologyGangDomainsWithAnchors(tree, domains, anchors)
-	assert.Equal(t, []string{"tier1/switch-1"}, kept)
+	child := tree.Chain("gang-a")[0].String()
+	parent := tree.Chain("gang-a")[1].String()
+	related := topologyGangRelatedDomains(tree, child)
+	assert.Contains(t, related, child)
+	assert.Contains(t, related, parent)
+	assert.False(t, topologyGangDomainsOverlap(tree, child, tree.Chain("gang-c")[0].String()))
+	assert.True(t, topologyGangForeignRelatedBlocks(tree, parent, map[string]int{child: 1}))
+}
+
+// TestTopologyGangFeasibleNodesRetainsDomainAnchors ensures a domain keeps only
+// anchors that passed that domain's own pinned check.
+func TestTopologyGangFeasibleNodesRetainsDomainAnchors(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	tree := scheduler.topologySnapshot().tree
+	candidates := candidateNodes("gang-a", "gang-b")
+	// Member 0 fits on both nodes; member 1 fits only on gang-b. Pinning
+	// member 0 to gang-a leaves no complete assignment inside switch-1.
+	assignments := map[string]topologyGangNodeFit{
+		"gang-a": gangNodeFit([]int{0}, 1),
+		"gang-b": gangNodeFit([]int{0, 1}, 1),
+	}
+	feasible, domainAnchors := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+	parent := tree.Chain("gang-a")[1].String()
+	assert.Equal(t, map[string]struct{}{"gang-b": {}}, feasible)
+	assert.Equal(t, []string{"gang-b"}, domainAnchors[parent])
+	assert.NotContains(t, domainAnchors[parent], "gang-a")
 }
 
 const gangTestDeviceType = "gang-test"

@@ -101,16 +101,33 @@ func (s *topologyDomainLeaseStore) ReservedByDomain(gangKey string) map[string]i
 }
 
 // TryClaim reserves remaining member slots on domainKey for gangKey. It fails
-// when another live claim already holds the domain. remaining is absolute: the
-// number of gang members still unbound. Filter owns that number so Bind does
-// not decrement the same member twice.
-func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining int) bool {
+// when another live claim already holds domainKey or any related domain
+// (ancestor/descendant overlap). remaining is absolute: the number of gang
+// members still unbound. Filter owns that number so Bind does not decrement
+// the same member twice. related must include domainKey and every overlapping
+// domain key; when empty, only the literal domainKey is checked.
+func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining int, related ...string) bool {
 	if s == nil || domainKey == "" || gangKey == "" || remaining <= 0 {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gcLocked()
+	relatedSet := make(map[string]struct{}, len(related)+1)
+	relatedSet[domainKey] = struct{}{}
+	for _, key := range related {
+		if key != "" {
+			relatedSet[key] = struct{}{}
+		}
+	}
+	for domain, claim := range s.claims {
+		if claim.gangKey == gangKey || claim.remaining <= 0 {
+			continue
+		}
+		if _, ok := relatedSet[domain]; ok {
+			return false
+		}
+	}
 	if existing := s.claims[domainKey]; existing != nil {
 		if existing.gangKey != gangKey {
 			return false

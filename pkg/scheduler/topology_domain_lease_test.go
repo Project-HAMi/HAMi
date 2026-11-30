@@ -22,6 +22,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
 // TestTopologyDomainLeaseDualGangRace covers the dual-gang case: the first
@@ -59,7 +61,7 @@ func TestTopologyDomainLeaseClaimOneDomain(t *testing.T) {
 	scheduler := NewScheduler()
 	scheduler.topologyDomainLease = newTopologyDomainLeaseStore(time.Minute)
 
-	claimed := scheduler.claimFittingGangDomains("gang-a", 2, []string{"tier1/b", "tier1/a"})
+	claimed := scheduler.claimFittingGangDomains(nil, "gang-a", 2, []string{"tier1/b", "tier1/a"})
 	require.Equal(t, []string{"tier1/a"}, claimed, "claims must be deterministic and singular")
 	assert.Equal(t, []string{"tier1/a"}, scheduler.topologyDomainLease.OwnedDomains("gang-a"))
 	assert.Equal(t, 0, scheduler.topologyDomainLease.ForeignRemaining("gang-b", "tier1/b"),
@@ -67,6 +69,17 @@ func TestTopologyDomainLeaseClaimOneDomain(t *testing.T) {
 	assert.Equal(t, 2, scheduler.topologyDomainLease.ForeignRemaining("gang-b", "tier1/a"))
 
 	require.True(t, scheduler.topologyDomainLease.TryClaim("tier1/b", "gang-b", 2))
+}
+
+// TestTopologyDomainLeaseRejectsRelatedForeignClaim covers ancestor/descendant
+// conflict: a claim on a child domain blocks a parent-domain claim.
+func TestTopologyDomainLeaseRejectsRelatedForeignClaim(t *testing.T) {
+	store := newTopologyDomainLeaseStore(time.Minute)
+	require.True(t, store.TryClaim("tier0/gang-a", "gang-x", 1))
+	require.False(t, store.TryClaim("tier1/switch-1", "gang-y", 3, "tier1/switch-1", "tier0/gang-a", "tier0/gang-b"),
+		"a parent domain must not claim over a live child reservation")
+	require.True(t, store.TryClaim("tier0/gang-b", "gang-y", 1, "tier0/gang-b"),
+		"a disjoint sibling domain remains claimable")
 }
 
 // TestTopologyDomainLeaseReleaseUnconfirmedKeepsSticky covers Bind failure
@@ -81,6 +94,26 @@ func TestTopologyDomainLeaseReleaseUnconfirmedKeepsSticky(t *testing.T) {
 	assert.Equal(t, []string{"tier1/a"}, store.OwnedDomains("gang-a"))
 	assert.Equal(t, 2, store.ForeignRemaining("gang-b", "tier1/a"))
 	assert.Equal(t, 0, store.ForeignRemaining("gang-b", "tier1/b"))
+}
+
+// TestTopologyGangHasOutstandingAdmission keeps shared unconfirmed claims
+// while another Filter-reserved sibling can still bind.
+func TestTopologyGangHasOutstandingAdmission(t *testing.T) {
+	scheduler := NewScheduler()
+	task := topologyPod(map[string]string{util.TopologyGangSizeAnnotationKey: "2"}, map[string]string{"job-name": "train"})
+	sibling := topologyPod(map[string]string{util.TopologyGangSizeAnnotationKey: "2"}, map[string]string{"job-name": "train"})
+	sibling.Name = "sibling"
+	sibling.UID = "sibling-uid"
+	require.True(t, scheduler.podManager.AddPod(sibling, "node0", nil))
+
+	group := topologyGroupKey(task)
+	assert.True(t, scheduler.topologyGangHasOutstandingAdmission(task, group))
+
+	bound := sibling.DeepCopy()
+	bound.Spec.NodeName = "node0"
+	scheduler.podManager.AddPod(bound, "node0", nil)
+	assert.False(t, scheduler.topologyGangHasOutstandingAdmission(task, group),
+		"already-bound siblings do not keep an unconfirmed claim outstanding")
 }
 
 // TestTopologyDomainLeaseConfirmAndRelease checks that Confirm makes claims
@@ -150,11 +183,27 @@ func TestTopologyGangFeasibleNodesHonorsReservedCapacity(t *testing.T) {
 	// Reserve enough slots that every previously fitting domain fails
 	// upper-reserved < remaining (each member is admitted, so upper is 2).
 	reserved := map[string]int{}
-	for _, domain := range domains {
+	for domain := range domains {
 		reserved[domain] = 2
 	}
 	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, reserved)
 	assert.Empty(t, feasible, "foreign reserved slots must make the domain look full")
+}
+
+// TestTopologyGangFeasibleNodesBlocksRelatedForeignClaim verifies a child
+// domain reservation blocks its parent domain for another gang.
+func TestTopologyGangFeasibleNodesBlocksRelatedForeignClaim(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	tree := scheduler.topologySnapshot().tree
+	candidates := candidateNodes("gang-a", "gang-b")
+	assignments := map[string]topologyGangNodeFit{
+		"gang-a": gangNodeFit([]int{0, 1, 2}, 2),
+		"gang-b": gangNodeFit([]int{0, 1, 2}, 2),
+	}
+	reserved := map[string]int{tree.Chain("gang-a")[0].String(): 1}
+	feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 3, reserved)
+	assert.Empty(t, feasible, "parent domain must not admit over a child reservation")
+	assert.Empty(t, domains)
 }
 
 // TestTopologyGangFeasibleNodesUsesAdmitUpperBound covers the case where greedy

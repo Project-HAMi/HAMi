@@ -778,6 +778,35 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	}
 }
 
+// topologyGangHasOutstandingAdmission reports whether another gang member
+// still holds a Filter reservation and can Bind. Shared unconfirmed Domain
+// Lease claims must stay until every such admission binds or fails.
+func (s *Scheduler) topologyGangHasOutstandingAdmission(task *corev1.Pod, group string) bool {
+	if s == nil || s.podManager == nil || task == nil || group == "" {
+		return false
+	}
+	for _, info := range s.podManager.ListPodsInfo() {
+		if info == nil || info.Pod == nil || info.UID == task.UID {
+			continue
+		}
+		if info.Namespace != task.Namespace || info.DeletionTimestamp != nil {
+			continue
+		}
+		if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if topologyGroupKey(info.Pod) != group {
+			continue
+		}
+		// Filter reserved this sibling (NodeID set) but Bind has not finished
+		// (Spec.NodeName still empty). Already-bound members made the claim sticky.
+		if info.NodeID != "" && info.Spec.NodeName == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // onDelNode handles node delete events. It removes any in-memory per-node
 // lock bookkeeping and per-device health bookkeeping to avoid unbounded growth
 // when nodes are removed by autoscalers or administratively.
@@ -1789,10 +1818,13 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
-		// Drop only unconfirmed Domain Lease claims for this gang. Sticky
-		// claims from earlier successful binds stay until Release or abandon.
+		// Drop unconfirmed Domain Lease claims only when no other Filter-
+		// admitted sibling can still bind. Sticky claims from earlier
+		// successful binds stay until Release or abandon.
 		if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
-			s.topologyDomainLease.ReleaseUnconfirmed(group)
+			if !s.topologyGangHasOutstandingAdmission(current, group) {
+				s.topologyDomainLease.ReleaseUnconfirmed(group)
+			}
 		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind

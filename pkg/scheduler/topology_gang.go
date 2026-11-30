@@ -471,25 +471,41 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 	if s.topologyDomainLease != nil {
 		reserved = s.topologyDomainLease.ReservedByDomain(plan.group)
 	}
-	feasible, fittingDomains := topologyGangFeasibleNodes(tree, searchNodes, assignments, plan.placed, highest, remaining, reserved,
+	_, domainAnchors := topologyGangFeasibleNodes(tree, searchNodes, assignments, plan.placed, highest, remaining, reserved,
 		func(nodeID string, assigned []int) bool {
 			return s.topologyGangNodeSetFits(nodeID, searchNodes[nodeID], members, assigned, plan.placedPods)
 		})
-	// Only extender-provided anchors may be returned to kube-scheduler.
-	for nodeID := range feasible {
-		if _, ok := anchors[nodeID]; !ok {
-			delete(feasible, nodeID)
+	// Keep each domain's own pinned-verified anchors, restricted to the
+	// extender-provided set. A domain stays only when at least one of its
+	// verified anchors survives that intersection.
+	survivingAnchors := make(map[string]map[string]struct{}, len(domainAnchors))
+	fittingDomains := make([]string, 0, len(domainAnchors))
+	for domain, nodes := range domainAnchors {
+		kept := make(map[string]struct{})
+		for _, nodeID := range nodes {
+			if _, ok := anchors[nodeID]; ok {
+				kept[nodeID] = struct{}{}
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		survivingAnchors[domain] = kept
+		fittingDomains = append(fittingDomains, domain)
+	}
+	fittingDomains = topologyGangLowestTierDomains(fittingDomains)
+	allowedAnchors := make(map[string]struct{})
+	lowestSurviving := make(map[string]map[string]struct{}, len(fittingDomains))
+	for _, domain := range fittingDomains {
+		lowestSurviving[domain] = survivingAnchors[domain]
+		for nodeID := range survivingAnchors[domain] {
+			allowedAnchors[nodeID] = struct{}{}
 		}
 	}
-	// Drop domains that contain no surviving extender anchor before picking
-	// the lowest tier, otherwise a peer-only domain can win and then erase
-	// the only anchor that still fits.
-	fittingDomains = topologyGangDomainsWithAnchors(tree, fittingDomains, feasible)
-	fittingDomains = topologyGangLowestTierDomains(fittingDomains)
 
 	rejected := make([]string, 0, len(*nodes))
 	for nodeID := range *nodes {
-		if _, ok := feasible[nodeID]; ok {
+		if _, ok := allowedAnchors[nodeID]; ok {
 			continue
 		}
 		delete(*nodes, nodeID)
@@ -499,7 +515,7 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 			"highestTierAllowed", plan.highest, "gangSize", plan.gangSize, "remaining", remaining)
 	}
 	if claimLease && len(*nodes) > 0 {
-		claimed := s.claimFittingGangDomains(plan.group, remaining, fittingDomains)
+		claimed := s.claimFittingGangDomains(tree, plan.group, remaining, fittingDomains)
 		if len(claimed) == 0 {
 			// A lost lease race must not return nodes the gang no longer holds.
 			for nodeID := range *nodes {
@@ -508,8 +524,9 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 				rejected = append(rejected, nodeID)
 			}
 		} else {
+			allowed := lowestSurviving[claimed[0]]
 			for nodeID := range *nodes {
-				if topologyGangNodeInDomains(tree, nodeID, claimed) {
+				if _, ok := allowed[nodeID]; ok {
 					continue
 				}
 				delete(*nodes, nodeID)
@@ -583,9 +600,10 @@ func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, candidates map[s
 
 // claimFittingGangDomains claims exactly one fitting domain for the gang so
 // unused peer domains stay free for other gangs. Already-owned domains are
-// preferred so a partially bound gang keeps its sticky domain. It returns the
+// preferred so a partially bound gang keeps its sticky domain. Related
+// ancestor/descendant domains with a foreign claim are skipped. It returns the
 // claimed domain so callers can drop anchors outside it.
-func (s *Scheduler) claimFittingGangDomains(gangKey string, remaining int, fittingDomains []string) []string {
+func (s *Scheduler) claimFittingGangDomains(tree *topology.Tree, gangKey string, remaining int, fittingDomains []string) []string {
 	if s == nil || s.topologyDomainLease == nil || remaining <= 0 || len(fittingDomains) == 0 {
 		return nil
 	}
@@ -609,7 +627,8 @@ func (s *Scheduler) claimFittingGangDomains(gangKey string, remaining int, fitti
 		domains = append(prefer, rest...)
 	}
 	for _, domain := range domains {
-		if !s.topologyDomainLease.TryClaim(domain, gangKey, remaining) {
+		related := topologyGangRelatedDomains(tree, domain)
+		if !s.topologyDomainLease.TryClaim(domain, gangKey, remaining, related...) {
 			klog.V(4).InfoS("Topology domain lease claim lost a race", "domain", domain, "group", gangKey)
 			continue
 		}
@@ -619,22 +638,116 @@ func (s *Scheduler) claimFittingGangDomains(gangKey string, remaining int, fitti
 	return nil
 }
 
-// topologyGangDomainsWithAnchors keeps domains that contain at least one
-// surviving extender anchor after the anchor intersection.
-func topologyGangDomainsWithAnchors(tree *topology.Tree, domains []string, anchors map[string]struct{}) []string {
-	if tree == nil || len(domains) == 0 || len(anchors) == 0 {
-		return nil
+// topologyGangRelatedDomains returns domain and every ancestor/descendant that
+// shares nodes with it, so Domain Lease conflicts span related tiers.
+func topologyGangRelatedDomains(tree *topology.Tree, domain string) []string {
+	if tree == nil || domain == "" {
+		if domain == "" {
+			return nil
+		}
+		return []string{domain}
 	}
-	out := make([]string, 0, len(domains))
-	for _, domain := range domains {
-		for nodeID := range anchors {
-			if topologyGangNodeInDomains(tree, nodeID, []string{domain}) {
-				out = append(out, domain)
+	target := topologyGangLookupDomain(tree, domain)
+	if target == nil {
+		return []string{domain}
+	}
+	nodes := make(map[string]struct{}, len(target.Nodes))
+	for _, nodeID := range target.Nodes {
+		nodes[nodeID] = struct{}{}
+	}
+	out := []string{domain}
+	seen := map[string]struct{}{domain: {}}
+	add := func(key string) {
+		if key == "" {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	for _, other := range tree.HyperNodes() {
+		if other == nil {
+			continue
+		}
+		for _, nodeID := range other.Nodes {
+			if _, ok := nodes[nodeID]; ok {
+				add(other.String())
 				break
 			}
 		}
 	}
+	for nodeID := range nodes {
+		chain := tree.Chain(nodeID)
+		if len(chain) > 0 && chain[0] != nil {
+			add(chain[0].String())
+		}
+	}
+	slices.Sort(out)
 	return out
+}
+
+// topologyGangLookupDomain finds a HyperNode by its String() key, including
+// tier-0 node domains that live on the per-node chain rather than fabric.
+func topologyGangLookupDomain(tree *topology.Tree, key string) *topology.HyperNode {
+	if tree == nil || key == "" {
+		return nil
+	}
+	for _, h := range tree.HyperNodes() {
+		if h != nil && h.String() == key {
+			return h
+		}
+	}
+	if !strings.HasPrefix(key, "tier0/") {
+		return nil
+	}
+	nodeID := strings.TrimPrefix(key, "tier0/")
+	chain := tree.Chain(nodeID)
+	if len(chain) > 0 && chain[0] != nil && chain[0].String() == key {
+		return chain[0]
+	}
+	return nil
+}
+
+// topologyGangDomainsOverlap reports whether two domains share any node.
+func topologyGangDomainsOverlap(tree *topology.Tree, a, b string) bool {
+	if a == b {
+		return true
+	}
+	ha := topologyGangLookupDomain(tree, a)
+	hb := topologyGangLookupDomain(tree, b)
+	if ha == nil || hb == nil {
+		return false
+	}
+	set := make(map[string]struct{}, len(ha.Nodes))
+	for _, nodeID := range ha.Nodes {
+		set[nodeID] = struct{}{}
+	}
+	for _, nodeID := range hb.Nodes {
+		if _, ok := set[nodeID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// topologyGangForeignRelatedBlocks is true when a foreign reservation on a
+// different but overlapping domain would let another gang take capacity this
+// domain still needs. Same-key reservations are handled by capacity subtract.
+func topologyGangForeignRelatedBlocks(tree *topology.Tree, domain string, reserved map[string]int) bool {
+	if len(reserved) == 0 {
+		return false
+	}
+	for claimed, rem := range reserved {
+		if rem <= 0 || claimed == domain {
+			continue
+		}
+		if topologyGangDomainsOverlap(tree, domain, claimed) {
+			return true
+		}
+	}
+	return false
 }
 
 // topologyGangLowestTierDomains keeps only the most specific (lowest tier)
@@ -713,9 +826,9 @@ func topologyGangNodeInDomains(tree *topology.Tree, nodeID string, domains []str
 // not automatically preferred: the result is a union, and a node survives when
 // any allowed domain can hold the gang. The hard tier filter that runs next
 // still rejects a node that is too far from the members already placed.
-func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeUsage, assignments map[string]topologyGangNodeFit, placed []string, highest, remaining int, reserved map[string]int, verifiers ...func(string, []int) bool) (map[string]struct{}, []string) {
+func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeUsage, assignments map[string]topologyGangNodeFit, placed []string, highest, remaining int, reserved map[string]int, verifiers ...func(string, []int) bool) (map[string]struct{}, map[string][]string) {
 	feasible := make(map[string]struct{})
-	var fittingDomains []string
+	domainAnchors := make(map[string][]string)
 	if tree == nil || remaining <= 0 {
 		return feasible, nil
 	}
@@ -740,6 +853,12 @@ func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeU
 			if !topologyGangDomainContainsPlaced(tree, domain, level, placed) {
 				continue
 			}
+			domainKey := domain.String()
+			// A foreign claim on an ancestor/descendant blocks this domain
+			// entirely; same-key reservations still use the capacity subtract.
+			if topologyGangForeignRelatedBlocks(tree, domainKey, reserved) {
+				continue
+			}
 			// Use an upper bound (members admitted somewhere in the domain),
 			// not the greedy capacity sum. Greedy capacity is a lower bound and
 			// would drop domains the verified search can still place.
@@ -757,7 +876,7 @@ func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeU
 					upper++
 				}
 			}
-			if upper-reserved[domain.String()] < remaining {
+			if upper-reserved[domainKey] < remaining {
 				continue
 			}
 			domainFits := topologyGangBuildDomainFits(assignments, domainNodes, remaining)
@@ -766,7 +885,7 @@ func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeU
 			if _, ok := topologyGangDomainCanAssignWithin(domainNodes, domainFits, "", remaining, budget, verify); !ok {
 				continue
 			}
-			hasAnchor := false
+			var anchors []string
 			for _, nodeID := range domainNodes {
 				if !domainFits[nodeID].admits[0] {
 					continue
@@ -775,14 +894,15 @@ func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeU
 					continue
 				}
 				feasible[nodeID] = struct{}{}
-				hasAnchor = true
+				anchors = append(anchors, nodeID)
 			}
-			if hasAnchor {
-				fittingDomains = append(fittingDomains, domain.String())
+			if len(anchors) > 0 {
+				slices.Sort(anchors)
+				domainAnchors[domainKey] = anchors
 			}
 		}
 	}
-	return feasible, fittingDomains
+	return feasible, domainAnchors
 }
 
 // topologyGangMemoizedVerifier canonicalizes member sets before both caching
