@@ -18,6 +18,7 @@ package remotegpu
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"net"
 	"strconv"
@@ -101,20 +102,38 @@ type waiter struct {
 	at              time.Time
 }
 
-// apiNudgePods returns the pods it could not patch, so they are kept for the
-// next fleet change instead of being dropped.
+// apiNudgePods returns pods whose patch may succeed later, so they are kept
+// for the next fleet change. Missing pods and stale UID patches are terminal.
 func apiNudgePods(pods []waiter, rev uint64) []waiter {
 	c := client.GetClient()
 	if c == nil {
 		return pods
 	}
 	var failed []waiter
-	payload := []byte(`{"metadata":{"annotations":{"` + RetryAnno + `":"` + strconv.FormatUint(rev, 10) + `"}}}`)
 	for _, w := range pods {
+		payload, err := json.Marshal(struct {
+			Metadata struct {
+				UID         types.UID         `json:"uid"`
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}{
+			Metadata: struct {
+				UID         types.UID         `json:"uid"`
+				Annotations map[string]string `json:"annotations"`
+			}{
+				UID:         w.uid,
+				Annotations: map[string]string{RetryAnno: strconv.FormatUint(rev, 10)},
+			},
+		})
+		if err != nil {
+			klog.ErrorS(err, "remotegpu: failed to create retry patch", "pod", w.namespace+"/"+w.name)
+			failed = append(failed, w)
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), poolFetchTimeout)
-		_, err := c.CoreV1().Pods(w.namespace).Patch(ctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
+		_, err = c.CoreV1().Pods(w.namespace).Patch(ctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
 		cancel()
-		if err != nil && !apierrors.IsNotFound(err) {
+		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsInvalid(err) {
 			klog.V(4).InfoS("remotegpu: failed to requeue waiting pod", "pod", w.namespace+"/"+w.name, "error", err)
 			failed = append(failed, w)
 		}

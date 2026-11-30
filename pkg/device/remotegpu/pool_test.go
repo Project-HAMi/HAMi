@@ -18,6 +18,7 @@ package remotegpu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -27,9 +28,13 @@ import (
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -950,23 +955,69 @@ func TestApiNudgePods(t *testing.T) {
 	prev := client.KubeClient
 	t.Cleanup(func() { client.KubeClient = prev })
 
-	client.KubeClient = nil
 	w := waiter{uid: "uid-1", namespace: "ns", name: "p"}
-	assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 1, "no client: keep the pod")
-
-	live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p"}}
-	cs := fake.NewClientset(live)
-	client.KubeClient = cs
-	gone := waiter{uid: "uid-2", namespace: "ns", name: "gone"}
-	assert.Equal(t, len(apiNudgePods([]waiter{w, gone}, 3)), 0, "patched or already gone")
-	got, err := client.KubeClient.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
-	assert.NilError(t, err)
-	assert.Equal(t, got.Annotations[RetryAnno], "3")
-
-	cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("apiserver down")
+	t.Run("keeps waiter without a client", func(t *testing.T) {
+		client.KubeClient = nil
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 1)
 	})
-	assert.Equal(t, len(apiNudgePods([]waiter{w}, 4)), 1, "failed patch: keep the pod")
+
+	t.Run("patches the original pod", func(t *testing.T) {
+		live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: w.namespace, Name: w.name, UID: w.uid}}
+		client.KubeClient = fake.NewClientset(live)
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 0)
+		got, err := client.KubeClient.CoreV1().Pods(w.namespace).Get(context.Background(), w.name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[RetryAnno], "3")
+	})
+
+	t.Run("drops a deleted pod", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 0)
+	})
+
+	t.Run("does not annotate a replacement pod", func(t *testing.T) {
+		live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace:   w.namespace,
+			Name:        w.name,
+			UID:         "uid-2",
+			Annotations: map[string]string{
+				"pre-existing": "untouched",
+			},
+		}}
+		cs := fake.NewClientset(live)
+		cs.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			patch, ok := action.(k8stesting.PatchAction)
+			assert.Assert(t, ok)
+			var body struct {
+				Metadata struct {
+					UID types.UID `json:"uid"`
+				} `json:"metadata"`
+			}
+			assert.NilError(t, json.Unmarshal(patch.GetPatch(), &body))
+			assert.Equal(t, body.Metadata.UID, w.uid, "retry patch must pin the waiting pod UID")
+			return true, nil, apierrors.NewInvalid(
+				schema.GroupKind{Kind: "Pod"}, patch.GetName(),
+				field.ErrorList{field.Invalid(field.NewPath("metadata", "uid"), body.Metadata.UID, "field is immutable")},
+			)
+		})
+		client.KubeClient = cs
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 0, "a stale UID must be dropped")
+
+		got, err := cs.CoreV1().Pods(w.namespace).Get(context.Background(), w.name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations["pre-existing"], "untouched")
+		_, annotated := got.Annotations[RetryAnno]
+		assert.Assert(t, !annotated, "the replacement pod received the retry annotation")
+	})
+
+	t.Run("keeps waiter after a temporary patch failure", func(t *testing.T) {
+		cs := fake.NewClientset()
+		cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver down")
+		})
+		client.KubeClient = cs
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 4)), 1)
+	})
 }
 
 // A pod refused on a fleet that changed before it registered missed that
