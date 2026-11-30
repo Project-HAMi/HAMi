@@ -474,7 +474,7 @@ func Test_Preempt_SelectsVictims(t *testing.T) {
 	}
 }
 
-// Preempt only answers: it changes no cache and writes nothing to the API.
+// Preempt only answers: it changes no cache, and writes only events to the API.
 func Test_Preempt_OnlyAnswers(t *testing.T) {
 	pod := movePod()
 	priority := int32(1000)

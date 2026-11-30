@@ -150,3 +150,55 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="ti
 		t.Fatalf("allocation duration histograms = %d, want 1", got)
 	}
 }
+
+// TestSchedulerPreemptionMetrics covers the metrics of the preempt path.
+func TestSchedulerPreemptionMetrics(t *testing.T) {
+	m := NewSchedulerOutcomeMetrics()
+	m.InitDeviceType("NVIDIA")
+
+	m.ObservePreemption("NVIDIA", PreemptionVictimsAdded, 0.25)
+	m.ObservePreemption("NVIDIA", PreemptionVictimsAdded, 2)
+	m.ObservePreemption("unknown", PreemptionError, 0.5)
+	m.SetPreemptionPlans(2)
+	m.ObservePreemptionPlanExpired()
+
+	if err := promtestutil.CollectAndCompare(m, strings.NewReader(`
+# HELP hami_scheduler_preemption_requests_total Preemption requests HAMi answered, by result.
+# TYPE hami_scheduler_preemption_requests_total counter
+hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="error"} 0
+hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="no_fit"} 0
+hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="unchanged"} 0
+hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="victims_added"} 2
+hami_scheduler_preemption_requests_total{device_type="unknown",result="error"} 1
+# HELP hami_scheduler_preemption_duration_seconds Time HAMi takes to answer a preemption request.
+# TYPE hami_scheduler_preemption_duration_seconds histogram
+hami_scheduler_preemption_duration_seconds_bucket{le="0.005"} 0
+hami_scheduler_preemption_duration_seconds_bucket{le="0.01"} 0
+hami_scheduler_preemption_duration_seconds_bucket{le="0.025"} 0
+hami_scheduler_preemption_duration_seconds_bucket{le="0.05"} 0
+hami_scheduler_preemption_duration_seconds_bucket{le="0.1"} 0
+hami_scheduler_preemption_duration_seconds_bucket{le="0.25"} 1
+hami_scheduler_preemption_duration_seconds_bucket{le="0.5"} 2
+hami_scheduler_preemption_duration_seconds_bucket{le="1"} 2
+hami_scheduler_preemption_duration_seconds_bucket{le="2.5"} 3
+hami_scheduler_preemption_duration_seconds_bucket{le="5"} 3
+hami_scheduler_preemption_duration_seconds_bucket{le="10"} 3
+hami_scheduler_preemption_duration_seconds_bucket{le="30"} 3
+hami_scheduler_preemption_duration_seconds_bucket{le="+Inf"} 3
+hami_scheduler_preemption_duration_seconds_sum 2.75
+hami_scheduler_preemption_duration_seconds_count 3
+# HELP hami_scheduler_preemption_plans Pods that have a preemption plan.
+# TYPE hami_scheduler_preemption_plans gauge
+hami_scheduler_preemption_plans 2
+# HELP hami_scheduler_preemption_plans_expired_total Preemption plans dropped because they timed out.
+# TYPE hami_scheduler_preemption_plans_expired_total counter
+hami_scheduler_preemption_plans_expired_total 1
+`),
+		"hami_scheduler_preemption_requests_total",
+		"hami_scheduler_preemption_duration_seconds",
+		"hami_scheduler_preemption_plans",
+		"hami_scheduler_preemption_plans_expired_total",
+	); err != nil {
+		t.Fatalf("unexpected preemption metrics:\n%s", err)
+	}
+}

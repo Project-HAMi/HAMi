@@ -32,6 +32,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/metrics"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
@@ -52,6 +53,17 @@ type plannedDevices struct {
 	migPlacements string
 }
 
+// preemptionOutcome is what Preempt notes about a request, for its metrics
+// and events.
+type preemptionOutcome struct {
+	// pod is the live pod, once Preempt has found it.
+	pod        *corev1.Pod
+	deviceType string
+	// Of the candidate nodes, leftOut are not in the answer, and extended got
+	// the added victims.
+	candidates, leftOut, extended, added int
+}
+
 // Preempt answers the preempt verb of the scheduler extender. kube-scheduler
 // calls it while it looks for pods to evict for a pod that fits no node, with
 // the candidate nodes it found and the victims it proposes on each. It takes
@@ -62,7 +74,11 @@ type plannedDevices struct {
 // need, and leaves out a node where the devices cannot fit. The devices it
 // planned are kept for nominatedReservations. It adds the PodDisruptionBudget
 // violations of its victims to NumPDBViolations.
-func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (*extenderv1.ExtenderPreemptionResult, error) {
+func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (_ *extenderv1.ExtenderPreemptionResult, err error) {
+	start := time.Now()
+	outcome := preemptionOutcome{deviceType: "unknown"}
+	// However Preempt returns, the request is recorded once.
+	defer func() { s.recordPreemption(start, outcome, err) }()
 	if args.Pod == nil {
 		return nil, errors.New("extender preemption args missing pod")
 	}
@@ -72,13 +88,16 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (*extenderv1
 		klog.ErrorS(err, "Rejecting preemption request", "pod", klog.KObj(args.Pod))
 		return nil, err
 	}
+	outcome.pod = pod
 	resourceReqs, err := device.Resourcereqs(pod)
 	if err != nil {
 		// Filter rejects this pod anyway, so evicting for it helps nothing.
 		return nil, fmt.Errorf("invalid device request for pod %s: %w", klog.KObj(pod), err)
 	}
+	outcome.deviceType = deviceTypeForRequests(resourceReqs)
 
 	candidates := preemptionCandidates(args)
+	outcome.candidates = len(candidates)
 	if !hasDeviceRequest(resourceReqs) {
 		klog.V(4).InfoS("Returning preemption candidates unchanged, pod requests no HAMi resource",
 			"pod", klog.KObj(pod), "uid", pod.UID, "candidateNodes", len(candidates))
@@ -110,10 +129,15 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (*extenderv1
 			klog.V(4).InfoS("Leaving out preemption candidate, devices do not fit even without lower priority pods",
 				"pod", klog.KObj(pod), "node", nodeName)
 			delete(candidates, nodeName)
+			outcome.leftOut++
 			continue
 		}
 		for _, victim := range victims {
 			proposed.Pods = append(proposed.Pods, &extenderv1.MetaPod{UID: string(victim.UID)})
+		}
+		if len(victims) > 0 {
+			outcome.extended++
+			outcome.added += len(victims)
 		}
 		// kube-scheduler ranks the candidate nodes by this count first.
 		proposed.NumPDBViolations += violations
@@ -136,7 +160,28 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (*extenderv1
 		}
 		s.preemptionPlans[pod.UID] = plan
 	}
+	s.GetAllocationMetrics().SetPreemptionPlans(len(s.preemptionPlans))
 	return &extenderv1.ExtenderPreemptionResult{NodeNameToMetaVictims: candidates}, nil
+}
+
+// recordPreemption counts the answer to a preemption request. It also tells
+// the pod about an answer that cannot help it, or that adds victims.
+func (s *Scheduler) recordPreemption(start time.Time, outcome preemptionOutcome, err error) {
+	result := metrics.PreemptionUnchanged
+	switch {
+	case err != nil:
+		result = metrics.PreemptionError
+		s.recordPreemptionResultEvent(outcome.pod, "", err)
+	case outcome.candidates > 0 && outcome.leftOut == outcome.candidates:
+		result = metrics.PreemptionNoFit
+		s.recordPreemptionResultEvent(outcome.pod, "", fmt.Errorf(
+			"devices fit on none of the %d candidate node(s), even without lower priority pods", outcome.candidates))
+	case outcome.added > 0:
+		result = metrics.PreemptionVictimsAdded
+		s.recordPreemptionResultEvent(outcome.pod, fmt.Sprintf(
+			"Added %d victim(s) for devices on %d of %d candidate node(s)", outcome.added, outcome.extended, outcome.candidates), nil)
+	}
+	s.GetAllocationMetrics().ObservePreemption(outcome.deviceType, result, time.Since(start).Seconds())
 }
 
 // hasDeviceRequest reports whether the pod asks for a HAMi device.
@@ -370,6 +415,7 @@ func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
 	for uid, plan := range s.preemptionPlans {
 		if time.Since(plan.at) > preemptionPlanTimeout {
 			delete(s.preemptionPlans, uid)
+			s.GetAllocationMetrics().ObservePreemptionPlanExpired()
 			continue
 		}
 		live, err := s.podLister.Pods(plan.pod.Namespace).Get(plan.pod.Name)
@@ -387,6 +433,7 @@ func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
 			"nominatedPod", klog.KObj(live), "node", nominated, "from", klog.KObj(task))
 		held = append(held, reservationFor(live, nominated, planned))
 	}
+	s.GetAllocationMetrics().SetPreemptionPlans(len(s.preemptionPlans))
 	return held
 }
 
