@@ -759,9 +759,8 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 }
 
 // reconcileTopologyGangLease drops Domain Lease claims when a gang can no
-// longer complete: every member is gone, or bound members remain with no
-// pending siblings left to finish the gang. Sticky claims otherwise survive
-// until the final successful Bind calls Release.
+// longer complete. Filter reservations are not treated as successful binds:
+// while any admitted sibling can still Bind, the claim is retained.
 func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	if s == nil || s.topologyDomainLease == nil || pod == nil {
 		return
@@ -771,16 +770,19 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	if group == "" || size <= 1 {
 		return
 	}
-	// Exclude the removed Pod so placement reflects remaining siblings only.
-	_, placed, pending, _ := s.topologyGroupPlacement(pod, group)
-	if placed == 0 || (placed < size && len(pending) == 0) {
+	bound, reserved, pending := s.topologyGangMemberCounts(pod, group)
+	if reserved > 0 {
+		return
+	}
+	if bound == 0 || (bound < size && pending == 0) {
 		s.topologyDomainLease.Release(group)
 	}
 }
 
 // topologyGangHasOutstandingAdmission reports whether another gang member
-// still holds a Filter reservation and can Bind. Shared unconfirmed Domain
-// Lease claims must stay until every such admission binds or fails.
+// still holds a Filter reservation or an in-flight Bind that has not yet made
+// the claim sticky. Shared unconfirmed claims must stay until every such
+// admission binds (Confirm) or fails.
 func (s *Scheduler) topologyGangHasOutstandingAdmission(task *corev1.Pod, group string) bool {
 	if s == nil || s.podManager == nil || task == nil || group == "" {
 		return false
@@ -798,13 +800,78 @@ func (s *Scheduler) topologyGangHasOutstandingAdmission(task *corev1.Pod, group 
 		if topologyGroupKey(info.Pod) != group {
 			continue
 		}
-		// Filter reserved this sibling (NodeID set) but Bind has not finished
-		// (Spec.NodeName still empty). Already-bound members made the claim sticky.
-		if info.NodeID != "" && info.Spec.NodeName == "" {
+		// Any podManager reservation (NodeID set) means this sibling still
+		// depends on the shared claim: either Filter-admitted and unbound, or
+		// Bind succeeded and Confirm has not yet run under allocLock.
+		if info.NodeID != "" {
 			return true
 		}
 	}
 	return false
+}
+
+// topologyGangMemberCounts separates successful binds from Filter reservations
+// and still-pending siblings for lease completion and abandon cleanup.
+func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bound, reserved, pending int) {
+	if s == nil || task == nil || group == "" {
+		return 0, 0, 0
+	}
+	boundUIDs := make(map[k8stypes.UID]struct{})
+	reservedUIDs := make(map[k8stypes.UID]struct{})
+	pendingUIDs := make(map[k8stypes.UID]struct{})
+	if s.podLister != nil {
+		pods, err := s.podLister.Pods(task.Namespace).List(labels.Everything())
+		if err != nil {
+			klog.ErrorS(err, "Failed to list pods for topology gang counts", "namespace", task.Namespace)
+		}
+		for _, pod := range pods {
+			if pod == nil || pod.UID == task.UID || pod.DeletionTimestamp != nil {
+				continue
+			}
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			if topologyGroupKey(pod) != group {
+				continue
+			}
+			if pod.Spec.NodeName != "" {
+				boundUIDs[pod.UID] = struct{}{}
+				continue
+			}
+			pendingUIDs[pod.UID] = struct{}{}
+		}
+	}
+	if s.podManager != nil {
+		for _, info := range s.podManager.ListPodsInfo() {
+			if info == nil || info.Pod == nil || info.UID == task.UID || info.Namespace != task.Namespace {
+				continue
+			}
+			if info.DeletionTimestamp != nil {
+				continue
+			}
+			if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			if topologyGroupKey(info.Pod) != group {
+				continue
+			}
+			if info.Spec.NodeName != "" {
+				boundUIDs[info.UID] = struct{}{}
+				delete(pendingUIDs, info.UID)
+				delete(reservedUIDs, info.UID)
+				continue
+			}
+			if info.NodeID != "" {
+				reservedUIDs[info.UID] = struct{}{}
+				delete(pendingUIDs, info.UID)
+				continue
+			}
+			if _, ok := boundUIDs[info.UID]; !ok {
+				pendingUIDs[info.UID] = struct{}{}
+			}
+		}
+	}
+	return len(boundUIDs), len(reservedUIDs), len(pendingUIDs)
 }
 
 // onDelNode handles node delete events. It removes any in-memory per-node
@@ -1818,13 +1885,15 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
-		// Drop unconfirmed Domain Lease claims only when no other Filter-
-		// admitted sibling can still bind. Sticky claims from earlier
-		// successful binds stay until Release or abandon.
+		// Drop unconfirmed Domain Lease claims only when no other admitted
+		// sibling can still bind. Serialize with Filter's claim/reservation
+		// publication under allocLock. Sticky claims stay until Release.
 		if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
+			s.allocLock.Lock()
 			if !s.topologyGangHasOutstandingAdmission(current, group) {
 				s.topologyDomainLease.ReleaseUnconfirmed(group)
 			}
+			s.allocLock.Unlock()
 		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind
@@ -1882,6 +1951,17 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		}
 	}
 
+	group := topologyGroupKey(current)
+	gangSize := topologyGangSize(current)
+	if group != "" && gangSize > 1 {
+		s.allocLock.Lock()
+		ok := s.topologyDomainLease.ProtectBind(group)
+		s.allocLock.Unlock()
+		if !ok {
+			return fail(fmt.Errorf("topology domain lease expired for group %s; reschedule required", group))
+		}
+	}
+
 	_, bindSpan := tracing.Tracer().Start(ctx, "bind pod")
 	if err = s.kubeClient.CoreV1().Pods(args.PodNamespace).Bind(context.Background(), binding, metav1.CreateOptions{}); err != nil {
 		tracing.SetError(bindSpan, err.Error())
@@ -1894,16 +1974,17 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 	bindSpan.End()
 
-	if group := topologyGroupKey(current); group != "" && topologyGangSize(current) > 1 {
-		size := topologyGangSize(current)
-		// topologyGroupPlacement excludes the current Pod (sibling-only), so
-		// the successful bind in hand must be counted separately.
-		_, placed, _, _ := s.topologyGroupPlacement(current, group)
-		if placed+1 >= size {
+	if group != "" && gangSize > 1 {
+		// Count only successful binds by Spec.NodeName / UID, not Filter
+		// reservations. Include the current Bind before the informer catches up.
+		s.allocLock.Lock()
+		bound, _, _ := s.topologyGangMemberCounts(current, group)
+		if bound+1 >= gangSize {
 			s.topologyDomainLease.Release(group)
 		} else {
 			s.topologyDomainLease.Confirm(group)
 		}
+		s.allocLock.Unlock()
 	}
 	s.GetAllocationMetrics().ObserveAllocation("bind", s.podAllocationType(current))
 	s.recordScheduleBindingResultEvent(current, EventReasonBindingSucceed, []string{args.Node}, nil)

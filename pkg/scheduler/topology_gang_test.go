@@ -422,17 +422,18 @@ func TestTopologyGangFeasibleNodesRetainsDomainAnchors(t *testing.T) {
 	scheduler := topologyTestScheduler(t, gangFabric())
 	tree := scheduler.topologySnapshot().tree
 	candidates := candidateNodes("gang-a", "gang-b")
-	// Member 0 fits on both nodes; member 1 fits only on gang-b. Pinning
-	// member 0 to gang-a leaves no complete assignment inside switch-1.
+	// Member 0 fits on both nodes; member 1 fits only on gang-b with capacity 1.
+	// Pinning member 0 to gang-a leaves gang-b for member 1. Pinning member 0
+	// to gang-b leaves member 1 nowhere, so only gang-a is a verified anchor.
 	assignments := map[string]topologyGangNodeFit{
 		"gang-a": gangNodeFit([]int{0}, 1),
 		"gang-b": gangNodeFit([]int{0, 1}, 1),
 	}
 	feasible, domainAnchors := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
 	parent := tree.Chain("gang-a")[1].String()
-	assert.Equal(t, map[string]struct{}{"gang-b": {}}, feasible)
-	assert.Equal(t, []string{"gang-b"}, domainAnchors[parent])
-	assert.NotContains(t, domainAnchors[parent], "gang-a")
+	assert.Equal(t, map[string]struct{}{"gang-a": {}}, feasible)
+	assert.Equal(t, []string{"gang-a"}, domainAnchors[parent])
+	assert.NotContains(t, domainAnchors[parent], "gang-b")
 }
 
 const gangTestDeviceType = "gang-test"

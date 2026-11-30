@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"k8s.io/klog/v2"
+
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/topology"
 )
 
 const (
@@ -45,6 +47,9 @@ type topologyDomainClaim struct {
 	// Sticky claims are not dropped by TTL GC so an unfinished admitted gang
 	// cannot lose its reserved slots to another gang.
 	sticky bool
+	// nodes are the nodes this claim protected when it was created. They keep
+	// overlap checks correct across topology rebuilds that rename domain keys.
+	nodes []string
 }
 
 // topologyDomainLeaseStore is the in-memory Domain Lease for topology gangs.
@@ -101,12 +106,13 @@ func (s *topologyDomainLeaseStore) ReservedByDomain(gangKey string) map[string]i
 }
 
 // TryClaim reserves remaining member slots on domainKey for gangKey. It fails
-// when another live claim already holds domainKey or any related domain
-// (ancestor/descendant overlap). remaining is absolute: the number of gang
-// members still unbound. Filter owns that number so Bind does not decrement
-// the same member twice. related must include domainKey and every overlapping
-// domain key; when empty, only the literal domainKey is checked.
-func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining int, related ...string) bool {
+// when another live claim already holds domainKey, any related domain
+// (ancestor/descendant overlap), or any overlapping node set. remaining is
+// absolute: the number of gang members still unbound. Filter owns that number
+// so Bind does not decrement the same member twice. related should include
+// domainKey and every overlapping domain key; nodes are the nodes protected by
+// this claim and survive topology rebuilds that rename keys.
+func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining int, related []string, nodes []string) bool {
 	if s == nil || domainKey == "" || gangKey == "" || remaining <= 0 {
 		return false
 	}
@@ -120,6 +126,12 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 			relatedSet[key] = struct{}{}
 		}
 	}
+	nodeSet := make(map[string]struct{}, len(nodes))
+	for _, nodeID := range nodes {
+		if nodeID != "" {
+			nodeSet[nodeID] = struct{}{}
+		}
+	}
 	for domain, claim := range s.claims {
 		if claim.gangKey == gangKey || claim.remaining <= 0 {
 			continue
@@ -127,12 +139,23 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 		if _, ok := relatedSet[domain]; ok {
 			return false
 		}
+		for _, nodeID := range claim.nodes {
+			if _, ok := nodeSet[nodeID]; ok {
+				return false
+			}
+		}
 	}
+	storedNodes := append([]string(nil), nodes...)
+	slices.Sort(storedNodes)
+	storedNodes = slices.Compact(storedNodes)
 	if existing := s.claims[domainKey]; existing != nil {
 		if existing.gangKey != gangKey {
 			return false
 		}
 		existing.remaining = remaining
+		if len(storedNodes) > 0 {
+			existing.nodes = storedNodes
+		}
 		if !existing.sticky {
 			existing.expireAt = s.now().Add(s.ttl)
 		}
@@ -143,9 +166,49 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 		gangKey:   gangKey,
 		remaining: remaining,
 		expireAt:  s.now().Add(s.ttl),
+		nodes:     storedNodes,
 	}
-	klog.V(4).InfoS("Topology domain lease claimed", "domain", domainKey, "group", gangKey, "remaining", remaining)
+	klog.V(4).InfoS("Topology domain lease claimed", "domain", domainKey, "group", gangKey, "remaining", remaining, "nodes", len(storedNodes))
 	return true
+}
+
+// ProtectBind verifies gangKey still owns a live claim and extends unconfirmed
+// TTLs so Bind cannot race with garbage collection. Stale admissions must
+// re-Filter.
+func (s *topologyDomainLeaseStore) ProtectBind(gangKey string) bool {
+	if s == nil || gangKey == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	found := false
+	for _, claim := range s.claims {
+		if claim.gangKey != gangKey {
+			continue
+		}
+		found = true
+		if !claim.sticky {
+			claim.expireAt = s.now().Add(s.ttl)
+		}
+	}
+	return found
+}
+
+// Owns reports whether gangKey currently holds any live claim.
+func (s *topologyDomainLeaseStore) Owns(gangKey string) bool {
+	if s == nil || gangKey == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	for _, claim := range s.claims {
+		if claim.gangKey == gangKey {
+			return true
+		}
+	}
+	return false
 }
 
 // Confirm marks every claim owned by gangKey as sticky after a successful Bind.
@@ -232,6 +295,49 @@ func (s *topologyDomainLeaseStore) OwnedDomains(gangKey string) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// Reconcile remaps or drops claims after a topology rebuild so overlap checks
+// keep protecting the same nodes under possibly renamed domain keys.
+func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
+	if s == nil || tree == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	index := topologyGangDomainNodeIndex(tree)
+	type move struct {
+		from, to string
+		claim    *topologyDomainClaim
+	}
+	var moves []move
+	for domain, claim := range s.claims {
+		if _, ok := index[domain]; ok {
+			if len(claim.nodes) == 0 {
+				claim.nodes = append([]string(nil), index[domain]...)
+			}
+			continue
+		}
+		remapped := topologyGangRemapDomain(index, claim.nodes)
+		if remapped == "" || remapped == domain {
+			delete(s.claims, domain)
+			klog.V(4).InfoS("Topology domain lease dropped after rebuild", "domain", domain, "group", claim.gangKey)
+			continue
+		}
+		moves = append(moves, move{from: domain, to: remapped, claim: claim})
+	}
+	for _, m := range moves {
+		delete(s.claims, m.from)
+		m.claim.domainKey = m.to
+		if existing := s.claims[m.to]; existing != nil && existing.gangKey != m.claim.gangKey {
+			// A foreign claim already occupies the remapped key; drop the stale one.
+			klog.V(4).InfoS("Topology domain lease remap conflict after rebuild", "from", m.from, "to", m.to, "group", m.claim.gangKey)
+			continue
+		}
+		s.claims[m.to] = m.claim
+		klog.V(4).InfoS("Topology domain lease remapped after rebuild", "from", m.from, "to", m.to, "group", m.claim.gangKey)
+	}
 }
 
 func (s *topologyDomainLeaseStore) gcLocked() {

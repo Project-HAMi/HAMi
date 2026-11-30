@@ -607,6 +607,7 @@ func (s *Scheduler) claimFittingGangDomains(tree *topology.Tree, gangKey string,
 	if s == nil || s.topologyDomainLease == nil || remaining <= 0 || len(fittingDomains) == 0 {
 		return nil
 	}
+	index := topologyGangDomainNodeIndex(tree)
 	domains := append([]string(nil), fittingDomains...)
 	slices.Sort(domains)
 	owned := s.topologyDomainLease.OwnedDomains(gangKey)
@@ -627,8 +628,9 @@ func (s *Scheduler) claimFittingGangDomains(tree *topology.Tree, gangKey string,
 		domains = append(prefer, rest...)
 	}
 	for _, domain := range domains {
-		related := topologyGangRelatedDomains(tree, domain)
-		if !s.topologyDomainLease.TryClaim(domain, gangKey, remaining, related...) {
+		related := topologyGangRelatedDomainsIndexed(index, domain)
+		nodes := append([]string(nil), index[domain]...)
+		if !s.topologyDomainLease.TryClaim(domain, gangKey, remaining, related, nodes) {
 			klog.V(4).InfoS("Topology domain lease claim lost a race", "domain", domain, "group", gangKey)
 			continue
 		}
@@ -638,50 +640,83 @@ func (s *Scheduler) claimFittingGangDomains(tree *topology.Tree, gangKey string,
 	return nil
 }
 
-// topologyGangRelatedDomains returns domain and every ancestor/descendant that
-// shares nodes with it, so Domain Lease conflicts span related tiers.
-func topologyGangRelatedDomains(tree *topology.Tree, domain string) []string {
-	if tree == nil || domain == "" {
-		if domain == "" {
-			return nil
-		}
-		return []string{domain}
+// topologyGangDomainNodeIndex maps every domain key, including tier-0 node
+// domains, to its node set. Built once per topology snapshot.
+func topologyGangDomainNodeIndex(tree *topology.Tree) map[string][]string {
+	if tree == nil {
+		return nil
 	}
-	target := topologyGangLookupDomain(tree, domain)
-	if target == nil {
-		return []string{domain}
-	}
-	nodes := make(map[string]struct{}, len(target.Nodes))
-	for _, nodeID := range target.Nodes {
-		nodes[nodeID] = struct{}{}
-	}
-	out := []string{domain}
-	seen := map[string]struct{}{domain: {}}
-	add := func(key string) {
-		if key == "" {
-			return
-		}
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, key)
-	}
-	for _, other := range tree.HyperNodes() {
-		if other == nil {
+	out := make(map[string][]string)
+	nodes := make(map[string]struct{})
+	for _, h := range tree.HyperNodes() {
+		if h == nil {
 			continue
 		}
-		for _, nodeID := range other.Nodes {
-			if _, ok := nodes[nodeID]; ok {
-				add(other.String())
-				break
-			}
+		copied := append([]string(nil), h.Nodes...)
+		out[h.String()] = copied
+		for _, nodeID := range h.Nodes {
+			nodes[nodeID] = struct{}{}
 		}
 	}
 	for nodeID := range nodes {
 		chain := tree.Chain(nodeID)
 		if len(chain) > 0 && chain[0] != nil {
-			add(chain[0].String())
+			out[chain[0].String()] = []string{nodeID}
+		}
+	}
+	return out
+}
+
+// topologyGangRemapDomain finds a domain key in index that covers the same
+// node set a claim previously protected.
+func topologyGangRemapDomain(index map[string][]string, nodes []string) string {
+	if len(index) == 0 || len(nodes) == 0 {
+		return ""
+	}
+	want := append([]string(nil), nodes...)
+	slices.Sort(want)
+	want = slices.Compact(want)
+	for key, have := range index {
+		got := append([]string(nil), have...)
+		slices.Sort(got)
+		got = slices.Compact(got)
+		if slices.Equal(want, got) {
+			return key
+		}
+	}
+	return ""
+}
+
+// topologyGangRelatedDomains returns domain and every ancestor/descendant that
+// shares nodes with it, so Domain Lease conflicts span related tiers.
+func topologyGangRelatedDomains(tree *topology.Tree, domain string) []string {
+	return topologyGangRelatedDomainsIndexed(topologyGangDomainNodeIndex(tree), domain)
+}
+
+func topologyGangRelatedDomainsIndexed(index map[string][]string, domain string) []string {
+	if domain == "" {
+		return nil
+	}
+	nodes := index[domain]
+	if len(nodes) == 0 {
+		return []string{domain}
+	}
+	nodeSet := make(map[string]struct{}, len(nodes))
+	for _, nodeID := range nodes {
+		nodeSet[nodeID] = struct{}{}
+	}
+	out := []string{domain}
+	seen := map[string]struct{}{domain: {}}
+	for key, otherNodes := range index {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		for _, nodeID := range otherNodes {
+			if _, ok := nodeSet[nodeID]; ok {
+				seen[key] = struct{}{}
+				out = append(out, key)
+				break
+			}
 		}
 	}
 	slices.Sort(out)
@@ -712,19 +747,26 @@ func topologyGangLookupDomain(tree *topology.Tree, key string) *topology.HyperNo
 
 // topologyGangDomainsOverlap reports whether two domains share any node.
 func topologyGangDomainsOverlap(tree *topology.Tree, a, b string) bool {
+	return topologyGangDomainsOverlapIndexed(topologyGangDomainNodeIndex(tree), a, b)
+}
+
+func topologyGangDomainsOverlapIndexed(index map[string][]string, a, b string) bool {
 	if a == b {
 		return true
 	}
-	ha := topologyGangLookupDomain(tree, a)
-	hb := topologyGangLookupDomain(tree, b)
-	if ha == nil || hb == nil {
+	if len(index) == 0 {
 		return false
 	}
-	set := make(map[string]struct{}, len(ha.Nodes))
-	for _, nodeID := range ha.Nodes {
+	left := index[a]
+	right := index[b]
+	if len(left) == 0 || len(right) == 0 {
+		return false
+	}
+	set := make(map[string]struct{}, len(left))
+	for _, nodeID := range left {
 		set[nodeID] = struct{}{}
 	}
-	for _, nodeID := range hb.Nodes {
+	for _, nodeID := range right {
 		if _, ok := set[nodeID]; ok {
 			return true
 		}
@@ -736,6 +778,10 @@ func topologyGangDomainsOverlap(tree *topology.Tree, a, b string) bool {
 // different but overlapping domain would let another gang take capacity this
 // domain still needs. Same-key reservations are handled by capacity subtract.
 func topologyGangForeignRelatedBlocks(tree *topology.Tree, domain string, reserved map[string]int) bool {
+	return topologyGangForeignRelatedBlocksIndexed(topologyGangDomainNodeIndex(tree), domain, reserved)
+}
+
+func topologyGangForeignRelatedBlocksIndexed(index map[string][]string, domain string, reserved map[string]int) bool {
 	if len(reserved) == 0 {
 		return false
 	}
@@ -743,7 +789,7 @@ func topologyGangForeignRelatedBlocks(tree *topology.Tree, domain string, reserv
 		if rem <= 0 || claimed == domain {
 			continue
 		}
-		if topologyGangDomainsOverlap(tree, domain, claimed) {
+		if topologyGangDomainsOverlapIndexed(index, domain, claimed) {
 			return true
 		}
 	}
@@ -836,6 +882,7 @@ func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeU
 	if len(verifiers) > 0 {
 		verify = topologyGangMemoizedVerifier(verifiers[0])
 	}
+	index := topologyGangDomainNodeIndex(tree)
 	// One budget covers the unpinned check and every anchor in this filter
 	// call, so a wide domain cannot multiply the fallback search by its nodes.
 	budget := &topologyGangSearchBudget{}
@@ -856,7 +903,7 @@ func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeU
 			domainKey := domain.String()
 			// A foreign claim on an ancestor/descendant blocks this domain
 			// entirely; same-key reservations still use the capacity subtract.
-			if topologyGangForeignRelatedBlocks(tree, domainKey, reserved) {
+			if topologyGangForeignRelatedBlocksIndexed(index, domainKey, reserved) {
 				continue
 			}
 			// Use an upper bound (members admitted somewhere in the domain),

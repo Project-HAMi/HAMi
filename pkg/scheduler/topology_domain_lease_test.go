@@ -33,16 +33,16 @@ func TestTopologyDomainLeaseDualGangRace(t *testing.T) {
 	store := newTopologyDomainLeaseStore(time.Minute)
 	domain := "tier1/switch-1"
 
-	require.True(t, store.TryClaim(domain, "gang-a", 2))
+	require.True(t, store.TryClaim(domain, "gang-a", 2, nil, nil))
 	assert.Equal(t, 2, store.ForeignRemaining("gang-b", domain))
 	assert.Equal(t, 0, store.ForeignRemaining("gang-a", domain))
 	assert.Equal(t, map[string]int{domain: 2}, store.ReservedByDomain("gang-b"))
 	assert.Empty(t, store.ReservedByDomain("gang-a"))
 
-	require.False(t, store.TryClaim(domain, "gang-b", 2),
+	require.False(t, store.TryClaim(domain, "gang-b", 2, nil, nil),
 		"a second gang must not claim a live foreign domain")
 
-	require.True(t, store.TryClaim(domain, "gang-a", 1),
+	require.True(t, store.TryClaim(domain, "gang-a", 1, nil, nil),
 		"the owning gang may refresh its absolute remaining demand")
 	assert.Equal(t, 1, store.ForeignRemaining("gang-b", domain))
 
@@ -51,7 +51,7 @@ func TestTopologyDomainLeaseDualGangRace(t *testing.T) {
 		"Confirm must not decrement remaining; Filter owns the absolute count")
 
 	store.Release("gang-a")
-	require.True(t, store.TryClaim(domain, "gang-b", 2),
+	require.True(t, store.TryClaim(domain, "gang-b", 2, nil, nil),
 		"after release the domain is free for another gang")
 }
 
@@ -68,17 +68,17 @@ func TestTopologyDomainLeaseClaimOneDomain(t *testing.T) {
 		"unused peer domains must stay free")
 	assert.Equal(t, 2, scheduler.topologyDomainLease.ForeignRemaining("gang-b", "tier1/a"))
 
-	require.True(t, scheduler.topologyDomainLease.TryClaim("tier1/b", "gang-b", 2))
+	require.True(t, scheduler.topologyDomainLease.TryClaim("tier1/b", "gang-b", 2, nil, nil))
 }
 
 // TestTopologyDomainLeaseRejectsRelatedForeignClaim covers ancestor/descendant
 // conflict: a claim on a child domain blocks a parent-domain claim.
 func TestTopologyDomainLeaseRejectsRelatedForeignClaim(t *testing.T) {
 	store := newTopologyDomainLeaseStore(time.Minute)
-	require.True(t, store.TryClaim("tier0/gang-a", "gang-x", 1))
-	require.False(t, store.TryClaim("tier1/switch-1", "gang-y", 3, "tier1/switch-1", "tier0/gang-a", "tier0/gang-b"),
+	require.True(t, store.TryClaim("tier0/gang-a", "gang-x", 1, nil, nil))
+	require.False(t, store.TryClaim("tier1/switch-1", "gang-y", 3, []string{"tier1/switch-1", "tier0/gang-a", "tier0/gang-b"}, nil),
 		"a parent domain must not claim over a live child reservation")
-	require.True(t, store.TryClaim("tier0/gang-b", "gang-y", 1, "tier0/gang-b"),
+	require.True(t, store.TryClaim("tier0/gang-b", "gang-y", 1, []string{"tier0/gang-b"}, nil),
 		"a disjoint sibling domain remains claimable")
 }
 
@@ -86,9 +86,9 @@ func TestTopologyDomainLeaseRejectsRelatedForeignClaim(t *testing.T) {
 // cleanup: only unconfirmed claims are dropped.
 func TestTopologyDomainLeaseReleaseUnconfirmedKeepsSticky(t *testing.T) {
 	store := newTopologyDomainLeaseStore(time.Minute)
-	require.True(t, store.TryClaim("tier1/a", "gang-a", 2))
+	require.True(t, store.TryClaim("tier1/a", "gang-a", 2, nil, nil))
 	store.Confirm("gang-a")
-	require.True(t, store.TryClaim("tier1/b", "gang-a", 1))
+	require.True(t, store.TryClaim("tier1/b", "gang-a", 1, nil, nil))
 
 	store.ReleaseUnconfirmed("gang-a")
 	assert.Equal(t, []string{"tier1/a"}, store.OwnedDomains("gang-a"))
@@ -97,7 +97,7 @@ func TestTopologyDomainLeaseReleaseUnconfirmedKeepsSticky(t *testing.T) {
 }
 
 // TestTopologyGangHasOutstandingAdmission keeps shared unconfirmed claims
-// while another Filter-reserved sibling can still bind.
+// while another Filter-reserved sibling can still bind or Confirm.
 func TestTopologyGangHasOutstandingAdmission(t *testing.T) {
 	scheduler := NewScheduler()
 	task := topologyPod(map[string]string{util.TopologyGangSizeAnnotationKey: "2"}, map[string]string{"job-name": "train"})
@@ -112,24 +112,27 @@ func TestTopologyGangHasOutstandingAdmission(t *testing.T) {
 	bound := sibling.DeepCopy()
 	bound.Spec.NodeName = "node0"
 	scheduler.podManager.AddPod(bound, "node0", nil)
-	assert.False(t, scheduler.topologyGangHasOutstandingAdmission(task, group),
-		"already-bound siblings do not keep an unconfirmed claim outstanding")
+	assert.True(t, scheduler.topologyGangHasOutstandingAdmission(task, group),
+		"a bound sibling still in podManager must keep the claim until Confirm")
+
+	scheduler.podManager.TakeAndDeletePod(bound)
+	assert.False(t, scheduler.topologyGangHasOutstandingAdmission(task, group))
 }
 
 // TestTopologyDomainLeaseConfirmAndRelease checks that Confirm makes claims
 // sticky and Release drops every claim owned by a gang.
 func TestTopologyDomainLeaseConfirmAndRelease(t *testing.T) {
 	store := newTopologyDomainLeaseStore(time.Minute)
-	require.True(t, store.TryClaim("tier1/a", "gang-a", 3))
-	require.True(t, store.TryClaim("tier2/b", "gang-a", 3))
-	require.True(t, store.TryClaim("tier1/c", "gang-b", 2))
+	require.True(t, store.TryClaim("tier1/a", "gang-a", 3, nil, nil))
+	require.True(t, store.TryClaim("tier2/b", "gang-a", 3, nil, nil))
+	require.True(t, store.TryClaim("tier1/c", "gang-b", 2, nil, nil))
 
 	store.Confirm("gang-a")
 	assert.Equal(t, 3, store.ForeignRemaining("gang-b", "tier1/a"))
 	assert.Equal(t, 3, store.ForeignRemaining("gang-b", "tier2/b"))
 	assert.Equal(t, 2, store.ForeignRemaining("gang-a", "tier1/c"))
 
-	require.True(t, store.TryClaim("tier1/a", "gang-a", 1))
+	require.True(t, store.TryClaim("tier1/a", "gang-a", 1, nil, nil))
 	assert.Equal(t, 1, store.ForeignRemaining("gang-b", "tier1/a"))
 
 	store.Release("gang-a")
@@ -147,21 +150,58 @@ func TestTopologyDomainLeaseTTLExpiry(t *testing.T) {
 	store := newTopologyDomainLeaseStore(time.Minute)
 	store.now = func() time.Time { return now }
 
-	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2))
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, nil))
 	now = now.Add(time.Minute - time.Nanosecond)
-	require.False(t, store.TryClaim("tier1/switch-1", "gang-b", 2),
+	require.False(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, nil),
 		"claim must stay live until its expire instant")
 
 	now = now.Add(time.Nanosecond)
-	require.True(t, store.TryClaim("tier1/switch-1", "gang-b", 2),
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, nil),
 		"expired claims must be dropped before a new TryClaim")
 	assert.Equal(t, 0, store.ForeignRemaining("gang-b", "tier1/switch-1"))
 
 	store.Confirm("gang-b")
 	now = now.Add(2 * time.Minute)
-	require.False(t, store.TryClaim("tier1/switch-1", "gang-a", 2),
+	require.False(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, nil),
 		"sticky confirmed claims must not expire while the gang is unfinished")
 	assert.Equal(t, 2, store.ForeignRemaining("gang-a", "tier1/switch-1"))
+}
+
+// TestTopologyDomainLeaseProtectBindRejectsExpiredAdmission covers Bind
+// refusing to proceed after TTL GC drops the unconfirmed claim.
+func TestTopologyDomainLeaseProtectBindRejectsExpiredAdmission(t *testing.T) {
+	now := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)
+	store := newTopologyDomainLeaseStore(time.Minute)
+	store.now = func() time.Time { return now }
+
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, []string{"gang-a", "gang-b"}))
+	require.True(t, store.ProtectBind("gang-a"))
+
+	now = now.Add(time.Minute + time.Second)
+	require.False(t, store.ProtectBind("gang-a"),
+		"an expired unconfirmed claim must force a new Filter before Bind")
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, []string{"gang-a", "gang-b"}),
+		"another gang may claim after the expired admission is refused")
+}
+
+// TestTopologyDomainLeaseReconcileRemapsDomainKeys keeps node protection when
+// a topology rebuild renames the domain key covering the same nodes.
+func TestTopologyDomainLeaseReconcileRemapsDomainKeys(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	tree := scheduler.topologySnapshot().tree
+	oldKey := tree.Chain("gang-a")[1].String()
+	nodes := append([]string(nil), tree.Chain("gang-a")[1].Nodes...)
+
+	store := scheduler.topologyDomainLease
+	require.True(t, store.TryClaim(oldKey, "gang-a", 2, nil, nodes))
+	require.Equal(t, []string{oldKey}, store.OwnedDomains("gang-a"))
+
+	// Rebuild with the same fabric remaps to an identical key; claim stays.
+	scheduler.rebuildTopology(gangFabric())
+	require.Equal(t, []string{oldKey}, store.OwnedDomains("gang-a"))
+	require.True(t, store.Owns("gang-a"))
+	require.False(t, store.TryClaim(oldKey, "gang-b", 2, nil, nodes),
+		"remapped claim must still block a foreign gang on the same nodes")
 }
 
 // TestTopologyGangFeasibleNodesHonorsReservedCapacity verifies that Domain
@@ -188,6 +228,16 @@ func TestTopologyGangFeasibleNodesHonorsReservedCapacity(t *testing.T) {
 	}
 	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, reserved)
 	assert.Empty(t, feasible, "foreign reserved slots must make the domain look full")
+
+	t.Run("exact-key tier0 reservation", func(t *testing.T) {
+		tier0 := candidateNodes("gang-a")
+		fit := map[string]topologyGangNodeFit{"gang-a": gangNodeFit([]int{0, 1}, 2)}
+		ok, domains := topologyGangFeasibleNodes(tree, tier0, fit, nil, 0, 2, nil)
+		require.NotEmpty(t, ok)
+		require.Contains(t, domains, tree.Chain("gang-a")[0].String())
+		blocked, _ := topologyGangFeasibleNodes(tree, tier0, fit, nil, 0, 2, map[string]int{tree.Chain("gang-a")[0].String(): 2})
+		assert.Empty(t, blocked, "exact-key reservation on the node domain must reject")
+	})
 }
 
 // TestTopologyGangFeasibleNodesBlocksRelatedForeignClaim verifies a child
