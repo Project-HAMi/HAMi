@@ -12,7 +12,7 @@ global:
   # -- Tag (optionally `tag@sha256:...`) used by the scheduler extender, device plugin and monitor images when their own `*.image.tag` is empty.
   # An explicit tag replaces the complete value. A non-empty per-component tag takes precedence.
   # The kube-scheduler, webhook patch, mock device plugin and remote-gpu images do not use it.
-  imageTag: "v2.11.0"
+  imageTag: "v2.11.1"
   # -- Directory prefix on the node where the NVIDIA vGPU hook files are installed (`<gpuHookPath>/vgpu`). Only used by the NVIDIA device plugin.
   gpuHookPath: /usr/local
   # -- Labels added to the scheduler Deployment and PodDisruptionBudget, the NVIDIA and remote-gpu DaemonSets, and the ServiceMonitors.
