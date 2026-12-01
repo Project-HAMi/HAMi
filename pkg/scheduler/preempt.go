@@ -59,6 +59,8 @@ type preemptionOutcome struct {
 	// pod is the live pod, once Preempt has found it.
 	pod        *corev1.Pod
 	deviceType string
+	// failure is the reason to count if Preempt returns an error.
+	failure metrics.SchedulerFailureReason
 	// Of the candidate nodes, leftOut are not in the answer, and extended got
 	// the added victims.
 	candidates, leftOut, extended, added int
@@ -76,7 +78,7 @@ type preemptionOutcome struct {
 // violations of its victims to NumPDBViolations.
 func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (_ *extenderv1.ExtenderPreemptionResult, err error) {
 	start := time.Now()
-	outcome := preemptionOutcome{deviceType: "unknown"}
+	outcome := preemptionOutcome{deviceType: "unknown", failure: metrics.FailureReasonInternal}
 	// However Preempt returns, the request is recorded once.
 	defer func() { s.recordPreemption(start, outcome, err) }()
 	if args.Pod == nil {
@@ -86,6 +88,7 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (_ *extender
 	pod, err := s.authoritativePod(args.Pod)
 	if err != nil {
 		klog.ErrorS(err, "Rejecting preemption request", "pod", klog.KObj(args.Pod))
+		outcome.failure = metrics.FailureReasonLookup
 		return nil, err
 	}
 	outcome.pod = pod
@@ -160,28 +163,28 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (_ *extender
 		}
 		s.preemptionPlans[pod.UID] = plan
 	}
-	s.GetAllocationMetrics().SetPreemptionPlans(len(s.preemptionPlans))
 	return &extenderv1.ExtenderPreemptionResult{NodeNameToMetaVictims: candidates}, nil
 }
 
 // recordPreemption counts the answer to a preemption request. It also tells
 // the pod about an answer that cannot help it, or that adds victims.
 func (s *Scheduler) recordPreemption(start time.Time, outcome preemptionOutcome, err error) {
-	result := metrics.PreemptionUnchanged
+	s.GetAllocationMetrics().ObservePreemptionDuration(outcome.deviceType, time.Since(start).Seconds())
 	switch {
 	case err != nil:
-		result = metrics.PreemptionError
+		s.GetAllocationMetrics().ObservePreemptionFailure(outcome.deviceType, outcome.failure)
 		s.recordPreemptionResultEvent(outcome.pod, "", err)
 	case outcome.candidates > 0 && outcome.leftOut == outcome.candidates:
-		result = metrics.PreemptionNoFit
+		s.GetAllocationMetrics().ObservePreemptionFailure(outcome.deviceType, metrics.FailureReasonNoFit)
 		s.recordPreemptionResultEvent(outcome.pod, "", fmt.Errorf(
 			"devices fit on none of the %d candidate node(s), even without lower priority pods", outcome.candidates))
-	case outcome.added > 0:
-		result = metrics.PreemptionVictimsAdded
-		s.recordPreemptionResultEvent(outcome.pod, fmt.Sprintf(
-			"Added %d victim(s) for devices on %d of %d candidate node(s)", outcome.added, outcome.extended, outcome.candidates), nil)
+	default:
+		s.GetAllocationMetrics().ObservePreemption(outcome.deviceType)
+		if outcome.added > 0 {
+			s.recordPreemptionResultEvent(outcome.pod, fmt.Sprintf(
+				"Added %d victim(s) for devices on %d of %d candidate node(s)", outcome.added, outcome.extended, outcome.candidates), nil)
+		}
 	}
-	s.GetAllocationMetrics().ObservePreemption(outcome.deviceType, result, time.Since(start).Seconds())
 }
 
 // hasDeviceRequest reports whether the pod asks for a HAMi device.
@@ -414,8 +417,8 @@ func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
 	var held []*device.PodInfo
 	for uid, plan := range s.preemptionPlans {
 		if time.Since(plan.at) > preemptionPlanTimeout {
+			klog.InfoS("Dropping a preemption plan that timed out", "pod", klog.KObj(plan.pod), "uid", uid)
 			delete(s.preemptionPlans, uid)
-			s.GetAllocationMetrics().ObservePreemptionPlanExpired()
 			continue
 		}
 		live, err := s.podLister.Pods(plan.pod.Namespace).Get(plan.pod.Name)
@@ -433,7 +436,6 @@ func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
 			"nominatedPod", klog.KObj(live), "node", nominated, "from", klog.KObj(task))
 		held = append(held, reservationFor(live, nominated, planned))
 	}
-	s.GetAllocationMetrics().SetPreemptionPlans(len(s.preemptionPlans))
 	return held
 }
 

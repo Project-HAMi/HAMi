@@ -155,49 +155,50 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="ti
 func TestSchedulerPreemptionMetrics(t *testing.T) {
 	m := NewSchedulerOutcomeMetrics()
 	m.InitDeviceType("NVIDIA")
+	if got := promtestutil.CollectAndCount(m, "hami_scheduler_preemption_duration_seconds"); got != 1 {
+		t.Fatalf("preemption duration histograms = %d, want 1", got)
+	}
 
-	m.ObservePreemption("NVIDIA", PreemptionVictimsAdded, 0.25)
-	m.ObservePreemption("NVIDIA", PreemptionVictimsAdded, 2)
-	m.ObservePreemption("unknown", PreemptionError, 0.5)
-	m.SetPreemptionPlans(2)
-	m.ObservePreemptionPlanExpired()
+	m.ObservePreemption("unknown")
+	m.ObservePreemption("unknown")
+	m.ObservePreemptionFailure("NVIDIA", FailureReasonNoFit)
+	m.ObservePreemptionFailure("unknown", FailureReasonLookup)
+	m.ObservePreemptionDuration("NVIDIA", 0.25)
+	m.ObservePreemptionDuration("NVIDIA", 2)
+	m.ObservePreemptionDuration("NVIDIA", 0.5)
 
 	if err := promtestutil.CollectAndCompare(m, strings.NewReader(`
-# HELP hami_scheduler_preemption_requests_total Preemption requests HAMi answered, by result.
-# TYPE hami_scheduler_preemption_requests_total counter
-hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="error"} 0
-hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="no_fit"} 0
-hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="unchanged"} 0
-hami_scheduler_preemption_requests_total{device_type="NVIDIA",result="victims_added"} 2
-hami_scheduler_preemption_requests_total{device_type="unknown",result="error"} 1
+# HELP hami_scheduler_preemptions_total Successful HAMi preemption requests.
+# TYPE hami_scheduler_preemptions_total counter
+hami_scheduler_preemptions_total{device_type="NVIDIA",failure_reason="none",phase="preempt"} 0
+hami_scheduler_preemptions_total{device_type="unknown",failure_reason="none",phase="preempt"} 2
+# HELP hami_scheduler_preemption_failures_total HAMi preemption request failures.
+# TYPE hami_scheduler_preemption_failures_total counter
+hami_scheduler_preemption_failures_total{device_type="NVIDIA",failure_reason="internal",phase="preempt"} 0
+hami_scheduler_preemption_failures_total{device_type="NVIDIA",failure_reason="lookup",phase="preempt"} 0
+hami_scheduler_preemption_failures_total{device_type="NVIDIA",failure_reason="no_fit",phase="preempt"} 1
+hami_scheduler_preemption_failures_total{device_type="unknown",failure_reason="lookup",phase="preempt"} 1
 # HELP hami_scheduler_preemption_duration_seconds Time HAMi takes to answer a preemption request.
 # TYPE hami_scheduler_preemption_duration_seconds histogram
-hami_scheduler_preemption_duration_seconds_bucket{le="0.005"} 0
-hami_scheduler_preemption_duration_seconds_bucket{le="0.01"} 0
-hami_scheduler_preemption_duration_seconds_bucket{le="0.025"} 0
-hami_scheduler_preemption_duration_seconds_bucket{le="0.05"} 0
-hami_scheduler_preemption_duration_seconds_bucket{le="0.1"} 0
-hami_scheduler_preemption_duration_seconds_bucket{le="0.25"} 1
-hami_scheduler_preemption_duration_seconds_bucket{le="0.5"} 2
-hami_scheduler_preemption_duration_seconds_bucket{le="1"} 2
-hami_scheduler_preemption_duration_seconds_bucket{le="2.5"} 3
-hami_scheduler_preemption_duration_seconds_bucket{le="5"} 3
-hami_scheduler_preemption_duration_seconds_bucket{le="10"} 3
-hami_scheduler_preemption_duration_seconds_bucket{le="30"} 3
-hami_scheduler_preemption_duration_seconds_bucket{le="+Inf"} 3
-hami_scheduler_preemption_duration_seconds_sum 2.75
-hami_scheduler_preemption_duration_seconds_count 3
-# HELP hami_scheduler_preemption_plans Pods that have a preemption plan.
-# TYPE hami_scheduler_preemption_plans gauge
-hami_scheduler_preemption_plans 2
-# HELP hami_scheduler_preemption_plans_expired_total Preemption plans dropped because they timed out.
-# TYPE hami_scheduler_preemption_plans_expired_total counter
-hami_scheduler_preemption_plans_expired_total 1
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="0.005"} 0
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="0.01"} 0
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="0.025"} 0
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="0.05"} 0
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="0.1"} 0
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="0.25"} 1
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="0.5"} 2
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="1"} 2
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="2.5"} 3
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="5"} 3
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="10"} 3
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="30"} 3
+hami_scheduler_preemption_duration_seconds_bucket{device_type="NVIDIA",le="+Inf"} 3
+hami_scheduler_preemption_duration_seconds_sum{device_type="NVIDIA"} 2.75
+hami_scheduler_preemption_duration_seconds_count{device_type="NVIDIA"} 3
 `),
-		"hami_scheduler_preemption_requests_total",
+		"hami_scheduler_preemptions_total",
+		"hami_scheduler_preemption_failures_total",
 		"hami_scheduler_preemption_duration_seconds",
-		"hami_scheduler_preemption_plans",
-		"hami_scheduler_preemption_plans_expired_total",
 	); err != nil {
 		t.Fatalf("unexpected preemption metrics:\n%s", err)
 	}

@@ -22,14 +22,13 @@ import "github.com/prometheus/client_golang/prometheus"
 // preemption outcomes.
 // All label values are controlled by the scheduler and must remain bounded.
 type SchedulerOutcomeMetrics struct {
-	allocations            *prometheus.CounterVec
-	allocationFailures     *prometheus.CounterVec
-	bindRollbacks          *prometheus.CounterVec
-	allocationDuration     *prometheus.HistogramVec
-	preemptions            *prometheus.CounterVec
-	preemptionDuration     prometheus.Histogram
-	preemptionPlans        prometheus.Gauge
-	expiredPreemptionPlans prometheus.Counter
+	allocations        *prometheus.CounterVec
+	allocationFailures *prometheus.CounterVec
+	bindRollbacks      *prometheus.CounterVec
+	allocationDuration *prometheus.HistogramVec
+	preemptions        *prometheus.CounterVec
+	preemptionFailures *prometheus.CounterVec
+	preemptionDuration *prometheus.HistogramVec
 }
 
 var schedulerOutcomeLabels = []string{"phase", "device_type", "failure_reason"}
@@ -65,22 +64,11 @@ var allocationFailureReasons = map[string][]SchedulerFailureReason{
 	"allocate": {FailureReasonDevicePlugin, FailureReasonTimeout},
 }
 
-// PreemptionResult is the bounded set of result label values.
-type PreemptionResult string
+// preemptPhase is the phase label of the preemption counters.
+const preemptPhase = "preempt"
 
-const (
-	// PreemptionUnchanged is an answer that adds no victim.
-	PreemptionUnchanged PreemptionResult = "unchanged"
-	// PreemptionVictimsAdded is an answer that adds victims for devices.
-	PreemptionVictimsAdded PreemptionResult = "victims_added"
-	// PreemptionNoFit is an answer that leaves out every candidate node.
-	PreemptionNoFit PreemptionResult = "no_fit"
-	// PreemptionError is a request that is rejected with an error.
-	PreemptionError PreemptionResult = "error"
-)
-
-// preemptionResults lists every result a preemption request can have.
-var preemptionResults = []PreemptionResult{PreemptionUnchanged, PreemptionVictimsAdded, PreemptionNoFit, PreemptionError}
+// preemptionFailureReasons lists the failure reasons of a preemption request.
+var preemptionFailureReasons = []SchedulerFailureReason{FailureReasonNoFit, FailureReasonLookup, FailureReasonInternal}
 
 // newSchedulerCounter creates an outcome counter with the shared label contract.
 func newSchedulerCounter(name, help string) *prometheus.CounterVec {
@@ -98,23 +86,13 @@ func NewSchedulerOutcomeMetrics() *SchedulerOutcomeMetrics {
 			Help:    "HAMi device allocation duration from bind to success.",
 			Buckets: allocationDurationBuckets,
 		}, []string{"device_type"}),
-		preemptions: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "hami_scheduler_preemption_requests_total",
-			Help: "Preemption requests HAMi answered, by result.",
-		}, []string{"device_type", "result"}),
-		preemptionDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+		preemptions:        newSchedulerCounter("hami_scheduler_preemptions_total", "Successful HAMi preemption requests."),
+		preemptionFailures: newSchedulerCounter("hami_scheduler_preemption_failures_total", "HAMi preemption request failures."),
+		preemptionDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "hami_scheduler_preemption_duration_seconds",
 			Help:    "Time HAMi takes to answer a preemption request.",
 			Buckets: preemptionDurationBuckets,
-		}),
-		preemptionPlans: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "hami_scheduler_preemption_plans",
-			Help: "Pods that have a preemption plan.",
-		}),
-		expiredPreemptionPlans: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "hami_scheduler_preemption_plans_expired_total",
-			Help: "Preemption plans dropped because they timed out.",
-		}),
+		}, []string{"device_type"}),
 	}
 }
 
@@ -133,9 +111,11 @@ func (m *SchedulerOutcomeMetrics) InitDeviceType(deviceType string) {
 		}
 	}
 	m.allocationDuration.WithLabelValues(deviceType)
-	for _, result := range preemptionResults {
-		m.preemptions.WithLabelValues(deviceType, string(result)).Add(0)
+	m.preemptions.With(m.labels(preemptPhase, deviceType, FailureReasonNone)).Add(0)
+	for _, reason := range preemptionFailureReasons {
+		m.preemptionFailures.With(m.labels(preemptPhase, deviceType, reason)).Add(0)
 	}
+	m.preemptionDuration.WithLabelValues(deviceType)
 }
 
 // ObserveAllocation records a successful allocation.
@@ -158,21 +138,19 @@ func (m *SchedulerOutcomeMetrics) ObserveAllocationDuration(deviceType string, s
 	m.allocationDuration.With(prometheus.Labels{"device_type": deviceType}).Observe(seconds)
 }
 
-// ObservePreemption records the answer to one preemption request and the
-// seconds it took.
-func (m *SchedulerOutcomeMetrics) ObservePreemption(deviceType string, result PreemptionResult, seconds float64) {
-	m.preemptions.WithLabelValues(deviceType, string(result)).Inc()
-	m.preemptionDuration.Observe(seconds)
+// ObservePreemption records a successful preemption request.
+func (m *SchedulerOutcomeMetrics) ObservePreemption(deviceType string) {
+	m.preemptions.With(m.labels(preemptPhase, deviceType, FailureReasonNone)).Inc()
 }
 
-// SetPreemptionPlans records how many pods have a preemption plan.
-func (m *SchedulerOutcomeMetrics) SetPreemptionPlans(plans int) {
-	m.preemptionPlans.Set(float64(plans))
+// ObservePreemptionFailure records a failed preemption using a bounded reason.
+func (m *SchedulerOutcomeMetrics) ObservePreemptionFailure(deviceType string, reason SchedulerFailureReason) {
+	m.preemptionFailures.With(m.labels(preemptPhase, deviceType, reason)).Inc()
 }
 
-// ObservePreemptionPlanExpired records a preemption plan that timed out.
-func (m *SchedulerOutcomeMetrics) ObservePreemptionPlanExpired() {
-	m.expiredPreemptionPlans.Inc()
+// ObservePreemptionDuration records the seconds a preemption request took.
+func (m *SchedulerOutcomeMetrics) ObservePreemptionDuration(deviceType string, seconds float64) {
+	m.preemptionDuration.With(prometheus.Labels{"device_type": deviceType}).Observe(seconds)
 }
 
 // Collect implements prometheus.Collector.
@@ -182,9 +160,8 @@ func (m *SchedulerOutcomeMetrics) Collect(ch chan<- prometheus.Metric) {
 	m.bindRollbacks.Collect(ch)
 	m.allocationDuration.Collect(ch)
 	m.preemptions.Collect(ch)
+	m.preemptionFailures.Collect(ch)
 	m.preemptionDuration.Collect(ch)
-	m.preemptionPlans.Collect(ch)
-	m.expiredPreemptionPlans.Collect(ch)
 }
 
 // Describe implements prometheus.Collector.
@@ -194,7 +171,6 @@ func (m *SchedulerOutcomeMetrics) Describe(ch chan<- *prometheus.Desc) {
 	m.bindRollbacks.Describe(ch)
 	m.allocationDuration.Describe(ch)
 	m.preemptions.Describe(ch)
+	m.preemptionFailures.Describe(ch)
 	m.preemptionDuration.Describe(ch)
-	m.preemptionPlans.Describe(ch)
-	m.expiredPreemptionPlans.Describe(ch)
 }

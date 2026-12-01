@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/expfmt"
@@ -43,10 +42,10 @@ func recordedEvents(recorder *record.FakeRecorder) []string {
 	}
 }
 
-// Preempt counts every request by its result, and observes how long the
-// answer took. It tells the pod about an answer that cannot help it, or that
-// adds victims.
-func Test_Preempt_RecordsResult(t *testing.T) {
+// Preempt counts every request as a success or as a failure with its reason,
+// and observes how long the answer took. It tells the pod about an answer
+// that cannot help it, or that adds victims.
+func Test_Preempt_RecordsOutcome(t *testing.T) {
 	on := func(pod *corev1.Pod, nodes ...string) extenderv1.ExtenderPreemptionArgs {
 		args := extenderv1.ExtenderPreemptionArgs{Pod: pod, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{}}
 		for _, node := range nodes {
@@ -57,9 +56,12 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 	tests := []struct {
 		name string
 		// request prepares a scheduler, and returns it with the request.
-		request    func(t *testing.T) (*Scheduler, extenderv1.ExtenderPreemptionArgs)
-		wantErr    string
-		wantLabels string
+		request func(t *testing.T) (*Scheduler, extenderv1.ExtenderPreemptionArgs)
+		wantErr string
+		// wantType is the device type that is counted, and wantReason the
+		// failure reason. A success has no reason.
+		wantType   string
+		wantReason string
 		wantEvents []string
 	}{
 		{
@@ -73,7 +75,7 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 					holding(trackedOn(moveNodeX, "low-b", 10), 600))
 				return s, on(pod, moveNodeX, moveNodeY)
 			},
-			wantLabels: `device_type="NVIDIA",result="victims_added"`,
+			wantType:   "NVIDIA",
 			wantEvents: []string{"Normal PreemptionVictimsAdded Added 2 victim(s) for devices on 1 of 2 candidate node(s)"},
 		},
 		{
@@ -82,7 +84,7 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 				s, pod := devicePreemptor(t)
 				return s, on(pod, moveNodeX)
 			},
-			wantLabels: `device_type="NVIDIA",result="unchanged"`,
+			wantType: "NVIDIA",
 		},
 		{
 			name: "the request has no candidate node",
@@ -90,7 +92,15 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 				s, pod := devicePreemptor(t)
 				return s, on(pod)
 			},
-			wantLabels: `device_type="NVIDIA",result="unchanged"`,
+			wantType: "NVIDIA",
+		},
+		{
+			name: "the pod asks for no HAMi device",
+			request: func(t *testing.T) (*Scheduler, extenderv1.ExtenderPreemptionArgs) {
+				pod := preemptorPod()
+				return preemptScheduler(t, pod), on(pod, moveNodeX)
+			},
+			wantType: "unknown",
 		},
 		{
 			name: "the devices fit on no candidate node",
@@ -99,7 +109,8 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 				track(t, s, holding(trackedOn(moveNodeX, "busy", 2000), 8000))
 				return s, on(pod, moveNodeX)
 			},
-			wantLabels: `device_type="NVIDIA",result="no_fit"`,
+			wantType:   "NVIDIA",
+			wantReason: "no_fit",
 			wantEvents: []string{"Warning PreemptionFailed devices fit on none of the 1 candidate node(s), even without lower priority pods"},
 		},
 		{
@@ -110,7 +121,8 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 				return s, on(pod, moveNodeX)
 			},
 			wantErr:    "not synced",
-			wantLabels: `device_type="NVIDIA",result="error"`,
+			wantType:   "NVIDIA",
+			wantReason: "internal",
 			wantEvents: []string{"Warning PreemptionFailed the PodDisruptionBudget cache is not synced, check the RBAC of the scheduler for poddisruptionbudgets"},
 		},
 		{
@@ -123,7 +135,8 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 				return s, on(other, moveNodeX)
 			},
 			wantErr:    "UID",
-			wantLabels: `device_type="unknown",result="error"`,
+			wantType:   "unknown",
+			wantReason: "lookup",
 		},
 		{
 			name: "the request has no pod",
@@ -131,15 +144,8 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 				return NewScheduler(), on(nil, moveNodeX)
 			},
 			wantErr:    "missing pod",
-			wantLabels: `device_type="unknown",result="error"`,
-		},
-		{
-			name: "the pod asks for no HAMi device",
-			request: func(t *testing.T) (*Scheduler, extenderv1.ExtenderPreemptionArgs) {
-				pod := preemptorPod()
-				return preemptScheduler(t, pod), on(pod, moveNodeX)
-			},
-			wantLabels: `device_type="unknown",result="unchanged"`,
+			wantType:   "unknown",
+			wantReason: "internal",
 		},
 	}
 
@@ -156,81 +162,25 @@ func Test_Preempt_RecordsResult(t *testing.T) {
 				assert.ErrorContains(t, err, tt.wantErr)
 			}
 
-			assert.NilError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(fmt.Sprintf(`
-# HELP hami_scheduler_preemption_requests_total Preemption requests HAMi answered, by result.
-# TYPE hami_scheduler_preemption_requests_total counter
-hami_scheduler_preemption_requests_total{%s} 1
-`, tt.wantLabels)), "hami_scheduler_preemption_requests_total"))
+			want := fmt.Sprintf(`
+# HELP hami_scheduler_preemptions_total Successful HAMi preemption requests.
+# TYPE hami_scheduler_preemptions_total counter
+hami_scheduler_preemptions_total{device_type=%q,failure_reason="none",phase="preempt"} 1
+`, tt.wantType)
+			if tt.wantReason != "" {
+				want = fmt.Sprintf(`
+# HELP hami_scheduler_preemption_failures_total HAMi preemption request failures.
+# TYPE hami_scheduler_preemption_failures_total counter
+hami_scheduler_preemption_failures_total{device_type=%q,failure_reason=%q,phase="preempt"} 1
+`, tt.wantType, tt.wantReason)
+			}
+			assert.NilError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(want),
+				"hami_scheduler_preemptions_total", "hami_scheduler_preemption_failures_total"))
 			out, err := promtestutil.CollectAndFormat(s.GetAllocationMetrics(), expfmt.TypeTextPlain, "hami_scheduler_preemption_duration_seconds")
 			assert.NilError(t, err)
-			assert.Assert(t, strings.Contains(string(out), "hami_scheduler_preemption_duration_seconds_count 1\n"), "got:\n%s", out)
+			count := fmt.Sprintf("hami_scheduler_preemption_duration_seconds_count{device_type=%q} 1\n", tt.wantType)
+			assert.Assert(t, strings.Contains(string(out), count), "got:\n%s", out)
 			assert.DeepEqual(t, recordedEvents(recorder), tt.wantEvents)
 		})
 	}
-}
-
-// wantPreemptionPlans checks the plans gauge and the count of plans that
-// timed out.
-func wantPreemptionPlans(t *testing.T, s *Scheduler, plans, expired int) {
-	t.Helper()
-	assert.NilError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(fmt.Sprintf(`
-# HELP hami_scheduler_preemption_plans Pods that have a preemption plan.
-# TYPE hami_scheduler_preemption_plans gauge
-hami_scheduler_preemption_plans %d
-# HELP hami_scheduler_preemption_plans_expired_total Preemption plans dropped because they timed out.
-# TYPE hami_scheduler_preemption_plans_expired_total counter
-hami_scheduler_preemption_plans_expired_total %d
-`, plans, expired)), "hami_scheduler_preemption_plans", "hami_scheduler_preemption_plans_expired_total"))
-}
-
-// The plans gauge follows the plans Preempt keeps, and a plan that timed out
-// is counted.
-func Test_Preempt_CountsPlans(t *testing.T) {
-	// planned returns a scheduler with a plan for high, which is nominated to
-	// node-x, and a pod of a lower priority that asks for more than is free.
-	planned := func(t *testing.T) (*Scheduler, *corev1.Pod, *corev1.Pod) {
-		t.Helper()
-		high, other := asking("high", 1000, 4500), asking("other", 10, 5000)
-		s := nominationScheduler(t, high, other)
-		low := holding(trackedOn(moveNodeX, "low", 10), 8000)
-		track(t, s, low)
-		wantPreemptionPlans(t, s, 0, 0)
-		preemptOn(t, s, high, moveNodeX, "low")
-		s.podManager.DelPod(low.Pod)
-		high.Status.NominatedNodeName = moveNodeX
-		return s, high, other
-	}
-
-	t.Run("a plan is counted while it is kept", func(t *testing.T) {
-		s, _, other := planned(t)
-		wantPreemptionPlans(t, s, 1, 0)
-		assert.Assert(t, !filterOn(t, s, other, moveNodeX))
-		wantPreemptionPlans(t, s, 1, 0)
-	})
-
-	t.Run("it goes when the pod gets its devices", func(t *testing.T) {
-		s, high, _ := planned(t)
-		assert.Assert(t, filterOn(t, s, high, moveNodeX))
-		wantPreemptionPlans(t, s, 0, 0)
-	})
-
-	t.Run("it goes when an answer names no victim", func(t *testing.T) {
-		s, high, _ := planned(t)
-		preemptOn(t, s, high, moveNodeX)
-		wantPreemptionPlans(t, s, 0, 0)
-	})
-
-	t.Run("it goes when the pod is no longer waiting", func(t *testing.T) {
-		s, high, other := planned(t)
-		high.Spec.NodeName = moveNodeY
-		assert.Assert(t, filterOn(t, s, other, moveNodeX))
-		wantPreemptionPlans(t, s, 0, 0)
-	})
-
-	t.Run("a plan that timed out is counted", func(t *testing.T) {
-		s, high, other := planned(t)
-		s.preemptionPlans[high.UID].at = time.Now().Add(-preemptionPlanTimeout - time.Second)
-		assert.Equal(t, len(s.nominatedReservations(other)), 0)
-		wantPreemptionPlans(t, s, 0, 1)
-	})
 }
