@@ -76,6 +76,15 @@ func NewQuotaManager() *QuotaManager {
 // Neither allocated nor tentative is modified. Usedcores is summed as a plain
 // number, so backends that store a core bitmask in it need their own count.
 func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentative ContainerDevices, candidates ...ContainerDevice) bool {
+	mem, core := PodQuotaUsage(pod, allocated, devType, tentative, candidates...)
+	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
+}
+
+// PodQuotaUsage returns the memory and cores of devType that the pod would
+// use if the current container got the tentative devices plus the candidates.
+// It is the usage FitPodQuota checks, for backends that check only part of it.
+// Neither allocated nor tentative is modified.
+func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tentative ContainerDevices, candidates ...ContainerDevice) (mem, core int64) {
 	hypo := PodDevices{}
 	if allocated != nil {
 		for t, podSingle := range *allocated {
@@ -86,15 +95,13 @@ func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentati
 	cur = append(cur, candidates...)
 	hypo[devType] = append(hypo[devType], cur)
 
-	var mem, core int64
 	for _, ctrDevs := range CollapseInitContainerUsage(pod, hypo)[devType] {
 		for _, val := range ctrDevs {
 			mem += val.Usedmem
 			core += val.Usedcores
 		}
 	}
-
-	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
+	return mem, core
 }
 
 // FitQuota checks a request against the quotas without scopes of the
