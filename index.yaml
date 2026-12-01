@@ -2,8 +2,29 @@ apiVersion: v1
 entries:
   hami:
   - apiVersion: v2
+    appVersion: 2.11.1
+    created: "2026-12-01T10:36:11.401107757Z"
+    description: Heterogeneous AI Computing Virtualization Middleware
+    digest: b1fb80428e9ed12d8d6f0ec5be93a4ab3fa82013137d05dc70c8fa44e44f5ce4
+    keywords:
+    - vgpu
+    - gpu
+    kubeVersion: '>= 1.23.0-0'
+    maintainers:
+    - email: archlitchi@gmail.com
+      name: limengxuan
+    - email: xiaozhang0210@hotmail.com
+      name: zhangxiao
+    name: hami
+    sources:
+    - https://github.com/Project-HAMi/HAMi
+    type: application
+    urls:
+    - https://Project-HAMi.github.io/HAMi/charts/hami-2.11.1.tgz
+    version: 2.11.1
+  - apiVersion: v2
     appVersion: 2.11.0
-    created: "2026-11-04T03:40:25.081661503Z"
+    created: "2026-12-01T10:36:11.392218431Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 2530d25ba1a953a5ffa8070c308a373f756c6108c5bb39fce49943f614dd9315
     keywords:
@@ -24,7 +45,7 @@ entries:
     version: 2.11.0
   - apiVersion: v2
     appVersion: 2.10.0
-    created: "2026-11-04T03:40:25.077530831Z"
+    created: "2026-12-01T10:36:11.382451063Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: e1d8429b2270da1a5c26343d6d6fd2a0099ba7b944cf0f52eb20d6b9f14e5099
     keywords:
@@ -45,7 +66,7 @@ entries:
     version: 2.10.0
   - apiVersion: v2
     appVersion: 2.9.0
-    created: "2026-11-04T03:40:25.103418485Z"
+    created: "2026-12-01T10:36:11.426769717Z"
     dependencies:
     - condition: dra.enabled
       name: hami-dra
@@ -71,7 +92,7 @@ entries:
     version: 2.9.0
   - apiVersion: v2
     appVersion: 2.8.3
-    created: "2026-11-04T03:40:25.100953329Z"
+    created: "2026-12-01T10:36:11.424439282Z"
     dependencies:
     - condition: dra.enabled
       name: hami-dra
@@ -97,7 +118,7 @@ entries:
     version: 2.8.3
   - apiVersion: v2
     appVersion: 2.8.1
-    created: "2026-11-04T03:40:25.098024851Z"
+    created: "2026-12-01T10:36:11.421297724Z"
     dependencies:
     - condition: dra.enabled
       name: hami-dra
@@ -123,7 +144,7 @@ entries:
     version: 2.8.1
   - apiVersion: v2
     appVersion: 2.8.0
-    created: "2026-11-04T03:40:25.095998262Z"
+    created: "2026-12-01T10:36:11.419265494Z"
     dependencies:
     - condition: dra.enabled
       name: hami-dra
@@ -149,7 +170,7 @@ entries:
     version: 2.8.0
   - apiVersion: v2
     appVersion: 2.7.1
-    created: "2026-11-04T03:40:25.093476019Z"
+    created: "2026-12-01T10:36:11.416735236Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 6342c99d39b5128090b9cc4a64cd7bd124298331f617a3f175763c27aa8a8622
     keywords:
@@ -170,7 +191,7 @@ entries:
     version: 2.7.1
   - apiVersion: v2
     appVersion: 2.7.0
-    created: "2026-11-04T03:40:25.091081656Z"
+    created: "2026-12-01T10:36:11.414938019Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 5c3a6234c6c3ed05ea8fffe722ba83450f3480c2a1c023a26415489a62313b2f
     keywords:
@@ -191,7 +212,7 @@ entries:
     version: 2.7.0
   - apiVersion: v2
     appVersion: 2.6.1
-    created: "2026-11-04T03:40:25.089891442Z"
+    created: "2026-12-01T10:36:11.413370105Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: e6699c47df7af201914432b491031a0002a98af6a4a9ce20bc20593e89c5406b
     keywords:
@@ -210,7 +231,7 @@ entries:
     version: 2.6.1
   - apiVersion: v2
     appVersion: 2.6.0
-    created: "2026-11-04T03:40:25.08894974Z"
+    created: "2026-12-01T10:36:11.412285683Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 21d7db257bdb4b5230d034be984a3d3d3901dbacf8f41150c1e0175654d33c06
     keywords:
@@ -229,7 +250,7 @@ entries:
     version: 2.6.0
   - apiVersion: v2
     appVersion: 2.5.3
-    created: "2026-11-04T03:40:25.088043003Z"
+    created: "2026-12-01T10:36:11.406957558Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: dfa421d12be76156b1893974e17313373811809d78c08fd198de17a06de7f2fd
     keywords:
@@ -248,7 +269,7 @@ entries:
     version: 2.5.3
   - apiVersion: v2
     appVersion: 2.5.2
-    created: "2026-11-04T03:40:25.087246181Z"
+    created: "2026-12-01T10:36:11.406215144Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 05eeec9d417620afaa7b34d69a8af073681f58f078c5a2cd99714afcee18846d
     keywords:
@@ -267,7 +288,7 @@ entries:
     version: 2.5.2
   - apiVersion: v2
     appVersion: 2.5.1
-    created: "2026-11-04T03:40:25.086397182Z"
+    created: "2026-12-01T10:36:11.405435841Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 8b979607de49b6b1b2706b1ec59ef1c5cd56a69d9a2fa06d9549c0cb0bce3ea2
     keywords:
@@ -286,7 +307,7 @@ entries:
     version: 2.5.1
   - apiVersion: v2
     appVersion: 2.5.0
-    created: "2026-11-04T03:40:25.085524047Z"
+    created: "2026-12-01T10:36:11.404642912Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 18405c6324453ce63ed2708436b802d2aa0f96f921c3a00aa8e6c03eb3de4e6a
     keywords:
@@ -305,7 +326,7 @@ entries:
     version: 2.5.0
   - apiVersion: v2
     appVersion: 2.4.1
-    created: "2026-11-04T03:40:25.083291575Z"
+    created: "2026-12-01T10:36:11.403815299Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: a9151a78340c06525b9071bef1f0f24cf52bddc3aa5f20d3045310449b37657a
     keywords:
@@ -324,7 +345,7 @@ entries:
     version: 2.4.1
   - apiVersion: v2
     appVersion: 2.4.0
-    created: "2026-11-04T03:40:25.082441283Z"
+    created: "2026-12-01T10:36:11.402602873Z"
     description: Heterogeneous AI Computing Virtualization Middleware
     digest: 1b25c767b32433b02fb3b4fa6194e8946e9f9233de4046ea0536051f8f6c2af2
     keywords:
@@ -341,4 +362,4 @@ entries:
     urls:
     - https://Project-HAMi.github.io/HAMi/charts/hami-2.4.0.tgz
     version: 2.4.0
-generated: "2026-11-04T03:40:25.055997014Z"
+generated: "2026-12-01T10:36:11.373806834Z"
