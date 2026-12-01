@@ -114,27 +114,14 @@ func apiNudgePods(pods []waiter, rev uint64) []waiter {
 	}
 	var failed []waiter
 	for _, w := range pods {
-		payload, err := json.Marshal(struct {
-			Metadata struct {
-				UID         types.UID         `json:"uid"`
-				Annotations map[string]string `json:"annotations"`
-			} `json:"metadata"`
-		}{
-			Metadata: struct {
-				UID         types.UID         `json:"uid"`
-				Annotations map[string]string `json:"annotations"`
-			}{
-				UID:         w.uid,
-				Annotations: map[string]string{RetryAnno: strconv.FormatUint(rev, 10)},
+		payload, _ := json.Marshal(map[string]any{
+			"metadata": map[string]any{
+				"uid":         w.uid,
+				"annotations": map[string]string{RetryAnno: strconv.FormatUint(rev, 10)},
 			},
 		})
-		if err != nil {
-			klog.ErrorS(err, "remotegpu: failed to create retry patch", "pod", w.namespace+"/"+w.name)
-			failed = append(failed, w)
-			continue
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), poolFetchTimeout)
-		_, err = c.CoreV1().Pods(w.namespace).Patch(ctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
+		_, err := c.CoreV1().Pods(w.namespace).Patch(ctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
 		cancel()
 		if err != nil && !apierrors.IsNotFound(err) && !invalidPodUID(err) {
 			klog.V(4).InfoS("remotegpu: failed to requeue waiting pod", "pod", w.namespace+"/"+w.name, "error", err)
