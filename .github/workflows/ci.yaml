@@ -61,6 +61,8 @@ jobs:
         with:
           version: v2.15.0
           install-mode: goinstall
+      - name: Compile RemoteGPU envtest benchmark
+        run: go test -tags envtest ./pkg/device/remotegpu -run '^$'
       - name: import alias
         run: hack/verify-import-aliases.sh
 

@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"cmp"
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"strconv"
@@ -31,12 +32,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	listerscorev1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+var errPodInformerNotSynced = errors.New("scheduler pod informer has not synced")
 
 const (
 	// LupineServerLabel marks a GPU node as serving its GPUs through lupine.
@@ -172,6 +177,8 @@ type pool struct {
 
 	fetchedAt    time.Time
 	podsListed   bool // an actual successful Pod list established the reservation baseline
+	podLister    listerscorev1.PodLister
+	podSynced    cache.InformerSynced
 	forcedAt     time.Time
 	refreshing   bool                  // a refresh is already fetching; do not start a second one
 	refreshed    chan struct{}         // closed when the in-flight refresh installs its result
@@ -255,6 +262,17 @@ func newPool(defaultPort int) *pool {
 		taken:         map[string]bool{},
 		heldEndpoints: map[string]heldEndpoint{},
 	}
+}
+
+// setPodLister makes refresh use the scheduler's shared Pod informer. Until
+// that informer has completed its initial list, it is deliberately treated as
+// a failed Pod retrieval: an empty, unsynchronized cache must never release a
+// reservation.
+func (p *pool) setPodLister(lister listerscorev1.PodLister, synced cache.InformerSynced) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.podLister = lister
+	p.podSynced = synced
 }
 
 // wait remembers a pod Fit refused, so a fleet change can requeue it.
@@ -367,6 +385,7 @@ func (p *pool) refresh(ctx context.Context) {
 	previousBusy := p.busy
 	previousDevices, previousEndpoints, podsListed := p.devices, p.endpoints, p.podsListed
 	previousScrapes := p.scrapes
+	podLister, podSynced := p.podLister, p.podSynced
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
@@ -433,7 +452,7 @@ func (p *pool) refresh(ctx context.Context) {
 	if len(nodes) == 0 {
 		inUse, taken = map[string]map[string]share{}, map[string]bool{}
 	} else {
-		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken)
+		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken, podLister, podSynced)
 	}
 	if !listed {
 		// Only unchanged servers covered by a successful Pod list can keep
@@ -615,16 +634,36 @@ func decodeNodeGPUs(n *corev1.Node) ([]*device.DeviceInfo, error) {
 // that client pods and their Lupine servers hold. previous and previousTaken
 // are returned unchanged on a list error, so a transient API error does not
 // free every reservation, and the last return says whether the list ran at all.
-func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool) (map[string]map[string]share, map[string]bool, bool) {
-	pods, err := listPods(ctx)
-	if err != nil {
-		klog.ErrorS(err, "remotegpu: failed to list pods, keeping previous reservations")
-		return previous, previousTaken, false
+func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool, podLister listerscorev1.PodLister, podSynced cache.InformerSynced) (map[string]map[string]share, map[string]bool, bool) {
+	var pods []*corev1.Pod
+	if podLister != nil {
+		if podSynced == nil || !podSynced() {
+			klog.ErrorS(errPodInformerNotSynced, "remotegpu: scheduler pod informer is not synced, keeping previous reservations")
+			return previous, previousTaken, false
+		}
+		var err error
+		pods, err = podLister.List(labels.Everything())
+		if err != nil {
+			klog.ErrorS(err, "remotegpu: failed to list pods from scheduler informer, keeping previous reservations")
+			return previous, previousTaken, false
+		}
+	} else {
+		listedPods, err := listPods(ctx)
+		if err != nil {
+			klog.ErrorS(err, "remotegpu: failed to list pods, keeping previous reservations")
+			return previous, previousTaken, false
+		}
+		pods = make([]*corev1.Pod, len(listedPods))
+		for i := range listedPods {
+			pods[i] = &listedPods[i]
+		}
 	}
 	held := map[string]map[string]share{}
 	taken := map[string]bool{}
-	for i := range pods {
-		pod := &pods[i]
+	for _, pod := range pods {
+		if pod == nil {
+			continue
+		}
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}

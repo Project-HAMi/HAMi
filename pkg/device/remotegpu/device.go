@@ -40,6 +40,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	listerscorev1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -292,6 +294,13 @@ func (dev *RemoteGPUDevices) WaitForFleet(pod *corev1.Pod, rev uint64) {
 // FleetRevision changes whenever the lupine fleet does.
 func (dev *RemoteGPUDevices) FleetRevision() uint64 {
 	return dev.pool.revision()
+}
+
+// SetPodLister reuses the scheduler's shared Pod informer for reservation
+// reconciliation. The pool retains existing reservations until the informer
+// has completed its initial synchronization.
+func (dev *RemoteGPUDevices) SetPodLister(lister listerscorev1.PodLister, synced cache.InformerSynced) {
+	dev.pool.setPodLister(lister, synced)
 }
 
 func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]string, pd device.PodDevices) map[string]string {

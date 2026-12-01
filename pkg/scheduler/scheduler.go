@@ -891,6 +891,9 @@ func (s *Scheduler) Start() error {
 
 	// Preempt looks up the victims of a request by UID.
 	podInformer := informerFactory.Core().V1().Pods().Informer()
+	if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+		remote.SetPodLister(s.podLister, podInformer.HasSynced)
+	}
 	if err := podInformer.AddIndexers(cache.Indexers{podUIDIndex: indexPodByUID}); err != nil {
 		return fmt.Errorf("failed to index pods by UID: %w", err)
 	}
