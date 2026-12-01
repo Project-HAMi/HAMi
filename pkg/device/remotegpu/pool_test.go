@@ -159,9 +159,12 @@ func TestPool_UsesSyncedSchedulerPodInformer(t *testing.T) {
 	unbound := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "unbound", Namespace: "workloads", Annotations: map[string]string{AllocatedAnnos: allocation("gpu-a/GPU-3")}},
 	}
+	failed := completed.DeepCopy()
+	failed.Name = "failed"
+	failed.Status.Phase = corev1.PodFailed
 
 	p := newPool(DefaultLupinePort)
-	p.setPodLister(cachedPodLister(t, live, completed, unbound), func() bool { return true })
+	p.setPodLister(cachedPodLister(t, live, completed, failed, unbound), func() bool { return true })
 	p.snapshot(context.Background())
 
 	assert.Assert(t, p.podsListed)
@@ -202,12 +205,88 @@ func TestPool_UnsyncedOrFailingPodInformerKeepsReservations(t *testing.T) {
 			p := newPool(DefaultLupinePort)
 			p.snapshot(context.Background())
 			assert.Assert(t, p.reserved("gpu-a/GPU-1"))
+			p.hold("pending", "gpu-a/GPU-1")
+			p.held["gpu-a/GPU-1"]["pending"] = booking{at: time.Now().Add(-2 * heldTTL), share: share{users: 1, mem: -1, whole: true}}
+			p.heldEndpoints["pending"] = heldEndpoint{endpoint: "10.0.0.5:14834", at: time.Now().Add(-2 * heldTTL)}
 			p.setPodLister(tc.lister, tc.synced)
 			p.fetchedAt = time.Time{}
 			p.snapshot(context.Background())
 			assert.Assert(t, p.reserved("gpu-a/GPU-1"), "a failed informer read must retain existing reservations")
+			assert.Assert(t, p.booked("pending"), "a failed informer read must not expire pending bookings")
+			assert.Equal(t, p.heldEndpoints["pending"].endpoint, "10.0.0.5:14834")
 		})
 	}
+}
+
+func TestPool_InformerPodUpdatesAndDeletion(t *testing.T) {
+	stubFleet(t, []corev1.Node{
+		lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000), gpu("GPU-2", 40000)}),
+	}, nil, nil)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	p := newPool(DefaultLupinePort)
+	p.setPodLister(listerscorev1.NewPodLister(indexer), func() bool { return true })
+	listPods = func(context.Context) ([]corev1.Pod, error) {
+		t.Fatal("pool must not list Pods from the API when an informer is configured")
+		return nil, nil
+	}
+	allocation := func(id string) string {
+		return device.EncodePodSingleDevice(device.PodSingleDevice{{{UUID: id, Type: RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100}}})
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "workloads", UID: "uid-p", Annotations: map[string]string{AllocatedAnnos: allocation("gpu-a/GPU-1")}}, Spec: corev1.PodSpec{NodeName: "cpu-1"}}
+	assert.NilError(t, indexer.Add(pod))
+	p.refreshNow(context.Background())
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"))
+
+	updated := pod.DeepCopy()
+	updated.Annotations[AllocatedAnnos] = allocation("gpu-a/GPU-2")
+	assert.NilError(t, indexer.Update(updated))
+	p.forcedAt = time.Time{}
+	p.refreshNow(context.Background())
+	assert.Assert(t, !p.reserved("gpu-a/GPU-1"))
+	assert.Assert(t, p.reserved("gpu-a/GPU-2"))
+	assert.Equal(t, pod.Annotations[AllocatedAnnos], allocation("gpu-a/GPU-1"), "cached Pod must not be mutated")
+
+	assert.NilError(t, indexer.Delete(updated))
+	p.forcedAt = time.Time{}
+	p.refreshNow(context.Background())
+	assert.Assert(t, !p.reserved("gpu-a/GPU-2"))
+}
+
+func TestPool_UnsyncedInformerWithNoServersPreservesBookings(t *testing.T) {
+	stubFleet(t, nil, nil, nil)
+	p := newPool(DefaultLupinePort)
+	p.setPodLister(cachedPodLister(t), func() bool { return false })
+	p.inUse["gpu-a/GPU-1"] = map[string]share{"owner": {users: 1, whole: true}}
+	p.taken["10.0.0.5:14834"] = true
+	p.hold("pending", "gpu-a/GPU-1")
+	p.held["gpu-a/GPU-1"]["pending"] = booking{at: time.Now().Add(-2 * heldTTL), share: share{users: 1, whole: true}}
+	p.heldEndpoints["pending"] = heldEndpoint{endpoint: "10.0.0.5:14835", at: time.Now().Add(-2 * heldTTL)}
+	p.refresh(context.Background())
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"))
+	assert.Assert(t, p.booked("pending"))
+	assert.Assert(t, p.taken["10.0.0.5:14834"])
+	assert.Equal(t, p.heldEndpoints["pending"].endpoint, "10.0.0.5:14835")
+}
+
+func TestPool_InformerDelayKeepsRecentBooking(t *testing.T) {
+	stubFleet(t, []corev1.Node{
+		lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)}),
+	}, nil, nil)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	p := newPool(DefaultLupinePort)
+	p.setPodLister(listerscorev1.NewPodLister(indexer), func() bool { return true })
+	p.hold("uid-p", "gpu-a/GPU-1")
+	p.refresh(context.Background())
+	assert.Assert(t, p.booked("uid-p"), "a recent booking must survive until the cache catches up")
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "workloads", UID: "uid-p", Annotations: map[string]string{AllocatedAnnos: device.EncodePodSingleDevice(device.PodSingleDevice{{{UUID: "gpu-a/GPU-1", Type: RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100}}})}},
+		Spec:       corev1.PodSpec{NodeName: "cpu-1"},
+	}
+	assert.NilError(t, indexer.Add(pod))
+	p.refreshNow(context.Background())
+	assert.Assert(t, !p.booked("uid-p"), "the cached allocation takes over from the booking")
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"))
 }
 
 func TestPool_SyncedEmptyPodInformerReleasesReservations(t *testing.T) {

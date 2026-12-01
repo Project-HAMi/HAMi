@@ -449,7 +449,11 @@ func (p *pool) refresh(ctx context.Context) {
 	// a list that happened; expiring it against one that failed would hand a
 	// bound pod's card to a second pod.
 	listed := true
-	if len(nodes) == 0 {
+	if podLister != nil && (podSynced == nil || !podSynced()) {
+		// Even with no server Nodes, an unsynchronized cache cannot establish
+		// that old reservations or pending bookings have disappeared.
+		inUse, taken, listed = previousInUse, previousTaken, false
+	} else if len(nodes) == 0 {
 		inUse, taken = map[string]map[string]share{}, map[string]bool{}
 	} else {
 		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken, podLister, podSynced)
