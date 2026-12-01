@@ -419,27 +419,13 @@ func (dev *AMDDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, 
 // fitQuota checks the pod's total AMD memory, this candidate card included,
 // against the namespace ResourceQuota. Only memory is checked: the core quota
 // counts the CUs the plugin masks while a request is a percentage.
-func fitQuota(pod *corev1.Pod, tmpDevs map[string]device.ContainerDevices, allocated *device.PodDevices, ns, devUUID string, memreq int64) bool {
-	cur := append(device.ContainerDevices{}, tmpDevs[AMDDevice]...)
-	cur = append(cur, device.ContainerDevice{UUID: devUUID, Type: AMDDevice, Usedmem: memreq})
-	return device.GetLocalCache().FitQuotaForPod(pod, quotaMemory(pod, allocated, cur), 0, AMDDevice)
+func fitQuota(pod *corev1.Pod, allocated *device.PodDevices, tentative device.ContainerDevices, candidate device.ContainerDevice) bool {
+	mem, _ := device.PodQuotaUsage(pod, allocated, AMDDevice, tentative, candidate)
+	return device.GetLocalCache().FitQuotaForPod(pod, mem, 0, AMDDevice)
 }
 
 func quotaMemory(pod *corev1.Pod, allocated *device.PodDevices, cur device.ContainerDevices) int64 {
-	hypo := device.PodDevices{}
-	if allocated != nil {
-		for devType, podSingle := range *allocated {
-			hypo[devType] = append(device.PodSingleDevice{}, podSingle...)
-		}
-	}
-	hypo[AMDDevice] = append(hypo[AMDDevice], cur)
-
-	var mem int64
-	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypo)[AMDDevice] {
-		for _, val := range ctrDevs {
-			mem += val.Usedmem
-		}
-	}
+	mem, _ := device.PodQuotaUsage(pod, allocated, AMDDevice, cur)
 	return mem
 }
 
@@ -544,7 +530,8 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 		if topology {
 			quotaDevs = nil
 		}
-		if !fitQuota(pod, quotaDevs, allocated, pod.Namespace, dev.ID, memReq) {
+		candidate := device.ContainerDevice{UUID: dev.ID, Type: AMDDevice, Usedmem: memReq}
+		if !fitQuota(pod, allocated, quotaDevs[AMDDevice], candidate) {
 			reason[common.ResourceQuotaNotFit]++
 			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "memreq", memReq)
 			continue
