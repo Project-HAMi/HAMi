@@ -323,7 +323,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 			index[d.UUID] = d.Idx
 		}
 	}
-	dev.pool.book(podKey(pod), podHostname(pod), booked)
+	dev.pool.book(podKey(pod), podHostname(pod), booked, identityOf(pod))
 
 	// The pod's server sees only the pod's cards, and numbers them in PCI bus
 	// order, which is the order of the device plugin's NVML indices.
@@ -351,7 +351,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 	// Fit refuses to span two servers, so any card names the node the pod's
 	// server is started on.
 	if len(cards) > 0 {
-		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod)); ok {
+		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod), identityOf(pod)); ok {
 			(*annoinput)[LupineServerAnno] = ep
 			(*annoinput)[ServerDevicesAnno] = strings.Join(physical, ",")
 			return *annoinput

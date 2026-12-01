@@ -64,9 +64,9 @@ const (
 
 	poolTTL = 15 * time.Second
 
-	// heldTTL bounds how long a booking survives without the pod that caused
-	// it showing up in the pod list. Two refresh cycles is enough for a bind
-	// that worked; anything older means the bind did not.
+	// heldTTL is the minimum age before a missing booking can be expired.
+	// Informer-backed refreshes also verify the Pod through the API before
+	// releasing it because a synced cache may still be stale.
 	heldTTL = 2 * poolTTL
 
 	// forceInterval rate limits the pod list a failing Fit may ask for. One
@@ -187,6 +187,7 @@ type pool struct {
 	serverLabels map[string]labels.Set // lupine node name -> labels from the same pool snapshot
 	devices      []*device.DeviceInfo
 	inUse        map[string]map[string]share   // device ID -> pod key -> what a live pod holds
+	observed     map[string]*corev1.Pod        // last observed owners, for safe cache reconciliation
 	held         map[string]map[string]booking // device ID -> pod key -> booked since the last refresh
 	busy         map[string][]string           // device ID -> client IDs the server reports on it
 	scrapes      map[string]scrape             // lupine node name -> outcome of reading its /metrics
@@ -202,6 +203,20 @@ type pool struct {
 type heldEndpoint struct {
 	endpoint string
 	at       time.Time
+	owner    podIdentity
+}
+
+type podIdentity struct {
+	namespace string
+	name      string
+	uid       types.UID
+}
+
+func identityOf(pod *corev1.Pod) podIdentity {
+	if pod == nil {
+		return podIdentity{}
+	}
+	return podIdentity{namespace: pod.Namespace, name: pod.Name, uid: pod.UID}
 }
 
 // share is what one pod holds of one card: how many of its containers use it,
@@ -255,6 +270,7 @@ func newPool(defaultPort int) *pool {
 		endpoints:     map[string]string{},
 		serverLabels:  map[string]labels.Set{},
 		inUse:         map[string]map[string]share{},
+		observed:      map[string]*corev1.Pod{},
 		held:          map[string]map[string]booking{},
 		busy:          map[string][]string{},
 		scrapes:       map[string]scrape{},
@@ -330,6 +346,7 @@ func (p *pool) requeue(pods []waiter) {
 type booking struct {
 	at    time.Time
 	share share
+	owner podIdentity
 }
 
 // deviceID names a GPU by the lupine node serving it, so that Fit can group
@@ -382,6 +399,7 @@ func (p *pool) refresh(ctx context.Context) {
 	done := make(chan struct{})
 	p.refreshed = done
 	previousInUse, previousTaken := p.inUse, p.taken
+	previousObserved := p.observed
 	previousBusy := p.busy
 	previousDevices, previousEndpoints, podsListed := p.devices, p.endpoints, p.podsListed
 	previousScrapes := p.scrapes
@@ -445,6 +463,7 @@ func (p *pool) refresh(ctx context.Context) {
 	// not make the allocations of its running Pods appear released.
 	var inUse map[string]map[string]share
 	var taken map[string]bool
+	var observed map[string]*corev1.Pod
 	// listed says the pod list actually ran. A booking is only expired against
 	// a list that happened; expiring it against one that failed would hand a
 	// bound pod's card to a second pod.
@@ -453,10 +472,12 @@ func (p *pool) refresh(ctx context.Context) {
 		// Even with no server Nodes, an unsynchronized cache cannot establish
 		// that old reservations or pending bookings have disappeared.
 		inUse, taken, listed = previousInUse, previousTaken, false
-	} else if len(nodes) == 0 {
+		observed = previousObserved
+	} else if len(nodes) == 0 && podLister == nil {
 		inUse, taken = map[string]map[string]share{}, map[string]bool{}
+		observed = map[string]*corev1.Pod{}
 	} else {
-		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken, podLister, podSynced)
+		inUse, taken, observed, listed = reservations(ctx, previousInUse, previousTaken, previousObserved, podLister, podSynced)
 	}
 	if !listed {
 		// Only unchanged servers covered by a successful Pod list can keep
@@ -491,9 +512,65 @@ func (p *pool) refresh(ctx context.Context) {
 			}
 		}
 	}
+	if listed && podLister != nil {
+		for key, previous := range previousObserved {
+			current := observed[key]
+			if current != nil && current.Spec.NodeName == previous.Spec.NodeName &&
+				current.Annotations[AllocatedAnnos] == previous.Annotations[AllocatedAnnos] &&
+				current.Annotations[LupineServerAnno] == previous.Annotations[LupineServerAnno] {
+				continue
+			}
+			if !podNoLongerActive(ctx, identityOf(previous)) {
+				// A missing, changed, or unreadable owner is not evidence that its
+				// previous allocation is free. Never mutate informer objects.
+				maps.Copy(taken, previousTaken)
+				for id, owners := range previousInUse {
+					oldShare, exists := owners[key]
+					if !exists {
+						continue
+					}
+					if inUse[id] == nil {
+						inUse[id] = map[string]share{}
+					}
+					inUse[id][key] = maxShare(inUse[id][key], oldShare)
+				}
+				observed[key] = previous
+			}
+		}
+	}
 	// Ask every server concurrently: one unreachable server pays its own
 	// metricsTimeout instead of adding it to everyone else's.
 	busy, scrapes := askServers(ctx, endpoints, previousBusy, previousScrapes, listedServers)
+
+	// Snapshot expired holds under the mutex, then verify their owners without
+	// holding the pool lock. A cache that once synced may subsequently stall.
+	expired := map[string]map[string]booking{}
+	expiredEndpoints := map[string]heldEndpoint{}
+	verified := map[podIdentity]bool{}
+	if listed && podLister != nil {
+		p.mu.Lock()
+		for id, pods := range p.held {
+			for key, b := range pods {
+				if _, seen := inUse[id][key]; !seen && time.Since(b.at) > heldTTL {
+					if expired[id] == nil {
+						expired[id] = map[string]booking{}
+					}
+					expired[id][key] = b
+					verified[b.owner] = false
+				}
+			}
+		}
+		for key, h := range p.heldEndpoints {
+			if !taken[h.endpoint] && time.Since(h.at) > heldTTL {
+				expiredEndpoints[key] = h
+				verified[h.owner] = false
+			}
+		}
+		p.mu.Unlock()
+		for owner := range verified {
+			verified[owner] = podNoLongerActive(ctx, owner)
+		}
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -511,25 +588,27 @@ func (p *pool) refresh(ctx context.Context) {
 	p.serverLabels = serverLabels
 	p.devices = devices
 	p.inUse = inUse
+	p.observed = observed
 	p.taken = taken
-	// An empty Node list skips reservations(); it is not a successful Pod list.
+	// An empty Node list does not establish a usable fleet baseline.
 	if listed && len(nodes) > 0 {
 		p.podsListed = true
 	}
 	p.busy = busy
 	p.scrapes = scrapes
 	p.fetchedAt = time.Now()
-	// A hold is only needed until the pod list catches up with it. Drop the
-	// ones it has, and the ones so old that the pod they were taken for is
-	// never going to appear, so a failed bind cannot leak a card forever.
-	//
-	// Only against a list that ran, though: a pod list that failed has seen
-	// nothing, so ageing a booking out on its word would free the card of a
-	// pod that did bind and let a second pod onto it.
+	// A direct list retains the original expiry behavior. With an informer,
+	// keep holds even after the Pod appears: a subsequent cache read may be
+	// stale. Expire a missing hold only after the targeted Pod read confirms
+	// its owner is gone, replaced, or finished. Check the snapshot again so an
+	// in-flight verification cannot remove a newer booking.
 	if listed {
 		for id, pods := range p.held {
 			for pod, b := range pods {
-				if _, seen := p.inUse[id][pod]; seen || time.Since(b.at) > heldTTL {
+				_, seen := p.inUse[id][pod]
+				old, wasExpired := expired[id][pod]
+				if (podLister == nil && (seen || time.Since(b.at) > heldTTL)) ||
+					(podLister != nil && wasExpired && old == b && verified[b.owner]) {
 					delete(pods, pod)
 				}
 			}
@@ -538,7 +617,9 @@ func (p *pool) refresh(ctx context.Context) {
 			}
 		}
 		for pod, h := range p.heldEndpoints {
-			if p.taken[h.endpoint] || time.Since(h.at) > heldTTL {
+			old, wasExpired := expiredEndpoints[pod]
+			if (podLister == nil && (p.taken[h.endpoint] || time.Since(h.at) > heldTTL)) ||
+				(podLister != nil && wasExpired && old == h && verified[h.owner]) {
 				delete(p.heldEndpoints, pod)
 			}
 		}
@@ -546,6 +627,26 @@ func (p *pool) refresh(ctx context.Context) {
 	klog.V(4).InfoS("remotegpu: pool refreshed",
 		"servers", len(endpoints), "devices", len(devices),
 		"reserved", len(p.inUse), "busyOnServer", len(p.busy))
+}
+
+// podNoLongerActive requires an authoritative, identity-checked Pod read
+// before an informer-backed expired booking can be released.
+func podNoLongerActive(ctx context.Context, owner podIdentity) bool {
+	if owner.namespace == "" || owner.name == "" || owner.uid == "" {
+		return false
+	}
+	c := client.GetClient()
+	if c == nil {
+		return false
+	}
+	pod, err := c.CoreV1().Pods(owner.namespace).Get(ctx, owner.name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	if err != nil || pod == nil {
+		return false
+	}
+	return pod.UID != owner.uid || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
 }
 
 func copyLabels(in map[string]string) labels.Set {
@@ -638,61 +739,67 @@ func decodeNodeGPUs(n *corev1.Node) ([]*device.DeviceInfo, error) {
 // that client pods and their Lupine servers hold. previous and previousTaken
 // are returned unchanged on a list error, so a transient API error does not
 // free every reservation, and the last return says whether the list ran at all.
-func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool, podLister listerscorev1.PodLister, podSynced cache.InformerSynced) (map[string]map[string]share, map[string]bool, bool) {
-	var pods []*corev1.Pod
+func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool, previousObserved map[string]*corev1.Pod, podLister listerscorev1.PodLister, podSynced cache.InformerSynced) (map[string]map[string]share, map[string]bool, map[string]*corev1.Pod, bool) {
+	held := map[string]map[string]share{}
+	taken := map[string]bool{}
+	var observed map[string]*corev1.Pod
 	if podLister != nil {
 		if podSynced == nil || !podSynced() {
 			klog.ErrorS(errPodInformerNotSynced, "remotegpu: scheduler pod informer is not synced, keeping previous reservations")
-			return previous, previousTaken, false
+			return previous, previousTaken, previousObserved, false
 		}
-		var err error
-		pods, err = podLister.List(labels.Everything())
+		pods, err := podLister.List(labels.Everything())
 		if err != nil {
 			klog.ErrorS(err, "remotegpu: failed to list pods from scheduler informer, keeping previous reservations")
-			return previous, previousTaken, false
+			return previous, previousTaken, previousObserved, false
+		}
+		observed = map[string]*corev1.Pod{}
+		for _, pod := range pods {
+			addPodReservations(pod, held, taken)
+			if pod != nil && pod.Spec.NodeName != "" && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed && (pod.Annotations[AllocatedAnnos] != "" || pod.Annotations[LupineServerAnno] != "") {
+				observed[podKey(pod)] = pod
+			}
 		}
 	} else {
 		listedPods, err := listPods(ctx)
 		if err != nil {
 			klog.ErrorS(err, "remotegpu: failed to list pods, keeping previous reservations")
-			return previous, previousTaken, false
+			return previous, previousTaken, previousObserved, false
 		}
-		pods = make([]*corev1.Pod, len(listedPods))
 		for i := range listedPods {
-			pods[i] = &listedPods[i]
+			addPodReservations(&listedPods[i], held, taken)
 		}
 	}
-	held := map[string]map[string]share{}
-	taken := map[string]bool{}
-	for _, pod := range pods {
-		if pod == nil {
-			continue
-		}
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		// Only pods that landed somewhere. Filter writes the allocation
-		// annotation before Bind runs and nothing clears it when Bind fails,
-		// so counting an unplaced pod would have it reserve its own cards
-		// against its next attempt and never become schedulable again. The gap
-		// between the annotation and the binding is what held covers.
-		if pod.Spec.NodeName == "" {
-			continue
-		}
-		// A server pod carries its endpoint too, and holds the port for as
-		// long as it runs, even after its client is gone.
-		if ep := pod.Annotations[LupineServerAnno]; ep != "" {
-			taken[ep] = true
-		}
-		for id, g := range podShares(pod) {
-			if held[id] == nil {
-				held[id] = map[string]share{}
-			}
-			g.host = podHostname(pod)
-			held[id][podKey(pod)] = g
-		}
+	return held, taken, observed, true
+}
+
+func addPodReservations(pod *corev1.Pod, held map[string]map[string]share, taken map[string]bool) {
+	if pod == nil {
+		return
 	}
-	return held, taken, true
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return
+	}
+	// Only pods that landed somewhere. Filter writes the allocation
+	// annotation before Bind runs and nothing clears it when Bind fails,
+	// so counting an unplaced pod would have it reserve its own cards
+	// against its next attempt and never become schedulable again. The gap
+	// between the annotation and the binding is what held covers.
+	if pod.Spec.NodeName == "" {
+		return
+	}
+	// A server pod carries its endpoint too, and holds the port for as
+	// long as it runs, even after its client is gone.
+	if ep := pod.Annotations[LupineServerAnno]; ep != "" {
+		taken[ep] = true
+	}
+	for id, g := range podShares(pod) {
+		if held[id] == nil {
+			held[id] = map[string]share{}
+		}
+		g.host = podHostname(pod)
+		held[id][podKey(pod)] = g
+	}
 }
 
 // podShares reads what a pod holds of each card from its allocation
@@ -867,11 +974,15 @@ func (p *pool) hold(pod types.UID, ids ...string) {
 // until then this is the only record that the card is spoken for. A booking
 // replaces the pod's previous one, since every attempt allocates afresh.
 // host is the pod's hostname, see share.
-func (p *pool) book(pod, host string, devs device.ContainerDevices) {
+func (p *pool) book(pod, host string, devs device.ContainerDevices, owner ...podIdentity) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.dropBookingLocked(pod)
 	now := time.Now()
+	var identity podIdentity
+	if len(owner) > 0 {
+		identity = owner[0]
+	}
 	for _, d := range devs {
 		if p.held[d.UUID] == nil {
 			p.held[d.UUID] = map[string]booking{}
@@ -879,12 +990,12 @@ func (p *pool) book(pod, host string, devs device.ContainerDevices) {
 		b := p.held[d.UUID][pod]
 		g := grantShare(d)
 		g.host = host
-		p.held[d.UUID][pod] = booking{at: now, share: b.share.add(g)}
+		p.held[d.UUID][pod] = booking{at: now, share: b.share.add(g), owner: identity}
 	}
 }
 
-// booked reports whether the pod still has a booking, which it keeps from
-// Filter until the pod list shows it bound or heldTTL runs out.
+// booked reports whether the pod still has a booking. Informer-backed holds
+// remain until the owner is confirmed gone or the scheduling attempt releases it.
 func (p *pool) booked(pod string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1107,7 +1218,7 @@ func (p *pool) endpoint(nodeName string) (string, bool) {
 // node: the lowest port above the node's own that no other server holds. The
 // node's own port stays free for a server run outside the chart, which session
 // relays forward to. A pod has one booking, so this replaces its last one.
-func (p *pool) assignEndpoint(server, pod string) (string, bool) {
+func (p *pool) assignEndpoint(server, pod string, owner ...podIdentity) (string, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.heldEndpoints, pod)
@@ -1130,7 +1241,11 @@ func (p *pool) assignEndpoint(server, pod string) (string, bool) {
 	for port++; port <= 65535; port++ {
 		ep := net.JoinHostPort(host, strconv.Itoa(port))
 		if !p.taken[ep] && !held[ep] {
-			p.heldEndpoints[pod] = heldEndpoint{endpoint: ep, at: time.Now()}
+			var identity podIdentity
+			if len(owner) > 0 {
+				identity = owner[0]
+			}
+			p.heldEndpoints[pod] = heldEndpoint{endpoint: ep, at: time.Now(), owner: identity}
 			return ep, true
 		}
 	}
