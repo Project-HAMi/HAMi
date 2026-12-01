@@ -620,6 +620,7 @@ func (t *TecoDevices) Fit(devices []*device.DeviceUsage, request device.Containe
 	if pod != nil {
 		annotations = pod.GetAnnotations()
 	}
+	isMutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 
 	cands := make([]tecoCandidate, 0, len(devices))
 	for _, dev := range devices {
@@ -629,6 +630,10 @@ func (t *TecoDevices) Fit(devices []*device.DeviceUsage, request device.Containe
 		}
 		if dev.Count <= dev.Used {
 			reasons[common.CardTimeSlicingExhausted]++
+			continue
+		}
+		if isMutex && dev.Used > 0 {
+			reasons[common.ExclusiveDeviceAllocateConflict]++
 			continue
 		}
 		if !device.CheckUUID(annotations, dev.ID, TecoUseUUID, TecoNoUseUUID, TecoCommonWord) {

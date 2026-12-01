@@ -25,6 +25,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
 func newTeco() *TecoDevices {
@@ -538,6 +539,30 @@ func TestFit(t *testing.T) {
 			annotations: map[string]string{TecoNoUseUUID: "g0"},
 			fit:         true,
 			wantCores:   map[string]int64{"g1": 0b0001},
+		},
+		{
+			name: "mutex skips a card another pod is using",
+			devices: []*device.DeviceUsage{tecoUsage("g0", 4, 0), func() *device.DeviceUsage {
+				d := tecoUsage("g1", 4, 0b0011)
+				d.Used = 1
+				return d
+			}()},
+			want:        2,
+			annotations: map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
+			fit:         true,
+			wantCores:   map[string]int64{"g0": 0b0011},
+		},
+		{
+			name: "mutex refuses a node whose only card is in use",
+			devices: []*device.DeviceUsage{func() *device.DeviceUsage {
+				d := tecoUsage("g0", 4, 0b0001)
+				d.Used = 1
+				return d
+			}()},
+			want:        1,
+			annotations: map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
+			fit:         false,
+			reasonKey:   common.ExclusiveDeviceAllocateConflict,
 		},
 		{
 			name:      "zero request is rejected",
