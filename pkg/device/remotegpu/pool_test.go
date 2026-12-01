@@ -306,7 +306,7 @@ func TestPool_ExpiredInformerBookingsRequireAuthoritativePodRead(t *testing.T) {
 		release  bool
 	}{
 		{name: "active bound pod", pod: owner},
-		{name: "pending pod", pod: &corev1.Pod{ObjectMeta: owner.ObjectMeta}},
+		{name: "pending pod", pod: &corev1.Pod{ObjectMeta: owner.ObjectMeta}, release: true},
 		{name: "deleted pod", release: true},
 		{name: "API error", readErr: errors.New("API unavailable")},
 		{name: "missing client", noClient: true},
@@ -348,6 +348,82 @@ func TestPool_ExpiredInformerBookingsRequireAuthoritativePodRead(t *testing.T) {
 				assert.Equal(t, p.heldEndpoints["uid-p"].endpoint, ep)
 			}
 		})
+	}
+}
+
+func TestPool_ExpiredPendingBookingDoesNotRaceBind(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	owner := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "work", Name: "p", UID: "uid-p"}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+	previousClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+	cs := fake.NewClientset(owner)
+	started, proceed := make(chan struct{}), make(chan struct{})
+	cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		close(started)
+		<-proceed
+		return true, owner.DeepCopy(), nil
+	})
+	client.KubeClient = cs
+	p := newPool(DefaultLupinePort)
+	p.setPodLister(cachedPodLister(t), func() bool { return true })
+	p.endpoints["gpu-a"] = "10.0.0.5:14833"
+	p.book("uid-p", "p", device.ContainerDevices{{UUID: "gpu-a/GPU-1", Usedmem: -1}}, identityOf(owner))
+	_, ok := p.assignEndpoint("gpu-a", "uid-p", identityOf(owner))
+	assert.Assert(t, ok)
+	b := p.held["gpu-a/GPU-1"]["uid-p"]
+	b.at = time.Now().Add(-2 * heldTTL)
+	p.held["gpu-a/GPU-1"]["uid-p"] = b
+	h := p.heldEndpoints["uid-p"]
+	h.at = b.at
+	p.heldEndpoints["uid-p"] = h
+	done := make(chan struct{})
+	go func() { defer close(done); p.refresh(context.Background()) }()
+	<-started
+	assert.Assert(t, p.beginBinding("uid-p"))
+	assert.Assert(t, !p.beginBinding("uid-p"), "the same booking cannot be bound concurrently")
+	close(proceed)
+	<-done
+	assert.Assert(t, p.booked("uid-p"), "verification predating Bind must not expire the GPU")
+	_, endpointHeld := p.heldEndpoints["uid-p"]
+	assert.Assert(t, endpointHeld, "verification predating Bind must not expire the endpoint")
+	client.KubeClient = fake.NewClientset(owner)
+	p.forcedAt = time.Time{}
+	p.refreshNow(context.Background())
+	assert.Assert(t, p.booked("uid-p"), "an in-flight Bind must keep the booking")
+	_, endpointHeld = p.heldEndpoints["uid-p"]
+	assert.Assert(t, endpointHeld, "an in-flight Bind must keep the endpoint")
+	p.endBinding("uid-p")
+	p.forcedAt = time.Time{}
+	p.refreshNow(context.Background())
+	assert.Assert(t, !p.booked("uid-p"), "an expired unbound booking must be released after Bind ends")
+	assert.Assert(t, !p.beginBinding("uid-p"), "Bind must reject an expired booking")
+	_, endpointHeld = p.heldEndpoints["uid-p"]
+	assert.Assert(t, !endpointHeld, "the expired unbound endpoint must also be released")
+}
+
+func TestPool_UncertainOwnerDoesNotRetainOtherOwnersEndpoints(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	a := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "work", Name: "a", UID: "uid-a", Annotations: map[string]string{LupineServerAnno: "10.0.0.5:14834"}}, Spec: corev1.PodSpec{NodeName: "cpu"}}
+	b := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "work", Name: "b", UID: "uid-b", Annotations: map[string]string{LupineServerAnno: "10.0.0.5:14835"}}, Spec: corev1.PodSpec{NodeName: "cpu"}}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	assert.NilError(t, indexer.Add(a))
+	assert.NilError(t, indexer.Add(b))
+	previousClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+	client.KubeClient = fake.NewClientset(a.DeepCopy())
+	p := newPool(DefaultLupinePort)
+	p.setPodLister(listerscorev1.NewPodLister(indexer), func() bool { return true })
+	p.refresh(context.Background())
+	updated := a.DeepCopy()
+	updated.Annotations[LupineServerAnno] = "10.0.0.5:14836"
+	assert.NilError(t, indexer.Update(updated))
+	assert.NilError(t, indexer.Delete(b))
+	for range 2 {
+		p.forcedAt = time.Time{}
+		p.refreshNow(context.Background())
+		assert.Assert(t, p.taken["10.0.0.5:14834"], "the uncertain owner's original endpoint must remain protected")
+		assert.Assert(t, p.taken["10.0.0.5:14836"], "the owner's newly observed endpoint must remain protected")
+		assert.Assert(t, !p.taken["10.0.0.5:14835"], "the deleted owner's endpoint must be released")
 	}
 }
 

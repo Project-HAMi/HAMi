@@ -196,7 +196,9 @@ type pool struct {
 	// holds, and heldEndpoints the ones booked since the last refresh, by pod
 	// key. Together they keep two server pods off one port.
 	taken         map[string]bool
+	takenByOwner  map[string]map[string]bool
 	heldEndpoints map[string]heldEndpoint
+	binding       map[string]bool
 }
 
 // heldEndpoint is an endpoint booked for a pod's server.
@@ -204,6 +206,7 @@ type heldEndpoint struct {
 	endpoint string
 	at       time.Time
 	owner    podIdentity
+	version  uint64
 }
 
 type podIdentity struct {
@@ -276,7 +279,9 @@ func newPool(defaultPort int) *pool {
 		scrapes:       map[string]scrape{},
 		waiting:       map[types.UID]waiter{},
 		taken:         map[string]bool{},
+		takenByOwner:  map[string]map[string]bool{},
 		heldEndpoints: map[string]heldEndpoint{},
+		binding:       map[string]bool{},
 	}
 }
 
@@ -344,9 +349,10 @@ func (p *pool) requeue(pods []waiter) {
 // booking records what a pod was given of a card, so a scheduling attempt that
 // falls through can hand it straight back instead of waiting out heldTTL.
 type booking struct {
-	at    time.Time
-	share share
-	owner podIdentity
+	at      time.Time
+	share   share
+	owner   podIdentity
+	version uint64
 }
 
 // deviceID names a GPU by the lupine node serving it, so that Fit can group
@@ -399,6 +405,7 @@ func (p *pool) refresh(ctx context.Context) {
 	done := make(chan struct{})
 	p.refreshed = done
 	previousInUse, previousTaken := p.inUse, p.taken
+	previousTakenByOwner := p.takenByOwner
 	previousObserved := p.observed
 	previousBusy := p.busy
 	previousDevices, previousEndpoints, podsListed := p.devices, p.endpoints, p.podsListed
@@ -512,6 +519,16 @@ func (p *pool) refresh(ctx context.Context) {
 			}
 		}
 	}
+	takenByOwner := map[string]map[string]bool{}
+	if !listed {
+		takenByOwner = previousTakenByOwner
+	} else if podLister != nil {
+		for key, pod := range observed {
+			if ep := pod.Annotations[LupineServerAnno]; ep != "" {
+				takenByOwner[key] = map[string]bool{ep: true}
+			}
+		}
+	}
 	if listed && podLister != nil {
 		for key, previous := range previousObserved {
 			current := observed[key]
@@ -523,7 +540,13 @@ func (p *pool) refresh(ctx context.Context) {
 			if !podNoLongerActive(ctx, identityOf(previous)) {
 				// A missing, changed, or unreadable owner is not evidence that its
 				// previous allocation is free. Never mutate informer objects.
-				maps.Copy(taken, previousTaken)
+				for ep := range previousTakenByOwner[key] {
+					taken[ep] = true
+					if takenByOwner[key] == nil {
+						takenByOwner[key] = map[string]bool{}
+					}
+					takenByOwner[key][ep] = true
+				}
 				for id, owners := range previousInUse {
 					oldShare, exists := owners[key]
 					if !exists {
@@ -551,7 +574,7 @@ func (p *pool) refresh(ctx context.Context) {
 		p.mu.Lock()
 		for id, pods := range p.held {
 			for key, b := range pods {
-				if _, seen := inUse[id][key]; !seen && time.Since(b.at) > heldTTL {
+				if _, seen := inUse[id][key]; !seen && !p.binding[key] && time.Since(b.at) > heldTTL {
 					if expired[id] == nil {
 						expired[id] = map[string]booking{}
 					}
@@ -561,14 +584,14 @@ func (p *pool) refresh(ctx context.Context) {
 			}
 		}
 		for key, h := range p.heldEndpoints {
-			if !taken[h.endpoint] && time.Since(h.at) > heldTTL {
+			if !taken[h.endpoint] && !p.binding[key] && time.Since(h.at) > heldTTL {
 				expiredEndpoints[key] = h
 				verified[h.owner] = false
 			}
 		}
 		p.mu.Unlock()
 		for owner := range verified {
-			verified[owner] = podNoLongerActive(ctx, owner)
+			verified[owner] = podBookingReleasable(ctx, owner)
 		}
 	}
 
@@ -590,6 +613,7 @@ func (p *pool) refresh(ctx context.Context) {
 	p.inUse = inUse
 	p.observed = observed
 	p.taken = taken
+	p.takenByOwner = takenByOwner
 	// An empty Node list does not establish a usable fleet baseline.
 	if listed && len(nodes) > 0 {
 		p.podsListed = true
@@ -607,8 +631,8 @@ func (p *pool) refresh(ctx context.Context) {
 			for pod, b := range pods {
 				_, seen := p.inUse[id][pod]
 				old, wasExpired := expired[id][pod]
-				if (podLister == nil && (seen || time.Since(b.at) > heldTTL)) ||
-					(podLister != nil && wasExpired && old == b && verified[b.owner]) {
+				if !p.binding[pod] && ((podLister == nil && (seen || time.Since(b.at) > heldTTL)) ||
+					(podLister != nil && wasExpired && old == b && verified[b.owner])) {
 					delete(pods, pod)
 				}
 			}
@@ -618,8 +642,8 @@ func (p *pool) refresh(ctx context.Context) {
 		}
 		for pod, h := range p.heldEndpoints {
 			old, wasExpired := expiredEndpoints[pod]
-			if (podLister == nil && (p.taken[h.endpoint] || time.Since(h.at) > heldTTL)) ||
-				(podLister != nil && wasExpired && old == h && verified[h.owner]) {
+			if !p.binding[pod] && ((podLister == nil && (p.taken[h.endpoint] || time.Since(h.at) > heldTTL)) ||
+				(podLister != nil && wasExpired && old == h && verified[h.owner])) {
 				delete(p.heldEndpoints, pod)
 			}
 		}
@@ -632,6 +656,16 @@ func (p *pool) refresh(ctx context.Context) {
 // podNoLongerActive requires an authoritative, identity-checked Pod read
 // before an informer-backed expired booking can be released.
 func podNoLongerActive(ctx context.Context, owner podIdentity) bool {
+	return podReleasable(ctx, owner, false)
+}
+
+// podBookingReleasable also permits expiration of a Pod that has not bound.
+// Bind pins the booking before it can begin, closing the read/commit race.
+func podBookingReleasable(ctx context.Context, owner podIdentity) bool {
+	return podReleasable(ctx, owner, true)
+}
+
+func podReleasable(ctx context.Context, owner podIdentity, unbound bool) bool {
 	if owner.namespace == "" || owner.name == "" || owner.uid == "" {
 		return false
 	}
@@ -646,7 +680,41 @@ func podNoLongerActive(ctx context.Context, owner podIdentity) bool {
 	if err != nil || pod == nil {
 		return false
 	}
-	return pod.UID != owner.uid || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+	return pod.UID != owner.uid || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed ||
+		(unbound && pod.Spec.NodeName == "" && (pod.Status.Phase == "" || pod.Status.Phase == corev1.PodPending))
+}
+
+// beginBinding pins the booking across the Kubernetes Bind call. Incrementing
+// its version invalidates any expiry verification already in flight.
+func (p *pool) beginBinding(pod string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.binding[pod] {
+		return false
+	}
+	found := false
+	for _, pods := range p.held {
+		if b, ok := pods[pod]; ok {
+			b.version++
+			pods[pod] = b
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	if h, ok := p.heldEndpoints[pod]; ok {
+		h.version++
+		p.heldEndpoints[pod] = h
+	}
+	p.binding[pod] = true
+	return true
+}
+
+func (p *pool) endBinding(pod string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.binding, pod)
 }
 
 func copyLabels(in map[string]string) labels.Set {

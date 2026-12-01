@@ -526,6 +526,16 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 	return nil
 }
 
+// BeginBinding pins an existing booking while the scheduler binds its Pod.
+func (dev *RemoteGPUDevices) BeginBinding(pod *corev1.Pod) bool {
+	return dev.pool.beginBinding(podKey(pod))
+}
+
+// EndBinding releases the Bind pin after the Kubernetes operation finishes.
+func (dev *RemoteGPUDevices) EndBinding(pod *corev1.Pod) {
+	dev.pool.endBinding(podKey(pod))
+}
+
 // reservedServerMatches checks the reserved server against the pod's selector.
 func (dev *RemoteGPUDevices) reservedServerMatches(selector labels.Selector, server string) error {
 	// After a scheduler restart the pool may not yet have been populated by

@@ -1817,6 +1817,12 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 			return fail(err)
 		}
 		remoteReserved = len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0
+		if remoteReserved {
+			if !remote.BeginBinding(current) {
+				return &extenderv1.ExtenderBindingResult{Error: "RemoteGPU booking expired or is already being bound"}, nil
+			}
+			defer remote.EndBinding(current)
+		}
 	}
 
 	_, lockSpan := tracing.Tracer().Start(ctx, "lock node")
