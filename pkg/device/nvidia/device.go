@@ -1052,6 +1052,19 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	if nodeInfo != nil && nodeInfo.Node != nil {
 		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
 	}
+	var idle map[string]bool
+	if needTopology && request.Nums > 1 {
+		idle = make(map[string]bool, len(devices))
+		for _, dev := range devices {
+			if dev.Used != 0 || !dev.Health {
+				continue
+			}
+			if _, isCordoned := cordoned[dev.ID]; isCordoned {
+				continue
+			}
+			idle[dev.ID] = true
+		}
+	}
 	preferred := migProfilePreference(pod.GetAnnotations())
 	if len(preferred) > 0 {
 		klog.V(4).InfoS("MIG profile preference", "pod", klog.KObj(pod), "preferred", preferred)
@@ -1299,7 +1312,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
-					combination := computeBestCombination(nodeInfo, quotaFit)
+					combination := computeBestCombination(nodeInfo, quotaFit, idle)
 					tmpDevs[k.Type] = combination
 					klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "best device combination", tmpDevs)
 					recordMigPlans(devices, tmpDevs[k.Type], preferred)
@@ -1348,7 +1361,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
-					combination := computeBestCombination(nodeInfo, validCombinations)
+					combination := computeBestCombination(nodeInfo, validCombinations, idle)
 					tmpDevs[k.Type] = combination
 					klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "best device combination", tmpDevs)
 				}
@@ -1454,29 +1467,67 @@ func computeWorstSingleCard(nodeInfo *device.NodeInfo, request device.ContainerD
 	return worstDevices
 }
 
-func computeBestCombination(nodeInfo *device.NodeInfo, combinations []device.ContainerDevices) device.ContainerDevices {
-	bestScore := -1
+func computeBestCombination(nodeInfo *device.NodeInfo, combinations []device.ContainerDevices, idle map[string]bool) device.ContainerDevices {
+	best := combinationRank{}
 	bestCombination := device.ContainerDevices{}
 	found := false
 	deviceScoreMap := getDevicePairScoreMap(nodeInfo)
-	// Iterate through all combinations to find the one with the highest score
 	for _, partition := range combinations {
-		totalScore := 0
-
-		for i := range len(partition) - 1 {
-			dev1 := partition[i]
-			scoreMapDev1 := deviceScoreMap[dev1.UUID]
-			for z := i + 1; z < len(partition); z++ {
-				dev2 := partition[z]
-				totalScore += scoreMapDev1.Scores[dev2.UUID]
-			}
-		}
-
-		if !found || totalScore > bestScore {
+		rank := rankCombination(deviceScoreMap, partition, idle)
+		if !found || rank.better(best) {
 			found = true
-			bestScore = totalScore
+			best = rank
 			bestCombination = partition
 		}
 	}
 	return bestCombination
+}
+
+const nvlinkLinkScore = 100
+
+type combinationRank struct {
+	nvlinkInside int
+	nvlinkLeft   int
+	score        int
+}
+
+func rankCombination(deviceScoreMap map[string]*device.DevicePairScore, partition device.ContainerDevices, idle map[string]bool) combinationRank {
+	rank := combinationRank{}
+	inSet := make(map[string]bool, len(partition))
+	for i, dev := range partition {
+		inSet[dev.UUID] = true
+		for _, other := range partition[i+1:] {
+			score := pairScore(deviceScoreMap, dev.UUID, other.UUID)
+			rank.score += score
+			rank.nvlinkInside += score / nvlinkLinkScore
+		}
+	}
+	for _, dev := range partition {
+		if !idle[dev.UUID] {
+			continue
+		}
+		for id := range idle {
+			if !inSet[id] {
+				rank.nvlinkLeft += pairScore(deviceScoreMap, dev.UUID, id) / nvlinkLinkScore
+			}
+		}
+	}
+	return rank
+}
+
+func (r combinationRank) better(o combinationRank) bool {
+	if r.nvlinkInside != o.nvlinkInside {
+		return r.nvlinkInside > o.nvlinkInside
+	}
+	if r.nvlinkLeft != o.nvlinkLeft {
+		return r.nvlinkLeft < o.nvlinkLeft
+	}
+	return r.score > o.score
+}
+
+func pairScore(deviceScoreMap map[string]*device.DevicePairScore, from, to string) int {
+	if s := deviceScoreMap[from]; s != nil {
+		return s.Scores[to]
+	}
+	return 0
 }
