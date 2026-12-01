@@ -44,8 +44,8 @@ import (
 //	  -bench '^BenchmarkRemoteGPUPoolRefreshEnvtest$' -benchmem -benchtime=3x -count=3
 //
 // The benchmark compares the former direct Pod API list with the scheduler's
-// cache-backed refresh. Fixture creation and initial informer synchronization
-// are excluded from timed refreshes; the latter is logged separately.
+// cache-backed forced refresh. Fixture creation and informer synchronization
+// are excluded from timed refreshes; post-creation convergence is logged.
 func BenchmarkRemoteGPUPoolRefreshEnvtest(b *testing.B) {
 	assets := os.Getenv("KUBEBUILDER_ASSETS")
 	if assets == "" {
@@ -168,8 +168,12 @@ func waitForBenchmarkPods(b *testing.B, ctx context.Context, lister interface {
 	defer deadline.Stop()
 	for {
 		pods, err := lister.List(labels.Everything())
-		if err == nil && len(pods) >= size {
-			return
+		if err == nil && len(pods) == size {
+			apiPods, listErr := apiListPods(ctx)
+			if listErr == nil && len(apiPods) == size {
+				return
+			}
+			err = listErr
 		}
 		select {
 		case <-ctx.Done():
@@ -194,9 +198,11 @@ func benchmarkPoolRefresh(b *testing.B, ctx context.Context, p *pool, podListCal
 	b.StartTimer()
 	for range b.N {
 		p.mu.Lock()
-		p.fetchedAt = time.Time{}
+		// Model repeated contended retries after the existing rate limit has
+		// elapsed, without including the one-second wait in each measurement.
+		p.forcedAt = time.Time{}
 		p.mu.Unlock()
-		p.refresh(ctx)
+		p.refreshNow(ctx)
 	}
 	b.StopTimer()
 	if got := podListErrors.Load(); got != 0 {
