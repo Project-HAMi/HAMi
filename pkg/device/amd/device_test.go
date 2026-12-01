@@ -889,6 +889,28 @@ func TestDevices_Fit_ResourceQuota(t *testing.T) {
 		ok, _, reason := dev.Fit(newDevices(), req, other, &device.NodeInfo{}, &device.PodDevices{})
 		assert.Equal(t, true, ok, reason)
 	})
+	t.Run("the core quota is not checked against core percentages", func(t *testing.T) {
+		const coreNS = "amd-core-quota-test-ns"
+		coreQuota := &corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "amd-core-quota", Namespace: coreNS},
+			Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+				"limits.amd.com/gpumem":   resource.MustParse("6000"),
+				"limits.amd.com/gpucores": resource.MustParse("10"),
+			}},
+		}
+		qm.AddQuota(coreQuota)
+		t.Cleanup(func() { qm.DelQuota(coreQuota) })
+		corePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: coreNS, Annotations: map[string]string{}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "earlier"}, {Name: "workload"}}},
+		}
+		allocated := device.PodDevices{AMDDevice: device.PodSingleDevice{
+			{{UUID: "dev-0", Type: AMDDevice, Usedmem: 2000, Usedcores: 50}},
+		}}
+		req := device.ContainerDeviceRequest{Nums: 1, Type: AMDDevice, Memreq: 3000, Coresreq: 50}
+		ok, _, reason := dev.Fit(newDevices(), req, corePod, &device.NodeInfo{}, &allocated)
+		assert.Equal(t, true, ok, reason)
+	})
 }
 
 func TestCheckHealth(t *testing.T) {
