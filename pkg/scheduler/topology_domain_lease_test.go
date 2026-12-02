@@ -147,6 +147,13 @@ func TestTopologyHardGangLease(t *testing.T) {
 	withTopo := topologyTestScheduler(t, gangFabric())
 	_, _, ok = withTopo.topologyHardGangNeedsLease(hard)
 	assert.True(t, ok, "hard gang with a live topology view needs Domain Lease")
+
+	// After Filter claimed, clearing the topology view (leadership loss) must
+	// still require ProtectBind via the admission marker.
+	withTopo.markTopologyGangLeaseAdmitted(hard.UID, topologyGroupKey(hard))
+	withTopo.topology.Store(nil)
+	_, _, ok = withTopo.topologyHardGangNeedsLease(hard)
+	assert.True(t, ok, "Filter-admitted hard gang must keep the lease check without a view")
 }
 
 // TestReconcileTopologyGangLeaseUsesCachedPodAnnotations covers removal
@@ -171,26 +178,41 @@ func TestReconcileTopologyGangLeaseUsesCachedPodAnnotations(t *testing.T) {
 		"cached Pod annotations must release the abandoned sticky claim")
 }
 
-// TestTopologyGangBoundSkipsUntrackedAdmission covers a Bind/delete race:
-// a Pod removed before ledger write must not inflate gang completion.
-func TestTopologyGangBoundSkipsUntrackedAdmission(t *testing.T) {
-	scheduler := NewScheduler()
+// TestCompleteTopologyGangBind covers the production Bind completion helper
+// for both tracked and removed admissions.
+func TestCompleteTopologyGangBind(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
 	task := topologyPod(map[string]string{
-		util.TopologyModeAnnotationKey:     util.TopologyModeHard,
-		util.TopologyGangSizeAnnotationKey: "2",
+		util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+		util.TopologyHighestTierAnnotationKey: "1",
+		util.TopologyGangSizeAnnotationKey:    "2",
 	}, map[string]string{"job-name": "train"})
 	group := topologyGroupKey(task)
+	domain := scheduler.topologySnapshot().tree.Chain("gang-a")[1].String()
+	require.True(t, scheduler.topologyDomainLease.TryClaim(domain, group, 2, nil, []string{"gang-a", "gang-b"}))
+	scheduler.markTopologyGangLeaseAdmitted(task.UID, group)
 
-	scheduler.allocLock.Lock()
-	if _, tracked := scheduler.podManager.GetPod(task); tracked {
-		t.Fatal("fixture must start untracked")
-	}
-	// Mimic the Bind success path: only record when still tracked.
-	if _, tracked := scheduler.podManager.GetPod(task); tracked {
-		scheduler.recordTopologyGangBound(task.UID, group)
-	}
-	scheduler.allocLock.Unlock()
-	assert.Empty(t, scheduler.topologyGangBound)
+	t.Run("removed admission is skipped", func(t *testing.T) {
+		scheduler.allocLock.Lock()
+		ok := scheduler.completeTopologyGangBind(task, group, 2)
+		scheduler.allocLock.Unlock()
+		assert.False(t, ok)
+		assert.Empty(t, scheduler.topologyGangBound)
+		assert.Equal(t, []string{domain}, scheduler.topologyDomainLease.OwnedDomains(group),
+			"untracked Bind must not Confirm or Release the claim")
+	})
+
+	t.Run("tracked admission records and confirms", func(t *testing.T) {
+		require.True(t, scheduler.podManager.AddPod(task, "gang-a", nil))
+		scheduler.allocLock.Lock()
+		ok := scheduler.completeTopologyGangBind(task, group, 2)
+		scheduler.allocLock.Unlock()
+		assert.True(t, ok)
+		assert.Equal(t, group, scheduler.topologyGangBound[task.UID])
+		assert.True(t, scheduler.topologyDomainLease.Owns(group))
+		// Sticky after Confirm: foreign claim still blocked.
+		assert.False(t, scheduler.topologyDomainLease.TryClaim(domain, "other", 2, nil, []string{"gang-a", "gang-b"}))
+	})
 }
 
 // TestTopologyGangMemberCountsPrefersBoundOverReservation covers informer lag:

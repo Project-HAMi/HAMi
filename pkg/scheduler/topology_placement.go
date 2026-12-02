@@ -275,15 +275,26 @@ func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
 	return group, size, mode == util.TopologyModeHard
 }
 
-// topologyHardGangNeedsLease is true when Filter can create Domain Lease
-// claims for pod: hard-mode gang admission with a live topology view. Without
-// a view, Filter makes no claim and Bind must not call ProtectBind.
+// topologyHardGangNeedsLease is true when Bind must ProtectBind for pod.
+// A live topology view means Filter can claim. If the view was cleared after
+// Filter (for example leadership loss), a live claim or a Filter admission
+// marker still requires the lease check so an expired admission cannot bind.
+// Hard gangs that never saw a topology view (no claim, no marker) skip it.
 func (s *Scheduler) topologyHardGangNeedsLease(pod *corev1.Pod) (group string, size int, ok bool) {
 	group, size, ok = topologyHardGangLease(pod)
-	if !ok || s == nil || s.topologySnapshot() == nil {
+	if !ok || s == nil {
 		return group, size, false
 	}
-	return group, size, true
+	if s.topologySnapshot() != nil {
+		return group, size, true
+	}
+	if s.topologyDomainLease != nil && s.topologyDomainLease.Owns(group) {
+		return group, size, true
+	}
+	s.allocLock.Lock()
+	admitted := s.topologyGangLeaseAdmitted[pod.UID] == group
+	s.allocLock.Unlock()
+	return group, size, admitted
 }
 
 // topologyPlanFor resolves the placement rules that apply to task, or nil when

@@ -533,6 +533,11 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 				failedNodes[nodeID] = common.GenReason(map[string]int{common.GangTopologyNotFit: 1}, 1)
 				rejected = append(rejected, nodeID)
 			}
+			if len(*nodes) > 0 && task != nil {
+				// Remember this Filter admission so Bind still ProtectBind if
+				// the topology view is cleared before Bind runs.
+				s.markTopologyGangLeaseAdmitted(task.UID, plan.group)
+			}
 		}
 	}
 	if len(rejected) == 0 {

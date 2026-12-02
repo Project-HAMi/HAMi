@@ -106,6 +106,11 @@ type Scheduler struct {
 	// this replica before the informer reflects Spec.NodeName. Guarded by
 	// allocLock. Values are topology group keys.
 	topologyGangBound map[k8stypes.UID]string
+	// topologyGangLeaseAdmitted records hard-gang Pods whose live Filter
+	// created a Domain Lease claim. Bind uses this when the topology view is
+	// cleared (for example after leadership loss) so ProtectBind is not
+	// skipped for an expired admission. Guarded by allocLock.
+	topologyGangLeaseAdmitted map[k8stypes.UID]string
 	//Node Overview
 	overviewstatus map[string]*NodeUsage
 	// printedLog records the nodes whose devices have already been logged at
@@ -171,6 +176,7 @@ func NewScheduler() *Scheduler {
 	s.podManager = device.NewPodManager()
 	s.topologyDomainLease = newTopologyDomainLeaseStore(defaultTopologyDomainLeaseTTL)
 	s.topologyGangBound = make(map[k8stypes.UID]string)
+	s.topologyGangLeaseAdmitted = make(map[k8stypes.UID]string)
 	s.quotaManager = device.NewQuotaManager()
 	s.leaderManager = leaderelection.NewDummyLeaderManager(true)
 	if config.LeaderElect {
@@ -760,6 +766,7 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
 		delete(s.topologyGangBound, pod.UID)
+		delete(s.topologyGangLeaseAdmitted, pod.UID)
 		// Removal watch objects can omit annotations; use the cached admission
 		// Pod so hard-gang lease cleanup still sees the group metadata.
 		cached := pi.Pod
@@ -788,6 +795,7 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	if bound == 0 || (bound < size && pending == 0) {
 		s.topologyDomainLease.Release(group)
 		s.clearTopologyGangBound(group)
+		s.clearTopologyGangLeaseAdmitted(group)
 	}
 }
 
@@ -803,6 +811,18 @@ func (s *Scheduler) recordTopologyGangBound(uid k8stypes.UID, group string) {
 	s.topologyGangBound[uid] = group
 }
 
+// markTopologyGangLeaseAdmitted records that Filter claimed a Domain Lease for
+// this Pod. Caller must hold allocLock.
+func (s *Scheduler) markTopologyGangLeaseAdmitted(uid k8stypes.UID, group string) {
+	if s == nil || uid == "" || group == "" {
+		return
+	}
+	if s.topologyGangLeaseAdmitted == nil {
+		s.topologyGangLeaseAdmitted = make(map[k8stypes.UID]string)
+	}
+	s.topologyGangLeaseAdmitted[uid] = group
+}
+
 // clearTopologyGangBound drops every recorded Bind for group. Caller must hold
 // allocLock.
 func (s *Scheduler) clearTopologyGangBound(group string) {
@@ -814,6 +834,41 @@ func (s *Scheduler) clearTopologyGangBound(group string) {
 			delete(s.topologyGangBound, uid)
 		}
 	}
+}
+
+// clearTopologyGangLeaseAdmitted drops Filter admission markers for group.
+// Caller must hold allocLock.
+func (s *Scheduler) clearTopologyGangLeaseAdmitted(group string) {
+	if s == nil || group == "" || len(s.topologyGangLeaseAdmitted) == 0 {
+		return
+	}
+	for uid, g := range s.topologyGangLeaseAdmitted {
+		if g == group {
+			delete(s.topologyGangLeaseAdmitted, uid)
+		}
+	}
+}
+
+// completeTopologyGangBind records a successful Bind toward Domain Lease
+// completion. Caller must hold allocLock. Returns false when the admission is
+// no longer tracked, so a Bind/delete race cannot inflate gang completion.
+func (s *Scheduler) completeTopologyGangBind(pod *corev1.Pod, group string, gangSize int) bool {
+	if s == nil || pod == nil || group == "" || gangSize <= 1 {
+		return false
+	}
+	if _, tracked := s.podManager.GetPod(pod); !tracked {
+		return false
+	}
+	s.recordTopologyGangBound(pod.UID, group)
+	bound, _, _ := s.topologyGangMemberCounts(pod, group)
+	if bound+1 >= gangSize {
+		s.topologyDomainLease.Release(group)
+		s.clearTopologyGangBound(group)
+		s.clearTopologyGangLeaseAdmitted(group)
+	} else {
+		s.topologyDomainLease.Confirm(group)
+	}
+	return true
 }
 
 // topologyGangHasOutstandingAdmission reports whether another gang member
@@ -2032,21 +2087,8 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	bindSpan.End()
 
 	if hardGang {
-		// Count only successful binds by Spec.NodeName / UID, not Filter
-		// reservations. Record the current Bind before the informer catches up,
-		// but only while the admission is still tracked: a delete that raced
-		// the Bind must not inflate gang completion.
 		s.allocLock.Lock()
-		if _, tracked := s.podManager.GetPod(current); tracked {
-			s.recordTopologyGangBound(current.UID, group)
-			bound, _, _ := s.topologyGangMemberCounts(current, group)
-			if bound+1 >= gangSize {
-				s.topologyDomainLease.Release(group)
-				s.clearTopologyGangBound(group)
-			} else {
-				s.topologyDomainLease.Confirm(group)
-			}
-		}
+		s.completeTopologyGangBind(current, group, gangSize)
 		s.allocLock.Unlock()
 	}
 	s.GetAllocationMetrics().ObserveAllocation("bind", s.podAllocationType(current))
