@@ -538,7 +538,6 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 		}
 		return nil, false
 	}
-	device.AlignLegacyInitSlots(newPod, rawDevices)
 	if pending {
 		if write.predates(rawDevices) {
 			// The refit's own update arrives within seconds. An update that
@@ -551,6 +550,9 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 		}
 		delete(s.refitWrites, newPod.UID)
 	}
+	// A refit records positions in the annotation as written, so align only
+	// after comparing with it.
+	device.AlignLegacyInitSlots(newPod, rawDevices)
 	if !rewritten {
 		return rawDevices, true
 	}

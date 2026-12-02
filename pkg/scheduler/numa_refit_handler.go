@@ -329,6 +329,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	maps.Copy(patchedAnnotations, pod.Annotations)
 	maps.Copy(patchedAnnotations, annotations)
 	if rawDevices, decodeErr := device.DecodePodDevices(device.SupportDevices, patchedAnnotations); decodeErr == nil {
+		device.AlignLegacyInitSlots(pod, rawDevices)
 		// Mirror whichever accounting shape the pod already has: once the
 		// init-container usage has been released, collapsing again would
 		// re-inflate the reservation back to the init peak, the same hazard
