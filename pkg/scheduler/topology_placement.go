@@ -249,8 +249,10 @@ func topologyGangSize(task *corev1.Pod) int {
 	return size
 }
 
-// topologyHardGangLease reports whether pod requires Domain Lease protection.
-// Soft mode is ranking-only and must not claim, protect, or release leases.
+// topologyHardGangLease reports whether pod is a hard-mode topology gang that
+// can take Domain Lease protection. Soft mode is ranking-only. Callers that
+// claim or ProtectBind must also require a live topology view via
+// topologyHardGangNeedsLease so Filter and Bind agree when topology is off.
 func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
 	if pod == nil {
 		return "", 0, false
@@ -271,6 +273,17 @@ func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
 		mode = config.TopologyMode
 	}
 	return group, size, mode == util.TopologyModeHard
+}
+
+// topologyHardGangNeedsLease is true when Filter can create Domain Lease
+// claims for pod: hard-mode gang admission with a live topology view. Without
+// a view, Filter makes no claim and Bind must not call ProtectBind.
+func (s *Scheduler) topologyHardGangNeedsLease(pod *corev1.Pod) (group string, size int, ok bool) {
+	group, size, ok = topologyHardGangLease(pod)
+	if !ok || s == nil || s.topologySnapshot() == nil {
+		return group, size, false
+	}
+	return group, size, true
 }
 
 // topologyPlanFor resolves the placement rules that apply to task, or nil when

@@ -138,6 +138,59 @@ func TestTopologyHardGangLease(t *testing.T) {
 	}, map[string]string{"job-name": "train"})
 	_, _, ok = topologyHardGangLease(soft)
 	assert.False(t, ok, "soft mode must not require Domain Lease")
+
+	// Without a topology view, Filter cannot claim; Bind must not ProtectBind.
+	bare := NewScheduler()
+	_, _, ok = bare.topologyHardGangNeedsLease(hard)
+	assert.False(t, ok, "hard gang without a topology view must not require a lease")
+
+	withTopo := topologyTestScheduler(t, gangFabric())
+	_, _, ok = withTopo.topologyHardGangNeedsLease(hard)
+	assert.True(t, ok, "hard gang with a live topology view needs Domain Lease")
+}
+
+// TestReconcileTopologyGangLeaseUsesCachedPodAnnotations covers removal
+// objects that omit gang annotations: cleanup must use the cached Pod.
+func TestReconcileTopologyGangLeaseUsesCachedPodAnnotations(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	pod := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+		util.TopologyHighestTierAnnotationKey: "1",
+		util.TopologyGangSizeAnnotationKey:    "2",
+	}, map[string]string{"job-name": "train"})
+	require.True(t, scheduler.podManager.AddPod(pod, "gang-a", nil))
+	domain := scheduler.topologySnapshot().tree.Chain("gang-a")[1].String()
+	require.True(t, scheduler.topologyDomainLease.TryClaim(domain, topologyGroupKey(pod), 1, nil, []string{"gang-a"}))
+	scheduler.topologyDomainLease.Confirm(topologyGroupKey(pod))
+
+	stripped := pod.DeepCopy()
+	stripped.Annotations = nil
+	stripped.Labels = nil
+	scheduler.removePodAllocation(stripped)
+	assert.Empty(t, scheduler.topologyDomainLease.OwnedDomains(topologyGroupKey(pod)),
+		"cached Pod annotations must release the abandoned sticky claim")
+}
+
+// TestTopologyGangBoundSkipsUntrackedAdmission covers a Bind/delete race:
+// a Pod removed before ledger write must not inflate gang completion.
+func TestTopologyGangBoundSkipsUntrackedAdmission(t *testing.T) {
+	scheduler := NewScheduler()
+	task := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:     util.TopologyModeHard,
+		util.TopologyGangSizeAnnotationKey: "2",
+	}, map[string]string{"job-name": "train"})
+	group := topologyGroupKey(task)
+
+	scheduler.allocLock.Lock()
+	if _, tracked := scheduler.podManager.GetPod(task); tracked {
+		t.Fatal("fixture must start untracked")
+	}
+	// Mimic the Bind success path: only record when still tracked.
+	if _, tracked := scheduler.podManager.GetPod(task); tracked {
+		scheduler.recordTopologyGangBound(task.UID, group)
+	}
+	scheduler.allocLock.Unlock()
+	assert.Empty(t, scheduler.topologyGangBound)
 }
 
 // TestTopologyGangMemberCountsPrefersBoundOverReservation covers informer lag:

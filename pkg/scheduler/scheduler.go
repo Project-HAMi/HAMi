@@ -760,7 +760,13 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
 		delete(s.topologyGangBound, pod.UID)
-		s.reconcileTopologyGangLease(pod)
+		// Removal watch objects can omit annotations; use the cached admission
+		// Pod so hard-gang lease cleanup still sees the group metadata.
+		cached := pi.Pod
+		if cached == nil {
+			cached = pod
+		}
+		s.reconcileTopologyGangLease(cached)
 	}
 }
 
@@ -1937,7 +1943,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		// Drop unconfirmed Domain Lease claims only when no other admitted
 		// sibling can still bind. Serialize with Filter's claim/reservation
 		// publication under allocLock. Sticky claims stay until Release.
-		if group, _, hard := topologyHardGangLease(current); hard {
+		if group, _, hard := s.topologyHardGangNeedsLease(current); hard {
 			s.allocLock.Lock()
 			if !s.topologyGangHasOutstandingAdmission(current, group) {
 				s.topologyDomainLease.ReleaseUnconfirmed(group)
@@ -2000,7 +2006,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		}
 	}
 
-	group, gangSize, hardGang := topologyHardGangLease(current)
+	group, gangSize, hardGang := s.topologyHardGangNeedsLease(current)
 	if hardGang {
 		s.allocLock.Lock()
 		ok := s.topologyDomainLease.ProtectBind(group)
@@ -2027,15 +2033,19 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 
 	if hardGang {
 		// Count only successful binds by Spec.NodeName / UID, not Filter
-		// reservations. Record the current Bind before the informer catches up.
+		// reservations. Record the current Bind before the informer catches up,
+		// but only while the admission is still tracked: a delete that raced
+		// the Bind must not inflate gang completion.
 		s.allocLock.Lock()
-		s.recordTopologyGangBound(current.UID, group)
-		bound, _, _ := s.topologyGangMemberCounts(current, group)
-		if bound+1 >= gangSize {
-			s.topologyDomainLease.Release(group)
-			s.clearTopologyGangBound(group)
-		} else {
-			s.topologyDomainLease.Confirm(group)
+		if _, tracked := s.podManager.GetPod(current); tracked {
+			s.recordTopologyGangBound(current.UID, group)
+			bound, _, _ := s.topologyGangMemberCounts(current, group)
+			if bound+1 >= gangSize {
+				s.topologyDomainLease.Release(group)
+				s.clearTopologyGangBound(group)
+			} else {
+				s.topologyDomainLease.Confirm(group)
+			}
 		}
 		s.allocLock.Unlock()
 	}
