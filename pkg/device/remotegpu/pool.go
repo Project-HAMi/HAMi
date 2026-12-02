@@ -571,7 +571,6 @@ func (p *pool) refresh(ctx context.Context) {
 		"reserved", len(p.inUse), "busyOnServer", len(p.busy))
 }
 
-
 func copyLabels(in map[string]string) labels.Set {
 	out := make(labels.Set, len(in))
 	maps.Copy(out, in)

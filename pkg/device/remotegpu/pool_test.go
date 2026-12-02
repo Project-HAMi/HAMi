@@ -235,7 +235,9 @@ func TestPool_InformerPodUpdatesAndDeletion(t *testing.T) {
 	}
 	previousClient := client.KubeClient
 	client.KubeClient = fake.NewClientset()
-	client.KubeClient.(*fake.Clientset).PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+	cs, ok := client.KubeClient.(*fake.Clientset)
+	assert.Assert(t, ok, "expected a fake Kubernetes client")
+	cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		t.Fatal("pool must not get Pods from the API when an informer is configured")
 		return true, nil, nil
 	})
@@ -321,6 +323,28 @@ func TestPool_StalledInformerWatchRetainsCachedReservations(t *testing.T) {
 	p.forcedAt = time.Time{}
 	p.refreshNow(context.Background())
 	assert.Assert(t, p.reserved("gpu-a/GPU-1"))
+}
+
+func TestPool_InformerReleasesOnlyDeletedOwnersEndpoint(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	a := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "work", UID: "a", Annotations: map[string]string{LupineServerAnno: "10.0.0.5:14834"}}, Spec: corev1.PodSpec{NodeName: "cpu"}}
+	b := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "work", UID: "b", Annotations: map[string]string{LupineServerAnno: "10.0.0.5:14835"}}, Spec: corev1.PodSpec{NodeName: "cpu"}}
+	assert.NilError(t, indexer.Add(a))
+	assert.NilError(t, indexer.Add(b))
+	p := newPool(DefaultLupinePort)
+	p.setPodLister(listerscorev1.NewPodLister(indexer), func() bool { return true })
+	p.refresh(context.Background())
+	assert.Assert(t, p.taken["10.0.0.5:14834"])
+	assert.Assert(t, p.taken["10.0.0.5:14835"])
+	updated := a.DeepCopy()
+	updated.Annotations[LupineServerAnno] = "10.0.0.5:14836"
+	assert.NilError(t, indexer.Update(updated))
+	assert.NilError(t, indexer.Delete(b))
+	p.refreshNow(context.Background())
+	assert.Assert(t, !p.taken["10.0.0.5:14834"])
+	assert.Assert(t, !p.taken["10.0.0.5:14835"])
+	assert.Assert(t, p.taken["10.0.0.5:14836"])
 }
 
 func TestPool_ExpiredPendingInformerBookingIsReleased(t *testing.T) {
