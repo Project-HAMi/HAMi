@@ -52,6 +52,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	metrics "github.com/Project-HAMi/HAMi/pkg/metrics"
@@ -1194,8 +1195,20 @@ func (s *Scheduler) refreshCordonAnnotation(node *corev1.Node) {
 }
 
 func (s *Scheduler) updateSchedulerLabel() {
-	schedulerSelector := labels.Set(map[string]string{util.HAMiComponentLabel: util.HAMiComponentScheduler}).AsSelector()
-	schedulerPods, err := s.podLister.Pods(os.Getenv("POD_NAMESPACE")).List(schedulerSelector)
+	namespace, podName := os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME")
+	if namespace == "" || podName == "" {
+		return
+	}
+	pods := s.podLister.Pods(namespace)
+	self, err := pods.Get(podName)
+	if err != nil {
+		klog.V(4).InfoS("Scheduler pod not available in cache", "pod", klog.KRef(namespace, podName), "err", err)
+		return
+	}
+	const instanceLabel = "app.kubernetes.io/instance"
+	schedulerSelector := labels.Set{util.HAMiComponentLabel: util.HAMiComponentScheduler}.AsSelector()
+	instance := self.Labels[instanceLabel]
+	schedulerPods, err := pods.List(schedulerSelector)
 	if err != nil {
 		klog.ErrorS(err, "Failed to list hami scheduler pods from lister",
 			"namespace", os.Getenv("POD_NAMESPACE"),
@@ -1206,7 +1219,10 @@ func (s *Scheduler) updateSchedulerLabel() {
 
 	for idx := range schedulerPods {
 		pod := schedulerPods[idx]
-		if pod.Name == os.Getenv("POD_NAME") {
+		if pod.Labels[instanceLabel] != instance {
+			continue
+		}
+		if pod.Name == podName {
 			// The pod is leader, apply the leader role label to it.
 			if pod.Labels == nil || pod.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueLeader {
 				err := util.PatchPodLabels(
@@ -1779,8 +1795,11 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 
 	tmppatch := map[string]string{
-		util.DeviceBindPhase:     "allocating",
 		util.BindTimeAnnotations: strconv.FormatInt(time.Now().Unix(), 10),
+	}
+	// GKE allocates TPU chips without reporting a HAMi device-plugin result.
+	if s.podAllocationType(current) != googletpu.GoogleTPUDevice {
+		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
 	}
 
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {

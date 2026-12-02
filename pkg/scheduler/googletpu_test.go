@@ -156,6 +156,37 @@ func TestFilter_GoogleTPUWholeNode(t *testing.T) {
 	}
 }
 
+func TestBindGoogleTPUAllocationPhase(t *testing.T) {
+	oldClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mixed=%t", mixed), func(t *testing.T) {
+			pod := tpuPod("tpu", 1)
+			s, args, cleanup := setupBindLockRetryTest(t, time.Second, pod, &bindLockMockDevice{})
+			defer cleanup()
+			allocated := device.PodDevices{
+				googletpu.GoogleTPUDevice: {{{Type: googletpu.GoogleTPUDevice}}},
+			}
+			if mixed {
+				allocated[nvidia.NvidiaGPUDevice] = device.PodSingleDevice{{{Type: nvidia.NvidiaGPUDevice}}}
+			}
+			s.podManager.AddPod(pod, args.Node, allocated)
+
+			result, err := s.Bind(args)
+			assert.NilError(t, err)
+			assert.Equal(t, result.Error, "")
+			bound, err := s.kubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			assert.NilError(t, err)
+			phase, exists := bound.Annotations[util.DeviceBindPhase]
+			assert.Equal(t, exists, mixed)
+			if mixed {
+				assert.Equal(t, phase, util.DeviceBindAllocating)
+			}
+			assert.Assert(t, bound.Annotations[util.BindTimeAnnotations] != "")
+		})
+	}
+}
+
 // HAMi enforces nothing inside a TPU container, so a privileged TPU pod is
 // admitted. Adding a device that HAMi does isolate brings the denial back.
 func TestWebhook_PrivilegedGoogleTPU(t *testing.T) {

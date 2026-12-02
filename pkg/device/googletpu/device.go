@@ -34,6 +34,8 @@ const (
 	// AcceleratorLabel is the node label GKE sets to the TPU type of a node,
 	// for example tpu-v5-lite-podslice.
 	AcceleratorLabel = "cloud.google.com/gke-tpu-accelerator"
+	// TopologyLabel is the node label GKE sets to the TPU slice topology.
+	TopologyLabel = "cloud.google.com/gke-tpu-topology"
 	// ironwood is the AcceleratorLabel value of TPU7x, the one generation where
 	// GKE lets the containers of a pod divide the chips of a node.
 	ironwood = "tpu7x"
@@ -101,9 +103,13 @@ func (dev *GoogleTPUDevices) CheckHealth(devType string, n *corev1.Node) (bool, 
 	resourceName := corev1.ResourceName(dev.resourceCountName)
 	allocatable := n.Status.Allocatable[resourceName]
 	capacity := n.Status.Capacity[resourceName]
+	if capacity.Sign() <= 0 {
+		device.ForgetRegisteredDevices(devType, n.Name)
+		return false, false
+	}
 	// GetNodeDevices builds the device list from these values, so the list is
 	// read again when one of them changes.
-	observed := fmt.Sprintf("%d\n%s", allocatable.Value(), n.Labels[AcceleratorLabel])
+	observed := fmt.Sprintf("%d\n%s\n%s", allocatable.Value(), n.Labels[AcceleratorLabel], n.Labels[TopologyLabel])
 	return device.AllocatableHealth(devType, n.Name, allocatable.Value(), capacity.Value(), observed)
 }
 
@@ -136,6 +142,11 @@ func (dev *GoogleTPUDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 		return device.ContainerDeviceRequest{}, nil
 	}
 	chips, isInt := quantity.AsInt64()
+	if !isInt {
+		// Value can round or overflow. Compare back to accept only exact integers.
+		chips = quantity.Value()
+		isInt = quantity.CmpInt64(chips) == 0
+	}
 	if !isInt || chips < 0 {
 		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{
 			Container: ctr.Name,
@@ -202,9 +213,16 @@ func (dev *GoogleTPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		return false, tmpDevs, common.GenReason(map[string]int{common.NodeRequiresAllDevices: int(wanted)}, len(devices))
 	}
 	reason := make(map[string]int)
+	var cordoned map[string]struct{}
+	if nodeInfo != nil && nodeInfo.Node != nil {
+		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
+	}
 	chips := make(device.ContainerDevices, 0, request.Nums)
 	for _, d := range devices {
+		_, blocked := cordoned[d.ID]
 		switch {
+		case blocked:
+			reason[common.CardCordoned]++
 		case !d.Health:
 			reason[common.CardNotHealth]++
 		case d.Used >= d.Count:

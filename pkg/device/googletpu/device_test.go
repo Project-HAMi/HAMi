@@ -102,12 +102,26 @@ func TestGenerateResourceRequests(t *testing.T) {
 			want: whole,
 		},
 		{
+			name: "whole chips in milli units",
+			ctr:  container(corev1.ResourceList{tpuResource: resource.MustParse("4000m")}, nil),
+			want: whole,
+		},
+		{
+			name: "zero in milli units",
+			ctr:  container(corev1.ResourceList{tpuResource: *resource.NewMilliQuantity(0, resource.DecimalSI)}, nil),
+		},
+		{
+			name:    "fractional chips in milli units",
+			ctr:     container(corev1.ResourceList{tpuResource: resource.MustParse("4500m")}, nil),
+			invalid: true,
+		},
+		{
 			name: "zero requests no device",
 			ctr:  container(corev1.ResourceList{tpuResource: resource.MustParse("0")}, nil),
 		},
 		{
 			name:    "count too large for int64",
-			ctr:     container(corev1.ResourceList{tpuResource: resource.MustParse("10Ei")}, nil),
+			ctr:     container(corev1.ResourceList{tpuResource: resource.MustParse("9223372036854775808")}, nil),
 			invalid: true,
 		},
 	}
@@ -148,7 +162,7 @@ func TestMutateAdmission(t *testing.T) {
 		},
 		{
 			name:    "invalid count is rejected",
-			ctr:     container(corev1.ResourceList{tpuResource: resource.MustParse("10Ei")}, nil),
+			ctr:     container(corev1.ResourceList{tpuResource: resource.MustParse("4500m")}, nil),
 			wantErr: true,
 		},
 	}
@@ -230,6 +244,16 @@ func TestCheckHealth(t *testing.T) {
 
 	healthy, needUpdate = check(4, 4, labels)
 	assert.Assert(t, healthy && needUpdate, "a recovered node must be registered again")
+
+	healthy, needUpdate = check(0, 4, labels)
+	assert.Assert(t, !healthy && !needUpdate, "missing capacity must evict stale inventory")
+
+	healthy, needUpdate = check(4, 4, labels)
+	assert.Assert(t, healthy && needUpdate, "restored capacity must register the node again")
+
+	labels[TopologyLabel] = "2x2"
+	healthy, needUpdate = check(4, 4, labels)
+	assert.Assert(t, healthy && needUpdate, "topology changes must refresh the cached node")
 }
 
 func TestFit(t *testing.T) {
@@ -263,6 +287,7 @@ func TestFit(t *testing.T) {
 		devices []*device.DeviceUsage
 		// A nil pod stands for a caller that only knows the container request.
 		pod        *corev1.Pod
+		cordoned   string
 		request    int64
 		wantChips  []int
 		wantReason map[string]int
@@ -296,6 +321,13 @@ func TestFit(t *testing.T) {
 			devices:    unhealthy,
 			request:    4,
 			wantReason: map[string]int{common.CardNotHealth: 4},
+		},
+		{
+			name:       "whole node unavailable with one cordoned chip",
+			devices:    freeChips(4),
+			cordoned:   "node-GoogleTPU-0",
+			request:    4,
+			wantReason: map[string]int{common.CardCordoned: 1},
 		},
 		{
 			name:      "one container takes the node",
@@ -350,7 +382,13 @@ func TestFit(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			request := device.ContainerDeviceRequest{Nums: test.request, Type: GoogleTPUDevice}
-			fit, got, reason := dev.Fit(test.devices, request, test.pod, nil, nil)
+			var nodeInfo *device.NodeInfo
+			if test.cordoned != "" {
+				nodeInfo = &device.NodeInfo{Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{common.DeviceCordonAnnotation: test.cordoned},
+				}}}
+			}
+			fit, got, reason := dev.Fit(test.devices, request, test.pod, nodeInfo, nil)
 			assert.Equal(t, fit, test.wantChips != nil)
 			if !fit {
 				assert.Equal(t, len(got), 0)

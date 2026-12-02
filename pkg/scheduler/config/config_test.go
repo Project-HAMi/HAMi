@@ -1127,7 +1127,7 @@ func TestGenerateResourceRequests_CountEdgesAcrossBackends(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						corev1.ResourceName(countName): resource.MustParse("1Ei"),
+						corev1.ResourceName(countName): resource.MustParse("9223372036854775808"),
 					},
 				},
 			}
