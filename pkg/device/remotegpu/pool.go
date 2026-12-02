@@ -181,6 +181,7 @@ type pool struct {
 	devices      []*device.DeviceInfo
 	inUse        map[string]map[string]share   // device ID -> pod key -> what a live pod holds
 	held         map[string]map[string]booking // device ID -> pod key -> booked since the last refresh
+	binding      map[string]bool               // true while binding, false after success until the next booking
 	busy         map[string][]string           // device ID -> client IDs the server reports on it
 	scrapes      map[string]scrape             // lupine node name -> outcome of reading its /metrics
 	waiting      map[types.UID]waiter          // pods Fit refused since the fleet last changed
@@ -249,6 +250,7 @@ func newPool(defaultPort int) *pool {
 		serverLabels:  map[string]labels.Set{},
 		inUse:         map[string]map[string]share{},
 		held:          map[string]map[string]booking{},
+		binding:       map[string]bool{},
 		busy:          map[string][]string{},
 		scrapes:       map[string]scrape{},
 		waiting:       map[types.UID]waiter{},
@@ -506,7 +508,7 @@ func (p *pool) refresh(ctx context.Context) {
 	if listed {
 		for id, pods := range p.held {
 			for pod, b := range pods {
-				if _, seen := p.inUse[id][pod]; seen || time.Since(b.at) > heldTTL {
+				if _, seen := p.inUse[id][pod]; seen || (!p.binding[pod] && time.Since(b.at) > heldTTL) {
 					delete(pods, pod)
 				}
 			}
@@ -515,8 +517,25 @@ func (p *pool) refresh(ctx context.Context) {
 			}
 		}
 		for pod, h := range p.heldEndpoints {
-			if p.taken[h.endpoint] || time.Since(h.at) > heldTTL {
+			if p.taken[h.endpoint] || (!p.binding[pod] && time.Since(h.at) > heldTTL) {
 				delete(p.heldEndpoints, pod)
+			}
+		}
+		for pod, active := range p.binding {
+			if active {
+				continue
+			}
+			if _, endpointHeld := p.heldEndpoints[pod]; endpointHeld {
+				continue
+			}
+			booked := false
+			for _, pods := range p.held {
+				if _, booked = pods[pod]; booked {
+					break
+				}
+			}
+			if !booked {
+				delete(p.binding, pod)
 			}
 		}
 	}
@@ -827,6 +846,7 @@ func (p *pool) hold(pod types.UID, ids ...string) {
 func (p *pool) book(pod, host string, devs device.ContainerDevices) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	delete(p.binding, pod)
 	p.dropBookingLocked(pod)
 	now := time.Now()
 	for _, d := range devs {
@@ -853,6 +873,48 @@ func (p *pool) booked(pod string) bool {
 	return false
 }
 
+// beginBind pins the Filter booking while node locks, server creation and the
+// Kubernetes binding call are in flight. Its caller releases on failure.
+func (p *pool) beginBind(pod string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, started := p.binding[pod]; started {
+		return false
+	}
+	for _, pods := range p.held {
+		if _, ok := pods[pod]; ok {
+			p.binding[pod] = true
+			return true
+		}
+	}
+	return false
+}
+
+func (p *pool) bindStarted(pod string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, started := p.binding[pod]
+	return started
+}
+
+// finishBind gives the Pod list a fresh window to observe a successful Bind.
+func (p *pool) finishBind(pod string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.binding[pod] = false
+	now := time.Now()
+	for _, pods := range p.held {
+		if b, ok := pods[pod]; ok {
+			b.at = now
+			pods[pod] = b
+		}
+	}
+	if h, ok := p.heldEndpoints[pod]; ok {
+		h.at = now
+		p.heldEndpoints[pod] = h
+	}
+}
+
 // release gives back every card booked for a pod. The scheduler calls this
 // when an attempt it had already allocated for falls through, which is sooner
 // than heldTTL would notice.
@@ -862,6 +924,7 @@ func (p *pool) release(pod types.UID) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	delete(p.binding, string(pod))
 	p.dropBookingLocked(string(pod))
 }
 

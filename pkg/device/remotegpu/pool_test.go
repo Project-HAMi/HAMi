@@ -1223,3 +1223,95 @@ func TestPool_EndpointBookingLastsUntilThePodListHasIt(t *testing.T) {
 	other, _ := p.assignEndpoint("gpu-a", "y")
 	assert.Assert(t, other != ep, "the listed pod holds it")
 }
+
+func TestPool_BindPinsBookingPastTTL(t *testing.T) {
+	id := "gpu-a/GPU-1"
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	p.book("uid-p", "", device.ContainerDevices{{UUID: id, Usedmem: 1000}})
+	endpoint, ok := p.assignEndpoint("gpu-a", "uid-p")
+	assert.Check(t, ok)
+	assert.Check(t, p.beginBind("uid-p"))
+	b := p.held[id]["uid-p"]
+	b.at = time.Now().Add(-heldTTL - time.Second)
+	p.held[id]["uid-p"] = b
+	h := p.heldEndpoints["uid-p"]
+	h.at = b.at
+	p.heldEndpoints["uid-p"] = h
+	p.fetchedAt = time.Time{}
+	p.snapshot(context.Background())
+	assert.Check(t, p.booked("uid-p"), "a slow Bind retains its share")
+	assert.Equal(t, p.heldEndpoints["uid-p"].endpoint, endpoint, "a slow Bind retains its endpoint")
+	p.finishBind("uid-p")
+	assert.Check(t, time.Since(p.held[id]["uid-p"].at) < time.Second)
+	assert.Check(t, time.Since(p.heldEndpoints["uid-p"].at) < time.Second)
+	p.release("uid-p")
+	assert.Check(t, !p.booked("uid-p"))
+	assert.Check(t, !p.binding["uid-p"])
+	_, held := p.heldEndpoints["uid-p"]
+	assert.Check(t, !held)
+}
+
+func TestPool_OnlyOneBindOwnsBooking(t *testing.T) {
+	p := newPool(DefaultLupinePort)
+	id := "gpu-a/GPU-1"
+	p.book("uid-p", "", device.ContainerDevices{{UUID: id, Usedmem: 1000}})
+	assert.Check(t, p.beginBind("uid-p"))
+	assert.Check(t, !p.beginBind("uid-p"), "another Bind cannot claim the same booking")
+	p.finishBind("uid-p")
+	assert.Check(t, !p.beginBind("uid-p"), "the successful Bind retains ownership")
+	assert.Check(t, p.booked("uid-p"))
+	p.release("uid-p")
+	assert.Check(t, !p.booked("uid-p"))
+	p.book("uid-p", "", device.ContainerDevices{{UUID: id, Usedmem: 1000}})
+	assert.Check(t, p.beginBind("uid-p"), "a new Filter booking permits a new attempt")
+}
+
+func TestPool_ReleaseDoesNotForcePodList(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	reads := 0
+	listPods = func(context.Context) ([]corev1.Pod, error) { reads++; return nil, nil }
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	baseline := reads
+	p.hold("uid-p", "gpu-a/GPU-1")
+	p.release("uid-p")
+	assert.Equal(t, reads-baseline, 0, "release must cause zero forced Pod LIST calls")
+	t.Logf("forced Pod LIST calls from release: %d", reads-baseline)
+}
+
+// Concurrent refreshes must not expire a pinned Bind's GPU share or port,
+// even when their Pod LISTs have not observed the binding yet.
+func TestPool_ConcurrentRefreshPreservesInFlightBind(t *testing.T) {
+	id := "gpu-a/GPU-1"
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	p.book("uid-p", "", device.ContainerDevices{{UUID: id, Usedmem: 30000}})
+	endpoint, ok := p.assignEndpoint("gpu-a", "uid-p")
+	assert.Check(t, ok)
+	assert.Check(t, p.beginBind("uid-p"))
+	p.mu.Lock()
+	b := p.held[id]["uid-p"]
+	b.at = time.Now().Add(-heldTTL - time.Second)
+	p.held[id]["uid-p"] = b
+	h := p.heldEndpoints["uid-p"]
+	h.at = b.at
+	p.heldEndpoints["uid-p"] = h
+	p.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { p.refresh(context.Background()) })
+	}
+	wg.Wait()
+	assert.Equal(t, p.usage(id, "").mem, int64(30000))
+	p.mu.Lock()
+	got := p.heldEndpoints["uid-p"].endpoint
+	p.mu.Unlock()
+	assert.Equal(t, got, endpoint)
+	p.finishBind("uid-p")
+	p.release("uid-p")
+	assert.Equal(t, p.usage(id, "").mem, int64(0))
+}

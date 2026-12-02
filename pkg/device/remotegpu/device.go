@@ -384,6 +384,20 @@ func (dev *RemoteGPUDevices) ReleaseNodeLock(_ *corev1.Node, pod *corev1.Pod) er
 	return nil
 }
 
+// BeginBind keeps a validated booking alive while Bind waits on node locks or
+// the API server. FinishBind leaves time for the bound Pod to reach a Pod LIST.
+func (dev *RemoteGPUDevices) BeginBind(pod *corev1.Pod) bool {
+	return dev.pool.beginBind(string(podUID(pod)))
+}
+
+func (dev *RemoteGPUDevices) BindStarted(pod *corev1.Pod) bool {
+	return dev.pool.bindStarted(string(podUID(pod)))
+}
+
+func (dev *RemoteGPUDevices) FinishBind(pod *corev1.Pod) {
+	dev.pool.finishBind(string(podUID(pod)))
+}
+
 // podUID is the identity a booking is filed under.
 func podUID(pod *corev1.Pod) types.UID {
 	if pod == nil {
