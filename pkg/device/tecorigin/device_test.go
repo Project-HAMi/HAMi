@@ -17,14 +17,19 @@ limitations under the License.
 package tecorigin
 
 import (
+	"context"
 	"testing"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
+	"github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 )
 
 func newTeco() *TecoDevices {
@@ -622,4 +627,157 @@ func TestCoreAccounting(t *testing.T) {
 	assert.Equal(t, usage.Used, int64(1))
 	assert.Equal(t, usage.Usedcores, int64(0b0011))
 	assert.Equal(t, usage.Usedmem, int64(15))
+}
+
+func TestMutateAdmission(t *testing.T) {
+	t.Run("empty resource count name returns false", func(t *testing.T) {
+		dev := &TecoDevices{}
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"tecorigin.com/gpucore": resource.MustParse("2"),
+				},
+			},
+		}
+		got, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, got, false)
+	})
+
+	dev := newTeco()
+
+	t.Run("limit present returns true", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"tecorigin.com/gpucore": resource.MustParse("2"),
+				},
+			},
+		}
+		got, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, got, true)
+	})
+
+	t.Run("limit absent returns false", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					"tecorigin.com/gpucore": resource.MustParse("2"),
+				},
+			},
+		}
+		got, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, got, false)
+	})
+}
+
+func TestLockAndReleaseNodeLock(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	dev := newTeco()
+	podWithoutDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "default"},
+	}
+	podWithDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "teco-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"tecorigin.com/gpucore": resource.MustParse("2"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("pod without device skips lock and release", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "teco-node-skip",
+				Annotations: map[string]string{},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, podWithoutDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[nodelock.NodeLockKey]
+		assert.Equal(t, locked, false)
+
+		got.Annotations = map[string]string{nodelock.NodeLockKey: "ts,default,other-pod"}
+		_, err = client.KubeClient.CoreV1().Nodes().Update(context.Background(), got, metav1.UpdateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(got, podWithoutDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked = got.Annotations[nodelock.NodeLockKey]
+		assert.Equal(t, locked, true)
+	})
+
+	t.Run("pod with device acquires and releases node lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "teco-node-lock",
+				Annotations: map[string]string{},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[nodelock.NodeLockKey]
+		assert.Equal(t, locked, true)
+
+		assert.NilError(t, dev.ReleaseNodeLock(got, podWithDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked = got.Annotations[nodelock.NodeLockKey]
+		assert.Equal(t, locked, false)
+	})
+}
+
+func TestNodeCleanUp(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+	client.KubeClient = fake.NewClientset()
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "teco-node-cleanup",
+			Annotations: map[string]string{
+				HandshakeAnnosHami: "Requesting_2026-01-01 00:00:00",
+				"keep":             "yes",
+			},
+		},
+	}
+	_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+	assert.NilError(t, err)
+
+	dev := newTeco()
+	assert.NilError(t, dev.NodeCleanUp(node.Name))
+
+	got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasHandshake := got.Annotations[HandshakeAnnosHami]
+	assert.Equal(t, hasHandshake, false)
+	assert.Equal(t, got.Annotations["keep"], "yes")
+}
+
+func TestCommonWordAndResourceNames(t *testing.T) {
+	dev := newTeco()
+	assert.Equal(t, dev.CommonWord(), TecoCommonWord)
+	assert.Equal(t, dev.GetResourceNames().ResourceCountName, "tecorigin.com/gpucore")
 }
