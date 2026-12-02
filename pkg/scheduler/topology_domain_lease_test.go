@@ -139,21 +139,56 @@ func TestTopologyHardGangLease(t *testing.T) {
 	_, _, ok = topologyHardGangLease(soft)
 	assert.False(t, ok, "soft mode must not require Domain Lease")
 
-	// Without a topology view, Filter cannot claim; Bind must not ProtectBind.
+	// Without a claim or Filter admission, Bind must not ProtectBind — including
+	// the last-member path after restart where Filter never claims.
 	bare := NewScheduler()
 	_, _, ok = bare.topologyHardGangNeedsLease(hard)
-	assert.False(t, ok, "hard gang without a topology view must not require a lease")
+	assert.False(t, ok, "hard gang without a claim or admission must not require a lease")
 
 	withTopo := topologyTestScheduler(t, gangFabric())
 	_, _, ok = withTopo.topologyHardGangNeedsLease(hard)
-	assert.True(t, ok, "hard gang with a live topology view needs Domain Lease")
+	assert.False(t, ok, "a live topology view alone must not require Domain Lease")
+
+	domain := withTopo.topologySnapshot().tree.Chain("gang-a")[1].String()
+	group := topologyGroupKey(hard)
+	require.True(t, withTopo.topologyDomainLease.TryClaim(domain, group, 2, nil, []string{"gang-a", "gang-b"}))
+	_, _, ok = withTopo.topologyHardGangNeedsLease(hard)
+	assert.True(t, ok, "an owned Domain Lease claim requires ProtectBind")
 
 	// After Filter claimed, clearing the topology view (leadership loss) must
 	// still require ProtectBind via the admission marker.
-	withTopo.markTopologyGangLeaseAdmitted(hard.UID, topologyGroupKey(hard))
+	withTopo.topologyDomainLease.Release(group)
+	withTopo.markTopologyGangLeaseAdmitted(hard.UID, group)
 	withTopo.topology.Store(nil)
 	_, _, ok = withTopo.topologyHardGangNeedsLease(hard)
 	assert.True(t, ok, "Filter-admitted hard gang must keep the lease check without a view")
+}
+
+// TestTopologyHardGangNeedsLeaseLastMemberAfterRestart covers a size-two gang
+// that already has one bound member when the scheduler restarts: Filter skips
+// Domain Lease for remaining==1, so Bind must not demand ProtectBind.
+func TestTopologyHardGangNeedsLeaseLastMemberAfterRestart(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	bound := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+		util.TopologyHighestTierAnnotationKey: "1",
+		util.TopologyGangSizeAnnotationKey:    "2",
+	}, map[string]string{"job-name": "train"})
+	bound.Name = "bound"
+	bound.UID = "bound-uid"
+	bound.Spec.NodeName = "gang-a"
+
+	pending := bound.DeepCopy()
+	pending.Name = "pending"
+	pending.UID = "pending-uid"
+	pending.Spec.NodeName = ""
+
+	require.True(t, scheduler.podManager.AddPod(bound, "gang-a", nil))
+	_, placedMembers, _, _ := scheduler.topologyGroupPlacement(pending, topologyGroupKey(pending))
+	require.Equal(t, 1, placedMembers, "one bound member leaves remaining==1")
+
+	_, _, ok := scheduler.topologyHardGangNeedsLease(pending)
+	assert.False(t, ok, "unclaimed last member after restart must bind without ProtectBind")
 }
 
 // TestReconcileTopologyGangLeaseUsesCachedPodAnnotations covers removal

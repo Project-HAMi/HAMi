@@ -250,9 +250,9 @@ func topologyGangSize(task *corev1.Pod) int {
 }
 
 // topologyHardGangLease reports whether pod is a hard-mode topology gang that
-// can take Domain Lease protection. Soft mode is ranking-only. Callers that
-// claim or ProtectBind must also require a live topology view via
-// topologyHardGangNeedsLease so Filter and Bind agree when topology is off.
+// can take Domain Lease protection. Soft mode is ranking-only. Bind callers
+// must also consult topologyHardGangNeedsLease so ProtectBind runs only for
+// Filter admissions that actually claimed (or still own) a lease.
 func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
 	if pod == nil {
 		return "", 0, false
@@ -276,17 +276,17 @@ func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
 }
 
 // topologyHardGangNeedsLease is true when Bind must ProtectBind for pod.
-// A live topology view means Filter can claim. If the view was cleared after
-// Filter (for example leadership loss), a live claim or a Filter admission
-// marker still requires the lease check so an expired admission cannot bind.
-// Hard gangs that never saw a topology view (no claim, no marker) skip it.
+// Filter only creates a Domain Lease when more than one member remains; the
+// last-member path returns without claiming. Bind therefore requires a lease
+// only when this replica already holds a claim for the group or Filter marked
+// this Pod as admitted. A live topology view alone is not enough: after a
+// restart, a size-two gang with one bound member takes the unclaimed path and
+// must still bind. Previously marked admissions keep the check even when the
+// topology view is later cleared (for example leadership loss).
 func (s *Scheduler) topologyHardGangNeedsLease(pod *corev1.Pod) (group string, size int, ok bool) {
 	group, size, ok = topologyHardGangLease(pod)
 	if !ok || s == nil {
 		return group, size, false
-	}
-	if s.topologySnapshot() != nil {
-		return group, size, true
 	}
 	if s.topologyDomainLease != nil && s.topologyDomainLease.Owns(group) {
 		return group, size, true
