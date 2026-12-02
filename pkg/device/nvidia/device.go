@@ -973,38 +973,10 @@ func (dev *NvidiaGPUDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceU
 	return nil
 }
 
-func fitQuota(pod *corev1.Pod, tmpDevs map[string]device.ContainerDevices, allocated *device.PodDevices, ns string, devUUID string, memreq int64, coresreq int64) bool {
-	hypo := device.PodDevices{}
-	if allocated != nil {
-		for devType, podSingle := range *allocated {
-			hypo[devType] = append(device.PodSingleDevice{}, podSingle...)
-		}
-	}
-	cur := append(device.ContainerDevices{}, tmpDevs[NvidiaGPUDevice]...)
-	cur = append(cur, device.ContainerDevice{
-		UUID:      devUUID,
-		Type:      NvidiaGPUDevice,
-		Usedmem:   memreq,
-		Usedcores: coresreq,
-	})
-	hypo[NvidiaGPUDevice] = append(hypo[NvidiaGPUDevice], cur)
-
-	var mem, core int64
-	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypo)[NvidiaGPUDevice] {
-		for _, val := range ctrDevs {
-			mem += val.Usedmem
-			core += val.Usedcores
-		}
-	}
-
-	klog.V(4).Infoln("Allocating...", mem, "cores", core)
-	return device.GetLocalCache().FitQuotaForPod(pod, mem, core, NvidiaGPUDevice)
-}
-
 // fitQuotaForDevices verifies that the cumulative allocation of devs satisfies the namespace quota.
-func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated *device.PodDevices, ns string, devType string) bool {
+func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated *device.PodDevices, devType string) bool {
 	for i, c := range devs {
-		if !fitQuota(pod, map[string]device.ContainerDevices{devType: devs[:i]}, allocated, ns, c.UUID, c.Usedmem, c.Usedcores) {
+		if !device.FitPodQuota(pod, allocated, devType, devs[:i], c) {
 			return false
 		}
 	}
@@ -1175,7 +1147,8 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if needTopology {
 			quotaDevs = nil
 		}
-		if !fitQuota(pod, quotaDevs, allocated, pod.Namespace, dev.ID, usedmem, usedcores) {
+		candidate := device.ContainerDevice{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: usedmem, Usedcores: usedcores}
+		if !device.FitPodQuota(pod, allocated, NvidiaGPUDevice, quotaDevs[NvidiaGPUDevice], candidate) {
 			reason[common.ResourceQuotaNotFit]++
 			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", coresreq)
 			continue
@@ -1289,7 +1262,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			if originReq == 1 {
 				if len(tmpDevs[k.Type]) >= 1 {
 					lowestDevices := computeWorstSingleCard(nodeInfo, request, tmpDevs)
-					if !fitQuotaForDevices(pod, lowestDevices, allocated, pod.Namespace, k.Type) {
+					if !fitQuotaForDevices(pod, lowestDevices, allocated, k.Type) {
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
@@ -1318,7 +1291,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				if len(combinations) > 0 {
 					var quotaFit []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, pod.Namespace, k.Type) {
+						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							quotaFit = append(quotaFit, combo)
 						}
 					}
@@ -1343,7 +1316,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				candidates = map[string]device.ContainerDevices{k.Type: distinct}
 			}
 			if len(candidates[k.Type]) == int(originReq) {
-				if !mpsCombinationFits(candidates[k.Type]) || !fitQuotaForDevices(pod, candidates[k.Type], allocated, pod.Namespace, k.Type) {
+				if !mpsCombinationFits(candidates[k.Type]) || !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
 					reason[common.ResourceQuotaNotFit]++
 					return false, tmpDevs, common.GenReason(reason, len(devices))
 				}
@@ -1356,7 +1329,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				if originReq == 1 {
 					// If requesting a device, select the card with the worst connection to other cards (lowest total score).
 					lowestDevices := computeWorstSingleCard(nodeInfo, request, candidates)
-					if !fitQuotaForDevices(pod, lowestDevices, allocated, pod.Namespace, k.Type) {
+					if !fitQuotaForDevices(pod, lowestDevices, allocated, k.Type) {
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
@@ -1367,7 +1340,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 					combinations := generateCombinations(request, candidates)
 					var validCombinations []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, pod.Namespace, k.Type) {
+						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							validCombinations = append(validCombinations, combo)
 						}
 					}

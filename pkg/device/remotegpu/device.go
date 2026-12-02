@@ -323,7 +323,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 			index[d.UUID] = d.Idx
 		}
 	}
-	dev.pool.book(podKey(pod), podHostname(pod), booked, identityOf(pod))
+	dev.pool.book(podKey(pod), podHostname(pod), booked)
 
 	// The pod's server sees only the pod's cards, and numbers them in PCI bus
 	// order, which is the order of the device plugin's NVML indices.
@@ -351,7 +351,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 	// Fit refuses to span two servers, so any card names the node the pod's
 	// server is started on.
 	if len(cards) > 0 {
-		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod), identityOf(pod)); ok {
+		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod)); ok {
 			(*annoinput)[LupineServerAnno] = ep
 			(*annoinput)[ServerDevicesAnno] = strings.Join(physical, ",")
 			return *annoinput
@@ -524,16 +524,6 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 		return fmt.Errorf("the RemoteGPU booking for this pod has expired before Bind")
 	}
 	return nil
-}
-
-// BeginBinding pins an existing booking while the scheduler binds its Pod.
-func (dev *RemoteGPUDevices) BeginBinding(pod *corev1.Pod) bool {
-	return dev.pool.beginBinding(podKey(pod))
-}
-
-// EndBinding releases the Bind pin after the Kubernetes operation finishes.
-func (dev *RemoteGPUDevices) EndBinding(pod *corev1.Pod) {
-	dev.pool.endBinding(podKey(pod))
 }
 
 // reservedServerMatches checks the reserved server against the pod's selector.
