@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net"
@@ -108,25 +109,47 @@ type waiter struct {
 	at              time.Time
 }
 
-// apiNudgePods returns the pods it could not patch, so they are kept for the
-// next fleet change instead of being dropped.
+// apiNudgePods returns pods whose patch may succeed later, so they are kept
+// for the next fleet change. Missing pods and stale UID patches are terminal.
 func apiNudgePods(pods []waiter, rev uint64) []waiter {
 	c := client.GetClient()
 	if c == nil {
 		return pods
 	}
 	var failed []waiter
-	payload := []byte(`{"metadata":{"annotations":{"` + RetryAnno + `":"` + strconv.FormatUint(rev, 10) + `"}}}`)
 	for _, w := range pods {
+		payload, _ := json.Marshal(map[string]any{
+			"metadata": map[string]any{
+				"uid":         w.uid,
+				"annotations": map[string]string{RetryAnno: strconv.FormatUint(rev, 10)},
+			},
+		})
 		ctx, cancel := context.WithTimeout(context.Background(), poolFetchTimeout)
 		_, err := c.CoreV1().Pods(w.namespace).Patch(ctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
 		cancel()
-		if err != nil && !apierrors.IsNotFound(err) {
+		if err != nil && !apierrors.IsNotFound(err) && !invalidPodUID(err) {
 			klog.V(4).InfoS("remotegpu: failed to requeue waiting pod", "pod", w.namespace+"/"+w.name, "error", err)
 			failed = append(failed, w)
 		}
 	}
 	return failed
+}
+
+// invalidPodUID identifies the API server's immutable UID validation error.
+func invalidPodUID(err error) bool {
+	if !apierrors.IsInvalid(err) {
+		return false
+	}
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) || status.Status().Details == nil {
+		return false
+	}
+	for _, cause := range status.Status().Details.Causes {
+		if cause.Field == "metadata.uid" && cause.Type == metav1.CauseTypeFieldValueInvalid {
+			return true
+		}
+	}
+	return false
 }
 
 func apiListLupineNodes(ctx context.Context) ([]corev1.Node, error) {
