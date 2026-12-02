@@ -109,10 +109,24 @@ spec:
             - name: HAMI_NODELOCK_EXPIRE
               value: "{{ .Values.scheduler.nodeLockExpire }}"
           {{- end }}
+          {{- if .Values.scheduler.superpodRackBoost }}
+            - name: HAMI_SUPERPOD_RACK_BOOST
+              value: "{{ .Values.scheduler.superpodRackBoost }}"
+          {{- end }}
           {{- if .Values.global.managedNodeSelectorEnable }}
           {{- range $key, $value := .Values.global.managedNodeSelector }}
             - name: NODE_SELECTOR_{{ $key | upper | replace "-" "_" | replace "/" "_" | replace "." "_" }}
               value: "{{ $value }}"
+          {{- end }}
+          {{- end }}
+          {{- if include "hami.tracing.enabled" . }}
+          {{- $tracingEnvNames := include "hami.tracing.extraEnvNames" . | fromYamlArray }}
+          {{- if and .Values.tracing.otlpEndpoint (not (has "OTEL_EXPORTER_OTLP_ENDPOINT" $tracingEnvNames)) }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.tracing.otlpEndpoint | quote }}
+          {{- end }}
+          {{- with .Values.tracing.extraEnvs }}
+            {{- . | toYaml | nindent 12 }}
           {{- end }}
           {{- end }}
           command:
@@ -139,6 +153,7 @@ spec:
             - --node-scheduler-policy={{ .Values.scheduler.defaultSchedulerPolicy.nodeSchedulerPolicy }}
             - --gpu-scheduler-policy={{ .Values.scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy }}
             - --node-affinity-score-weight={{ .Values.scheduler.defaultSchedulerPolicy.nodeAffinityScoreWeight | default 0 }}
+            - --taint-toleration-score-weight={{ .Values.scheduler.defaultSchedulerPolicy.taintTolerationScoreWeight | default 0 }}
             - --force-overwrite-default-scheduler={{ .Values.scheduler.forceOverwriteDefaultScheduler}}
             - --device-config-file=/device-config.yaml
             - --leader-elect={{ .Values.scheduler.leaderElect }}

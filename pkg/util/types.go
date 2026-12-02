@@ -80,6 +80,10 @@ const (
 	GPUSchedulerPolicyMutex SchedulerPolicyName = "mutex"
 	// GPUSchedulerPolicyNuma is GPU use numa scheduler, chained as a sort key alongside binpack/spread.
 	GPUSchedulerPolicyNuma SchedulerPolicyName = "numa"
+	// NodeSchedulerPolicySuperpod is a node-level filter that converges pods
+	// with the same taskid into the same superpod. It is consumed via
+	// PolicyContains in the scheduler's filter stage, not as a sort key.
+	NodeSchedulerPolicySuperpod SchedulerPolicyName = "superpod"
 )
 
 const (
@@ -93,6 +97,36 @@ const (
 	// reconciles the scheduler-selected GPU with the NUMA-aligned replica
 	// preferred by kubelet's Topology Manager. See NumaAlignmentMode.
 	NumaAlignmentAnnotationKey = "hami.io/numa-alignment"
+
+	// TaskIDLabel groups pods of the same logical task for superpod convergence.
+	TaskIDLabel = "hami.io/taskid"
+	// SuperPodIDLabel is the node label identifying the superpod, usable as podAffinity topologyKey.
+	SuperPodIDLabel = "hami.io/superpodid"
+	// RackIDLabel is the optional node label identifying the rack within a superpod.
+	RackIDLabel = "hami.io/rackid"
+	// SuperpodTotalRequestLabel explicitly declares the task's total device request, overriding automatic aggregation.
+	SuperpodTotalRequestLabel = "hami.io/superpod-total-request"
+
+	// TopologyModeAnnotationKey opts a Pod into topology-aware scheduling.
+	// See TopologyModeHard and TopologyModeSoft.
+	TopologyModeAnnotationKey = "hami.io/topology-mode"
+	// TopologyHighestTierAnnotationKey caps how far up the interconnect
+	// hierarchy a hard-mode Pod may stretch from its group (LCA tier).
+	TopologyHighestTierAnnotationKey = "hami.io/topology-highest-tier-allowed"
+	// TopologyGroupAnnotationKey overrides how the co-located Pod group is
+	// identified; without it the scheduler derives the group from job labels
+	// or the controlling owner.
+	TopologyGroupAnnotationKey = "hami.io/topology-group"
+)
+
+// Topology modes accepted by TopologyModeAnnotationKey and --topology-mode.
+const (
+	// TopologyModeHard rejects every node that would place the Pod outside the
+	// allowed LCA tier of its group.
+	TopologyModeHard = "hard"
+	// TopologyModeSoft keeps every fitting node eligible and only ranks closer
+	// nodes higher.
+	TopologyModeSoft = "soft"
 )
 
 func (s SchedulerPolicyName) String() string {

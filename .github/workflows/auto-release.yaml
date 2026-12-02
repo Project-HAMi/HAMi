@@ -159,7 +159,7 @@ jobs:
     secrets: inherit
 
   release-chart:
-    needs: [ensure-tag]
+    needs: [ensure-tag,release-image]
     # pushes to github_pages with API_TOKEN_GITHUB, not GITHUB_TOKEN
     permissions:
       contents: read

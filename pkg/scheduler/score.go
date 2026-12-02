@@ -69,7 +69,7 @@ func isMIGRequest(request device.ContainerDeviceRequest, devices []*device.Devic
 		return false
 	}
 	if pod != nil {
-		if mode, ok := pod.GetAnnotations()[nvidia.AllocateMode]; ok && !strings.Contains(mode, nvidia.MigMode) {
+		if mode, ok := pod.GetAnnotations()[nvidia.AllocateMode]; ok && !nvidia.MatchesOperatingMode(mode, nvidia.MigMode) {
 			return false
 		}
 	}
@@ -203,6 +203,33 @@ func resolvePreferredNodeAffinity(task *corev1.Pod) *policy.PreferredNodeAffinit
 		klog.Warningf("ignoring invalid preferred nodeAffinity terms on pod %s/%s: %v", task.Namespace, task.Name, err)
 	}
 	return parsed
+}
+
+// applyTaintTolerationScore penalizes candidate nodes for the PreferNoSchedule
+// taints the pod does not tolerate. It runs after every node is scored because
+// the penalty is normalized by the highest untolerated count among the nodes
+// that fit, the same way kube-scheduler's TaintToleration plugin normalizes.
+// Taints are read from the informer's copy of the node, so `kubectl taint`
+// takes effect without waiting for a device handshake. It does nothing when
+// --taint-toleration-score-weight is 0.
+func (s *Scheduler) applyTaintTolerationScore(res *policy.NodeScoreList, task *corev1.Pod) {
+	weight := config.TaintTolerationScoreWeight
+	if weight == 0 || len(res.NodeList) == 0 {
+		return
+	}
+	tolerations := policy.PreferNoScheduleTolerations(task.Spec.Tolerations)
+	counts := make([]int, len(res.NodeList))
+	maxCount := 0
+	for i, ns := range res.NodeList {
+		counts[i] = policy.CountIntolerablePreferNoScheduleTaints(s.currentNode(ns.NodeID, ns.Node), tolerations)
+		maxCount = max(maxCount, counts[i])
+	}
+	if maxCount == 0 {
+		return
+	}
+	for i, ns := range res.NodeList {
+		ns.AddTaintTolerationScore(counts[i], maxCount, res.Policy, weight)
+	}
 }
 
 type peakUsageSnapshot struct {
@@ -461,7 +488,7 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 		return nodeScoreResult{reason: reason}
 	}
 	if cores := neuronReservedCores(task, score.Devices[awsneuron.AWSNeuronDevice]); cores > 0 &&
-		!s.quotaManager.FitQuota(task.Namespace, 0, cores, awsneuron.AWSNeuronDevice) {
+		!s.quotaManager.FitQuotaForPod(task, 0, cores, awsneuron.AWSNeuronDevice) {
 		return nodeScoreResult{reason: "AWS NeuronCore quota exceeded"}
 	}
 
@@ -502,6 +529,16 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 		NodeList: make([]*policy.NodeScore, 0),
 	}
 
+	superpodCtx := s.prepareSuperpodContext(task, userNodePolicy)
+	if err := s.applySuperpodFilter(superpodCtx, task, nodes, failedNodes); err != nil {
+		return nil, err
+	}
+
+	// Soft/hard topology rules for this pod. The plan is nil, and both calls
+	// then do nothing, unless the pod opted in and belongs to a group.
+	topoPlan := s.topologyPlanFor(task)
+	s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
+
 	wg := sync.WaitGroup{}
 	fitNodesMutex := sync.Mutex{}
 	failedNodesMutex := sync.Mutex{}
@@ -531,6 +568,10 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 				failedNodesMutex.Unlock()
 
 			default:
+				if superpodCtx != nil {
+					currentNode := s.currentNode(nodeID, node.Node)
+					result.score.Score = applySuperpodRackBoost(superpodCtx, currentNode, nodeID, result.score.Score, userNodePolicy)
+				}
 				fitNodesMutex.Lock()
 				res.NodeList = append(res.NodeList, result.score)
 				fitNodesMutex.Unlock()
@@ -539,6 +580,9 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	}
 	wg.Wait()
 	close(errCh)
+
+	s.applyTaintTolerationScore(&res, task)
+	s.applyTopologyScore(topoPlan, task, &res)
 
 	if recordEvents && len(res.NodeList) == 0 {
 		s.recordFilteringFailures(task, failureReason)

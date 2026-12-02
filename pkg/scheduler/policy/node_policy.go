@@ -18,13 +18,16 @@ package policy
 
 import (
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
@@ -50,11 +53,54 @@ func (l NodeScoreList) Swap(i, j int) {
 }
 
 func (l NodeScoreList) Less(i, j int) bool {
-	if l.Policy == util.NodeSchedulerPolicySpread.String() {
+	if effectiveNodeSortKey(l.Policy) == util.NodeSchedulerPolicySpread {
 		return l.NodeList[i].Score > l.NodeList[j].Score
 	}
 	// default policy is Binpack
 	return l.NodeList[i].Score < l.NodeList[j].Score
+}
+
+// primaryNodeSortKey returns the first recognized node sort key without
+// allocating. Filtering policies such as superpod are skipped.
+func primaryNodeSortKey(policy string) util.SchedulerPolicyName {
+	for len(policy) > 0 {
+		part := policy
+		if comma := strings.IndexByte(policy, ','); comma >= 0 {
+			part = policy[:comma]
+			policy = policy[comma+1:]
+		} else {
+			policy = ""
+		}
+
+		switch strings.TrimSpace(part) {
+		case util.NodeSchedulerPolicyBinpack.String():
+			return util.NodeSchedulerPolicyBinpack
+		case util.NodeSchedulerPolicySpread.String():
+			return util.NodeSchedulerPolicySpread
+		}
+	}
+	return ""
+}
+
+func effectiveNodeSortKey(policy string) util.SchedulerPolicyName {
+	if key := primaryNodeSortKey(policy); key != "" {
+		return key
+	}
+	if key := primaryNodeSortKey(config.NodeSchedulerPolicy); key != "" {
+		return key
+	}
+	return util.NodeSchedulerPolicyBinpack
+}
+
+// NodePolicyUsesSpread reports whether spread is the primary node sort key.
+func NodePolicyUsesSpread(policy string) bool {
+	return effectiveNodeSortKey(policy) == util.NodeSchedulerPolicySpread
+}
+
+// nodeScorePolicy returns the primary node sort key for device scorers.
+// Filtering policies such as superpod are not device scoring strategies.
+func nodeScorePolicy(policy string) string {
+	return effectiveNodeSortKey(policy).String()
 }
 
 // policyNeutralScorer is an optional interface a device backend may implement to
@@ -70,6 +116,7 @@ type policyNeutralScorer interface {
 
 func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string) {
 	devScore := float32(0)
+	scorePolicy := nodeScorePolicy(policy)
 	for idx, val := range ns.Devices {
 		dev, ok := device.GetDevices()[idx]
 		if !ok || dev == nil {
@@ -77,16 +124,16 @@ func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string
 			continue
 		}
 
-		score := dev.ScoreNode(ns.Node, val, previous, policy)
+		score := dev.ScoreNode(ns.Node, val, previous, scorePolicy)
 
 		// Backends implementing policyNeutralScorer return policy-independent
-		// "higher is better" scores. For the Spread policy (which selects the
-		// lowest score), we invert the score to preserve the ranking.
+		// "higher is better" scores. For Spread (which selects the lowest
+		// score), we invert the score to preserve the ranking.
 		// We also apply a weight of 10000 to ensure device scores dominate
 		// the base node score.
 		if _, ok := dev.(policyNeutralScorer); ok {
 			weight := float32(10000)
-			if policy == util.NodeSchedulerPolicySpread.String() {
+			if NodePolicyUsesSpread(policy) {
 				weight = -10000
 			}
 			score = weight * score
@@ -204,9 +251,68 @@ func (ns *NodeScore) AddNodeAffinityScore(pref *PreferredNodeAffinity, policy st
 	matched := pref.terms.Score(ns.Node)
 	r := float32(matched) / float32(pref.totalWeight)
 	bonus := weight * r
-	if policy == util.NodeSchedulerPolicySpread.String() {
+	if NodePolicyUsesSpread(policy) {
 		bonus = -bonus
 	}
 	ns.Score += bonus
 	klog.V(2).Infof("node %s affinity matched %d/%d, bonus %f, score %f", ns.NodeID, matched, pref.totalWeight, bonus, ns.Score)
+}
+
+// PreferNoScheduleTolerations returns the pod tolerations that can tolerate a
+// PreferNoSchedule taint, that is those with an empty effect (any effect) or
+// PreferNoSchedule. It mirrors the filtering the kube-scheduler TaintToleration
+// score plugin applies before counting taints, and is computed once per pod.
+func PreferNoScheduleTolerations(tolerations []corev1.Toleration) []corev1.Toleration {
+	var out []corev1.Toleration
+	for _, t := range tolerations {
+		if t.Effect == "" || t.Effect == corev1.TaintEffectPreferNoSchedule {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// CountIntolerablePreferNoScheduleTaints counts the node's PreferNoSchedule
+// taints that none of the given tolerations tolerates. NoSchedule and NoExecute
+// taints are not counted: kube-scheduler drops such nodes in its own Filter
+// before calling the extender.
+//
+// Tolerations using the Gt/Lt operators are evaluated: the API server only
+// admits them when the TaintTolerationComparisonOperators feature is enabled,
+// so a pod carrying one was accepted with the feature on.
+func CountIntolerablePreferNoScheduleTaints(node *corev1.Node, tolerations []corev1.Toleration) int {
+	if node == nil {
+		return 0
+	}
+	count := 0
+	for i := range node.Spec.Taints {
+		taint := &node.Spec.Taints[i]
+		if taint.Effect != corev1.TaintEffectPreferNoSchedule {
+			continue
+		}
+		if !corev1helpers.TolerationsTolerateTaint(klog.Background(), tolerations, taint, true) {
+			count++
+		}
+	}
+	return count
+}
+
+// AddTaintTolerationScore applies a penalty of weight * (count / maxCount),
+// where count is this node's untolerated PreferNoSchedule taints and maxCount
+// the highest such count among the candidate nodes, as kube-scheduler's
+// TaintToleration plugin normalizes. The node with the most untolerated taints
+// loses exactly weight and a node without any is unchanged. Binpack picks the
+// highest score and spread the lowest, so the penalty is negated under spread
+// to keep steering the pod away from the tainted node.
+func (ns *NodeScore) AddTaintTolerationScore(count, maxCount int, policy string, weight float32) {
+	if count <= 0 || maxCount <= 0 {
+		return
+	}
+	// Normalize first so a large finite weight cannot overflow float32 before the division.
+	penalty := weight * (float32(count) / float32(maxCount))
+	if policy == util.NodeSchedulerPolicySpread.String() {
+		penalty = -penalty
+	}
+	ns.Score -= penalty
+	klog.V(2).Infof("node %s untolerated PreferNoSchedule taints %d/%d, penalty %f, score %f", ns.NodeID, count, maxCount, penalty, ns.Score)
 }

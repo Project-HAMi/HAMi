@@ -22,8 +22,16 @@ import (
 	"strings"
 )
 
-// DeviceCordonAnnotation is a node annotation holding a comma-separated list of
-// device UUIDs that must not receive new pods.
+// DeviceCordonAnnotation is a node annotation holding a comma-separated list
+// of device UUIDs that a backend's Fit should treat as unavailable for new
+// pods, without affecting pods already running on those devices. It's a
+// live, per-GPU equivalent of `kubectl cordon`, but it's only enforced by
+// backends that call CordonedDevices (currently nvidia and amd) — other
+// vendor backends don't check it. That's different from NVIDIA's
+// FilterDeviceToRegister, which excludes a device from the device plugin's
+// registration entirely at plugin startup; this instead takes effect after
+// the scheduler's node cache observes the update, and needs no
+// device-plugin restart.
 const DeviceCordonAnnotation = "hami.io/device-cordon"
 
 // CordonedDevices parses DeviceCordonAnnotation off a node's annotations into a UUID set.
@@ -51,6 +59,7 @@ const (
 	ExclusiveDeviceAllocateConflict   = "ExclusiveDeviceAllocateConflict"
 	CardNotFoundCustomFilterRule      = "CardNotFoundCustomFilterRule"
 	CardMigTopologyInfeasible         = "CardMigTopologyInfeasible"
+	CardMPSV3Incompatible             = "CardMPSV3Incompatible"
 	NodeInsufficientDevice            = "NodeInsufficientDevice"
 	NodeRequiresAllDevices            = "NodeRequiresAllDevices"
 	AllocatedCardsInsufficientRequest = "AllocatedCardsInsufficientRequest"
@@ -58,6 +67,11 @@ const (
 	NodeFitPod                        = "NodeFitPod"
 	ResourceQuotaNotFit               = "ResourceQuotaNotFit"
 	ModeNotFit                        = "ModeNotFit"
+	SuperpodNodeOutside               = "SuperpodNodeOutside"
+	SuperpodMismatch                  = "SuperpodMismatch"
+	SuperpodInsufficientCapacity      = "SuperpodInsufficientCapacity"
+	SuperpodNotBestFit                = "SuperpodNotBestFit"
+	HyperNodeTierNotFit               = "HyperNodeTierNotFit"
 )
 
 func GenReason(reasons map[string]int, cards int) string {

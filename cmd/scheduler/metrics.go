@@ -17,11 +17,13 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -158,6 +160,15 @@ var remoteGPUPool = func() []remotegpu.PoolDevice {
 		return nil
 	}
 	return dev.Inspect()
+}
+
+// remoteGPUServers reads the lupine servers the same way. Swappable for tests.
+var remoteGPUServers = func() []remotegpu.PoolServer {
+	dev, ok := device.GetDevices()[remotegpu.RemoteGPUDevice].(*remotegpu.RemoteGPUDevices)
+	if !ok {
+		return nil
+	}
+	return dev.InspectServers()
 }
 
 // collectNodeMetrics emits node-level GPU metrics (memory/core limits and
@@ -352,8 +363,8 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 func (cc ClusterManagerCollector) collectQuotaMetrics(ch chan<- prometheus.Metric, legacy bool) {
 	quotaUsedDesc := prometheus.NewDesc(
 		"hami_resource_quota_used",
-		"resourcequota usage for a certain device (DEPRECATED: the limit label is deprecated in v2.11.0, removed in v2.12.0; use hami_resource_quota_limit instead)",
-		[]string{"namespace", "quota_name", "limit"}, nil,
+		"resourcequota usage for a certain device",
+		[]string{"namespace", "quota_name"}, nil,
 	)
 	quotaLimitDesc := prometheus.NewDesc(
 		"hami_resource_quota_limit",
@@ -364,13 +375,13 @@ func (cc ClusterManagerCollector) collectQuotaMetrics(ch chan<- prometheus.Metri
 	if legacy {
 		legacyQuotaUsed = prometheus.NewDesc(
 			"QuotaUsed",
-			"resourcequota usage for a certain device (DEPRECATED: the limit label is deprecated in v2.11.0, removed in v2.12.0; use hami_resource_quota_limit instead)",
-			[]string{"quotanamespace", "quotaName", "limit"}, nil,
+			"resourcequota usage for a certain device",
+			[]string{"quotanamespace", "quotaName"}, nil,
 		)
 	}
 	for ns, val := range cc.metricsProvider.GetQuotaManager().GetResourceQuota() {
 		for quotaname, q := range *val {
-			if err := sendMetric(ch, quotaUsedDesc, prometheus.GaugeValue, float64(q.Used), ns, quotaname, fmt.Sprint(q.Limit)); err != nil {
+			if err := sendMetric(ch, quotaUsedDesc, prometheus.GaugeValue, float64(q.Used), ns, quotaname); err != nil {
 				klog.V(4).Infof("Failed to send quotaUsedDesc metric: %v", err)
 			}
 			if q.LimitSet {
@@ -379,7 +390,7 @@ func (cc ClusterManagerCollector) collectQuotaMetrics(ch chan<- prometheus.Metri
 				}
 			}
 			if legacy {
-				sendLegacyMetric(ch, legacyQuotaUsed, prometheus.GaugeValue, float64(q.Used), ns, quotaname, fmt.Sprint(q.Limit))
+				sendLegacyMetric(ch, legacyQuotaUsed, prometheus.GaugeValue, float64(q.Used), ns, quotaname)
 			}
 		}
 	}
@@ -470,41 +481,71 @@ func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.M
 	}
 }
 
-// collectRemoteGPUMetrics exports the lupine fleet once, keyed by the server
-// that owns each card rather than the client nodes that can reach it. A card
-// is handed out whole, so allocation is a flag and allocated memory is either
-// the whole card or nothing.
-func (cc ClusterManagerCollector) collectRemoteGPUMetrics(ch chan<- prometheus.Metric) {
-	labels := []string{"server", "endpoint", "device_uuid", "device_index", "device_type"}
-	memoryLimitDesc := prometheus.NewDesc(
+var (
+	remoteGPULabels          = []string{"server", "endpoint", "device_uuid", "device_index", "device_type"}
+	remoteGPUMemoryLimitDesc = prometheus.NewDesc(
 		"hami_remote_gpu_memory_limit_bytes",
 		"Device memory limit for a lupine-served GPU",
-		labels, nil,
+		remoteGPULabels, nil,
 	)
-	allocatedDesc := prometheus.NewDesc(
+	remoteGPUAllocatedDesc = prometheus.NewDesc(
 		"hami_remote_gpu_allocated",
 		"1 if a pod holds this lupine-served GPU, 0 if it is free",
-		labels, nil,
+		remoteGPULabels, nil,
 	)
-	overviewDesc := prometheus.NewDesc(
+	remoteGPUOverviewDesc = prometheus.NewDesc(
 		"hami_remote_gpu_overview",
 		"Memory allocated on a lupine-served GPU, with its server and capacity",
 		[]string{"server", "endpoint", "device_uuid", "device_index", "device_cores", "device_memory_limit", "device_type"}, nil,
 	)
+	remoteGPUServerUpDesc = prometheus.NewDesc(
+		"hami_remote_gpu_server_up",
+		"1 if the scheduler's last read of a lupine server's /metrics succeeded with NVML up, 0 otherwise; reported once the server has answered",
+		[]string{"server", "endpoint"}, nil,
+	)
+	remoteGPUServerLastSuccessDesc = prometheus.NewDesc(
+		"hami_remote_gpu_server_last_scrape_success_timestamp_seconds",
+		"Time of the scheduler's last successful read of a lupine server's /metrics",
+		[]string{"server", "endpoint"}, nil,
+	)
+)
+
+// collectRemoteGPUMetrics exports the lupine fleet once, keyed by the server
+// that owns each card rather than the client nodes that can reach it. The
+// descriptors are built once, so a cluster without remote GPUs pays nothing per
+// scrape.
+func (cc ClusterManagerCollector) collectRemoteGPUMetrics(ch chan<- prometheus.Metric) {
 	for _, pd := range remoteGPUPool() {
 		d := pd.Device
-		allocated, usedmem := 0.0, int64(0)
+		allocated, usedmem := 0.0, pd.Usedmem
 		if pd.Reserved {
-			allocated, usedmem = 1, d.Devmem
+			allocated = 1
 		}
-		if err := sendMetric(ch, memoryLimitDesc, prometheus.GaugeValue, mibToBytes(d.Devmem), pd.Server, pd.Endpoint, d.ID, fmt.Sprint(d.Index), d.Type); err != nil {
+		if err := sendMetric(ch, remoteGPUMemoryLimitDesc, prometheus.GaugeValue, mibToBytes(d.Devmem), pd.Server, pd.Endpoint, d.ID, fmt.Sprint(d.Index), d.Type); err != nil {
 			klog.V(4).Infof("Failed to send hami_remote_gpu_memory_limit_bytes metric: %v", err)
 		}
-		if err := sendMetric(ch, allocatedDesc, prometheus.GaugeValue, allocated, pd.Server, pd.Endpoint, d.ID, fmt.Sprint(d.Index), d.Type); err != nil {
+		if err := sendMetric(ch, remoteGPUAllocatedDesc, prometheus.GaugeValue, allocated, pd.Server, pd.Endpoint, d.ID, fmt.Sprint(d.Index), d.Type); err != nil {
 			klog.V(4).Infof("Failed to send hami_remote_gpu_allocated metric: %v", err)
 		}
-		if err := sendMetric(ch, overviewDesc, prometheus.GaugeValue, mibToBytes(usedmem), pd.Server, pd.Endpoint, d.ID, fmt.Sprint(d.Index), fmt.Sprint(d.Devcore), fmt.Sprint(d.Devmem), d.Type); err != nil {
+		if err := sendMetric(ch, remoteGPUOverviewDesc, prometheus.GaugeValue, mibToBytes(usedmem), pd.Server, pd.Endpoint, d.ID, fmt.Sprint(d.Index), fmt.Sprint(d.Devcore), fmt.Sprint(d.Devmem), d.Type); err != nil {
 			klog.V(4).Infof("Failed to send hami_remote_gpu_overview metric: %v", err)
+		}
+	}
+	for _, s := range remoteGPUServers() {
+		// A server node's own port is left to a server run outside the chart.
+		// Until one answers there, there is no server to call down.
+		if s.LastSuccess.IsZero() {
+			continue
+		}
+		up := 0.0
+		if s.Up {
+			up = 1
+		}
+		if err := sendMetric(ch, remoteGPUServerUpDesc, prometheus.GaugeValue, up, s.Server, s.Endpoint); err != nil {
+			klog.V(4).Infof("Failed to send hami_remote_gpu_server_up metric: %v", err)
+		}
+		if err := sendMetric(ch, remoteGPUServerLastSuccessDesc, prometheus.GaugeValue, float64(s.LastSuccess.Unix()), s.Server, s.Endpoint); err != nil {
+			klog.V(4).Infof("Failed to send hami_remote_gpu_server_last_scrape_success_timestamp_seconds metric: %v", err)
 		}
 	}
 }
@@ -580,21 +621,24 @@ func NewClusterManager(zone string, reg prometheus.Registerer, metricsProvider s
 
 // startMetricsServer binds the metrics address before serving so startup
 // failures are synchronous. Runtime serving errors are reported to errCh.
-func startMetricsServer(bindAddress string, metricsProvider schedulerMetricsProvider, legacyMetrics bool, errCh chan<- error) (net.Listener, error) {
+func startMetricsServer(ctx context.Context, wg *sync.WaitGroup, bindAddress string, metricsProvider schedulerMetricsProvider, legacyMetrics bool, errCh chan<- error) (net.Listener, error) {
 	listener, err := listenTCP("tcp", bindAddress)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on the metrics address %s: %w", bindAddress, err)
 	}
 	klog.InfoS("Metrics listener initialized", "address", listener.Addr())
-	go func() {
-		errCh <- fmt.Errorf("metrics server error: %w", initMetrics(listener, metricsProvider, legacyMetrics))
-	}()
+	wg.Go(func() {
+		if err := initMetrics(ctx, listener, metricsProvider, legacyMetrics); err != nil {
+			errCh <- fmt.Errorf("metrics server error: %w", err)
+		}
+	})
 	return listener, nil
 }
 
 // initMetrics registers the scheduler collectors and serves them on listener
-// until the HTTP server returns an error. The caller owns the listener.
-func initMetrics(listener net.Listener, metricsProvider schedulerMetricsProvider, legacyMetrics bool) error {
+// until ctx is canceled or the HTTP server returns an error. The caller owns
+// the listener.
+func initMetrics(ctx context.Context, listener net.Listener, metricsProvider schedulerMetricsProvider, legacyMetrics bool) error {
 	klog.Info("Initializing metrics for scheduler")
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(versionmetrics.NewBuildInfoCollector())
@@ -603,7 +647,7 @@ func initMetrics(listener net.Listener, metricsProvider schedulerMetricsProvider
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-	return serve(listener, mux, nil)
+	return serve(ctx, listener, mux, nil)
 }
 
 func sendLegacyMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, valueType prometheus.ValueType, value float64, labels ...string) {

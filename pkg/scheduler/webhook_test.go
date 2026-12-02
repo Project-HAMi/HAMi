@@ -559,6 +559,61 @@ func addQuota(t *testing.T, qm *device.QuotaManager, ns, resourceName, limit str
 	})
 }
 
+// A quota scoped to one PriorityClass used to be skipped, so admission let
+// pods of that class past its limit.
+func TestFitResourceQuotaScopedQuota(t *testing.T) {
+	config.SchedulerName = "hami-scheduler"
+	sConfig := &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName:            "nvidia.com/gpu",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			DefaultGPUNum:                1,
+			MemoryFactor:                 1,
+		},
+	}
+	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	ns := "scoped-quota"
+	qm := device.NewQuotaManager()
+	rq := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "high", Namespace: ns},
+		Spec: corev1.ResourceQuotaSpec{
+			Hard: corev1.ResourceList{"limits.nvidia.com/gpumem": resource.MustParse("2000")},
+			ScopeSelector: &corev1.ScopeSelector{MatchExpressions: []corev1.ScopedResourceSelectorRequirement{{
+				ScopeName: corev1.ResourceQuotaScopePriorityClass, Operator: corev1.ScopeSelectorOpIn, Values: []string{"high"},
+			}}},
+		},
+	}
+	qm.AddQuota(rq)
+	t.Cleanup(func() { qm.DelQuota(rq) })
+
+	pod := func(priorityClass string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns},
+			Spec: corev1.PodSpec{
+				PriorityClassName: priorityClass,
+				Containers: []corev1.Container{{
+					Name: "main",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+						"nvidia.com/gpu":    resource.MustParse("1"),
+						"nvidia.com/gpumem": resource.MustParse("8000"),
+					}},
+				}},
+			},
+		}
+	}
+	if err := fitResourceQuota(pod("high")); err == nil {
+		t.Error("a high pod asking for 8000 MiB passed a 2000 MiB quota scoped to high")
+	}
+	if err := fitResourceQuota(pod("low")); err != nil {
+		t.Errorf("a low pod was denied by a quota scoped to high: %v", err)
+	}
+}
+
 // Quota used to be checked for NVIDIA only, so a namespace limit on any other
 // vendor's memory or cores was silently ignored.
 func TestFitResourceQuotaNonNvidia(t *testing.T) {
@@ -1400,8 +1455,20 @@ func TestHandleSchedulerPolicyAnnotation(t *testing.T) {
 			wantMessage: util.GPUSchedulerPolicyAnnotationKey,
 		},
 		{
-			name:        "node policy chain is denied",
+			name:        "conflicting node sort keys are denied",
 			annotations: map[string]string{util.NodeSchedulerPolicyAnnotationKey: "binpack,spread"},
+			hasResource: true,
+			wantDenied:  true,
+			wantMessage: util.NodeSchedulerPolicyAnnotationKey,
+		},
+		{
+			name:        "superpod and binpack chain is admitted",
+			annotations: map[string]string{util.NodeSchedulerPolicyAnnotationKey: "superpod,binpack"},
+			hasResource: true,
+		},
+		{
+			name:        "unknown node policy is denied",
+			annotations: map[string]string{util.NodeSchedulerPolicyAnnotationKey: "binpack,unknown"},
 			hasResource: true,
 			wantDenied:  true,
 			wantMessage: util.NodeSchedulerPolicyAnnotationKey,
@@ -1444,6 +1511,135 @@ func TestHandleSchedulerPolicyAnnotation(t *testing.T) {
 				t.Fatalf("expected admission, got denied: %+v", resp.Result)
 			}
 		})
+	}
+}
+
+func TestInjectSuperpodAffinity(t *testing.T) {
+	newPod := func(policy string, labels map[string]string, affinity *corev1.Affinity) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Labels: labels},
+			Spec:       corev1.PodSpec{Affinity: affinity},
+		}
+		if policy != "" {
+			pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: policy}
+		}
+		return pod
+	}
+
+	t.Run("inactive policy leaves affinity unchanged", func(t *testing.T) {
+		pod := newPod("binpack", map[string]string{util.TaskIDLabel: "task-1"}, nil)
+		injectSuperpodAffinity(pod)
+		if pod.Spec.Affinity != nil {
+			t.Fatalf("unexpected affinity: %#v", pod.Spec.Affinity)
+		}
+	})
+
+	t.Run("missing task id leaves affinity unchanged", func(t *testing.T) {
+		pod := newPod("superpod", nil, nil)
+		injectSuperpodAffinity(pod)
+		if pod.Spec.Affinity != nil {
+			t.Fatalf("unexpected affinity: %#v", pod.Spec.Affinity)
+		}
+	})
+
+	t.Run("creates required affinity for task", func(t *testing.T) {
+		pod := newPod("binpack,superpod", map[string]string{util.TaskIDLabel: "task-1"}, nil)
+		injectSuperpodAffinity(pod)
+		if pod.Spec.Affinity == nil || pod.Spec.Affinity.PodAffinity == nil {
+			t.Fatal("expected pod affinity to be initialized")
+		}
+		terms := pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		if len(terms) != 1 {
+			t.Fatalf("got %d required terms, want 1", len(terms))
+		}
+		if terms[0].TopologyKey != util.SuperPodIDLabel {
+			t.Fatalf("topology key = %q, want %q", terms[0].TopologyKey, util.SuperPodIDLabel)
+		}
+		if got := terms[0].LabelSelector.MatchLabels[util.TaskIDLabel]; got != "task-1" {
+			t.Fatalf("task selector = %q, want task-1", got)
+		}
+	})
+
+	t.Run("preserves unrelated terms and does not duplicate superpod term", func(t *testing.T) {
+		userTerm := corev1.PodAffinityTerm{TopologyKey: "zone"}
+		pod := newPod("superpod", map[string]string{util.TaskIDLabel: "task-1"}, &corev1.Affinity{
+			PodAffinity: &corev1.PodAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{userTerm},
+			},
+		})
+		injectSuperpodAffinity(pod)
+		injectSuperpodAffinity(pod)
+
+		terms := pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		if len(terms) != 2 {
+			t.Fatalf("got %d required terms, want existing term plus one superpod term", len(terms))
+		}
+		if terms[0].TopologyKey != userTerm.TopologyKey || terms[1].TopologyKey != util.SuperPodIDLabel {
+			t.Fatalf("unexpected required terms: %#v", terms)
+		}
+	})
+
+	t.Run("existing superpod term for another task does not suppress injection", func(t *testing.T) {
+		existing := corev1.PodAffinityTerm{
+			TopologyKey: util.SuperPodIDLabel,
+			LabelSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{util.TaskIDLabel: "task-2"},
+			},
+		}
+		pod := newPod("superpod", map[string]string{util.TaskIDLabel: "task-1"}, &corev1.Affinity{
+			PodAffinity: &corev1.PodAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{existing},
+			},
+		})
+		injectSuperpodAffinity(pod)
+		terms := pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		if len(terms) != 2 || terms[0].LabelSelector.MatchLabels[util.TaskIDLabel] != "task-2" ||
+			terms[1].LabelSelector.MatchLabels[util.TaskIDLabel] != "task-1" {
+			t.Fatalf("expected existing term and an injected task-1 term, got %#v", terms)
+		}
+	})
+
+	t.Run("matching superpod term is not duplicated", func(t *testing.T) {
+		existing := corev1.PodAffinityTerm{
+			TopologyKey: util.SuperPodIDLabel,
+			LabelSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{util.TaskIDLabel: "task-1"},
+			},
+		}
+		pod := newPod("superpod", map[string]string{util.TaskIDLabel: "task-1"}, &corev1.Affinity{
+			PodAffinity: &corev1.PodAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{existing},
+			},
+		})
+		injectSuperpodAffinity(pod)
+		terms := pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		if len(terms) != 1 || terms[0].LabelSelector.MatchLabels[util.TaskIDLabel] != "task-1" {
+			t.Fatalf("matching term was changed or duplicated: %#v", terms)
+		}
+	})
+}
+
+func TestHandleDoesNotInjectSuperpodAffinityWithoutHAMiResources(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "non-hami-superpod-pod",
+			Namespace: "default",
+			Labels:    map[string]string{util.TaskIDLabel: "task-1"},
+			Annotations: map[string]string{
+				util.NodeSchedulerPolicyAnnotationKey: "superpod",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "container1"}},
+		},
+	}
+
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("expected non-HAMi pod to be admitted, got denied: %+v", resp.Result)
+	}
+	if len(resp.Patches) != 0 {
+		t.Fatalf("expected no mutations for pod without HAMi resources, got patches: %+v", resp.Patches)
 	}
 }
 
@@ -1954,6 +2150,86 @@ func remoteGPUWebhookPod(resourceName string, annotations map[string]string) *co
 				corev1.ResourceName(resourceName): resource.MustParse("1"),
 			}},
 		}}},
+	}
+}
+
+func TestPrivilegedContainerName(t *testing.T) {
+	privileged := true
+	plain := corev1.Container{Name: "plain"}
+
+	testCases := []struct {
+		name     string
+		pod      *corev1.Pod
+		wantName string
+		wantOK   bool
+	}{
+		{
+			name: "privileged init container is found",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{
+					{Name: "init-a"},
+					{Name: "init-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+				Containers: []corev1.Container{plain},
+			}},
+			wantName: "init-priv",
+			wantOK:   true,
+		},
+		{
+			name: "privileged regular container is found",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "app-a"},
+					{Name: "app-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+			}},
+			wantName: "app-priv",
+			wantOK:   true,
+		},
+		{
+			name: "first privileged container wins",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{
+					{Name: "init-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+				Containers: []corev1.Container{
+					{Name: "app-priv", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}},
+				},
+			}},
+			wantName: "init-priv",
+			wantOK:   true,
+		},
+		{
+			name: "no privileged containers",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init-a"}},
+				Containers:     []corev1.Container{plain},
+			}},
+			wantName: "",
+			wantOK:   false,
+		},
+		{
+			name: "explicitly unprivileged security context is ignored",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "app", SecurityContext: &corev1.SecurityContext{Privileged: new(bool)}},
+				},
+			}},
+			wantName: "",
+			wantOK:   false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotName, gotOK := privilegedContainerName(tc.pod)
+			if gotOK != tc.wantOK {
+				t.Fatalf("privilegedContainerName() ok = %v, want %v", gotOK, tc.wantOK)
+			}
+			if gotName != tc.wantName {
+				t.Errorf("privilegedContainerName() name = %q, want %q", gotName, tc.wantName)
+			}
+		})
 	}
 }
 

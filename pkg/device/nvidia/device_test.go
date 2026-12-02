@@ -1409,7 +1409,7 @@ func TestFit_DeviceCordon(t *testing.T) {
 
 	nodeWithCordon := func(uuids string) *device.NodeInfo {
 		return &device.NodeInfo{Node: &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{DeviceCordonAnnotation: uuids}},
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{common.DeviceCordonAnnotation: uuids}},
 		}}
 	}
 
@@ -1527,7 +1527,6 @@ func TestFitQuota(t *testing.T) {
 		pod            *corev1.Pod
 		tmpDevs        map[string]device.ContainerDevices
 		allocated      *device.PodDevices
-		ns             string
 		devUUID        string
 		memreq         int64
 		coresreq       int64
@@ -1538,7 +1537,6 @@ func TestFitQuota(t *testing.T) {
 			pod:            makeTestPod(0, 1),
 			tmpDevs:        map[string]device.ContainerDevices{},
 			allocated:      nil,
-			ns:             "default",
 			devUUID:        "gpu-0",
 			memreq:         100,
 			coresreq:       1,
@@ -1549,7 +1547,6 @@ func TestFitQuota(t *testing.T) {
 			pod:            makeTestPod(0, 1),
 			tmpDevs:        map[string]device.ContainerDevices{},
 			allocated:      nil,
-			ns:             "default",
 			devUUID:        "gpu-0",
 			memreq:         3000,
 			coresreq:       1,
@@ -1564,7 +1561,6 @@ func TestFitQuota(t *testing.T) {
 				},
 			},
 			allocated:      nil,
-			ns:             "default",
 			devUUID:        "gpu-0",
 			memreq:         100,
 			coresreq:       1,
@@ -1579,7 +1575,6 @@ func TestFitQuota(t *testing.T) {
 				},
 			},
 			allocated:      nil,
-			ns:             "default",
 			devUUID:        "gpu-0",
 			memreq:         2000,
 			coresreq:       1,
@@ -1596,7 +1591,6 @@ func TestFitQuota(t *testing.T) {
 					},
 				},
 			},
-			ns:             "default",
 			devUUID:        "gpu-1",
 			memreq:         100,
 			coresreq:       1,
@@ -1613,7 +1607,6 @@ func TestFitQuota(t *testing.T) {
 					},
 				},
 			},
-			ns:             "default",
 			devUUID:        "gpu-1",
 			memreq:         2000,
 			coresreq:       1,
@@ -1634,7 +1627,6 @@ func TestFitQuota(t *testing.T) {
 					},
 				},
 			},
-			ns:             "default",
 			devUUID:        "gpu-1",
 			memreq:         100,
 			coresreq:       1,
@@ -1655,7 +1647,6 @@ func TestFitQuota(t *testing.T) {
 					},
 				},
 			},
-			ns:             "default",
 			devUUID:        "gpu-1",
 			memreq:         100,
 			coresreq:       1,
@@ -1672,7 +1663,6 @@ func TestFitQuota(t *testing.T) {
 					},
 				},
 			},
-			ns:             "default",
 			devUUID:        "gpu-0",
 			memreq:         1500,
 			coresreq:       1,
@@ -1692,7 +1682,6 @@ func TestFitQuota(t *testing.T) {
 					},
 				},
 			},
-			ns:             "default",
 			devUUID:        "gpu-0",
 			memreq:         500,
 			coresreq:       1,
@@ -1709,7 +1698,6 @@ func TestFitQuota(t *testing.T) {
 					},
 				},
 			},
-			ns:             "default",
 			devUUID:        "gpu-1",
 			memreq:         100,
 			coresreq:       1,
@@ -1719,7 +1707,8 @@ func TestFitQuota(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := fitQuota(tt.pod, tt.tmpDevs, tt.allocated, tt.ns, tt.devUUID, tt.memreq, tt.coresreq)
+			candidate := device.ContainerDevice{UUID: tt.devUUID, Type: NvidiaGPUDevice, Usedmem: tt.memreq, Usedcores: tt.coresreq}
+			result := device.FitPodQuota(tt.pod, tt.allocated, NvidiaGPUDevice, tt.tmpDevs[NvidiaGPUDevice], candidate)
 			assert.Equal(t, tt.expectedResult, result, tt.name)
 		})
 	}

@@ -406,39 +406,6 @@ func (dev *CambriconDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceU
 	return nil
 }
 
-// fitQuota resolves the pod's hypothetical total usage (this candidate device
-// plus whatever is already tentatively allocated) and checks it against the
-// namespace ResourceQuota. It mirrors the equivalent helper in the nvidia
-// backend so that quota is enforced against the same resolved memory value
-// (including percentage/whole-card requests) that fitResourceQuota misses at
-// admission time, rather than only against explicit vmemory requests.
-func fitQuota(pod *corev1.Pod, tmpDevs map[string]device.ContainerDevices, allocated *device.PodDevices, ns string, devUUID string, memreq int64, coresreq int64) bool {
-	hypo := device.PodDevices{}
-	if allocated != nil {
-		for devType, podSingle := range *allocated {
-			hypo[devType] = append(device.PodSingleDevice{}, podSingle...)
-		}
-	}
-	cur := append(device.ContainerDevices{}, tmpDevs[CambriconMLUDevice]...)
-	cur = append(cur, device.ContainerDevice{
-		UUID:      devUUID,
-		Type:      CambriconMLUDevice,
-		Usedmem:   memreq,
-		Usedcores: coresreq,
-	})
-	hypo[CambriconMLUDevice] = append(hypo[CambriconMLUDevice], cur)
-
-	var mem, core int64
-	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypo)[CambriconMLUDevice] {
-		for _, val := range ctrDevs {
-			mem += val.Usedmem
-			core += val.Usedcores
-		}
-	}
-
-	return device.GetLocalCache().FitQuota(ns, mem, core, CambriconMLUDevice)
-}
-
 func (cam *CambriconDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	k := request
 	originReq := k.Nums
@@ -504,7 +471,8 @@ func (cam *CambriconDevices) Fit(devices []*device.DeviceUsage, request device.C
 			// allocation and the quota take the whole card.
 			memreq = dev.Totalmem
 		}
-		if !fitQuota(pod, tmpDevs, allocated, pod.Namespace, dev.ID, memreq, k.Coresreq) {
+		candidate := device.ContainerDevice{UUID: dev.ID, Type: CambriconMLUDevice, Usedmem: memreq, Usedcores: k.Coresreq}
+		if !device.FitPodQuota(pod, allocated, CambriconMLUDevice, tmpDevs[CambriconMLUDevice], candidate) {
 			reason[common.ResourceQuotaNotFit]++
 			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", k.Coresreq)
 			continue

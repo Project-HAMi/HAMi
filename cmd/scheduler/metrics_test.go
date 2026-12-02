@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"net"
@@ -24,16 +25,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"go.opentelemetry.io/otel"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
@@ -102,7 +107,8 @@ func TestStartMetricsServerBindFailure(t *testing.T) {
 	defer occupied.Close()
 
 	errCh := make(chan error, 1)
-	listener, err := startMetricsServer(occupied.Addr().String(), nil, false, errCh)
+	var wg sync.WaitGroup
+	listener, err := startMetricsServer(t.Context(), &wg, occupied.Addr().String(), nil, false, errCh)
 	if listener != nil {
 		listener.Close()
 		t.Fatal("metrics unexpectedly bound an occupied port")
@@ -127,7 +133,8 @@ func TestStartMetricsServer(t *testing.T) {
 		podManager:   device.NewPodManager(),
 	}
 	errCh := make(chan error, 1)
-	listener, err := startMetricsServer("127.0.0.1:0", provider, false, errCh)
+	var wg sync.WaitGroup
+	listener, err := startMetricsServer(t.Context(), &wg, "127.0.0.1:0", provider, false, errCh)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +237,7 @@ func TestStartMetricsLifecycle(t *testing.T) {
 			return listener, err
 		}
 
-		err = start()
+		err = start(t.Context())
 		var networkError *net.OpError
 		if !errors.As(err, &networkError) || !strings.Contains(err.Error(), "metrics address") {
 			t.Fatalf("expected startup to return the metrics bind error, got %v", err)
@@ -285,7 +292,7 @@ func TestStartMetricsLifecycle(t *testing.T) {
 			<-done
 		})
 		go func() {
-			result <- start()
+			result <- start(t.Context())
 			close(done)
 		}()
 
@@ -316,6 +323,179 @@ func TestStartMetricsLifecycle(t *testing.T) {
 				continue
 			}
 			rebound.Close()
+		}
+	})
+
+	t.Run("termination signal releases all listeners", func(t *testing.T) {
+		clientpkg.KubeClient = k8sfake.NewSimpleClientset()
+		config.MetricsBindAddress = "127.0.0.1:0"
+		acquired := make(chan net.Listener, 3)
+		listenTCP = func(network, address string) (net.Listener, error) {
+			listener, err := net.Listen(network, address)
+			if err == nil {
+				acquired <- listener
+			}
+			return listener, err
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		done := make(chan struct{})
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+		go func() {
+			result <- start(ctx)
+			close(done)
+		}()
+
+		startedListeners := make([]net.Listener, 0, cap(acquired))
+		for len(startedListeners) < cap(acquired) {
+			select {
+			case listener := <-acquired:
+				startedListeners = append(startedListeners, listener)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("startup acquired %d listeners, want 3", len(startedListeners))
+			}
+		}
+		cancel()
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("expected a clean shutdown, got %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("startup did not return after its context was canceled")
+		}
+		for _, listener := range startedListeners {
+			rebound, err := net.Listen("tcp", listener.Addr().String())
+			if err != nil {
+				t.Errorf("listener %s was not released: %v", listener.Addr(), err)
+				continue
+			}
+			rebound.Close()
+		}
+	})
+
+	t.Run("tracing endpoint", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			endpoint   string
+			wantTracer bool
+		}{
+			{name: "valid endpoint turns tracing on", endpoint: "http://127.0.0.1:4317", wantTracer: true},
+			// A tracing typo must not stop the scheduler from placing pods.
+			{name: "invalid endpoint keeps the scheduler running", endpoint: "otel-collector:4317"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tt.endpoint)
+				t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+				t.Setenv("OTEL_SDK_DISABLED", "")
+				global := otel.GetTracerProvider()
+				t.Cleanup(func() {
+					if otel.GetTracerProvider() != global {
+						otel.SetTracerProvider(global)
+					}
+				})
+				clientpkg.KubeClient = k8sfake.NewSimpleClientset()
+				config.MetricsBindAddress = "127.0.0.1:0"
+				acquired := make(chan net.Listener, 3)
+				listenTCP = func(network, address string) (net.Listener, error) {
+					listener, err := net.Listen(network, address)
+					if err == nil {
+						acquired <- listener
+					}
+					return listener, err
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				result := make(chan error, 1)
+				done := make(chan struct{})
+				t.Cleanup(func() {
+					cancel()
+					<-done
+				})
+				go func() {
+					result <- start(ctx)
+					close(done)
+				}()
+
+				for started := range cap(acquired) {
+					select {
+					case <-acquired:
+					case <-time.After(5 * time.Second):
+						t.Fatalf("startup acquired %d listeners, want 3", started)
+					}
+				}
+				cancel()
+				select {
+				case err := <-result:
+					if err != nil {
+						t.Fatalf("expected a clean shutdown, got %v", err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("startup did not return after its context was canceled")
+				}
+				if got := otel.GetTracerProvider() != global; got != tt.wantTracer {
+					t.Fatalf("tracing on = %v, want %v", got, tt.wantTracer)
+				}
+			})
+		}
+	})
+
+	t.Run("termination signal while caches sync stops startup", func(t *testing.T) {
+		var recovered atomic.Bool
+		client := k8sfake.NewSimpleClientset()
+		// Fail every list like an unreachable API server, so the informer
+		// caches never sync and Start keeps waiting on them.
+		client.PrependReactor("list", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+			if !recovered.Load() {
+				return true, nil, errors.New("API unavailable")
+			}
+			return false, nil, nil
+		})
+		clientpkg.KubeClient = client
+		config.MetricsBindAddress = "127.0.0.1:0"
+		var acquired []net.Listener
+		t.Cleanup(func() {
+			for _, listener := range acquired {
+				listener.Close()
+			}
+		})
+		listenTCP = func(network, address string) (net.Listener, error) {
+			listener, err := net.Listen(network, address)
+			if err == nil {
+				acquired = append(acquired, listener)
+			}
+			return listener, err
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		result := make(chan error, 1)
+		done := make(chan struct{})
+		t.Cleanup(func() {
+			// Let the caches sync, so a startup that ignored the cancellation
+			// still returns before the parent test restores shared state.
+			recovered.Store(true)
+			<-done
+		})
+		go func() {
+			result <- start(ctx)
+			close(done)
+		}()
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("expected a clean shutdown, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("startup kept waiting for the informer caches after its context was canceled")
+		}
+		if len(acquired) != 0 {
+			t.Fatalf("startup acquired %d listeners after its context was canceled, want 0", len(acquired))
 		}
 	})
 }
@@ -882,10 +1062,10 @@ func TestClusterManagerCollectorQuotaMetrics(t *testing.T) {
 # TYPE hami_resource_quota_limit gauge
 hami_resource_quota_limit{namespace="team-a",quota_name="nvidia.com/gpucore"} 100
 hami_resource_quota_limit{namespace="team-a",quota_name="nvidia.com/gpumem"} 8192
-# HELP hami_resource_quota_used resourcequota usage for a certain device (DEPRECATED: the limit label is deprecated in v2.11.0, removed in v2.12.0; use hami_resource_quota_limit instead)
+# HELP hami_resource_quota_used resourcequota usage for a certain device
 # TYPE hami_resource_quota_used gauge
-hami_resource_quota_used{limit="100",namespace="team-a",quota_name="nvidia.com/gpucore"} 50
-hami_resource_quota_used{limit="8192",namespace="team-a",quota_name="nvidia.com/gpumem"} 4096
+hami_resource_quota_used{namespace="team-a",quota_name="nvidia.com/gpucore"} 50
+hami_resource_quota_used{namespace="team-a",quota_name="nvidia.com/gpumem"} 4096
 `
 		if err := promtestutil.CollectAndCompare(
 			collector,
@@ -903,18 +1083,18 @@ hami_resource_quota_used{limit="8192",namespace="team-a",quota_name="nvidia.com/
 			metricsProvider: provider,
 		}
 		want := `
-# HELP QuotaUsed resourcequota usage for a certain device (DEPRECATED: the limit label is deprecated in v2.11.0, removed in v2.12.0; use hami_resource_quota_limit instead)
+# HELP QuotaUsed resourcequota usage for a certain device
 # TYPE QuotaUsed gauge
-QuotaUsed{limit="100",quotaName="nvidia.com/gpucore",quotanamespace="team-a"} 50
-QuotaUsed{limit="8192",quotaName="nvidia.com/gpumem",quotanamespace="team-a"} 4096
+QuotaUsed{quotaName="nvidia.com/gpucore",quotanamespace="team-a"} 50
+QuotaUsed{quotaName="nvidia.com/gpumem",quotanamespace="team-a"} 4096
 # HELP hami_resource_quota_limit resourcequota limit for a certain device
 # TYPE hami_resource_quota_limit gauge
 hami_resource_quota_limit{namespace="team-a",quota_name="nvidia.com/gpucore"} 100
 hami_resource_quota_limit{namespace="team-a",quota_name="nvidia.com/gpumem"} 8192
-# HELP hami_resource_quota_used resourcequota usage for a certain device (DEPRECATED: the limit label is deprecated in v2.11.0, removed in v2.12.0; use hami_resource_quota_limit instead)
+# HELP hami_resource_quota_used resourcequota usage for a certain device
 # TYPE hami_resource_quota_used gauge
-hami_resource_quota_used{limit="100",namespace="team-a",quota_name="nvidia.com/gpucore"} 50
-hami_resource_quota_used{limit="8192",namespace="team-a",quota_name="nvidia.com/gpumem"} 4096
+hami_resource_quota_used{namespace="team-a",quota_name="nvidia.com/gpucore"} 50
+hami_resource_quota_used{namespace="team-a",quota_name="nvidia.com/gpumem"} 4096
 `
 		if err := promtestutil.CollectAndCompare(
 			collector,
@@ -950,9 +1130,9 @@ func TestClusterManagerCollectorQuotaUnconfiguredLimit(t *testing.T) {
 		metricsProvider: unconfProvider,
 	}
 	want := `
-# HELP hami_resource_quota_used resourcequota usage for a certain device (DEPRECATED: the limit label is deprecated in v2.11.0, removed in v2.12.0; use hami_resource_quota_limit instead)
+# HELP hami_resource_quota_used resourcequota usage for a certain device
 # TYPE hami_resource_quota_used gauge
-hami_resource_quota_used{limit="0",namespace="team-b",quota_name="nvidia.com/gpumem"} 1024
+hami_resource_quota_used{namespace="team-b",quota_name="nvidia.com/gpumem"} 1024
 `
 	if err := promtestutil.CollectAndCompare(
 		collector,
@@ -1167,13 +1347,22 @@ func TestClusterManagerCollectorExportsRemoteGPUPoolOnce(t *testing.T) {
 	prev := remoteGPUPool
 	remoteGPUPool = func() []remotegpu.PoolDevice {
 		return []remotegpu.PoolDevice{
-			{Server: "gpu-a", Endpoint: "10.0.0.5:14833", Reserved: true,
+			{Server: "gpu-a", Endpoint: "10.0.0.5:14833", Reserved: true, Usedmem: 1024,
 				Device: device.DeviceInfo{ID: "gpu-a/GPU-1", Index: 0, Devmem: 1024, Devcore: 100, Type: remotegpu.RemoteGPUCommonWord}},
 			{Server: "gpu-a", Endpoint: "10.0.0.5:14833",
 				Device: device.DeviceInfo{ID: "gpu-a/GPU-2", Index: 1, Devmem: 1024, Devcore: 100, Type: remotegpu.RemoteGPUCommonWord}},
 		}
 	}
 	t.Cleanup(func() { remoteGPUPool = prev })
+	prevServers := remoteGPUServers
+	remoteGPUServers = func() []remotegpu.PoolServer {
+		return []remotegpu.PoolServer{
+			{Server: "gpu-a", Endpoint: "10.0.0.5:14833", Up: true, LastSuccess: time.Unix(1700000000, 0)},
+			{Server: "gpu-b", Endpoint: "10.0.0.6:14833", LastSuccess: time.Unix(1700000100, 0)},
+			{Server: "gpu-c", Endpoint: "10.0.0.7:14833"},
+		}
+	}
+	t.Cleanup(func() { remoteGPUServers = prevServers })
 
 	cc := ClusterManagerCollector{
 		ClusterManager: &ClusterManager{Zone: "test-zone"},
@@ -1202,10 +1391,19 @@ hami_remote_gpu_memory_limit_bytes{device_index="1",device_type="RemoteGPU",devi
 # TYPE hami_remote_gpu_overview gauge
 hami_remote_gpu_overview{device_cores="100",device_index="0",device_memory_limit="1024",device_type="RemoteGPU",device_uuid="gpu-a/GPU-1",endpoint="10.0.0.5:14833",server="gpu-a"} 1.073741824e+09
 hami_remote_gpu_overview{device_cores="100",device_index="1",device_memory_limit="1024",device_type="RemoteGPU",device_uuid="gpu-a/GPU-2",endpoint="10.0.0.5:14833",server="gpu-a"} 0
+# HELP hami_remote_gpu_server_last_scrape_success_timestamp_seconds Time of the scheduler's last successful read of a lupine server's /metrics
+# TYPE hami_remote_gpu_server_last_scrape_success_timestamp_seconds gauge
+hami_remote_gpu_server_last_scrape_success_timestamp_seconds{endpoint="10.0.0.5:14833",server="gpu-a"} 1.7e+09
+hami_remote_gpu_server_last_scrape_success_timestamp_seconds{endpoint="10.0.0.6:14833",server="gpu-b"} 1.7000001e+09
+# HELP hami_remote_gpu_server_up 1 if the scheduler's last read of a lupine server's /metrics succeeded with NVML up, 0 otherwise; reported once the server has answered
+# TYPE hami_remote_gpu_server_up gauge
+hami_remote_gpu_server_up{endpoint="10.0.0.5:14833",server="gpu-a"} 1
+hami_remote_gpu_server_up{endpoint="10.0.0.6:14833",server="gpu-b"} 0
 `
 	if err := promtestutil.CollectAndCompare(cc, strings.NewReader(want),
 		"hami_node_gpu_overview", "hami_gpu_memory_limit_bytes",
 		"hami_remote_gpu_allocated", "hami_remote_gpu_memory_limit_bytes", "hami_remote_gpu_overview",
+		"hami_remote_gpu_server_up", "hami_remote_gpu_server_last_scrape_success_timestamp_seconds",
 	); err != nil {
 		t.Errorf("unexpected metrics:\n%s", err)
 	}
@@ -1216,6 +1414,14 @@ hami_remote_gpu_overview{device_cores="100",device_index="1",device_memory_limit
 func TestRemoteGPUPoolAbsentWhenBackendNotConfigured(t *testing.T) {
 	if got := remoteGPUPool(); got != nil {
 		t.Errorf("expected no pool without the backend, got %v", got)
+	}
+	if got := remoteGPUServers(); got != nil {
+		t.Errorf("expected no servers without the backend, got %v", got)
+	}
+	// Every scheduler scrapes this, remote GPUs or not.
+	ch := make(chan prometheus.Metric, 1)
+	if allocs := testing.AllocsPerRun(10, func() { ClusterManagerCollector{}.collectRemoteGPUMetrics(ch) }); allocs != 0 {
+		t.Errorf("collecting without the backend allocated %v times", allocs)
 	}
 }
 
