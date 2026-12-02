@@ -104,6 +104,8 @@ scheduler:
   # -- Let the admission webhook replace `default-scheduler` with `schedulerName` on Pods that request devices. Kubernetes fills in
   # `default-scheduler` for Pods that name no scheduler, so when false the webhook leaves every Pod that does not already name `schedulerName` unchanged.
   forceOverwriteDefaultScheduler: true
+  # -- Priority class for scheduler Pods. Set to an empty string on clusters that restrict system priority classes.
+  priorityClassName: system-node-critical
   # -- Add liveness probes to the scheduler containers.
   livenessProbe: false
   # -- Enable leader election for the scheduler extender and kube-scheduler. Required for `replicas` above 1; it also adds a readiness probe,

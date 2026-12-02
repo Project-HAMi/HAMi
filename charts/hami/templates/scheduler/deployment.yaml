@@ -42,7 +42,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "hami-vgpu.scheduler" . }}
-      priorityClassName: system-node-critical
+      {{- with .Values.scheduler.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       {{- include "hami.scheduler.extender.imagePullSecrets" . | nindent 6 }}
       containers:
         {{- if .Values.scheduler.kubeScheduler.enabled }}
