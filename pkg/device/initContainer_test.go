@@ -597,3 +597,32 @@ func TestCollapseInitContainerUsage_LateSidecarDoesNotInflatePeak(t *testing.T) 
 	}
 	assert.DeepEqual(t, expectedSteady, SteadyStateDeviceUsage(pod, raw))
 }
+
+// Annotations written before v2.9.0 hold app containers only. Their slots
+// must move behind the init containers, or the completed-init release drops
+// the app reservation of a running pod.
+func TestAlignLegacyInitSlots(t *testing.T) {
+	gpu := ContainerDevices{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 81920, Usedcores: 100}}
+	for _, tc := range []struct {
+		name       string
+		pod        *corev1.Pod
+		annotation string
+		want       PodSingleDevice
+	}{
+		{"legacy layout with one init", makePod("p", 1, 1), "gpu0,NVIDIA,81920,100:;", PodSingleDevice{{}, gpu, {}}},
+		{"legacy layout with two inits and two apps", makePod("p", 2, 2), ";gpu0,NVIDIA,81920,100:;", PodSingleDevice{{}, {}, {}, gpu, {}}},
+		{"current layout", makePod("p", 1, 1), ";gpu0,NVIDIA,81920,100:;", PodSingleDevice{{}, gpu, {}}},
+		{"current layout with GPU init", makePod("p", 1, 1), "gpu0,NVIDIA,81920,100:;gpu0,NVIDIA,81920,100:;", PodSingleDevice{gpu, gpu, {}}},
+		{"no init containers", makePod("p", 0, 1), "gpu0,NVIDIA,81920,100:;", PodSingleDevice{gpu, {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pd, err := DecodePodDevices(map[string]string{"NVIDIA": "anno"}, map[string]string{"anno": tc.annotation})
+			assert.NilError(t, err)
+			AlignLegacyInitSlots(tc.pod, pd)
+			assert.DeepEqual(t, tc.want, pd["NVIDIA"])
+			// The app reservation survives the completed-init release.
+			steady := ContainerDevices{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 81920, Usedcores: 100, Slots: 1}}
+			assert.DeepEqual(t, PodSingleDevice{steady}, SteadyStateDeviceUsage(tc.pod, pd)["NVIDIA"])
+		})
+	}
+}
