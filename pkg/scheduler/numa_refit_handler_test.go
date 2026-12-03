@@ -2082,32 +2082,66 @@ func TestRefitWritePredates(t *testing.T) {
 	}
 }
 
-// A refit of a pod whose annotation predates init container slots keeps the
-// app reservations after the init release, and a stale update still finds the
-// refit by the position it recorded.
-func TestRefitNumaAllocationLegacyInitLayout(t *testing.T) {
+// legacyRefitFixture tracks a pod whose annotation predates init container
+// slots: one completed init and two apps reserving 5000 MiB each, on GPU-b and
+// GPU-a. The cache holds the steady state rebuilt from the annotation, as the
+// informer paths build it.
+func legacyRefitFixture(t *testing.T, gpuBDevmem int64) (*Scheduler, *corev1.Pod) {
+	t.Helper()
 	reserved := device.PodSingleDevice{
 		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
 		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
 	}
 	s, pod := phaseAwareRefitFixture(t, []corev1.Container{{Name: "setup"}},
-		[]corev1.Container{{Name: "first"}, {Name: "second"}}, reserved, 40000, 0)
-	aligned := device.PodDevices{nvidia.NvidiaGPUDevice: reserved}
-	device.AlignLegacyInitSlots(pod, aligned)
-	_, ok := s.podManager.UpdatePodDevice(pod, device.SteadyStateDeviceUsage(pod, aligned))
+		[]corev1.Container{{Name: "first"}, {Name: "second"}}, reserved, gpuBDevmem, 0)
+	raw, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations)
+	assert.NilError(t, err)
+	device.AlignLegacyInitSlots(pod, raw)
+	_, ok := s.podManager.UpdatePodDevice(pod, device.SteadyStateDeviceUsage(pod, raw))
 	assert.Equal(t, ok, true)
-	patch, _ := stubRefitPatch(t, nil)
+	assert.DeepEqual(t, nodeUsedmem(t, s), map[string]int64{"GPU-a": 5000, "GPU-b": 5000})
+	return s, pod
+}
 
+// legacyRefitRequest moves annotation entry 1, the second app, onto GPU-b.
+// The device plugin sends the annotation position and names it as if the
+// annotation had init container slots.
+func legacyRefitRequest() device.NumaRefitRequest {
 	request := refitTestRequestFor("GPU-b")
 	request.ContainerIndex = 1
 	request.ContainerName = "first"
-	response := s.RefitNumaAllocation(context.Background(), request, validRefitToken)
+	return request
+}
+
+// A refit of a pod whose annotation predates init container slots keeps the
+// app reservations after the init release, and a stale update still finds the
+// refit by the position it recorded.
+func TestRefitNumaAllocationLegacyInitLayout(t *testing.T) {
+	s, pod := legacyRefitFixture(t, 40000)
+	patch, _ := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), legacyRefitRequest(), validRefitToken)
 	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
-	assert.Assert(t, strings.HasPrefix(patch[device.SupportDevices[nvidia.NvidiaGPUDevice]], "GPU-b,"))
+	entries := strings.Split(patch[device.SupportDevices[nvidia.NvidiaGPUDevice]], device.OnePodMultiContainerSplitSymbol)
+	assert.Assert(t, strings.HasPrefix(entries[0], "GPU-b,"), entries[0])
+	assert.Assert(t, strings.HasPrefix(entries[1], "GPU-b,"), entries[1])
 	assert.DeepEqual(t, nodeUsedmem(t, s), map[string]int64{"GPU-a": 0, "GPU-b": 10000})
 
 	stale, _ := informerUpdates(pod, patch)
 	s.onUpdatePod(stale.DeepCopy(), stale)
 	assert.Equal(t, len(s.refitWrites), 1)
 	assert.DeepEqual(t, nodeUsedmem(t, s), map[string]int64{"GPU-a": 0, "GPU-b": 10000})
+}
+
+// The capacity check of a refit counts both app reservations of a legacy
+// annotation, so a move that would put 10000 MiB on a 7000 MiB card is refused.
+func TestRefitNumaAllocationLegacyInitLayoutCapacity(t *testing.T) {
+	s, _ := legacyRefitFixture(t, 7000)
+	_, calls := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), legacyRefitRequest(), validRefitToken)
+	assert.Equal(t, response.Succeeded, false)
+	assert.Assert(t, strings.Contains(response.FailureReason, "no allowed device fits"), response.FailureReason)
+	assert.Equal(t, *calls, 0)
+	assert.DeepEqual(t, nodeUsedmem(t, s), map[string]int64{"GPU-a": 5000, "GPU-b": 5000})
 }

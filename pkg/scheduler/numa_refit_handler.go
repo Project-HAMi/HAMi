@@ -190,6 +190,14 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	}
 	current := allocatedSingle[req.ContainerIndex]
 
+	// req.ContainerIndex is the position in the annotation as written, which
+	// the patch below and the refit-write record keep. An annotation written
+	// before v2.9.0 has no init container slots, so the accounting checks use
+	// an aligned copy and the target's position in it.
+	aligned := allocated.DeepCopy()
+	device.AlignLegacyInitSlots(pod, aligned)
+	alignedIndex := req.ContainerIndex + len(aligned[req.DeviceType]) - len(allocatedSingle)
+
 	allowed := make(map[string]struct{}, len(req.AllowedDeviceUUIDs))
 	for _, id := range req.AllowedDeviceUUIDs {
 		allowed[id] = struct{}{}
@@ -232,7 +240,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	// each allowed candidate so adding the moved container produces the same
 	// effective usage as normal scheduling (for example max(init, app), not
 	// init+app, for a non-sidecar init container).
-	preparePhaseAwareRefitUsage(nodeUsage, pod, pi.Devices, allocated, req.DeviceType, req.ContainerIndex, current[0].Usedmem, current[0].Usedcores, allowed, pi.InitContainerResourceReleased)
+	preparePhaseAwareRefitUsage(nodeUsage, pod, pi.Devices, aligned, req.DeviceType, alignedIndex, current[0].Usedmem, current[0].Usedcores, allowed, pi.InitContainerResourceReleased)
 
 	weights, err := util.GetDeviceScoringWeightsByPod(pod)
 	if err != nil {
@@ -243,9 +251,9 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	// and custom filter rules see them, and release the pod's quota usage so
 	// the namespace quota check does not count the pod against itself.
 	devinput := device.PodDevices{}
-	for deviceType, single := range allocated {
+	for deviceType, single := range aligned {
 		for containerIndex, containerDevices := range single {
-			if deviceType == req.DeviceType && containerIndex == req.ContainerIndex {
+			if deviceType == req.DeviceType && containerIndex == alignedIndex {
 				continue
 			}
 			if len(containerDevices) == 0 {
@@ -280,12 +288,12 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 
 	// The restricted fit seeds only non-empty, non-target allocations, so its
 	// quota check cannot preserve the container indexes used to distinguish init
-	// and app usage. Validate the selected devices in the original annotation
-	// layout before changing annotations or cached accounting.
-	refitted := append(device.PodSingleDevice{}, allocatedSingle...)
-	refitted[req.ContainerIndex] = newDevices
-	hypothetical := make(device.PodDevices, len(allocated))
-	maps.Copy(hypothetical, allocated)
+	// and app usage. Validate the selected devices at the container positions
+	// of the aligned layout before changing annotations or cached accounting.
+	refitted := append(device.PodSingleDevice{}, aligned[req.DeviceType]...)
+	refitted[alignedIndex] = newDevices
+	hypothetical := make(device.PodDevices, len(aligned))
+	maps.Copy(hypothetical, aligned)
 	hypothetical[req.DeviceType] = refitted
 	var quotaMem, quotaCores int64
 	for _, ctrDevs := range effectivePodDeviceUsage(pod, hypothetical, pi.InitContainerResourceReleased)[req.DeviceType] {
