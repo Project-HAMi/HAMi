@@ -996,3 +996,80 @@ func TestFit_CoresValidation(t *testing.T) {
 		assert.Equal(t, reason, "core limit out of range")
 	})
 }
+
+func TestCheckHealthAllocatable(t *testing.T) {
+	MetaxResourceCount = "metax-tech.com/gpu"
+	dev := &MetaxDevices{}
+
+	node := func(name string, allocatable, capacity int64) *corev1.Node {
+		n := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{},
+				Capacity:    corev1.ResourceList{},
+			},
+		}
+		if allocatable > 0 {
+			n.Status.Allocatable[corev1.ResourceName(MetaxResourceCount)] = *resource.NewQuantity(allocatable, resource.DecimalSI)
+		}
+		if capacity > 0 {
+			n.Status.Capacity[corev1.ResourceName(MetaxResourceCount)] = *resource.NewQuantity(capacity, resource.DecimalSI)
+		}
+		return n
+	}
+
+	healthy, needUpdate := dev.CheckHealth(MetaxGPUCommonWord, node("metax-health-absent", 0, 8))
+	assert.Equal(t, false, healthy)
+	assert.Equal(t, false, needUpdate)
+
+	present := node("metax-health-present", 8, 8)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, present)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, needUpdate, true)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, present)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, needUpdate, false)
+
+	t.Cleanup(func() { device.ForgetRegisteredDevices(MetaxGPUCommonWord, "metax-health-present") })
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, node("metax-health-present", 0, 8))
+	assert.Equal(t, false, healthy)
+	assert.Equal(t, false, needUpdate)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, present)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, true, needUpdate)
+
+	topology := node("metax-health-topology", 8, 8)
+	topology.Annotations = map[string]string{
+		MetaxAnnotationLoss:  `{"1":0}`,
+		MetaxAnnotationScore: `{"1":10}`,
+	}
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, true, needUpdate)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, false, needUpdate)
+
+	topology.Annotations[MetaxAnnotationScore] = `{"1":90}`
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, true, needUpdate)
+
+	topology.Annotations[MetaxAnnotationLoss] = `{"1":5}`
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, true, needUpdate)
+
+	topology.Annotations[MetaxAnnotationLoss] = ""
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, true, needUpdate)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, false, needUpdate)
+
+	delete(topology.Annotations, MetaxAnnotationLoss)
+	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
+	assert.Equal(t, true, healthy)
+	assert.Equal(t, true, needUpdate)
+}
