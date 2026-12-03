@@ -55,8 +55,10 @@ func (dev *GCUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.Pod) (
 	return ok, nil
 }
 
-// CheckHealth reads the card count from Allocatable: kubelet keeps unhealthy
-// or deregistered devices in Capacity and drops them only from Allocatable.
+// CheckHealth reads the card count from Allocatable. kubelet drops unhealthy
+// cards from Allocatable but keeps them in Capacity. When the device plugin
+// stops, Allocatable drops to 0 at once and Capacity follows after kubelet's
+// 5 minute grace period.
 func (dev *GCUDevices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
 	if n == nil {
 		return false, false

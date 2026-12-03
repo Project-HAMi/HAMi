@@ -154,8 +154,8 @@ func TestGCUDevices_CheckHealth(t *testing.T) {
 	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gcu-health-none"}})
 	assert.Assert(t, !healthy && !needUpdate, "a node without the resource is not healthy")
 
-	// kubelet keeps the cards in Capacity when the plugin stops or reports
-	// them unhealthy, and sets Allocatable to 0.
+	// When the plugin stops, kubelet sets Allocatable to 0 at once and keeps
+	// Capacity during its 5 minute grace period.
 	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, node("gcu-health-gone", 4, 0))
 	assert.Assert(t, !healthy && !needUpdate, "a node with 0 allocatable cards is not healthy")
 
