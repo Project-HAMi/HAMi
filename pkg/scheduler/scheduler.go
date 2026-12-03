@@ -1786,6 +1786,9 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
+		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+			remote.ReleaseReservation(current)
+		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind
 		if e != nil {
@@ -2070,7 +2073,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			}
 			s.podManager.DelPod(pod)
 			if hasRGPU {
-				_ = rgpu.ReleaseNodeLock(nil, pod)
+				rgpu.ReleaseReservation(pod)
 			}
 			return nil, err
 		}
