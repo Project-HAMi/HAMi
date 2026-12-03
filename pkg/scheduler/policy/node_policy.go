@@ -310,7 +310,7 @@ func (ns *NodeScore) AddTaintTolerationScore(count, maxCount int, policy string,
 	}
 	// Normalize first so a large finite weight cannot overflow float32 before the division.
 	penalty := weight * (float32(count) / float32(maxCount))
-	if policy == util.NodeSchedulerPolicySpread.String() {
+	if NodePolicyUsesSpread(policy) {
 		penalty = -penalty
 	}
 	ns.Score -= penalty
