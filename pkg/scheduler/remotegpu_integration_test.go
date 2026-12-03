@@ -41,7 +41,6 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
-	"github.com/Project-HAMi/HAMi/pkg/util/leaderelection"
 )
 
 // Bind starts the pod's own Lupine server on the node serving its card, and
@@ -85,6 +84,62 @@ func TestRemoteGPU_BindStartsThePodsServer(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, strings.Contains(bound.Error, "binding refused"), bound.Error)
 	assert.Equal(t, len(servers(failing)), 0, "the failed bind's server is removed")
+}
+
+// A failed intermediate lock attempt must not discard the Filter booking;
+// only the final Bind failure may do that.
+func TestRemoteGPU_BindLockRollbackKeepsBookingUntilFinalFailure(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "hami")
+	gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	pod := remoteGPUPod("retry", 1, 0)
+	dev := setupRemoteGPUScheduler(t, gpuNode, clientNode, pod)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod)
+	oldRetry := config.NodeLockRetryTimeout
+	config.NodeLockRetryTimeout = time.Second
+	t.Cleanup(func() { config.NodeLockRetryTimeout = oldRetry })
+	mock := &bindLockMockDevice{lockErr: errContention, lockErrOnce: true}
+	device.DevicesMap["zz-lock-mock"] = mock
+
+	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.Check(t, dev.Inspect()[0].Reserved)
+	pod.Labels = map[string]string{util.PodGroupLabel: "retry-group"}
+	bound, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name})
+	assert.NilError(t, err)
+	assert.Equal(t, bound.Error, "")
+	assert.Check(t, mock.lockCalls.Load() >= 2)
+	assert.Check(t, dev.Inspect()[0].Reserved, "the successful retry keeps the GPU booked")
+}
+
+func TestRemoteGPU_FinalBindFailureReleasesBooking(t *testing.T) {
+	gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	pod := remoteGPUPod("fail", 1, 0)
+	next := remoteGPUPod("next", 1, 0)
+	dev := setupRemoteGPUScheduler(t, gpuNode, clientNode, pod, next)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod, next)
+	mock := &bindLockMockDevice{lockErr: errContention}
+	device.DevicesMap["zz-lock-mock"] = mock
+	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	first, err := client.KubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	endpoint := first.Annotations[remotegpu.LupineServerAnno]
+	assert.Assert(t, endpoint != "")
+	assert.Check(t, dev.Inspect()[0].Reserved)
+	result, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name})
+	assert.NilError(t, err)
+	assert.Assert(t, strings.Contains(result.Error, "node lock contention"), result.Error)
+	assert.Check(t, !dev.Inspect()[0].Reserved, "terminal failure frees GPU capacity")
+	s.removePodAllocation(pod) // Simulate the informer dropping the failed attempt.
+	mock.lockErr = nil
+	filtered, err := s.Filter(extenderv1.ExtenderArgs{Pod: next, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, *filtered.NodeNames, []string{clientNode.Name})
+	other, err := client.KubeClient.CoreV1().Pods(next.Namespace).Get(t.Context(), next.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, other.Annotations[remotegpu.LupineServerAnno], endpoint, "the failed Pod's endpoint is reusable")
 }
 
 // These tests drive the real scoring path (buildNodeUsage -> calcScore ->
@@ -746,220 +801,5 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 		scores, err := NewScheduler().calcScore(&nodes, reqs, task, map[string]string{})
 		assert.NilError(t, err)
 		assert.Equal(t, len(scores.NodeList) == 1, tc.fits, "request %d MiB next to 30000 MiB on a 40000 MiB card", tc.mem)
-	}
-}
-
-func TestRemoteGPU_BindLockContentionReleaseDoesNotListPods(t *testing.T) {
-	gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
-	clientNode := gpulessNode("cpu-1")
-	pod := remoteGPUPod("contended", 1, 0)
-	setupRemoteGPUScheduler(t, gpuNode, clientNode, pod)
-	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod)
-
-	filtered, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
-	assert.NilError(t, err)
-	assert.DeepEqual(t, *filtered.NodeNames, []string{clientNode.Name})
-
-	listCalls := 0
-	fakeClient, ok := client.KubeClient.(*fake.Clientset)
-	assert.Assert(t, ok)
-	fakeClient.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		listCalls++
-		return false, nil, nil
-	})
-	mock := &bindLockMockDevice{lockErr: errContention}
-	device.DevicesMap["bind-lock-mock"] = mock
-
-	result, err := s.Bind(extenderv1.ExtenderBindingArgs{
-		PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name,
-	})
-	assert.NilError(t, err)
-	assert.Assert(t, strings.Contains(result.Error, "node lock contention"), result.Error)
-	assert.Equal(t, mock.releaseCalls.Load(), int32(1), "the contended Bind must enter rollback")
-	assert.Equal(t, listCalls, 0, "Bind rollback must not force a Pod LIST")
-	t.Logf("Bind rollbacks: %d; forced Pod LIST calls: %d", mock.releaseCalls.Load(), listCalls)
-}
-
-func TestRemoteGPU_BindRetryKeepsBooking(t *testing.T) {
-	gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
-	clientNode := gpulessNode("cpu-1")
-	pod := remoteGPUPod("retry", 1, 0)
-	dev := setupRemoteGPUScheduler(t, gpuNode, clientNode, pod)
-	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod)
-	t.Setenv("POD_NAMESPACE", "hami")
-	oldRetry := config.NodeLockRetryTimeout
-	config.NodeLockRetryTimeout = time.Second
-	t.Cleanup(func() { config.NodeLockRetryTimeout = oldRetry })
-	mock := &bindLockMockDevice{lockErr: errContention, lockErrOnce: true}
-	device.DevicesMap["zz-lock-mock"] = mock
-
-	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
-	assert.NilError(t, err)
-	pod.Labels = map[string]string{util.PodGroupLabel: "retry-group"}
-	bound, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name})
-	assert.NilError(t, err)
-	assert.Equal(t, bound.Error, "")
-	assert.Check(t, mock.lockCalls.Load() >= 2)
-	assert.Equal(t, mock.releaseCalls.Load(), int32(0), "the intermediate retry releases no unrelated reservation")
-	for _, card := range dev.Inspect() {
-		if card.Device.ID == "gpu-a/GPU-a" {
-			assert.Check(t, card.Reserved, "a successful Bind retains the booking until a Pod LIST sees it")
-		}
-	}
-}
-
-func TestRemoteGPU_BindStopsAfterObservedLeadershipLoss(t *testing.T) {
-	for _, duringServerCreate := range []bool{false, true} {
-		name := "before-bind"
-		if duringServerCreate {
-			name = "during-server-create"
-		}
-		t.Run(name, func(t *testing.T) {
-			gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
-			clientNode := gpulessNode("cpu-1")
-			pod := remoteGPUPod("lost-leader", 1, 0)
-			setupRemoteGPUScheduler(t, gpuNode, clientNode, pod)
-			s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod)
-			t.Setenv("POD_NAMESPACE", "hami")
-			_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
-			assert.NilError(t, err)
-
-			fakeClient, ok := client.KubeClient.(*fake.Clientset)
-			assert.Assert(t, ok)
-			if duringServerCreate {
-				fakeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-					created, ok := action.(k8stesting.CreateAction)
-					if ok && created.GetNamespace() == "hami" {
-						s.leaderManager = leaderelection.NewDummyLeaderManager(false)
-					}
-					return false, nil, nil
-				})
-			} else {
-				s.leaderManager = leaderelection.NewDummyLeaderManager(false)
-			}
-
-			result, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name})
-			assert.NilError(t, err)
-			assert.Assert(t, strings.Contains(result.Error, "lost leadership"), result.Error)
-			servers, err := fakeClient.CoreV1().Pods("hami").List(t.Context(), metav1.ListOptions{LabelSelector: remotegpu.ServerClientLabel + "=" + string(pod.UID)})
-			assert.NilError(t, err)
-			assert.Equal(t, len(servers.Items), 0, "a former leader leaves no Lupine server")
-		})
-	}
-}
-
-func TestRemoteGPU_OverlappingBindAndFilterKeepFirstReservation(t *testing.T) {
-	gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
-	clientNode := gpulessNode("cpu-1")
-	pod := remoteGPUPod("overlap", 1, 0)
-	dev := setupRemoteGPUScheduler(t, gpuNode, clientNode, pod)
-	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod)
-	t.Setenv("POD_NAMESPACE", "hami")
-	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
-	assert.NilError(t, err)
-	args := extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name}
-
-	entered := make(chan struct{})
-	resume := make(chan struct{})
-	fakeClient, ok := client.KubeClient.(*fake.Clientset)
-	assert.Assert(t, ok)
-	fakeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() == "binding" {
-			close(entered)
-			<-resume
-		}
-		return false, nil, nil
-	})
-	first := make(chan *extenderv1.ExtenderBindingResult, 1)
-	go func() {
-		result, _ := s.Bind(args)
-		first <- result
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		close(resume)
-		t.Fatal("first Bind did not reach the API")
-	}
-
-	second, err := s.Bind(args)
-	assert.NilError(t, err)
-	assert.Assert(t, strings.Contains(second.Error, "already in progress"), second.Error)
-	_, err = s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
-	assert.ErrorContains(t, err, "Bind already in progress")
-	assert.Check(t, dev.Inspect()[0].Reserved, "the first attempt still owns the card")
-	close(resume)
-	select {
-	case result := <-first:
-		assert.Equal(t, result.Error, "")
-	case <-time.After(5 * time.Second):
-		t.Fatal("first Bind did not finish")
-	}
-	third, err := s.Bind(args)
-	assert.NilError(t, err)
-	assert.Assert(t, strings.Contains(third.Error, "unavailable"), third.Error)
-	assert.Check(t, dev.Inspect()[0].Reserved, "a duplicate Bind cannot release the successful reservation")
-}
-
-func TestRemoteGPU_FailedBindPreservesAnotherActiveBind(t *testing.T) {
-	gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{
-		fleetGPU("GPU-a", 40000), fleetGPU("GPU-b", 40000),
-	})
-	gpuNode.Labels["gpu-pool"] = "available"
-	clientNode := gpulessNode("cpu-1")
-	failing := remoteGPUPod("failing-overlap", 1, 0)
-	active := remoteGPUPod("active-overlap", 1, 0)
-	dev := setupRemoteGPUScheduler(t, gpuNode, clientNode, failing, active)
-	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, failing, active)
-	t.Setenv("POD_NAMESPACE", "hami")
-	for _, pod := range []*corev1.Pod{failing, active} {
-		_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
-		assert.NilError(t, err)
-	}
-
-	entered := make(chan struct{})
-	resume := make(chan struct{})
-	fakeClient, ok := client.KubeClient.(*fake.Clientset)
-	assert.Assert(t, ok)
-	fakeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() == "binding" {
-			close(entered)
-			<-resume
-		}
-		return false, nil, nil
-	})
-	activeResult := make(chan *extenderv1.ExtenderBindingResult, 1)
-	go func() {
-		result, _ := s.Bind(extenderv1.ExtenderBindingArgs{
-			PodName: active.Name, PodNamespace: active.Namespace, PodUID: active.UID, Node: clientNode.Name,
-		})
-		activeResult <- result
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		close(resume)
-		t.Fatal("active Bind did not reach the API")
-	}
-
-	failing.Annotations = map[string]string{remotegpu.LupineServerSelectorAnno: "gpu-pool=missing"}
-	rejected, err := s.Bind(extenderv1.ExtenderBindingArgs{
-		PodName: failing.Name, PodNamespace: failing.Namespace, PodUID: failing.UID, Node: clientNode.Name,
-	})
-	assert.NilError(t, err)
-	assert.Assert(t, strings.Contains(rejected.Error, "reserved Lupine server"), rejected.Error)
-	reserved := 0
-	for _, card := range dev.Inspect() {
-		if card.Reserved {
-			reserved++
-		}
-	}
-	assert.Equal(t, reserved, 1, "only the active Bind keeps its card")
-	close(resume)
-	select {
-	case result := <-activeResult:
-		assert.Equal(t, result.Error, "")
-	case <-time.After(5 * time.Second):
-		t.Fatal("active Bind did not finish")
 	}
 }

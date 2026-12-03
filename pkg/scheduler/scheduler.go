@@ -126,9 +126,6 @@ type Scheduler struct {
 	// usage, and removals of tracked pods, so these paths cannot observe or
 	// produce half-applied accounting.
 	allocLock sync.Mutex
-	// bindingPods prevents another Bind or Filter from changing a Pod's
-	// reservation while its Bind is in flight. Guarded by allocLock.
-	bindingPods map[k8stypes.UID]bool
 
 	// refitWrites keeps the last NUMA refit this replica made for each pod,
 	// until the informer shows a newer state. Guarded by allocLock.
@@ -1635,11 +1632,6 @@ func (s *Scheduler) lockAllDevices(node *corev1.Node, pod *corev1.Pod) error {
 		val := devs[k]
 		if err := val.LockNode(node, pod); err != nil {
 			for _, locked := range slices.Backward(acquired) {
-				// RemoteGPU has no node lock. Its ReleaseNodeLock gives back a
-				// reservation, which must survive a retryable contention error.
-				if _, remote := locked.(*remotegpu.RemoteGPUDevices); remote {
-					continue
-				}
 				if relErr := locked.ReleaseNodeLock(node, pod); relErr != nil {
 					klog.ErrorS(relErr, "Failed to release node lock during rollback", "node", node.Name, "pod", klog.KObj(pod))
 				}
@@ -1733,21 +1725,6 @@ func (s *Scheduler) verifyBindTarget(args extenderv1.ExtenderBindingArgs, curren
 func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.ExtenderBindingResult, error) {
 	klog.InfoS("Attempting to bind pod to node", "pod", args.PodName, "namespace", args.PodNamespace, "node", args.Node)
 	var res *extenderv1.ExtenderBindingResult
-	s.allocLock.Lock()
-	if s.bindingPods[args.PodUID] {
-		s.allocLock.Unlock()
-		return &extenderv1.ExtenderBindingResult{Error: "Bind already in progress for this Pod"}, nil
-	}
-	if s.bindingPods == nil {
-		s.bindingPods = make(map[k8stypes.UID]bool)
-	}
-	s.bindingPods[args.PodUID] = true
-	s.allocLock.Unlock()
-	defer func() {
-		s.allocLock.Lock()
-		delete(s.bindingPods, args.PodUID)
-		s.allocLock.Unlock()
-	}()
 
 	binding := &corev1.Binding{
 		ObjectMeta: metav1.ObjectMeta{Name: args.PodName, Namespace: args.PodNamespace, UID: args.PodUID},
@@ -1809,6 +1786,9 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
+		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+			remote.ReleaseReservation(current)
+		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind
 		if e != nil {
@@ -1832,20 +1812,11 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	remote, hasRemote := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
 	remoteReserved := false
 	if pi, reserved := s.podManager.GetPod(current); reserved && hasRemote {
-		remoteReserved = len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0
-		if remoteReserved && remote.BindStarted(current) {
-			return &extenderv1.ExtenderBindingResult{Error: "the RemoteGPU booking is unavailable for Bind"}, nil
-		}
 		if err := remote.ValidateReservedServer(current, pi.Devices); err != nil {
 			klog.ErrorS(err, "Reserved RemoteGPU server no longer matches pod selector", "pod", klog.KObj(current))
 			return fail(err)
 		}
-		if remoteReserved && !s.leaderManager.IsLeader() {
-			return fail(fmt.Errorf("scheduler lost leadership before RemoteGPU Bind"))
-		}
-		if remoteReserved && !remote.BeginBind(current) {
-			return fail(fmt.Errorf("the RemoteGPU booking for this pod has expired before Bind"))
-		}
+		remoteReserved = len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0
 	}
 
 	_, lockSpan := tracing.Tracer().Start(ctx, "lock node")
@@ -1875,12 +1846,6 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 
 	_, bindSpan := tracing.Tracer().Start(ctx, "bind pod")
-	if remoteReserved && !s.leaderManager.IsLeader() {
-		tracing.SetError(bindSpan, "scheduler lost leadership during RemoteGPU Bind")
-		bindSpan.End()
-		remote.StopServer(context.Background(), current)
-		return fail(fmt.Errorf("scheduler lost leadership during RemoteGPU Bind"))
-	}
 	if err = s.kubeClient.CoreV1().Pods(args.PodNamespace).Bind(context.Background(), binding, metav1.CreateOptions{}); err != nil {
 		tracing.SetError(bindSpan, err.Error())
 		bindSpan.End()
@@ -1891,9 +1856,6 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		return fail(err)
 	}
 	bindSpan.End()
-	if remoteReserved {
-		remote.FinishBind(current)
-	}
 
 	s.GetAllocationMetrics().ObserveAllocation("bind", s.podAllocationType(current))
 	s.recordScheduleBindingResultEvent(current, EventReasonBindingSucceed, []string{args.Node}, nil)
@@ -2023,9 +1985,6 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
-	if s.bindingPods[pod.UID] {
-		return nil, fmt.Errorf("Bind already in progress for Pod %s", pod.UID)
-	}
 
 	if pi, ok := s.podManager.TakeAndDeletePod(pod); ok {
 		s.quotaManager.RmUsage(pod, pi.Devices)
@@ -2114,7 +2073,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			}
 			s.podManager.DelPod(pod)
 			if hasRGPU {
-				_ = rgpu.ReleaseNodeLock(nil, pod)
+				rgpu.ReleaseReservation(pod)
 			}
 			return nil, err
 		}
