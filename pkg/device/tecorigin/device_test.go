@@ -713,7 +713,7 @@ func TestLockAndReleaseNodeLock(t *testing.T) {
 		_, locked := got.Annotations[nodelock.NodeLockKey]
 		assert.Equal(t, locked, false)
 
-		got.Annotations = map[string]string{nodelock.NodeLockKey: "ts,default,other-pod"}
+		got.Annotations = map[string]string{nodelock.NodeLockKey: "ts,default,plain-pod"}
 		_, err = client.KubeClient.CoreV1().Nodes().Update(context.Background(), got, metav1.UpdateOptions{})
 		assert.NilError(t, err)
 
