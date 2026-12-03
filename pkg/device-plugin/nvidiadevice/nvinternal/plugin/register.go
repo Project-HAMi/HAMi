@@ -298,8 +298,10 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	if plugin.schedulerConfig.ReportNodeCapacity != nil && *plugin.schedulerConfig.ReportNodeCapacity {
 		var totalMemory int64
 		var totalCores int64
+		var healthyCount int64
 		for _, dev := range *devices {
 			if dev.Health {
+				healthyCount++
 				totalMemory += dev.Devmem
 				totalCores += dev.Devcore
 			}
@@ -312,11 +314,16 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 		if coreName == "" {
 			coreName = "nvidia.com/gpucores"
 		}
-		resList := corev1.ResourceList{
-			corev1.ResourceName(memName):  *resource.NewQuantity(totalMemory, resource.DecimalSI),
-			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
+		memPctName := plugin.schedulerConfig.ResourceMemoryPercentageName
+		if memPctName == "" {
+			memPctName = "nvidia.com/gpumem-percentage"
 		}
-		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
+		resList := corev1.ResourceList{
+			corev1.ResourceName(memName):    *resource.NewQuantity(totalMemory, resource.DecimalSI),
+			corev1.ResourceName(coreName):   *resource.NewQuantity(totalCores, resource.DecimalSI),
+			corev1.ResourceName(memPctName): *resource.NewQuantity(healthyCount*100, resource.DecimalSI),
+		}
+		klog.Infof("Updating node status capacity with memory/core/memory-percentage resources: %v", resList)
 		if patchErr := util.PatchNodeStatusCapacity(node, resList); patchErr != nil {
 			klog.Errorf("failed to patch node status capacity: %v", patchErr)
 		}
