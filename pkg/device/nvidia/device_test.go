@@ -19,6 +19,8 @@ package nvidia
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2487,7 +2489,7 @@ func TestComputeBestCombination(t *testing.T) {
 		{{UUID: "gpu0"}, {UUID: "gpu2"}},
 		{{UUID: "gpu1"}, {UUID: "gpu2"}},
 	}
-	result := computeBestCombination(nodeInfo, combinations)
+	result := computeBestCombination(nodeInfo, combinations, nil)
 	assert.Equal(t, len(result), 2)
 	assert.Equal(t, result[0].UUID, "gpu0")
 	assert.Equal(t, result[1].UUID, "gpu2")
@@ -3331,6 +3333,274 @@ func TestFit_TopologyNegativeScores(t *testing.T) {
 		assert.Assert(t, uuids["dev-1"])
 		assert.Assert(t, uuids["dev-2"])
 	})
+}
+
+func TestFit_TopologyNVLinkTiebreak(t *testing.T) {
+	nv := InitNvidiaDevice(NvidiaConfig{
+		ResourceCountName:            "nvidia.com/gpu",
+		ResourceMemoryName:           "nvidia.com/gpumem",
+		ResourceCoreName:             "nvidia.com/gpucores",
+		ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+	})
+	tests := []struct {
+		name       string
+		pairScore  func(i, j int) int
+		numa       bool
+		busy       []int
+		shared     []int
+		unhealthy  []int
+		cordoned   []int
+		need       int64
+		want       []string
+		wantWithin []string
+	}{
+		{
+			name:       "busy GPU in one domain, need 2 takes from the broken domain",
+			pairScore:  twoDomainPairScore,
+			busy:       []int{0},
+			need:       2,
+			wantWithin: []string{"gpu-1", "gpu-2", "gpu-3"},
+		},
+		{
+			name:      "PCIe switch pairs, busy 4 and 6, need 2 takes the orphaned pair",
+			pairScore: pcieSwitchPairScore,
+			busy:      []int{4, 6},
+			need:      2,
+			want:      []string{"gpu-5", "gpu-7"},
+		},
+		{
+			name:      "busy GPU in one domain, need 3 takes the rest of the broken domain",
+			pairScore: twoDomainPairScore,
+			busy:      []int{0},
+			need:      3,
+			want:      []string{"gpu-1", "gpu-2", "gpu-3"},
+		},
+		{
+			name:       "shared GPU is not idle, need 2 takes from the broken domain",
+			pairScore:  twoDomainPairScore,
+			shared:     []int{0},
+			need:       2,
+			wantWithin: []string{"gpu-0", "gpu-1", "gpu-2", "gpu-3"},
+		},
+		{
+			name:      "shared GPU in the set cuts no idle links",
+			pairScore: allToAllPairScore,
+			shared:    []int{7},
+			need:      2,
+			want:      []string{"gpu-6", "gpu-7"},
+		},
+		{
+			name:      "numa mode, NVLink domains cross NUMA nodes, counts idle GPUs on the other NUMA node",
+			pairScore: crossNumaPairScore,
+			numa:      true,
+			busy:      []int{4},
+			need:      2,
+			want:      []string{"gpu-0", "gpu-1"},
+		},
+		{
+			name:      "NVLink count beats a higher PCIe score",
+			pairScore: nvlinkScoreDisagreePairScore,
+			busy:      []int{5, 6, 7},
+			need:      4,
+			want:      []string{"gpu-0", "gpu-1", "gpu-2", "gpu-4"},
+		},
+		{
+			name:      "PCIe switch pairs, NVLink keys tie, full score picks the switch pair",
+			pairScore: pcieSwitchPairScore,
+			busy:      []int{0, 1, 2, 3, 7},
+			need:      2,
+			want:      []string{"gpu-4", "gpu-5"},
+		},
+		{
+			name:       "unhealthy idle GPU is not left behind",
+			pairScore:  twoDomainPairScore,
+			unhealthy:  []int{0},
+			need:       2,
+			wantWithin: []string{"gpu-1", "gpu-2", "gpu-3"},
+		},
+		{
+			name:       "cordoned idle GPU is not left behind",
+			pairScore:  twoDomainPairScore,
+			cordoned:   []int{0},
+			need:       2,
+			wantWithin: []string{"gpu-1", "gpu-2", "gpu-3"},
+		},
+		{
+			name:      "all-to-all NVLink ties on every key, keeps the first combination in order",
+			pairScore: allToAllPairScore,
+			need:      2,
+			want:      []string{"gpu-6", "gpu-7"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			devices, nodeInfo := nvlinkTiebreakNode(tt.pairScore)
+			for _, i := range tt.busy {
+				devices[i].Used = 1
+				devices[i].Usedmem = devices[i].Totalmem
+				devices[i].Usedcores = devices[i].Totalcore
+			}
+			for _, i := range tt.shared {
+				devices[i].Used = 1
+				devices[i].Usedmem = 1000
+				devices[i].Usedcores = 10
+			}
+			for _, i := range tt.unhealthy {
+				devices[i].Health = false
+			}
+			if len(tt.cordoned) > 0 {
+				ids := make([]string, 0, len(tt.cordoned))
+				for _, i := range tt.cordoned {
+					ids = append(ids, devices[i].ID)
+				}
+				nodeInfo.Node = &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{common.DeviceCordonAnnotation: strings.Join(ids, ",")},
+				}}
+			}
+
+			annos := map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyTopology.String()}
+			if tt.numa {
+				annos[NumaBind] = "true"
+			}
+			req := device.ContainerDeviceRequest{Nums: tt.need, Memreq: 1000, Coresreq: 10, Type: NvidiaGPUDevice}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annos}}
+			fit, result, _ := nv.Fit(devices, req, pod, nodeInfo, &device.PodDevices{})
+
+			assert.Equal(t, fit, true)
+			assertPickedUUIDs(t, result, tt.need, tt.want, tt.wantWithin)
+		})
+	}
+}
+
+func TestFit_TopologyMissingPairScoreEntry(t *testing.T) {
+	nv := InitNvidiaDevice(NvidiaConfig{
+		ResourceCountName:            "nvidia.com/gpu",
+		ResourceMemoryName:           "nvidia.com/gpumem",
+		ResourceCoreName:             "nvidia.com/gpucores",
+		ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+	})
+	devices := []*device.DeviceUsage{
+		{ID: "gpu-0", Index: 0, Count: 10, Totalmem: 143771, Totalcore: 100, Type: NvidiaGPUDevice, Health: true},
+		{ID: "gpu-1", Index: 1, Count: 10, Totalmem: 143771, Totalcore: 100, Type: NvidiaGPUDevice, Health: true},
+		{ID: "gpu-2", Index: 2, Count: 10, Totalmem: 143771, Totalcore: 100, Type: NvidiaGPUDevice, Health: true},
+	}
+	nodeInfo := &device.NodeInfo{
+		Devices: map[string][]device.DeviceInfo{
+			NvidiaGPUDevice: {
+				{ID: "gpu-0", DevicePairScore: device.DevicePairScore{Scores: map[string]int{"gpu-1": 620}}},
+				{ID: "gpu-1", DevicePairScore: device.DevicePairScore{Scores: map[string]int{"gpu-0": 620}}},
+			},
+		},
+	}
+	req := device.ContainerDeviceRequest{Nums: 2, Memreq: 1000, Coresreq: 10, Type: NvidiaGPUDevice}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyTopology.String()},
+		},
+	}
+	fit, result, _ := nv.Fit(devices, req, pod, nodeInfo, &device.PodDevices{})
+	assert.Equal(t, fit, true)
+	uuids := map[string]bool{}
+	for _, d := range result[NvidiaGPUDevice] {
+		uuids[d.UUID] = true
+	}
+	assert.DeepEqual(t, uuids, map[string]bool{"gpu-0": true, "gpu-1": true})
+}
+
+func assertPickedUUIDs(t *testing.T, result map[string]device.ContainerDevices, need int64, want, wantWithin []string) {
+	t.Helper()
+	picked := map[string]bool{}
+	for _, d := range result[NvidiaGPUDevice] {
+		picked[d.UUID] = true
+	}
+	assert.Equal(t, len(picked), int(need))
+	if want != nil {
+		wantSet := map[string]bool{}
+		for _, id := range want {
+			wantSet[id] = true
+		}
+		assert.DeepEqual(t, picked, wantSet)
+		return
+	}
+	for uuid := range picked {
+		assert.Assert(t, slices.Contains(wantWithin, uuid), "picked %s, want one of %v", uuid, wantWithin)
+	}
+}
+
+func twoDomainPairScore(i, j int) int {
+	if i/4 == j/4 {
+		return 620
+	}
+	return 10
+}
+
+func crossNumaPairScore(i, j int) int {
+	pcie := 10
+	if i/4 == j/4 {
+		pcie = 20
+	}
+	if (i/2)%2 == (j/2)%2 {
+		return 600 + pcie
+	}
+	return pcie
+}
+
+func nvlinkScoreDisagreePairScore(i, j int) int {
+	lo, hi := min(i, j), max(i, j)
+	switch {
+	case lo == 0 && hi == 4:
+		return 110
+	case lo == 1 && hi == 2:
+		return 60
+	case i/4 == j/4:
+		return 50
+	default:
+		return 10
+	}
+}
+
+func pcieSwitchPairScore(i, j int) int {
+	if i/4 != j/4 {
+		return 10
+	}
+	if i/2 == j/2 {
+		return 650
+	}
+	return 620
+}
+
+func allToAllPairScore(i, j int) int {
+	return 1810
+}
+
+func nvlinkTiebreakNode(pairScore func(i, j int) int) ([]*device.DeviceUsage, *device.NodeInfo) {
+	devices := make([]*device.DeviceUsage, 8)
+	infos := make([]device.DeviceInfo, 8)
+	for i := range 8 {
+		id := fmt.Sprintf("gpu-%d", i)
+		devices[i] = &device.DeviceUsage{
+			ID:        id,
+			Index:     uint(i),
+			Numa:      i / 4,
+			Count:     10,
+			Totalmem:  143771,
+			Totalcore: 100,
+			Type:      NvidiaGPUDevice,
+			Health:    true,
+		}
+		scores := make(map[string]int, 7)
+		for j := range 8 {
+			if j == i {
+				continue
+			}
+			scores[fmt.Sprintf("gpu-%d", j)] = pairScore(i, j)
+		}
+		infos[i] = device.DeviceInfo{ID: id, DevicePairScore: device.DevicePairScore{Scores: scores}}
+	}
+	nodeInfo := &device.NodeInfo{
+		Devices: map[string][]device.DeviceInfo{NvidiaGPUDevice: infos},
+	}
+	return devices, nodeInfo
 }
 
 // TestNodeDeleted_ClearsBookkeepingForDeletedNode verifies that NodeDeleted
