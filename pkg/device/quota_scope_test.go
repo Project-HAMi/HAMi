@@ -151,7 +151,7 @@ func TestScopedQuotaLimitsMatchingPods(t *testing.T) {
 	if !qm.FitQuotaForPod(scopePod("new", "low"), 8000, 0, "NVIDIA") {
 		t.Error("the high quota limits a low pod")
 	}
-	if !qm.FitQuota(scopeTestNS, 8000, 0, "NVIDIA") {
+	if !qm.FitQuotaForPod(scopePod("new", ""), 8000, 0, "NVIDIA") {
 		t.Error("a scoped quota became a namespace limit")
 	}
 

@@ -880,7 +880,7 @@ func (s *Scheduler) onAddQuota(obj any) {
 
 // onUpdateQuota applies both halves of the change under a single lock. Doing
 // this as a delete followed by an add leaves the limits zeroed in between, and
-// FitQuota reads a zero limit as no limit, so quota goes unenforced for the gap.
+// FitQuotaForPod reads a zero limit as no limit, so quota goes unenforced for the gap.
 func (s *Scheduler) onUpdateQuota(oldObj, newObj any) {
 	oldQuota, ok := asResourceQuota(oldObj)
 	if !ok {
