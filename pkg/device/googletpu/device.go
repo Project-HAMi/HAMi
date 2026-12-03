@@ -176,25 +176,30 @@ func (dev *GoogleTPUDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceU
 	return nil
 }
 
-// podChips returns the number of chips the containers and sidecars of a pod
-// hold at the same time.
+// podChips returns the most chips a pod holds at the same time. An ordinary
+// init container runs alone next to the sidecars started before it, and the
+// app containers run next to every sidecar, so the pod needs the largest of
+// those phases, as Kubernetes computes a pod's effective request.
 func (dev *GoogleTPUDevices) podChips(pod *corev1.Pod) int64 {
 	if pod == nil {
 		return 0
 	}
-	var chips int64
+	var sidecars, peak int64
 	// The scheduler rejects a pod with an invalid request before Fit runs.
 	for i := range pod.Spec.InitContainers {
+		request, _ := dev.GenerateResourceRequests(&pod.Spec.InitContainers[i])
 		if util.IsSidecarContainer(&pod.Spec.InitContainers[i]) {
-			request, _ := dev.GenerateResourceRequests(&pod.Spec.InitContainers[i])
-			chips += request.Nums
+			sidecars += request.Nums
+			continue
 		}
+		peak = max(peak, sidecars+request.Nums)
 	}
+	apps := sidecars
 	for i := range pod.Spec.Containers {
 		request, _ := dev.GenerateResourceRequests(&pod.Spec.Containers[i])
-		chips += request.Nums
+		apps += request.Nums
 	}
-	return chips
+	return max(peak, apps)
 }
 
 // Fit gives the chips of a node to one pod. GKE requires a container that asks

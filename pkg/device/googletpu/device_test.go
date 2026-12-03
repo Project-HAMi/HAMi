@@ -281,6 +281,16 @@ func TestFit(t *testing.T) {
 	for _, chip := range otherChips {
 		chip.Type = GoogleTPUDevice + "-tpu-v6e-slice"
 	}
+	// An ordinary init container runs before the apps, so it may hold more
+	// chips than they do.
+	withInit := func(init int64, apps ...int64) *corev1.Pod {
+		pod := podRequesting(apps...)
+		pod.Spec.InitContainers = podRequesting(init).Spec.Containers
+		return pod
+	}
+	sidecarThenInit := withInit(2, 2)
+	sidecarThenInit.Spec.InitContainers = append(podRequesting(2).Spec.Containers, sidecarThenInit.Spec.InitContainers...)
+	sidecarThenInit.Spec.InitContainers[0].RestartPolicy = &always
 
 	tests := []struct {
 		name    string
@@ -356,6 +366,34 @@ func TestFit(t *testing.T) {
 			pod:       withSidecar,
 			request:   2,
 			wantChips: []int{0, 1},
+		},
+		{
+			name:      "Ironwood init container that takes the node",
+			devices:   ironwoodChips(0),
+			pod:       withInit(4, 2),
+			request:   4,
+			wantChips: []int{0, 1, 2, 3},
+		},
+		{
+			name:      "Ironwood app after an init container that took the node",
+			devices:   ironwoodChips(0),
+			pod:       withInit(4, 2),
+			request:   2,
+			wantChips: []int{0, 1},
+		},
+		{
+			name:      "Ironwood init container runs next to an earlier sidecar",
+			devices:   ironwoodChips(0),
+			pod:       sidecarThenInit,
+			request:   2,
+			wantChips: []int{0, 1},
+		},
+		{
+			name:       "Ironwood init container asks for more than the node has",
+			devices:    ironwoodChips(0),
+			pod:        withInit(6, 2),
+			request:    2,
+			wantReason: map[string]int{common.NodeRequiresAllDevices: 6},
 		},
 		{
 			name:       "other generations cannot divide the node",
