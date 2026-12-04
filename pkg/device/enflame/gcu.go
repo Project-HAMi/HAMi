@@ -55,9 +55,18 @@ func (dev *GCUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.Pod) (
 	return ok, nil
 }
 
+// CheckHealth reads the card count from Allocatable. kubelet drops unhealthy
+// cards from Allocatable but keeps them in Capacity. When the device plugin
+// stops, Allocatable drops to 0 at once and Capacity follows after kubelet's
+// 5 minute grace period.
 func (dev *GCUDevices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
-	count, _ := n.Status.Capacity.Name(corev1.ResourceName(EnflameResourceNameGCU), resource.DecimalSI).AsInt64()
-	return count > 0, true
+	if n == nil {
+		return false, false
+	}
+	allocatableQty := n.Status.Allocatable[corev1.ResourceName(EnflameResourceNameGCU)]
+	capacityQty := n.Status.Capacity[corev1.ResourceName(EnflameResourceNameGCU)]
+	count := allocatableQty.Value()
+	return device.AllocatableHealth(devType, n.Name, count, count, fmt.Sprintf("%d", capacityQty.Value()))
 }
 
 func (dev *GCUDevices) NodeCleanUp(nn string) error {
@@ -67,7 +76,10 @@ func (dev *GCUDevices) NodeCleanUp(nn string) error {
 func (dev *GCUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) {
 	nodedevices := []*device.DeviceInfo{}
 	i := 0
-	count, ok := n.Status.Capacity.Name(corev1.ResourceName(EnflameResourceNameGCU), resource.DecimalSI).AsInt64()
+	// Allocatable, not capacity: the Enflame device plugin reports a failed
+	// card as unhealthy, and kubelet keeps it in capacity but drops it from
+	// allocatable, so only allocatable counts the cards a pod can be given.
+	count, ok := n.Status.Allocatable.Name(corev1.ResourceName(EnflameResourceNameGCU), resource.DecimalSI).AsInt64()
 	if !ok || count == 0 {
 		return []*device.DeviceInfo{}, fmt.Errorf("device not found %s", EnflameResourceNameGCU)
 	}
