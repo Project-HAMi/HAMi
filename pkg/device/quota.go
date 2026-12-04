@@ -31,7 +31,7 @@ type Quota struct {
 	Limit int64
 	// LimitSet distinguishes an explicitly configured limit (including an
 	// explicit 0, which blocks all usage) from an entry auto-created by usage
-	// tracking, which carries Limit 0 but means "no limit configured". FitQuota
+	// tracking, which carries Limit 0 but means "no limit configured". fitQuotaLocked
 	// gates on this rather than Limit != 0 so that a ResourceQuota of "0" is
 	// honored as a hard block instead of being read as unlimited.
 	LimitSet bool
@@ -102,20 +102,6 @@ func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tenta
 		}
 	}
 	return mem, core
-}
-
-// FitQuota checks a request against the quotas without scopes of the
-// namespace. Use FitQuotaForPod when the pod is known, so that the quotas
-// with scopes that match it are checked too.
-func (q *QuotaManager) FitQuota(ns string, memreq int64, coresreq int64, deviceName string) bool {
-	devs, ok := GetDevices()[deviceName]
-	if !ok {
-		return true
-	}
-	resourceNames := devs.GetResourceNames()
-	q.mutex.RLock()
-	defer q.mutex.RUnlock()
-	return q.fitQuotaLocked(ns, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq)
 }
 
 // FitQuotaForPod checks a request of pod against the quotas without scopes of
@@ -306,7 +292,7 @@ func (q *QuotaManager) DelQuota(quota *corev1.ResourceQuota) {
 
 // UpdateQuota swaps oldQuota's limits for newQuota's without releasing the lock
 // in between. Doing it as DelQuota followed by AddQuota would leave the limits
-// zeroed for the gap between the two, and FitQuota reads a zero limit as no
+// zeroed for the gap between the two, and FitQuotaForPod reads a zero limit as no
 // limit, so a check landing in that gap is waved through. The kube quota
 // controller rewrites status.used on every pod event, so updates arrive
 // constantly while pods are being scheduled.
