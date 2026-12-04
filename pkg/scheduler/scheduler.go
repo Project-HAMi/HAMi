@@ -346,6 +346,7 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 		klog.ErrorS(err, "failed to decode pod devices", "pod", klog.KObj(pod), "assignedNode", assignedNodeName, "nodeName", pod.Spec.NodeName)
 		return
 	}
+	device.AlignLegacyInitSlots(pod, rawDevices)
 
 	effectiveDevices := device.CollapseInitContainerUsage(pod, rawDevices)
 
@@ -549,6 +550,9 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 		}
 		delete(s.refitWrites, newPod.UID)
 	}
+	// A refit records positions in the annotation as written, so align only
+	// after comparing with it.
+	device.AlignLegacyInitSlots(newPod, rawDevices)
 	if !rewritten {
 		return rawDevices, true
 	}
@@ -700,6 +704,7 @@ func (s *Scheduler) releaseCompletedInitContainersLocked(pod *corev1.Pod, pi *de
 			klog.ErrorS(err, "failed to decode pod devices during shrink", "pod", klog.KObj(pod), "assignedNode", pod.Annotations[util.AssignedNodeAnnotations], "nodeName", pod.Spec.NodeName)
 			return
 		}
+		device.AlignLegacyInitSlots(pod, rawDevices)
 	}
 
 	steadyStateDevices := device.SteadyStateDeviceUsage(pod, rawDevices)
