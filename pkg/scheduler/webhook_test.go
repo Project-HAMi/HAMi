@@ -2066,6 +2066,54 @@ func TestRemoteGPUInvalidServerSelectorDeniedAtAdmission(t *testing.T) {
 	}
 }
 
+// A device request that a backend rejects is a mistake in the pod spec, so it
+// must be denied with 403 like the webhook's other checks. A 500 tells the
+// client that the API server failed.
+func TestInvalidDeviceRequestDeniedAtAdmission(t *testing.T) {
+	previousDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	device.DevicesMap = map[string]device.Devices{
+		nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{
+			ResourceCountName:  "hami.io/gpu",
+			ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName:   "hami.io/gpucores",
+			DefaultGPUNum:      1,
+		}),
+	}
+
+	invalid := corev1.Container{
+		Name: "invalid",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu":      resource.MustParse("1"),
+			"hami.io/gpucores": resource.MustParse("150"),
+		}},
+	}
+	tests := map[string]corev1.PodSpec{
+		"container": {Containers: []corev1.Container{invalid}},
+		"init container": {
+			InitContainers: []corev1.Container{invalid},
+			Containers:     []corev1.Container{{Name: "main"}},
+		},
+	}
+	for name, spec := range tests {
+		t.Run(name, func(t *testing.T) {
+			resp := admitPod(t, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid-cores", Namespace: "default"},
+				Spec:       spec,
+			})
+			if resp.Allowed {
+				t.Fatal("pod requesting 150 GPU cores was admitted")
+			}
+			if resp.Result.Code != http.StatusForbidden {
+				t.Errorf("invalid device request returned status %d, want %d", resp.Result.Code, http.StatusForbidden)
+			}
+			if !strings.Contains(resp.Result.Message, "hami.io/gpucores") {
+				t.Errorf("denial %q does not name the invalid resource", resp.Result.Message)
+			}
+		})
+	}
+}
+
 func TestRemoteGPUServerSelectorUpdateValidation(t *testing.T) {
 	resourceName := initRemoteGPUWebhookDevice(t)
 
