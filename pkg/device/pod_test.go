@@ -91,38 +91,6 @@ func TestPodInfo(t *testing.T) {
 	}
 }
 
-func TestPodUseDeviceStat(t *testing.T) {
-	tests := []struct {
-		name     string
-		stat     PodUseDeviceStat
-		expected PodUseDeviceStat
-	}{
-		{
-			name:     "Empty PodUseDeviceStat",
-			stat:     PodUseDeviceStat{},
-			expected: PodUseDeviceStat{},
-		},
-		{
-			name: "Filled PodUseDeviceStat",
-			stat: PodUseDeviceStat{
-				TotalPod:     10,
-				UseDevicePod: 5,
-			},
-			expected: PodUseDeviceStat{
-				TotalPod:     10,
-				UseDevicePod: 5,
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if !reflect.DeepEqual(tt.stat, tt.expected) {
-				t.Errorf("Expected %v, got %v", tt.expected, tt.stat)
-			}
-		})
-	}
-}
 func TestGetScheduledPods(t *testing.T) {
 	podManager := &PodManager{
 		pods:  make(map[k8stypes.UID]*PodInfo),

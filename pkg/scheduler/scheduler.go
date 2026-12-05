@@ -1411,13 +1411,6 @@ func buildTransientNodeInfo(node *corev1.Node) (*device.NodeInfo, error) {
 	return nodeInfo, nil
 }
 
-func nodeNamesLen(nodeNames *[]string) int {
-	if nodeNames == nil {
-		return 0
-	}
-	return len(*nodeNames)
-}
-
 func nodeListLen(nodes *corev1.NodeList) int {
 	if nodes == nil {
 		return 0
@@ -1622,37 +1615,6 @@ func (s *Scheduler) getSimulationNodesUsage(nodes *corev1.NodeList, task *corev1
 		"candidateNodes", len(candidateNodes),
 		"failedNodes", len(failedNodes))
 	return &candidateNodes, failedNodes, nil
-}
-
-func (s *Scheduler) getPodUsage() (map[string]device.PodUseDeviceStat, error) {
-	podUsageStat := make(map[string]device.PodUseDeviceStat)
-	pods, err := s.podLister.List(labels.NewSelector())
-	if err != nil {
-		return nil, err
-	}
-	for _, pod := range pods {
-		if pod.Status.Phase != corev1.PodSucceeded {
-			continue
-		}
-		podUseDeviceNum := 0
-		if v, ok := pod.Annotations[util.DeviceBindPhase]; ok && v == util.DeviceBindSuccess {
-			podUseDeviceNum = 1
-		}
-		nodeName := pod.Spec.NodeName
-		if _, ok := podUsageStat[nodeName]; !ok {
-			podUsageStat[nodeName] = device.PodUseDeviceStat{
-				TotalPod:     1,
-				UseDevicePod: podUseDeviceNum,
-			}
-		} else {
-			exist := podUsageStat[nodeName]
-			podUsageStat[nodeName] = device.PodUseDeviceStat{
-				TotalPod:     exist.TotalPod + 1,
-				UseDevicePod: exist.UseDevicePod + podUseDeviceNum,
-			}
-		}
-	}
-	return podUsageStat, nil
 }
 
 func (s *Scheduler) cleanupStalePodAllocation(pod *corev1.Pod) {
