@@ -3374,6 +3374,12 @@ func TestSDeviceFit_CoresValidation(t *testing.T) {
 }
 
 func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
+	// The container below is keyed by these names, so they must be set and
+	// distinct. Left empty, count and cores share the key "".
+	prevCount, prevCore := MetaxResourceNameVCount, MetaxResourceNameVCore
+	t.Cleanup(func() { MetaxResourceNameVCount, MetaxResourceNameVCore = prevCount, prevCore })
+	MetaxResourceNameVCount, MetaxResourceNameVCore = "metax-tech.com/sgpu", "metax-tech.com/vcore"
+
 	sdev := &MetaxSDevices{}
 	for _, tt := range []struct {
 		name    string
