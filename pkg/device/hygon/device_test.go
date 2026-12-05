@@ -1589,6 +1589,12 @@ func TestFit_CoresValidation(t *testing.T) {
 }
 
 func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
+	// The container below is keyed by these names, so they must be set and
+	// distinct. Left empty, count and cores share the key "".
+	prevCount, prevCores := HygonResourceCount, HygonResourceCores
+	t.Cleanup(func() { HygonResourceCount, HygonResourceCores = prevCount, prevCores })
+	HygonResourceCount, HygonResourceCores = "hygon.com/hcunum", "hygon.com/hcucores"
+
 	dev := &HCUDevices{}
 	for _, tt := range []struct {
 		name    string
