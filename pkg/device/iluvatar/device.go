@@ -135,8 +135,9 @@ func (dev *IluvatarDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo,
 		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
 	}
 
-	devDecoded := device.EncodeNodeDevices(nodedevices)
-	klog.V(5).InfoS("nodes device information", "node", n.Name, "nodedevices", devDecoded)
+	if klog.V(5).Enabled() {
+		klog.InfoS("nodes device information", "node", n.Name, "nodedevices", device.EncodeNodeDevices(nodedevices))
+	}
 	return nodedevices, nil
 }
 
