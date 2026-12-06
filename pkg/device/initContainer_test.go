@@ -626,3 +626,32 @@ func TestAlignLegacyInitSlots(t *testing.T) {
 		})
 	}
 }
+
+func TestCollapseInitContainerUsage_MultipleAllocationsOnSameGPU(t *testing.T) {
+	pod := makePod("multiple-mig", 2, 1)
+	raw := PodDevices{"NVIDIA": {
+		{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10}, {UUID: "gpu0", Type: "NVIDIA", Usedmem: 200, Usedcores: 20, Slots: 2}, {UUID: "gpu1", Type: "NVIDIA", Usedmem: 50, Usedcores: 5}},
+		{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 250, Usedcores: 25}},
+		{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 120, Usedcores: 12}},
+	}}
+	expected := PodDevices{"NVIDIA": {{
+		{UUID: "gpu0", Type: "NVIDIA", Usedmem: 300, Usedcores: 30, Slots: 3},
+		{UUID: "gpu1", Type: "NVIDIA", Usedmem: 50, Usedcores: 5, Slots: 1},
+	}}}
+	assert.DeepEqual(t, expected, CollapseInitContainerUsage(pod, raw))
+}
+
+func TestCollapseInitContainerUsage_MultipleInitAllocationsWithSidecar(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := makePodWithSidecars("sidecar-mig", []*corev1.ContainerRestartPolicy{&always, nil, nil}, 1)
+	raw := PodDevices{"NVIDIA": {
+		{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 40, Usedcores: 4}},
+		{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10}, {UUID: "gpu0", Type: "NVIDIA", Usedmem: 200, Usedcores: 20}},
+		{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 250, Usedcores: 25}},
+		{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 200, Usedcores: 20}},
+	}}
+	expected := PodDevices{"NVIDIA": {{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 340, Usedcores: 34, Slots: 3}}}}
+	assert.DeepEqual(t, expected, CollapseInitContainerUsage(pod, raw))
+	steady := PodDevices{"NVIDIA": {{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 240, Usedcores: 24, Slots: 2}}}}
+	assert.DeepEqual(t, steady, SteadyStateDeviceUsage(pod, raw))
+}
