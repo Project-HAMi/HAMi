@@ -690,6 +690,12 @@ func TestUnMarshalNodeDevices(t *testing.T) {
 			want:    []*DeviceInfo{},
 			wantErr: false,
 		},
+		{
+			name:    "invalid json",
+			args:    args{str: "[{"},
+			want:    nil,
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
