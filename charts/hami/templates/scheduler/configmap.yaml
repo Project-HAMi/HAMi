@@ -35,6 +35,9 @@ data:
       enableHTTPS: false
     {{- end }}
       filterVerb: filter
+      {{- if .Values.scheduler.preemption.enabled }}
+      preemptVerb: preempt
+      {{- end }}
       bindVerb: bind
       nodeCacheCapable: true
       weight: 1
