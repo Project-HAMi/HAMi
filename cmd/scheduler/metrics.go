@@ -30,6 +30,8 @@ import (
 	klog "k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	versionmetrics "github.com/Project-HAMi/HAMi/pkg/metrics"
 	schedulerpkg "github.com/Project-HAMi/HAMi/pkg/scheduler"
@@ -147,9 +149,53 @@ func (cc ClusterManagerCollector) Collect(ch chan<- prometheus.Metric) {
 	// cluster per device.
 	deviceMetaByUUID := newDeviceMetaIndex(nu)
 	cc.collectNodeMetrics(ch, nu, legacy)
+	collectTPUChipMetrics(ch, nu)
 	cc.collectQuotaMetrics(ch, legacy)
 	cc.collectContainerMetrics(ch, deviceMetaByUUID, legacy)
 	cc.collectRemoteGPUMetrics(ch)
+}
+
+var tpuChipsDesc = prometheus.NewDesc(
+	"hami_node_tpu_chips",
+	"TPU chip counts in HAMi's node inventory; eligible chips are healthy and not cordoned, reserved chips have HAMi reservations",
+	[]string{"node", "accelerator", "topology", "state"}, nil,
+)
+
+func collectTPUChipMetrics(ch chan<- prometheus.Metric, nodes *map[string]*schedulerpkg.NodeUsage) {
+	for nodeName, usage := range *nodes {
+		var discovered, eligible, reserved int
+		var accelerator, topology string
+		var cordoned map[string]struct{}
+		if usage.Node != nil {
+			accelerator = usage.Node.Labels[googletpu.AcceleratorLabel]
+			topology = usage.Node.Labels[googletpu.TopologyLabel]
+			cordoned = common.CordonedDevices(usage.Node.Annotations)
+		}
+		for _, entry := range usage.Devices.DeviceLists {
+			chip := entry.Device
+			if chip == nil || chip.DeviceVendor != googletpu.GoogleTPUDevice {
+				continue
+			}
+			discovered++
+			if _, blocked := cordoned[chip.ID]; chip.Health && !blocked {
+				eligible++
+			}
+			if chip.Used > 0 {
+				reserved++
+			}
+		}
+		if discovered == 0 {
+			continue
+		}
+		for _, state := range []struct {
+			name  string
+			count int
+		}{{"discovered", discovered}, {"eligible", eligible}, {"reserved", reserved}} {
+			if err := sendMetric(ch, tpuChipsDesc, prometheus.GaugeValue, float64(state.count), nodeName, accelerator, topology, state.name); err != nil {
+				klog.V(4).InfoS("Failed to send TPU chip metric", "err", err)
+			}
+		}
+	}
 }
 
 // remoteGPUPool reads the lupine fleet when the remote-gpu backend is
