@@ -11,9 +11,11 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
 	"k8s.io/klog/v2"
 )
 
@@ -34,6 +36,16 @@ func (m *MigInstanceManager) RestoreAllocations(deviceCount int, inUse map[int]s
 		lk := m.gpuLock(gpuIndex)
 		lk.Lock()
 		_, busy := inUse[gpuIndex]
+		// Do not discard persisted ownership if an inaccessible GPU could own it.
+		if _, err := m.migCurrentlyEnabled(gpuIndex); err != nil {
+			lk.Unlock()
+			var ret nvml.Return
+			if !busy && errors.As(err, &ret) && nvmlutil.IsUnavailable(ret) && m.ownershipOnAccessibleGPUs(owned, gpuIndex, deviceCount) {
+				klog.Warningf("Skipping unavailable GPU %d during MIG recovery: %v", gpuIndex, err)
+				continue
+			}
+			return err
+		}
 		if !busy {
 			if err := m.ensureMigModeEnabled(gpuIndex); err != nil {
 				lk.Unlock()
@@ -65,6 +77,39 @@ func (m *MigInstanceManager) RestoreAllocations(deviceCount int, inUse map[int]s
 		lk.Unlock()
 	}
 	return nil
+}
+
+// ownershipOnAccessibleGPUs verifies that none of the persisted records could
+// belong to an inaccessible GPU. An unresolved parent remains a hard blocker.
+func (m *MigInstanceManager) ownershipOnAccessibleGPUs(owned map[string]migOwnershipRecord, unavailableIndex, deviceCount int) bool {
+	checked := make(map[string]bool)
+	for _, record := range owned {
+		parent := record.ParentGPUUUID
+		if parent == "" {
+			return false
+		}
+		if checked[parent] {
+			continue
+		}
+		dev, ret := m.nvmllib.DeviceGetHandleByUUID(parent)
+		if ret != nvml.SUCCESS {
+			return false
+		}
+		index, ret := dev.GetIndex()
+		if ret != nvml.SUCCESS || index < 0 || index >= deviceCount || index == unavailableIndex {
+			return false
+		}
+		byIndex, ret := m.nvmllib.DeviceGetHandleByIndex(index)
+		if ret != nvml.SUCCESS {
+			return false
+		}
+		actual, ret := byIndex.GetUUID()
+		if ret != nvml.SUCCESS || actual != parent {
+			return false
+		}
+		checked[parent] = true
+	}
+	return true
 }
 
 func (m *MigInstanceManager) restoreGPUAllocationsLocked(gpuIndex int, dev nvml.Device, owned map[string]migOwnershipRecord, adoptExisting, allowOrphanCleanup bool) error {

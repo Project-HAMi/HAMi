@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
 	"k8s.io/klog/v2"
 )
 
@@ -247,6 +248,15 @@ func (m *MigInstanceManager) DisableIdleGPUs(deviceCount int, inUse map[int]stru
 			}
 			continue
 		}
+		if _, err := m.migCurrentlyEnabled(gpuIndex); err != nil {
+			lk.Unlock()
+			var ret nvml.Return
+			if errors.As(err, &ret) && nvmlutil.IsUnavailable(ret) {
+				klog.Warningf("Skipping unavailable GPU %d while disabling MIG: %v", gpuIndex, err)
+				continue
+			}
+			return disabled, err
+		}
 		if err := m.ensureMigModeDisabled(gpuIndex); err != nil {
 			lk.Unlock()
 			return disabled, err
@@ -277,7 +287,7 @@ func (m *MigInstanceManager) clearAllocationsForGPU(gpuIndex int) {
 func (m *MigInstanceManager) deviceHandleByIndex(gpuIndex int) (nvml.Device, error) {
 	dev, ret := m.nvmllib.DeviceGetHandleByIndex(gpuIndex)
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("nvml get handle by index %d: %s", gpuIndex, nvml.ErrorString(ret))
+		return nil, fmt.Errorf("nvml get handle by index %d: %w", gpuIndex, ret)
 	}
 	return dev, nil
 }
@@ -345,7 +355,7 @@ func (m *MigInstanceManager) migCurrentlyEnabled(gpuIndex int) (bool, error) {
 		return false, nil
 	}
 	if ret != nvml.SUCCESS {
-		return false, fmt.Errorf("gpu %d get mig mode: %s", gpuIndex, nvml.ErrorString(ret))
+		return false, fmt.Errorf("gpu %d get mig mode: %w", gpuIndex, ret)
 	}
 	return curMode == nvml.DEVICE_MIG_ENABLE || pendingMode == nvml.DEVICE_MIG_ENABLE, nil
 }
@@ -948,15 +958,25 @@ func (m *MigInstanceManager) needsMigDisable(deviceCount int) (bool, error) {
 	}
 	defer done()
 	needsDisable := false
+	inspected := 0
 	for gpuIndex := 0; gpuIndex < deviceCount; gpuIndex++ {
 		lk := m.gpuLock(gpuIndex)
 		lk.Lock()
 		enabled, err := m.migCurrentlyEnabled(gpuIndex)
 		lk.Unlock()
 		if err != nil {
+			var ret nvml.Return
+			if errors.As(err, &ret) && nvmlutil.IsUnavailable(ret) {
+				klog.InfoS("skipping unavailable GPU while inspecting MIG mode", "gpu", gpuIndex, "error", err)
+				continue
+			}
 			return false, err
 		}
+		inspected++
 		needsDisable = needsDisable || enabled
+	}
+	if deviceCount > 0 && inspected == 0 {
+		return false, fmt.Errorf("no usable GPUs found while inspecting MIG state")
 	}
 	return needsDisable, nil
 }

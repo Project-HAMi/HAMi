@@ -358,8 +358,8 @@ func TestMigRecoveryRetriesRestoreAfterInformerSync(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.True(t, plugin.migPrimed)
-	// Once for busy detection and twice for restore mode checks; subsequent reconciles do neither.
-	require.Equal(t, 3, resets)
+	// Once for busy detection and three times for preflight and restore mode checks; subsequent reconciles do neither.
+	require.Equal(t, 4, resets)
 	require.Zero(t, destroyedGI)
 	require.Zero(t, destroyedCI)
 	require.Equal(t, migInstanceIdle, manager.byAllocation[allocationKey(0, "1g.5gb", placement)].State)
