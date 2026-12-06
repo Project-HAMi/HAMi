@@ -232,7 +232,7 @@ func releasedAllocationPatch(pod *corev1.Pod) ([]byte, error) {
 	type operation struct {
 		Op    string `json:"op"`
 		Path  string `json:"path"`
-		Value string `json:"value,omitempty"`
+		Value any    `json:"value,omitempty"`
 	}
 	annotation := func(key string) string {
 		return "/metadata/annotations/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
