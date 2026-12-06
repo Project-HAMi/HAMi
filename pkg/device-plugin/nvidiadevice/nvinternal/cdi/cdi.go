@@ -52,6 +52,7 @@ import (
 
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/imex"
+	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
 )
 
 const (
@@ -150,7 +151,7 @@ func New(infolib info.Interface, nvmllib nvml.Interface, devicelib device.Interf
 	c.cdilibs["gpu"], err = nvcdi.New(
 		nvcdi.WithInfoLib(c.infolib),
 		nvcdi.WithNvmlLib(c.nvmllib),
-		nvcdi.WithDeviceLib(c.devicelib),
+		nvcdi.WithDeviceLib(nvmlutil.AvailableDevices{Interface: c.devicelib, NVML: c.nvmllib, CheckMIGMode: true}),
 		nvcdi.WithLogger(c.logger),
 		nvcdi.WithNVIDIACDIHookPath(c.nvidiaCTKPath),
 		nvcdi.WithDriverRoot(c.driverRoot),
@@ -196,6 +197,28 @@ func New(infolib info.Interface, nvmllib nvml.Interface, devicelib device.Interf
 	return c, nil
 }
 
+// availableParentGPUUUIDs keeps CDI entries aligned with accessible parent GPUs.
+func (cdi *cdiHandler) availableParentGPUUUIDs() ([]string, error) {
+	var ids []string
+	devices := nvmlutil.AvailableDevices{Interface: cdi.devicelib, NVML: cdi.nvmllib, CheckMIGMode: true}
+	err := devices.VisitDevices(func(i int, gpu device.Device) error {
+		id, ret := gpu.GetUUID()
+		if ret != nvml.SUCCESS {
+			return fmt.Errorf("get parent GPU %d UUID for CDI: %w", i, ret)
+		}
+		ids = append(ids, id)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list parent GPUs for CDI: %w", err)
+	}
+
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("dynamic MIG CDI requires at least one accessible parent GPU")
+	}
+	return ids, nil
+}
+
 // CreateSpecFile creates a CDI spec file for the specified devices.
 func (cdi *cdiHandler) CreateSpecFile() error {
 	var emptySpecs []string
@@ -215,24 +238,9 @@ func (cdi *cdiHandler) CreateSpecFile() error {
 		var spec nvcdispec.Interface
 		var err error
 		if class == "gpu" && cdi.dynamicMIGMode {
-			count, ret := cdi.nvmllib.DeviceGetCount()
-			if ret != nvml.SUCCESS {
-				return fmt.Errorf("list parent GPUs for CDI: %s", nvml.ErrorString(ret))
-			}
-			if count == 0 {
-				return fmt.Errorf("dynamic MIG CDI requires at least one parent GPU")
-			}
-			ids := make([]string, 0, count)
-			for i := 0; i < count; i++ {
-				gpu, ret := cdi.nvmllib.DeviceGetHandleByIndex(i)
-				if ret != nvml.SUCCESS {
-					return fmt.Errorf("get parent GPU %d for CDI: %s", i, nvml.ErrorString(ret))
-				}
-				id, ret := gpu.GetUUID()
-				if ret != nvml.SUCCESS {
-					return fmt.Errorf("get parent GPU UUID for CDI: %s", nvml.ErrorString(ret))
-				}
-				ids = append(ids, id)
+			ids, err := cdi.availableParentGPUUUIDs()
+			if err != nil {
+				return err
 			}
 			spec, err = cdilib.GetSpec(ids...)
 		} else {
