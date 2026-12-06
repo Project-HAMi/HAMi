@@ -17,6 +17,7 @@ limitations under the License.
 package nvidia
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -352,6 +353,15 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 		return []*device.DeviceInfo{}, err
 	}
 	if len(nodedevices) == 0 {
+		// UnMarshalNodeDevices drops null entries. An annotation that held
+		// entries, all of them null, has no usable GPUs: return zero devices
+		// rather than an error so Scheduler.register prunes the stale cache
+		// entry, as it does for the lupine case below.
+		var raw []json.RawMessage
+		if json.Unmarshal([]byte(devEncoded), &raw) == nil && len(raw) > 0 {
+			klog.InfoS("nvidia device annotation has only null entries", "node", n.Name)
+			return nil, nil
+		}
 		klog.InfoS("no nvidia gpu device found", "node", n.Name, "device annotation", devEncoded)
 		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
 	}

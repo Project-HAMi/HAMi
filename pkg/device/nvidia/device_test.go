@@ -873,6 +873,21 @@ func Test_GetNodeDevices(t *testing.T) {
 			err:  errors.New("no gpu found on node"),
 		},
 		{
+			// Zero devices without an error, so the scheduler prunes the
+			// node's stale NVIDIA cache entry.
+			name: "only null entries",
+			args: corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "node-04",
+					Annotations: map[string]string{
+						RegisterAnnos: "[null,null]",
+					},
+				},
+			},
+			want: []*device.DeviceInfo{},
+			err:  nil,
+		},
+		{
 			name: "no annotation",
 			args: corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
