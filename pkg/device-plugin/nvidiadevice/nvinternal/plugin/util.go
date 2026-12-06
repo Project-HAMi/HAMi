@@ -18,12 +18,9 @@ package plugin
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -31,7 +28,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
-	"tags.cncf.io/container-device-interface/specs-go"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/cdi"
@@ -49,44 +45,6 @@ func GetLibPath() string {
 		libPath = hostHookPath + "/vgpu/libvgpu.so"
 	}
 	return libPath
-}
-
-func GetNextDeviceRequest(dtype string, p corev1.Pod) (corev1.Container, device.ContainerDevices, error) {
-	pdevices, err := device.DecodePodDevices(device.InRequestDevices, p.Annotations)
-	if err != nil {
-		return corev1.Container{}, device.ContainerDevices{}, err
-	}
-	klog.Infof("pod annotation decode value is %+v", pdevices)
-	res := device.ContainerDevices{}
-
-	pd, ok := pdevices[dtype]
-	if !ok {
-		return corev1.Container{}, res, errors.New("device request not found")
-	}
-
-	// The annotation format follows the order: init containers first, then regular containers
-	// Index mapping:
-	//   0 to len(InitContainers)-1: init containers
-	//   len(InitContainers) to len(InitContainers)+len(Containers)-1: regular containers
-	initContainerCount := len(p.Spec.InitContainers)
-
-	for ctridx, ctrDevice := range pd {
-		if len(ctrDevice) > 0 {
-			if ctridx < initContainerCount {
-				// This is an init container
-				klog.Infof("Found device request in init container at index %d, name: %s", ctridx, p.Spec.InitContainers[ctridx].Name)
-				return p.Spec.InitContainers[ctridx], ctrDevice, nil
-			} else {
-				// This is a regular container
-				regularContainerIdx := ctridx - initContainerCount
-				if regularContainerIdx < len(p.Spec.Containers) {
-					klog.Infof("Found device request in container at index %d (original idx: %d), name: %s", regularContainerIdx, ctridx, p.Spec.Containers[regularContainerIdx].Name)
-					return p.Spec.Containers[regularContainerIdx], ctrDevice, nil
-				}
-			}
-		}
-	}
-	return corev1.Container{}, res, errors.New("device request not found")
 }
 
 // decodePodSingleDevice decodes the pod's device allocation annotation for the
@@ -277,73 +235,6 @@ func patchErasedAnnotation(pod *corev1.Pod, dtype string, podSingleDev device.Po
 	}
 	pod.Annotations[annoKey] = encoded
 	return nil
-}
-
-func GetMigGpuInstanceIdFromIndex(uuid string, idx int) (int, error) {
-	if nvret := nvml.Init(); nvret != nvml.SUCCESS {
-		klog.Errorln("nvml Init err: ", nvret)
-		return 0, fmt.Errorf("nvml Init err: %s", nvml.ErrorString(nvret))
-	}
-	defer nvml.Shutdown()
-	originuuid := strings.Split(uuid, "[")[0]
-	ndev, ret := nvml.DeviceGetHandleByUUID(originuuid)
-	if ret != nvml.SUCCESS {
-		klog.Error(`nvml get device uuid error ret=`, ret)
-		return 0, fmt.Errorf("nvml get device uuid error ret=%d", ret)
-	}
-	migdev, ret := nvml.DeviceGetMigDeviceHandleByIndex(ndev, idx)
-	if ret != nvml.SUCCESS {
-		klog.Error(`nvml get mig device handle error ret=`, ret)
-		return 0, fmt.Errorf("nvml get mig device handle error ret=%d", ret)
-	}
-	res, ret := migdev.GetGpuInstanceId()
-	if ret != nvml.SUCCESS {
-		klog.Error(`nvml get gpu instance id error ret=`, ret)
-		return 0, fmt.Errorf("nvml get gpu instance id error ret=%d", ret)
-	}
-	return res, nil
-}
-
-func GetDeviceNums() (int, error) {
-	if nvret := nvml.Init(); nvret != nvml.SUCCESS {
-		klog.Errorln("nvml Init err: ", nvret)
-		return 0, fmt.Errorf("nvml Init err: %s", nvml.ErrorString(nvret))
-	}
-	defer nvml.Shutdown()
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		klog.Error(`nvml get count error ret=`, ret)
-		return 0, fmt.Errorf("nvml get count error ret: %s", nvml.ErrorString(ret))
-	}
-	return count, nil
-}
-
-func GetDeviceNames() ([]string, error) {
-	names := []string{}
-	if nvret := nvml.Init(); nvret != nvml.SUCCESS {
-		klog.Errorln("nvml Init err: ", nvret)
-		return names, fmt.Errorf("nvml Init err: %s", nvml.ErrorString(nvret))
-	}
-	defer nvml.Shutdown()
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		klog.Error(`nvml get count error ret=`, ret)
-		return names, fmt.Errorf("nvml get count error ret: %s", nvml.ErrorString(ret))
-	}
-	for i := 0; i < count; i++ {
-		dev, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			klog.Error(`nvml get device error ret=`, ret)
-			return names, fmt.Errorf("nvml get device error ret: %s", nvml.ErrorString(ret))
-		}
-		name, ret := dev.GetName()
-		if ret != nvml.SUCCESS {
-			klog.Error(`nvml get name error ret=`, ret)
-			return names, fmt.Errorf("nvml get name error ret: %s", nvml.ErrorString(ret))
-		}
-		names = append(names, name)
-	}
-	return names, nil
 }
 
 func (nv *NvidiaDevicePlugin) DisableOtherNVMLOperation() {
@@ -608,70 +499,4 @@ var podAllocationFailed = func(nodeName string, pod *corev1.Pod, lockName string
 // to DeviceBindFailed and releasing the node lock on the specified node.
 func PodAllocationFailed(nodeName string, pod *corev1.Pod, lockName string) {
 	podAllocationFailed(nodeName, pod, lockName)
-}
-
-func checkCDISpecFile(filePath, kind string) error {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return fmt.Errorf("fail to read file: %v", err)
-	}
-	var spec specs.Spec
-	if err := json.Unmarshal(data, &spec); err != nil {
-		return fmt.Errorf("fail to parse json: %v", err)
-	}
-	return checkCDISpec(spec, kind)
-}
-
-func checkCDISpec(spec specs.Spec, kind string) error {
-	if spec.Kind != kind {
-		return fmt.Errorf("kind mismatch. current: %s, expect: %s", spec.Kind, kind)
-	}
-	for _, device := range spec.Devices {
-		if strings.HasPrefix(device.Name, "MIG") {
-			if len(device.ContainerEdits.DeviceNodes) == 0 {
-				return fmt.Errorf("MIG device %s has no deviceNodes", device.Name)
-			}
-			containCap := false
-			for _, node := range device.ContainerEdits.DeviceNodes {
-				if strings.Contains(node.Path, "nvidia-cap") {
-					containCap = true
-					break
-				}
-			}
-			if !containCap {
-				return fmt.Errorf("MIG device %s does not have a corresponding nvidia-cap device", device.Name)
-			}
-		}
-	}
-	return nil
-}
-
-func createSpecFile(outputPath string) error {
-	nvidiaCtkPath := "/usrbin/nvidia-ctk"
-	if outputPath == "" {
-		outputPath = "/var/run/cdi/k8s.device-plugin.nvidia.com-gpu.json"
-	}
-	outputDir := filepath.Dir(outputPath)
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		return fmt.Errorf("failed to create output directory %s: %v", outputDir, err)
-	}
-
-	args := []string{
-		"cdi",
-		"generate",
-		"--vendor", "k8s.device-plugin.nvidia.com",
-		"--output", outputPath,
-	}
-
-	cmd := exec.Command(nvidiaCtkPath, args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to generate CDI spec file: %v\ncommand: nvidia-ctk %v\noutput: %s",
-			err, args, string(output))
-	}
-
-	if _, err := os.Stat(outputPath); err != nil {
-		return fmt.Errorf("spec file was not created at %s: %v", outputPath, err)
-	}
-	return nil
 }
