@@ -127,6 +127,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
+    Return the version of the kube-scheduler the chart runs, as major.minor.
+    It is read from the image tag, or from the cluster when the tag does not start with a version.
+    v1.38.0-rc.0 -> 1.38
+    v1.38.2@sha256:... -> 1.38
+    latest -> the cluster version
+*/}}
+{{- define "hami-vgpu.kubeSchedulerVersion" -}}
+{{- $pattern := "^v?[0-9]+\\.[0-9]+" -}}
+{{- $version := regexFind $pattern (include "resolvedKubeSchedulerTag" .) -}}
+{{- if not $version -}}
+{{- $version = regexFind $pattern .Capabilities.KubeVersion.Version -}}
+{{- end -}}
+{{- trimPrefix "v" $version -}}
+{{- end -}}
+
+{{/*
   Per-component image tag takes precedence over global.imageTag (trimmed non-empty imageRoot.tag wins).
 */}}
 {{- define "hami.imageTagOrGlobal" -}}
@@ -506,4 +522,15 @@ is not hcu. Any other explicit value is kept.
   {{- end -}}
 {{- end -}}
 {{- $_ := include "hami-vgpu.hygon.prefix" . -}}
+{{/* Before 1.38, kube-scheduler ends a preemption for extender-managed resources
+     before it calls the extender, so the preempt verb has no effect. */}}
+{{- if and .Values.scheduler.kubeScheduler.enabled .Values.scheduler.preemption.enabled -}}
+  {{- $version := include "hami-vgpu.kubeSchedulerVersion" . -}}
+  {{- $parts := splitList "." $version -}}
+  {{- $major := index $parts 0 | int -}}
+  {{- $minor := index $parts 1 | int -}}
+  {{- if or (lt $major 1) (and (eq $major 1) (lt $minor 38)) -}}
+    {{- fail (printf "scheduler.preemption.enabled requires kube-scheduler 1.38 or later, got %s" $version) -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}
