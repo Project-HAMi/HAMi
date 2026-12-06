@@ -399,6 +399,72 @@ func TestRegisterInAnnotationUpdatesCacheOnSuccessfulPatch(t *testing.T) {
 	}
 }
 
+// TestRegisterInAnnotationSkipsUnchangedMultiGPUNode verifies that an
+// unchanged set of several GPUs is patched once. rm.Devices is a map, so the
+// registered devices must come out in a stable order for deviceCache to match
+// on later calls.
+func TestRegisterInAnnotationSkipsUnchangedMultiGPUNode(t *testing.T) {
+	originalInit := nvmlInit
+	originalShutdown := nvml.Shutdown
+	originalGetHandle := nvml.DeviceGetHandleByUUID
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	nvml.DeviceGetHandleByUUID = func(uuid string) (nvml.Device, nvml.Return) {
+		var idx int
+		if _, err := fmt.Sscanf(uuid, "GPU-%d", &idx); err != nil {
+			return nil, nvml.ERROR_NOT_FOUND
+		}
+		return &nvmlmock.Device{
+			GetIndexFunc:      func() (int, nvml.Return) { return idx, nvml.SUCCESS },
+			GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
+			GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
+			GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
+		}, nvml.SUCCESS
+	}
+	defer func() {
+		nvmlInit = originalInit
+		nvml.Shutdown = originalShutdown
+		nvml.DeviceGetHandleByUUID = originalGetHandle
+	}()
+
+	previousKubeClient := client.KubeClient
+	previousNodeName := util.NodeName
+	util.NodeName = "test-node"
+	defer func() {
+		client.KubeClient = previousKubeClient
+		util.NodeName = previousNodeName
+	}()
+	clientset := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}})
+	client.KubeClient = clientset
+
+	devs := rm.Devices{}
+	for i := range 8 {
+		id := fmt.Sprintf("GPU-%d", i)
+		devs[id] = &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: id, Health: "healthy"}}
+	}
+	plugin := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return devs }}}
+
+	for range 10 {
+		_, err := plugin.RegisterInAnnotation()
+		require.NoError(t, err)
+	}
+
+	patches := 0
+	for _, action := range clientset.Actions() {
+		if action.GetVerb() == "patch" {
+			patches++
+		}
+	}
+	require.Equal(t, 1, patches, "an unchanged device set should be patched once")
+
+	registered, err := device.UnMarshalNodeDevices(plugin.deviceCache)
+	require.NoError(t, err)
+	require.Len(t, registered, 8)
+	for i, d := range registered {
+		require.Equal(t, uint(i), d.Index, "devices should be registered in index order")
+	}
+}
+
 // TestRegisterInAnnotationRetriesAfterPatchFailure verifies that a failed
 // node-annotation patch does not poison deviceCache: the next call must
 // still see the device info as "changed" and retry the patch, instead of

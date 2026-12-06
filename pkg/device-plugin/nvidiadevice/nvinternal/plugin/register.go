@@ -34,10 +34,12 @@ package plugin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -123,7 +125,7 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		klog.V(3).Info("MIG mode enabled: memory scaling and core scaling are not applied")
 	}
 
-	for UUID := range devs {
+	for UUID, dev := range devs {
 		ndev, ret := getHandle(UUID)
 		if ret != nvml.SUCCESS {
 			klog.Errorf("skipping device uuid=%s: nvml DeviceGetHandleByUUID failed: %v", UUID, ret)
@@ -167,19 +169,9 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 			registeredmem = int64(float64(registeredmem) * *plugin.schedulerConfig.DeviceMemoryScaling)
 			klog.V(3).Infof("Device id=%v: MemoryScaling=%v, registeredmem=%v", idx, *plugin.schedulerConfig.DeviceMemoryScaling, registeredmem)
 		}
-		health := true
-		for _, val := range devs {
-			if strings.Compare(val.ID, UUID) == 0 {
-				// when NVIDIA-Tesla P4, the device info is : ID:GPU-e290caca-2f0c-9582-acab-67a142b61ffa,Health:Healthy,Topology:nil,
-				// it is more reasonable to think of healthy as case-insensitive
-				if strings.EqualFold(val.Health, "healthy") {
-					health = true
-				} else {
-					health = false
-				}
-				break
-			}
-		}
+		// when NVIDIA-Tesla P4, the device info is : ID:GPU-e290caca-2f0c-9582-acab-67a142b61ffa,Health:Healthy,Topology:nil,
+		// it is more reasonable to think of healthy as case-insensitive
+		health := strings.EqualFold(dev.Health, "healthy")
 		ok, numa, err := GetNumaNode(ndev)
 		if !ok {
 			klog.ErrorS(err, "failed to get numa information from sysfs", "idx", idx)
@@ -226,6 +218,11 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		res = append(res, info)
 		klog.V(3).Infof("Registered device id=%v, memory=%vMB, type=%v, numa=%v, health=%v", idx, registeredmem, Model, numa, health)
 	}
+	// devs is a map, so sort the result. RegisterInAnnotation compares the
+	// encoded list with deviceCache to decide whether to patch the node.
+	slices.SortFunc(res, func(a, b *device.DeviceInfo) int {
+		return cmp.Or(cmp.Compare(a.Index, b.Index), strings.Compare(a.ID, b.ID))
+	})
 	return &res, nil
 }
 
