@@ -153,8 +153,9 @@ scheduler:
   preemption:
     # -- Let a pending Pod that requests HAMi devices preempt lower-priority Pods that hold them. The chart adds `preemptVerb: preempt` to the HAMi
     # extender in the chart-generated KubeSchedulerConfiguration. Requires kube-scheduler 1.38 or later: the chart fails when the version in
-    # `scheduler.kubeScheduler.image.tag`, or the cluster version when the tag has none, is older. Used only when `scheduler.kubeScheduler.enabled`
-    # is true; with your own kube-scheduler, add the verb to its extender configuration.
+    # `scheduler.kubeScheduler.image.tag`, or the cluster version when the tag is empty, is older. With a tag that does not start with a version,
+    # such as `latest`, the chart checks only the cluster version and cannot verify the image, so make sure the image is 1.38 or later. Used only
+    # when `scheduler.kubeScheduler.enabled` is true; with your own kube-scheduler, add the verb to its extender configuration.
     enabled: false
   extender:
     image:
