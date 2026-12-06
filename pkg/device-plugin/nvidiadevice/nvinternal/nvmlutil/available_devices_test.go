@@ -146,7 +146,6 @@ func TestAvailableDevicesMIGModeErrorsFailClosed(t *testing.T) {
 	}{
 		{"permission denied", []nvml.Return{nvml.ERROR_NO_PERMISSION, nvml.ERROR_NO_PERMISSION}},
 		{"unknown driver failure", []nvml.Return{nvml.ERROR_UNKNOWN, nvml.ERROR_UNKNOWN}},
-		{"transient failure not confirmed", []nvml.Return{nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -166,7 +165,7 @@ func TestAvailableDevicesMIGModeErrorsFailClosed(t *testing.T) {
 			require.Error(t, err)
 			require.False(t, called)
 			require.Empty(t, skipped)
-			require.Equal(t, 2, calls)
+			require.Equal(t, 1, calls)
 		})
 	}
 }
@@ -185,3 +184,89 @@ func TestUnknownErrorFailsClosedWithHealthyPeer(t *testing.T) {
 	err := a.VisitDevices(func(int, device.Device) error { return nil })
 	require.ErrorIs(t, err, nvml.ERROR_UNKNOWN)
 }
+
+func TestReviewMIGModeOriginalUnknownIsNotMasked(t *testing.T) {
+	calls := 0
+	lib := &nvmlmock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+		return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) {
+			if i == 0 {
+				return 0, 0, nvml.ERROR_NOT_SUPPORTED
+			}
+			calls++
+			if calls == 1 {
+				return 0, 0, nvml.ERROR_UNKNOWN
+			}
+			return 0, 0, nvml.ERROR_GPU_IS_LOST
+		}}, nvml.SUCCESS
+	}}
+	a := AvailableDevices{Interface: device.New(lib, device.WithVerifySymbols(false)), NVML: lib, CheckMIGMode: true}
+	err := a.VisitDevices(func(int, device.Device) error { return nil })
+	require.Error(t, err)
+}
+
+func TestAvailableDevicesNameAndMIGFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		nameStatus, migStatus nvml.Return
+		wantSkipped           bool
+		wantErr               nvml.Return
+	}{
+		{"lost while reading name", nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS, true, nvml.SUCCESS},
+		{"name permission denied", nvml.ERROR_NO_PERMISSION, nvml.SUCCESS, false, nvml.ERROR_NO_PERMISSION},
+		{"reset while reading MIG mode", nvml.SUCCESS, nvml.ERROR_RESET_REQUIRED, true, nvml.SUCCESS},
+		{"unsupported MIG mode", nvml.SUCCESS, nvml.ERROR_NOT_SUPPORTED, false, nvml.SUCCESS},
+		{"missing MIG symbol", nvml.SUCCESS, nvml.ERROR_FUNCTION_NOT_FOUND, false, nvml.SUCCESS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lib := &nvmlmock.Interface{
+				DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS },
+				DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+					nameStatus, migStatus := nvml.SUCCESS, nvml.SUCCESS
+					if i == 1 {
+						nameStatus, migStatus = tc.nameStatus, tc.migStatus
+					}
+					return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nameStatus }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, migStatus }}, nvml.SUCCESS
+				},
+			}
+			skipped := map[int]struct{}{}
+			a := AvailableDevices{Interface: device.New(lib, device.WithVerifySymbols(false)), NVML: lib, Skipped: skipped, CheckMIGMode: true}
+			devices, err := a.GetDevices()
+			if tc.wantErr != nvml.SUCCESS {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			if tc.wantSkipped {
+				require.Len(t, devices, 1)
+				require.Contains(t, skipped, 1)
+			} else {
+				require.Len(t, devices, 2)
+				require.Empty(t, skipped)
+			}
+		})
+	}
+}
+
+func TestAvailableDevicesSkipsDisplayAndReportsWrapFailure(t *testing.T) {
+	lib := &nvmlmock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) {
+		return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "DGX Display", nvml.SUCCESS }}, nvml.SUCCESS
+	}}
+	a := AvailableDevices{Interface: device.New(lib), NVML: lib}
+	devices, err := a.GetDevices()
+	require.NoError(t, err)
+	require.Empty(t, devices)
+	lib.DeviceGetHandleByIndexFunc = func(int) (nvml.Device, nvml.Return) {
+		return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }}, nvml.SUCCESS
+	}
+	sentinel := errors.New("cannot wrap GPU")
+	a.Interface = failingDeviceLib{Interface: device.New(lib), err: sentinel}
+	_, err = a.GetDevices()
+	require.ErrorIs(t, err, sentinel)
+}
+
+type failingDeviceLib struct {
+	device.Interface
+	err error
+}
+
+func (f failingDeviceLib) NewDevice(nvml.Device) (device.Device, error) { return nil, f.err }

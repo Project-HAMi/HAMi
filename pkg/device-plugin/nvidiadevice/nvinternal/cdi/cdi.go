@@ -238,9 +238,9 @@ func (cdi *cdiHandler) CreateSpecFile() error {
 		var spec nvcdispec.Interface
 		var err error
 		if class == "gpu" && cdi.dynamicMIGMode {
-			ids, err := cdi.availableParentGPUUUIDs()
-			if err != nil {
-				return err
+			ids, discoveryErr := cdi.availableParentGPUUUIDs()
+			if discoveryErr != nil {
+				return discoveryErr
 			}
 			spec, err = cdilib.GetSpec(ids...)
 		} else {

@@ -266,3 +266,62 @@ func TestIssue3510ReplicaMultipleHealthyRulesPreserveOnlyUnselected(t *testing.T
 	require.Contains(t, result["nvidia.com/gpu"], "GPU-2")
 	require.Len(t, result["nvidia.com/gpu.shared"], 4)
 }
+
+func TestReviewReplicaUUIDResetRequired(t *testing.T) {
+	const lost = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const healthy = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
+	lib := &mock.Interface{InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS }, DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+		if i == 0 {
+			return nil, nvml.ERROR_RESET_REQUIRED
+		}
+		return &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return healthy, nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }, GetMinorNumberFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS }, GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS }, GetCudaComputeCapabilityFunc: func() (int, int, nvml.Return) { return 8, 0, nvml.SUCCESS }}, nvml.SUCCESS
+	}, DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return nil, nvml.ERROR_RESET_REQUIRED }}
+	strategy := spec.MigStrategyNone
+	cfg := &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{MigStrategy: &strategy}}, Resources: spec.Resources{GPUs: []spec.Resource{{Pattern: "*", Name: "nvidia.com/gpu"}}}, Sharing: spec.Sharing{TimeSlicing: spec.ReplicatedResources{Resources: []spec.ReplicatedResource{{Name: "nvidia.com/gpu", Devices: spec.ReplicatedDevices{List: []spec.ReplicatedDeviceRef{lost, healthy}}, Replicas: 2}}}}}
+	_, err := NewNVMLResourceManagers(issue3510Info{}, lib, device.New(lib, device.WithVerifySymbols(false)), cfg)
+	require.NoError(t, err)
+}
+
+func TestReviewPreferredAllocationSkipsLostGPU(t *testing.T) {
+	const healthy = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
+	gpu := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return healthy, nvml.SUCCESS }, GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }}
+	lib := &mock.Interface{InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS }, DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+		if i == 0 {
+			return nil, nvml.ERROR_GPU_IS_LOST
+		}
+		return gpu, nvml.SUCCESS
+	}}
+	r := &nvmlResourceManager{resourceManager: resourceManager{devices: Devices{healthy: &Device{Device: kubeletdevicepluginv1beta1.Device{ID: healthy}, Index: "1"}}}, nvml: lib}
+	result, err := r.GetPreferredAllocation([]string{healthy}, nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{healthy}, result)
+}
+
+func TestReviewPreferredAllocationPreservesValidation(t *testing.T) {
+	const healthy = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
+	const missing = "GPU-dddddddd-dddd-dddd-dddd-dddddddddddd"
+	status := nvml.ERROR_GPU_IS_LOST
+	gpu := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return healthy, nvml.SUCCESS }, GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }}
+	lib := &mock.Interface{InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS }, DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+		if i == 0 {
+			return nil, status
+		}
+		return gpu, nvml.SUCCESS
+	}}
+	r := &nvmlResourceManager{resourceManager: resourceManager{devices: Devices{healthy: &Device{Device: kubeletdevicepluginv1beta1.Device{ID: healthy}, Index: "1"}}}, nvml: lib}
+	_, err := r.alignedAlloc([]string{healthy}, []string{missing}, 1)
+	require.ErrorContains(t, err, "required devices")
+	_, err = r.alignedAlloc([]string{missing}, nil, 1)
+	require.ErrorContains(t, err, "available devices")
+	status = nvml.ERROR_NO_PERMISSION
+	_, err = r.alignedAlloc([]string{healthy}, nil, 1)
+	require.ErrorContains(t, err, "ERROR_NO_PERMISSION")
+}
+
+func TestReviewRemovingUnavailableParentsPreservesAndPrunesResources(t *testing.T) {
+	devices := DeviceMap{"nvidia.com/gpu": Devices{"GPU-1": &Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-1"}, Index: "1"}}}
+	require.NoError(t, devices.removeUnavailableParents(nil))
+	require.Contains(t, devices, spec.ResourceName("nvidia.com/gpu"))
+	require.NoError(t, devices.removeUnavailableParents(map[int]struct{}{1: {}}))
+	require.Empty(t, devices)
+}

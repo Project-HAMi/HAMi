@@ -77,12 +77,9 @@ func (a AvailableDevices) VisitDevices(visit func(int, device.Device) error) err
 		if err != nil {
 			return fmt.Errorf("wrap device %d: %w", i, err)
 		}
-		// go-nvlib formats the NVML return value in its MIG-mode error,
-		// so query it again to classify the failure without parsing text.
-		// An error that cannot be confirmed as device-local remains fatal.
 		if a.CheckMIGMode {
-			if _, err := dev.IsMigEnabled(); err != nil {
-				_, _, ret := raw.GetMigMode()
+			_, _, ret := raw.GetMigMode()
+			if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED && ret != nvml.ERROR_FUNCTION_NOT_FOUND {
 				if IsUnavailable(ret) {
 					unavailable++
 					if a.Skipped != nil {
@@ -91,7 +88,7 @@ func (a AvailableDevices) VisitDevices(visit func(int, device.Device) error) err
 					klog.Warningf("Skipping GPU %d with unavailable MIG mode: %v", i, ret)
 					continue
 				}
-				return fmt.Errorf("get device %d MIG mode: %w", i, err)
+				return fmt.Errorf("get device %d MIG mode: %w", i, ret)
 			}
 		}
 		available++
@@ -103,6 +100,16 @@ func (a AvailableDevices) VisitDevices(visit func(int, device.Device) error) err
 		return fmt.Errorf("no accessible compute devices among %d NVML devices", count)
 	}
 	return nil
+}
+
+// GetDevices applies the same availability checks to callers using list discovery.
+func (a AvailableDevices) GetDevices() ([]device.Device, error) {
+	var devices []device.Device
+	err := a.VisitDevices(func(_ int, dev device.Device) error {
+		devices = append(devices, dev)
+		return nil
+	})
+	return devices, err
 }
 
 func (a AvailableDevices) VisitMigDevices(visit func(int, device.Device, int, device.MigDevice) error) error {

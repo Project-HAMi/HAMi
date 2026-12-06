@@ -138,3 +138,36 @@ func TestIssue3510CDISkipsParentWithUnavailableMIGMode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"GPU-0", "GPU-2"}, ids)
 }
+
+type failingIssue3510Spec struct{ nvcdi.SpecGenerator }
+
+func (f failingIssue3510Spec) GetSpec(...string) (nvcdispec.Interface, error) {
+	return nil, fmt.Errorf("spec generator failure")
+}
+func TestReviewDynamicCDIPropagatesSpecError(t *testing.T) {
+	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) {
+		return &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }, GetUUIDFunc: func() (string, nvml.Return) { return "GPU-0", nvml.SUCCESS }}, nvml.SUCCESS
+	}}
+	h := &cdiHandler{nvmllib: lib, devicelib: device.New(lib, device.WithVerifySymbols(false)), logger: logrus.New(), vendor: "nvidia.com", dynamicMIGMode: true, cdilibs: map[string]nvcdi.SpecGenerator{"gpu": failingIssue3510Spec{}}}
+	require.NotPanics(t, func() { err := h.CreateSpecFile(); require.ErrorContains(t, err, "spec generator failure") })
+}
+
+func TestReviewDynamicCDIDiscoveryErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		count      int
+		uuidStatus nvml.Return
+		want       string
+	}{
+		{"no parents", 0, nvml.SUCCESS, "requires at least one accessible parent GPU"},
+		{"UUID denied", 1, nvml.ERROR_NO_PERMISSION, "get parent GPU 0 UUID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return tc.count, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) {
+				return &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }, GetUUIDFunc: func() (string, nvml.Return) { return "", tc.uuidStatus }}, nvml.SUCCESS
+			}}
+			h := &cdiHandler{nvmllib: lib, devicelib: device.New(lib, device.WithVerifySymbols(false)), logger: logrus.New(), vendor: "nvidia.com", dynamicMIGMode: true, cdilibs: map[string]nvcdi.SpecGenerator{"gpu": failingIssue3510Spec{}}}
+			require.ErrorContains(t, h.CreateSpecFile(), tc.want)
+		})
+	}
+}

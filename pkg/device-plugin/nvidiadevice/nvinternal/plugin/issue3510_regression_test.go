@@ -276,3 +276,24 @@ func TestIssue3510MIGRecoveryAndDisableSkipUnavailableModeBeforeMutation(t *test
 		})
 	}
 }
+
+func TestReviewInventorySkipsDeviceLostAfterHandleAcquisition(t *testing.T) {
+	m := newMigInstanceManager(&nvmlmock.Interface{
+		InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS },
+		DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+			return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) {
+				if i == 0 {
+					return "", nvml.ERROR_GPU_IS_LOST
+				}
+				return "healthy", nvml.SUCCESS
+			}}, nvml.SUCCESS
+		},
+	})
+	require.NoError(t, m.Init())
+	t.Cleanup(m.Shutdown)
+	count, names, err := m.deviceInventory()
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+	require.Equal(t, []string{"", "healthy"}, names)
+}

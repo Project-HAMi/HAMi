@@ -87,7 +87,7 @@ type deviceListBuilder struct {
 func NewDevices() (DeviceList, error) {
 	o := &deviceListBuilder{}
 	o.nvmllib = nvml.New()
-	o.devicelib = nvmlutil.AvailableDevices{Interface: device.New(o.nvmllib), NVML: o.nvmllib}
+	o.devicelib = nvmlutil.AvailableDevices{Interface: device.New(o.nvmllib), NVML: o.nvmllib, CheckMIGMode: true}
 	return o.build()
 }
 
@@ -191,7 +191,7 @@ func CalculateGPUScore(available []string) (ListDeviceScore, bool, error) {
 // CalculateGPUScoreWithNVML borrows an initialized NVML instance. The caller
 // must keep the session alive until this function returns.
 func CalculateGPUScoreWithNVML(lib nvml.Interface, available []string) (ListDeviceScore, bool, error) {
-	builder := &deviceListBuilder{nvmllib: lib, devicelib: nvmlutil.AvailableDevices{Interface: device.New(lib), NVML: lib}}
+	builder := &deviceListBuilder{nvmllib: lib, devicelib: nvmlutil.AvailableDevices{Interface: device.New(lib), NVML: lib, CheckMIGMode: true}}
 	linkedDevices, err := builder.buildWithSession()
 	if err != nil {
 		return nil, false, err

@@ -69,7 +69,7 @@ func NewNVMLResourceManagers(infolib info.Interface, nvmllib nvml.Interface, dev
 	skipped := make(map[int]struct{})
 	unavailable := &unavailableDevices{indices: skipped, lostUUID: func(uuid string) bool {
 		_, ret := nvmllib.DeviceGetHandleByUUID(uuid)
-		return ret == nvml.ERROR_GPU_IS_LOST
+		return nvmlutil.IsUnavailable(ret)
 	}}
 	deviceMap, err := newDeviceMap(infolib, nvmlutil.AvailableDevices{Interface: devicelib, NVML: nvmllib, Skipped: skipped, CheckMIGMode: true}, config, unavailable)
 	if err != nil {
@@ -168,6 +168,7 @@ func (r *nvmlResourceManager) alignedAlloc(available, required []string, size in
 
 	linkedDevices, err := gpuallocator.NewDevices(
 		gpuallocator.WithNvmlLib(r.nvml),
+		gpuallocator.WithDeviceLib(nvmlutil.AvailableDevices{Interface: device.New(r.nvml), NVML: r.nvml, CheckMIGMode: true}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get device link information: %w", err)
