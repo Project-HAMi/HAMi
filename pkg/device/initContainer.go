@@ -113,11 +113,21 @@ func CollapseInitContainerUsage(pod *corev1.Pod, raw PodDevices) PodDevices {
 					s.peak.slots = max(s.peak.slots, s.sc.slots)
 				}
 			case cidx < numInit:
+				// Allocations of one init container run together, even when
+				// multiple entries refer to the same physical device.
+				perDevice := make(map[string]usage)
 				for _, dev := range ctrDevs {
-					s := get(dev.UUID)
-					s.peak.mem = max(s.peak.mem, s.sc.mem+dev.Usedmem)
-					s.peak.cores = max(s.peak.cores, s.sc.cores+dev.Usedcores)
-					s.peak.slots = max(s.peak.slots, s.sc.slots+slotsOf(dev))
+					u := perDevice[dev.UUID]
+					u.mem += dev.Usedmem
+					u.cores += dev.Usedcores
+					u.slots += slotsOf(dev)
+					perDevice[dev.UUID] = u
+				}
+				for uuid, u := range perDevice {
+					s := get(uuid)
+					s.peak.mem = max(s.peak.mem, s.sc.mem+u.mem)
+					s.peak.cores = max(s.peak.cores, s.sc.cores+u.cores)
+					s.peak.slots = max(s.peak.slots, s.sc.slots+u.slots)
 				}
 			default:
 				for _, dev := range ctrDevs {
