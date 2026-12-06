@@ -39,6 +39,7 @@ import (
 	"github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvlib/pkg/nvlib/info"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"k8s.io/klog/v2"
 
@@ -65,7 +66,12 @@ func NewNVMLResourceManagers(infolib info.Interface, nvmllib nvml.Interface, dev
 		}
 	}()
 
-	deviceMap, err := NewDeviceMap(infolib, devicelib, config)
+	skipped := make(map[int]struct{})
+	unavailable := &unavailableDevices{indices: skipped, lostUUID: func(uuid string) bool {
+		_, ret := nvmllib.DeviceGetHandleByUUID(uuid)
+		return ret == nvml.ERROR_GPU_IS_LOST
+	}}
+	deviceMap, err := newDeviceMap(infolib, nvmlutil.AvailableDevices{Interface: devicelib, NVML: nvmllib, Skipped: skipped, CheckMIGMode: true}, config, unavailable)
 	if err != nil {
 		return nil, fmt.Errorf("error building device map: %v", err)
 	}

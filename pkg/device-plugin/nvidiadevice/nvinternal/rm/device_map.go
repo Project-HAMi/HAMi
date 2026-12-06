@@ -34,6 +34,8 @@ package rm
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvlib/pkg/nvlib/info"
@@ -50,6 +52,7 @@ type deviceMapBuilder struct {
 	replicatedResources *spec.ReplicatedResources
 
 	newGPUDevice func(i int, gpu nvml.Device) (string, deviceInfo)
+	unavailable  *unavailableDevices
 }
 
 // DeviceMap stores a set of devices per resource name.
@@ -57,6 +60,17 @@ type DeviceMap map[spec.ResourceName]Devices
 
 // NewDeviceMap creates a device map for the specified NVML library and config.
 func NewDeviceMap(infolib info.Interface, devicelib device.Interface, config *spec.Config) (DeviceMap, error) {
+	return newDeviceMap(infolib, devicelib, config, nil)
+}
+
+// unavailableDevices records identities that NVML has positively identified as lost.
+// Unknown UUIDs remain errors: treating NOT_FOUND as device loss would hide typos.
+type unavailableDevices struct {
+	indices  map[int]struct{}
+	lostUUID func(string) bool
+}
+
+func newDeviceMap(infolib info.Interface, devicelib device.Interface, config *spec.Config, unavailable *unavailableDevices) (DeviceMap, error) {
 	b := deviceMapBuilder{
 		Interface:           devicelib,
 		migStrategy:         config.Flags.MigStrategy,
@@ -65,6 +79,7 @@ func NewDeviceMap(infolib info.Interface, devicelib device.Interface, config *sp
 		newGPUDevice:        newNvmlGPUDevice,
 	}
 
+	b.unavailable = unavailable
 	if infolib.ResolvePlatform() == info.PlatformWSL {
 		b.newGPUDevice = newWslGPUDevice
 	}
@@ -78,7 +93,7 @@ func (b *deviceMapBuilder) build() (DeviceMap, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error building device map from config.resources: %v", err)
 	}
-	devices, err = updateDeviceMapWithReplicas(b.replicatedResources, devices)
+	devices, err = updateDeviceMapWithReplicas(b.replicatedResources, devices, b.unavailable)
 	if err != nil {
 		return nil, fmt.Errorf("error updating device map with replicas from replicatedResources config: %v", err)
 	}
@@ -109,6 +124,16 @@ func (b *deviceMapBuilder) buildDeviceMapFromConfigResources() (DeviceMap, error
 	err = b.assertAllMigDevicesAreValid(requireUniformMIGDevices)
 	if err != nil {
 		return nil, fmt.Errorf("invalid MIG configuration: %v", err)
+	}
+
+	// Discovery performs several NVML passes. If a parent became unavailable
+	// during a later pass, discard all of its earlier full-GPU and MIG entries.
+	if b.unavailable != nil {
+		for _, devices := range []DeviceMap{deviceMap, migDeviceMap} {
+			if err := devices.removeUnavailableParents(b.unavailable.indices); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if requireUniformMIGDevices && !deviceMap.isEmpty() && !migDeviceMap.isEmpty() {
@@ -250,8 +275,31 @@ func (d DeviceMap) isEmpty() bool {
 	return true
 }
 
+// removeUnavailableParents removes entries whose physical parent failed in any
+// discovery pass. Never infer a parent from an invalid device index.
+func (d DeviceMap) removeUnavailableParents(unavailable map[int]struct{}) error {
+	if len(unavailable) == 0 {
+		return nil
+	}
+	for resource, devices := range d {
+		for id, dev := range devices {
+			parent, err := strconv.Atoi(strings.SplitN(dev.Index, ":", 2)[0])
+			if err != nil {
+				return fmt.Errorf("invalid device index %q: %w", dev.Index, err)
+			}
+			if _, found := unavailable[parent]; found {
+				delete(devices, id)
+			}
+		}
+		if len(devices) == 0 {
+			delete(d, resource)
+		}
+	}
+	return nil
+}
+
 // getIDsOfDevicesToReplicate returns a list of device IDs that we want to replicate.
-func (d DeviceMap) getIDsOfDevicesToReplicate(r *spec.ReplicatedResource) ([]string, error) {
+func (d DeviceMap) getIDsOfDevicesToReplicate(r *spec.ReplicatedResource, unavailable *unavailableDevices) ([]string, error) {
 	devices, exists := d[r.Name]
 	if !exists {
 		return nil, nil
@@ -277,6 +325,10 @@ func (d DeviceMap) getIDsOfDevicesToReplicate(r *spec.ReplicatedResource) ([]str
 			if ref.IsUUID() {
 				d := devices.GetByID(string(ref))
 				if d == nil {
+					if unavailable != nil && unavailable.lostUUID != nil && unavailable.lostUUID(string(ref)) {
+						klog.Warningf("Skipping replica selection for lost device %s", ref)
+						continue
+					}
 					return nil, fmt.Errorf("no matching device with UUID: %v", ref)
 				}
 				ids = append(ids, d.ID)
@@ -284,6 +336,13 @@ func (d DeviceMap) getIDsOfDevicesToReplicate(r *spec.ReplicatedResource) ([]str
 			if ref.IsGPUIndex() || ref.IsMigIndex() {
 				d := devices.GetByIndex(string(ref))
 				if d == nil {
+					parent, err := strconv.Atoi(strings.SplitN(string(ref), ":", 2)[0])
+					if err == nil && unavailable != nil {
+						if _, skipped := unavailable.indices[parent]; skipped {
+							klog.Warningf("Skipping replica selection for unavailable device %s", ref)
+							continue
+						}
+					}
 					return nil, fmt.Errorf("no matching device at index: %v", ref)
 				}
 				ids = append(ids, d.ID)
@@ -297,7 +356,7 @@ func (d DeviceMap) getIDsOfDevicesToReplicate(r *spec.ReplicatedResource) ([]str
 
 // updateDeviceMapWithReplicas returns an updated map of resource names to devices with replica
 // information from the active replicated resources config.
-func updateDeviceMapWithReplicas(replicatedResources *spec.ReplicatedResources, oDevices DeviceMap) (DeviceMap, error) {
+func updateDeviceMapWithReplicas(replicatedResources *spec.ReplicatedResources, oDevices DeviceMap, unavailable *unavailableDevices) (DeviceMap, error) {
 	devices := make(DeviceMap)
 
 	// Begin by walking replicatedResources.Resources and building a map of just the resource names.
@@ -313,33 +372,41 @@ func updateDeviceMapWithReplicas(replicatedResources *spec.ReplicatedResources, 
 		}
 	}
 
-	// Walk shared Resources and update devices in the device map as appropriate.
-	for _, resource := range replicatedResources.Resources {
-		r := resource
-		// Get the IDs of the devices we want to replicate from oDevices
-		ids, err := oDevices.getIDsOfDevicesToReplicate(&r)
+	// Resolve every rule before copying unshared devices. A resource can have
+	// multiple rules, so an original selected by any rule must not be restored
+	// by a different rule with no available selections.
+	selected := make(map[spec.ResourceName]map[string]struct{})
+	selections := make([][]string, len(replicatedResources.Resources))
+	for i, r := range replicatedResources.Resources {
+		ids, err := oDevices.getIDsOfDevicesToReplicate(&r, unavailable)
 		if err != nil {
 			return nil, fmt.Errorf("unable to get IDs of devices to replicate for '%v' resource: %v", r.Name, err)
 		}
-		// Skip any resources not matched in oDevices
-		if len(ids) == 0 {
-			continue
+		selections[i] = ids
+		if selected[r.Name] == nil {
+			selected[r.Name] = make(map[string]struct{})
 		}
-
-		// Add any devices we don't want replicated directly into the device map.
-		for _, d := range oDevices[r.Name].Difference(oDevices[r.Name].Subset(ids)) {
-			devices.insert(r.Name, d)
+		for _, id := range ids {
+			selected[r.Name][id] = struct{}{}
 		}
+	}
 
-		// Create replicated devices add them to the device map.
-		// Rename the resource for replicated devices as requested.
+	for name, ids := range selected {
+		for id, d := range oDevices[name] {
+			if _, replicated := ids[id]; !replicated {
+				devices.insert(name, d)
+			}
+		}
+	}
+
+	for i, r := range replicatedResources.Resources {
 		name := r.Name
 		if r.Rename != "" {
 			name = r.Rename
 		}
-		for _, id := range ids {
-			for i := 0; i < r.Replicas; i++ {
-				annotatedID := string(NewAnnotatedID(id, i))
+		for _, id := range selections[i] {
+			for replica := 0; replica < r.Replicas; replica++ {
+				annotatedID := string(NewAnnotatedID(id, replica))
 				replicatedDevice := *(oDevices[r.Name][id])
 				replicatedDevice.ID = annotatedID
 				replicatedDevice.Replicas = r.Replicas
