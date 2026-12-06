@@ -34,6 +34,7 @@ else
 fi
 
 # verify presence of license headers and exit with non-zero code if missing
+check_status=0
 missing_license_header_files="$("${ADDLICENSE_BIN}" \
   -check \
   -ignore "benchmarks/**" \
@@ -51,13 +52,18 @@ missing_license_header_files="$("${ADDLICENSE_BIN}" \
   -ignore "**/*.yml" \
   -ignore "**/*.json" \
   -ignore ".idea/**" \
-  .)" || true
+  .)" || check_status=$?
 
 if [[ "$missing_license_header_files" ]]; then
   echo "Files with no license header detected:"
   echo "$missing_license_header_files"
   echo "Please add all missing license headers."
   exit 1
+fi
+
+if (( check_status != 0 )); then
+  echo "License checker failed with status ${check_status}." >&2
+  exit "${check_status}"
 fi
 
 echo "Congratulations! All files have passed license header check."
