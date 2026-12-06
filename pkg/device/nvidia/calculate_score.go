@@ -23,6 +23,8 @@ import (
 	"github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/klog/v2"
+
+	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
 )
 
 // Device represents a GPU device as reported by NVML, including all of its
@@ -85,7 +87,7 @@ type deviceListBuilder struct {
 func NewDevices() (DeviceList, error) {
 	o := &deviceListBuilder{}
 	o.nvmllib = nvml.New()
-	o.devicelib = device.New(o.nvmllib)
+	o.devicelib = nvmlutil.AvailableDevices{Interface: device.New(o.nvmllib), NVML: o.nvmllib, CheckMIGMode: true}
 	return o.build()
 }
 
@@ -103,18 +105,19 @@ func (o *deviceListBuilder) build() (DeviceList, error) {
 
 // buildWithSession borrows NVML; the caller owns its lifecycle.
 func (o *deviceListBuilder) buildWithSession() (DeviceList, error) {
-	nvmlDevices, err := o.devicelib.GetDevices()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get devices: %v", err)
-	}
-
+	var nvmlDevices []device.Device
 	var devices DeviceList
-	for i, d := range nvmlDevices {
-		device, err := newDevice(i, d)
+	err := o.devicelib.VisitDevices(func(index int, d device.Device) error {
+		linked, err := newDevice(index, d)
 		if err != nil {
-			return nil, fmt.Errorf("failed to construct linked device: %v", err)
+			return fmt.Errorf("failed to construct linked device: %w", err)
 		}
-		devices = append(devices, device)
+		nvmlDevices = append(nvmlDevices, d)
+		devices = append(devices, linked)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get devices: %w", err)
 	}
 
 	for i, d1 := range nvmlDevices {
@@ -122,23 +125,21 @@ func (o *deviceListBuilder) buildWithSession() (DeviceList, error) {
 			if i != j {
 				p2plink, err := GetP2PLink(d1, d2)
 				if err != nil {
-					return nil, fmt.Errorf("error getting P2PLink for devices (%v, %v): %v", i, j, err)
+					return nil, fmt.Errorf("error getting P2PLink for devices (%v, %v): %v", devices[i].Index, devices[j].Index, err)
 				}
 				if p2plink != P2PLinkUnknown {
-					devices[i].Links[j] = append(devices[i].Links[j], P2PLink{devices[j], p2plink})
+					devices[i].Links[devices[j].Index] = append(devices[i].Links[devices[j].Index], P2PLink{devices[j], p2plink})
 				}
-
 				nvlink, err := GetNVLink(d1, d2)
 				if err != nil {
-					return nil, fmt.Errorf("error getting NVLink for devices (%v, %v): %v", i, j, err)
+					return nil, fmt.Errorf("error getting NVLink for devices (%v, %v): %v", devices[i].Index, devices[j].Index, err)
 				}
 				if nvlink != P2PLinkUnknown {
-					devices[i].Links[j] = append(devices[i].Links[j], P2PLink{devices[j], nvlink})
+					devices[i].Links[devices[j].Index] = append(devices[i].Links[devices[j].Index], P2PLink{devices[j], nvlink})
 				}
 			}
 		}
 	}
-
 	return devices, nil
 }
 
@@ -190,7 +191,7 @@ func CalculateGPUScore(available []string) (ListDeviceScore, bool, error) {
 // CalculateGPUScoreWithNVML borrows an initialized NVML instance. The caller
 // must keep the session alive until this function returns.
 func CalculateGPUScoreWithNVML(lib nvml.Interface, available []string) (ListDeviceScore, bool, error) {
-	builder := &deviceListBuilder{nvmllib: lib, devicelib: device.New(lib)}
+	builder := &deviceListBuilder{nvmllib: lib, devicelib: nvmlutil.AvailableDevices{Interface: device.New(lib), NVML: lib, CheckMIGMode: true}}
 	linkedDevices, err := builder.buildWithSession()
 	if err != nil {
 		return nil, false, err
