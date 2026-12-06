@@ -21,14 +21,21 @@ set -ex
 REPO_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
 cd "${REPO_ROOT}"
 
-if [[ "$(which addlicense)" == "" ]]; then
+if ADDLICENSE_BIN=$(command -v addlicense); then
+  :
+else
   go install github.com/google/addlicense@v1.2.0
+  bin_dir=$(go env GOBIN)
+  if [[ -z "${bin_dir}" ]]; then
+    go_path=$(go env GOPATH)
+    bin_dir="${go_path%%:*}/bin"
+  fi
+  ADDLICENSE_BIN="${bin_dir}/addlicense"
 fi
-ADDLICENSE_BIN=$(which addlicense)
 
 # verify presence of license headers and exit with non-zero code if missing
 check_status=0
-missing_license_header_files="$($ADDLICENSE_BIN \
+missing_license_header_files="$("${ADDLICENSE_BIN}" \
   -check \
   -ignore "benchmarks/**" \
   -ignore "charts/**" \

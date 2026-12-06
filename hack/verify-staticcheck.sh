@@ -23,6 +23,7 @@ GOLANGCI_LINT_VER="v2.15.0"
 cd "${REPO_ROOT}"
 source "hack/util.sh"
 
+lint_bin=golangci-lint
 if util::cmd_exist golangci-lint; then
   echo "Using golangci-lint version:"
   golangci-lint version
@@ -35,10 +36,13 @@ else
   trap 'rm -f "${GOLANGCI_INSTALL_SCRIPT}"' EXIT
   curl -sSfL "https://raw.githubusercontent.com/golangci/golangci-lint/${GOLANGCI_INSTALL_REF}/install.sh" -o "${GOLANGCI_INSTALL_SCRIPT}"
   echo "${GOLANGCI_INSTALL_SHA256}  ${GOLANGCI_INSTALL_SCRIPT}" | sha256sum -c -
-  sh "${GOLANGCI_INSTALL_SCRIPT}" -b "$(go env GOPATH)/bin" "${GOLANGCI_LINT_VER}"
+  go_path=$(go env GOPATH)
+  lint_dir="${go_path%%:*}/bin"
+  sh "${GOLANGCI_INSTALL_SCRIPT}" -b "${lint_dir}" "${GOLANGCI_LINT_VER}"
+  lint_bin="${lint_dir}/golangci-lint"
 fi
 
-if golangci-lint run -v; then
+if "${lint_bin}" run -v; then
   echo 'Congratulations!  All Go source files have passed staticcheck.'
 else
   echo # print one empty line, separate from warning messages.
