@@ -18,11 +18,13 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"testing"
 	"time"
 
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -536,4 +538,33 @@ func TestReleasedAllocationPatch(t *testing.T) {
 	patch, err = releasedAllocationPatch(&corev1.Pod{})
 	require.NoError(t, err)
 	require.Nil(t, patch, "nothing to clear without an allocation")
+}
+
+// TestReleasedAllocationPatchEmptyID exercises a valid but empty annotation.
+func TestReleasedAllocationPatchEmptyID(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "7", Annotations: map[string]string{
+		util.AssignedNodeAnnotations: "node-1",
+		util.AssignedTimeAnnotations: "100",
+		util.AllocationIDAnnotation:  "",
+	}}}
+	raw, err := releasedAllocationPatch(pod)
+	require.NoError(t, err)
+	patch, err := jsonpatch.DecodePatch(raw)
+	require.NoError(t, err)
+	original, err := json.Marshal(pod)
+	require.NoError(t, err)
+	updated, err := patch.Apply(original)
+	require.NoError(t, err)
+	var got corev1.Pod
+	require.NoError(t, json.Unmarshal(updated, &got))
+	require.NotContains(t, got.Annotations, util.AssignedNodeAnnotations)
+	require.NotContains(t, got.Annotations, util.AssignedTimeAnnotations)
+	require.NotContains(t, got.Annotations, util.AllocationIDAnnotation)
+
+	// A newer allocation must not be removed by an old cleanup patch.
+	pod.Annotations[util.AllocationIDAnnotation] = "new-id"
+	newer, err := json.Marshal(pod)
+	require.NoError(t, err)
+	_, err = patch.Apply(newer)
+	require.Error(t, err)
 }
