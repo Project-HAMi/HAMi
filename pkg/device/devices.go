@@ -569,6 +569,22 @@ func DecodeContainerDevices(str string) (ContainerDevices, error) {
 	return contdev, nil
 }
 
+// PodDeviceAnnotation returns the primary annotation, or its first present
+// legacy alias. A present empty primary takes precedence over all aliases.
+func PodDeviceAnnotation(annos map[string]string, primary string) (string, bool) {
+	if value, ok := annos[primary]; ok {
+		return value, true
+	}
+	for _, alias := range PodDeviceAnnoAliases[primary] {
+		if alias != primary {
+			if value, ok := annos[alias]; ok {
+				return value, true
+			}
+		}
+	}
+	return "", false
+}
+
 func DecodePodDevices(checklist map[string]string, annos map[string]string) (PodDevices, error) {
 	klog.V(5).Infof("checklist is [%+v], annos is [%+v]", checklist, annos)
 	if len(annos) == 0 {
@@ -576,19 +592,7 @@ func DecodePodDevices(checklist map[string]string, annos map[string]string) (Pod
 	}
 	pd := make(PodDevices)
 	for devID, devs := range checklist {
-		str, ok := annos[devs]
-		if !ok {
-			for _, alias := range PodDeviceAnnoAliases[devs] {
-				if alias == devs {
-					continue
-				}
-				if alt, found := annos[alias]; found {
-					str = alt
-					ok = true
-					break
-				}
-			}
-		}
+		str, ok := PodDeviceAnnotation(annos, devs)
 		if !ok {
 			continue
 		}

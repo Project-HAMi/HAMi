@@ -369,10 +369,10 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 		if s.syncNodeLocked(pod, pi, assignedNodeName) {
 			return
 		}
-		s.podManager.UpdatePod(pod)
-		s.quotaManager.RefreshPodScopes(pod)
 		rawDevices, current := s.syncAllocationLocked(pi.Pod, pod, pi)
 		if current {
+			s.podManager.UpdatePod(pod)
+			s.quotaManager.RefreshPodScopes(pod)
 			s.releaseCompletedInitContainersLocked(pod, pi, rawDevices)
 		}
 		return
@@ -453,9 +453,6 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	s.podManager.UpdatePod(newPod)
-	// Scope fields such as activeDeadlineSeconds can change on a running pod.
-	s.quotaManager.RefreshPodScopes(newPod)
 	if s.syncNodeLocked(newPod, pi, assignedNodeName) {
 		return
 	}
@@ -464,6 +461,9 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 	if !current {
 		return
 	}
+	s.podManager.UpdatePod(newPod)
+	// Scope fields such as activeDeadlineSeconds can change on a running pod.
+	s.quotaManager.RefreshPodScopes(newPod)
 
 	s.releaseCompletedInitContainersLocked(newPod, pi, rawDevices)
 }
@@ -518,22 +518,33 @@ func (s *Scheduler) recordFilterWrite(uid k8stypes.UID, patch map[string]string)
 // It reports whether the update is fully handled. Callers hold allocLock.
 func (s *Scheduler) syncNodeLocked(pod *corev1.Pod, pi *device.PodInfo, nodeName string) bool {
 	moved := pi.NodeID != nodeName
-	if write, pending := s.filterWrites[pod.UID]; pending {
+	write, pending := s.filterWrites[pod.UID]
+	if pending {
 		shown := write.shownBy(pod)
 		if !shown && time.Since(write.at) < filterWriteSettle {
 			return true
 		}
-		delete(s.filterWrites, pod.UID)
 		// A minute without the patch means another replica wrote the pod
 		// since, so follow the pod.
 		moved = moved || !shown
 	}
 	if !moved {
+		delete(s.filterWrites, pod.UID)
 		return false
+	}
+	if _, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations); err != nil {
+		if pod.Spec.NodeName != "" {
+			s.recordAllocationDecodeFailureEvent(pod, pod.Spec.NodeName, err)
+		}
+		klog.ErrorS(err, "failed to decode moved pod devices, keeping the cached allocation", "pod", klog.KObj(pod), "node", nodeName)
+		return true
 	}
 	if old, ok := s.podManager.TakeAndDeletePod(pod); ok {
 		s.quotaManager.RmUsage(pod, old.Devices)
+	} else {
+		return true
 	}
+	delete(s.filterWrites, pod.UID)
 	delete(s.refitWrites, pod.UID)
 	klog.InfoS("Pod allocation moved, adding the pod again from annotations",
 		"pod", klog.KObj(pod), "oldNode", pi.NodeID, "newNode", nodeName)
@@ -549,7 +560,8 @@ func allocationRewritten(oldPod, newPod *corev1.Pod) bool {
 		return false
 	}
 	for _, key := range device.SupportDevices {
-		before, after := oldPod.Annotations[key], newPod.Annotations[key]
+		before, _ := device.PodDeviceAnnotation(oldPod.Annotations, key)
+		after, _ := device.PodDeviceAnnotation(newPod.Annotations, key)
 		if before != "" && after != "" && before != after {
 			return true
 		}
@@ -569,7 +581,8 @@ func allocationRewritten(oldPod, newPod *corev1.Pod) bool {
 // update must be skipped. Callers hold allocLock.
 func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *device.PodInfo) (device.PodDevices, bool) {
 	oldPod, _ := oldObj.(*corev1.Pod)
-	rewritten := oldPod != nil && allocationRewritten(oldPod, newPod)
+	rewritten := (oldPod != nil && allocationRewritten(oldPod, newPod)) ||
+		(pi.Pod != nil && allocationRewritten(pi.Pod, newPod))
 	write, pending := s.refitWrites[newPod.UID]
 	if !rewritten && !pending {
 		return nil, true

@@ -203,10 +203,9 @@ func TestOnUpdatePodResyncFollowsMove(t *testing.T) {
 	assert.DeepEqual(t, gpuUsedmem(t, standby), map[string]int64{"node-x-gpu-0": 0, "node-y-gpu-0": 1000})
 }
 
-// TestOnUpdatePodDropsUndecodableMove checks that a move to an allocation
-// that cannot be decoded drops the old one, as a restart would not add the
-// pod either.
-func TestOnUpdatePodDropsUndecodableMove(t *testing.T) {
+// TestOnUpdatePodKeepsUndecodableMove checks that malformed new device
+// annotations do not release an existing allocation.
+func TestOnUpdatePodKeepsUndecodableMove(t *testing.T) {
 	standby := moveReplica(t)
 	onX := assignedTo(movePod(), moveNodeX, 1000)
 	broken := assignedTo(movePod(), moveNodeY, 1000)
@@ -214,9 +213,9 @@ func TestOnUpdatePodDropsUndecodableMove(t *testing.T) {
 
 	standby.onAddPod(onX)
 	standby.onUpdatePod(onX, broken)
-	assert.Equal(t, trackedNode(standby, broken), "")
-	assert.DeepEqual(t, gpuUsedmem(t, standby), map[string]int64{"node-x-gpu-0": 0, "node-y-gpu-0": 0})
-	assert.Equal(t, quotaUsed(standby), int64(0))
+	assert.Equal(t, trackedNode(standby, broken), moveNodeX)
+	assert.DeepEqual(t, gpuUsedmem(t, standby), map[string]int64{"node-x-gpu-0": 1000, "node-y-gpu-0": 0})
+	assert.Equal(t, quotaUsed(standby), int64(1000))
 }
 
 // TestFilterKeepsOwnMoveOverOlderUpdates checks that the replica that moved
