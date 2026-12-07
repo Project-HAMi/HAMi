@@ -537,10 +537,12 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	}
 	podsByKey := make(map[string]podAssignment)
 	addPod := func(existing *corev1.Pod, nodeName string) {
+		// A bound terminating pod keeps its host resources during graceful
+		// shutdown; an unbound terminating reservation never occupied a node.
 		if existing == nil || nodeName == "" ||
 			existing.UID == pod.UID && pod.UID != "" ||
 			existing.Namespace == pod.Namespace && existing.Name == pod.Name ||
-			util.IsPodTerminating(existing) || util.IsPodInTerminatedState(existing) {
+			(util.IsPodTerminating(existing) && existing.Spec.NodeName == "") || util.IsPodInTerminatedState(existing) {
 			return
 		}
 		key := existing.Namespace + "/" + existing.Name
