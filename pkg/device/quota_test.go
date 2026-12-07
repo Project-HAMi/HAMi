@@ -134,6 +134,11 @@ func TestNewQuotaManagerSingleton(t *testing.T) {
 	}
 }
 
+// nsPod returns a pod in ns that no scoped quota matches by its fields alone.
+func nsPod(ns string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fit", Namespace: ns}}
+}
+
 func TestFitQuota(t *testing.T) {
 	initTest()
 	qm := NewQuotaManager()
@@ -148,24 +153,24 @@ func TestFitQuota(t *testing.T) {
 	}
 
 	// Should fit
-	if !qm.FitQuota(ns, 500, 100, deviceName) {
-		t.Error("FitQuota should return true when within limits")
+	if !qm.FitQuotaForPod(nsPod(ns), 500, 100, deviceName) {
+		t.Error("FitQuotaForPod should return true when within limits")
 	}
 	// Should not fit memory
-	if qm.FitQuota(ns, 1500, 100, deviceName) {
-		t.Error("FitQuota should return false when memory exceeds limit")
+	if qm.FitQuotaForPod(nsPod(ns), 1500, 100, deviceName) {
+		t.Error("FitQuotaForPod should return false when memory exceeds limit")
 	}
 	// Should not fit core
-	if qm.FitQuota(ns, 500, 300, deviceName) {
-		t.Error("FitQuota should return false when core exceeds limit")
+	if qm.FitQuotaForPod(nsPod(ns), 500, 300, deviceName) {
+		t.Error("FitQuotaForPod should return false when core exceeds limit")
 	}
 	// Should fit if namespace not present
-	if !qm.FitQuota("otherns", 1500, 100, deviceName) {
-		t.Error("FitQuota should return true if namespace not present")
+	if !qm.FitQuotaForPod(nsPod("otherns"), 1500, 100, deviceName) {
+		t.Error("FitQuotaForPod should return true if namespace not present")
 	}
 	// Should fit if device not present
-	if !qm.FitQuota(ns, 1000, 100, "unknown-device") {
-		t.Error("FitQuota should return true if device not present")
+	if !qm.FitQuotaForPod(nsPod(ns), 1000, 100, "unknown-device") {
+		t.Error("FitQuotaForPod should return true if device not present")
 	}
 }
 
@@ -184,8 +189,8 @@ func TestFitQuotaExplicitZeroBlocks(t *testing.T) {
 	qm.AddQuota(rq)
 
 	// The explicit zero must block any positive request, not be read as "unlimited".
-	if qm.FitQuota(ns, 500, 0, "NVIDIA") {
-		t.Error(`FitQuota admitted a 500 request under limits.nvidia.com/gpumem: "0"; an explicit zero quota must block`)
+	if qm.FitQuotaForPod(nsPod(ns), 500, 0, "NVIDIA") {
+		t.Error(`FitQuotaForPod admitted a 500 request under limits.nvidia.com/gpumem: "0"; an explicit zero quota must block`)
 	}
 }
 
@@ -207,12 +212,12 @@ func TestFitQuotaUsesScaledLimit(t *testing.T) {
 
 	// 100 units are 25600 MiB, and requests arrive already scaled
 	// Should fit at the scaled limit
-	if !qm.FitQuota(ns, 25600, 0, "MLU") {
-		t.Error("FitQuota should return true when memory equals the scaled limit")
+	if !qm.FitQuotaForPod(nsPod(ns), 25600, 0, "MLU") {
+		t.Error("FitQuotaForPod should return true when memory equals the scaled limit")
 	}
 	// Should not fit above the scaled limit
-	if qm.FitQuota(ns, 25601, 0, "MLU") {
-		t.Error("FitQuota should return false when memory exceeds the scaled limit")
+	if qm.FitQuotaForPod(nsPod(ns), 25601, 0, "MLU") {
+		t.Error("FitQuotaForPod should return false when memory exceeds the scaled limit")
 	}
 }
 
@@ -448,6 +453,7 @@ func TestDelQuotaNonLimitsKey(t *testing.T) {
 		},
 	}
 	qm.AddQuota(rq)
+	t.Cleanup(func() { qm.DelQuota(rq) })
 
 	// Quota with non-limits keys (including 7-character prefix key).
 	unrelatedQuota := &corev1.ResourceQuota{
@@ -468,7 +474,7 @@ func TestDelQuotaNonLimitsKey(t *testing.T) {
 }
 
 // A ResourceQuota update must never leave the limits zeroed, even briefly.
-// FitQuota reads a zero limit as no limit, so a check landing mid-update would
+// FitQuotaForPod reads a zero limit as no limit, so a check landing mid-update would
 // be waved through. The kube quota controller rewrites status.used on every pod
 // event, so updates arrive exactly when pods are being scheduled.
 func TestUpdateQuotaKeepsLimitEnforced(t *testing.T) {
@@ -506,7 +512,7 @@ func TestUpdateQuotaKeepsLimitEnforced(t *testing.T) {
 
 	wg.Go(func() {
 		for range 50000 {
-			if qm.FitQuota(ns, 1, 0, "NVIDIA") {
+			if qm.FitQuotaForPod(nsPod(ns), 1, 0, "NVIDIA") {
 				atomic.AddInt64(&wrongAdmits, 1)
 			}
 		}

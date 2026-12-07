@@ -129,6 +129,10 @@ func TestAddTaintTolerationScore(t *testing.T) {
 		{name: "spread adds the full weight at max", count: 2, maxCount: 2, policy: spread, weight: 50, want: 60},
 		{name: "spread scales with count", count: 1, maxCount: 4, policy: spread, weight: 40, want: 20},
 		{name: "unknown policy behaves as binpack", count: 1, maxCount: 1, policy: "", weight: 5, want: 5},
+		// The node policy annotation accepts superpod alongside a sort key, and
+		// NodeScoreList.Less sorts both of these as spread.
+		{name: "spread chained with superpod adds the full weight at max", count: 2, maxCount: 2, policy: spread + ",superpod", weight: 50, want: 60},
+		{name: "superpod chained before spread adds the full weight at max", count: 2, maxCount: 2, policy: "superpod," + spread, weight: 50, want: 60},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

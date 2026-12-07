@@ -41,6 +41,8 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	versionmetrics "github.com/Project-HAMi/HAMi/pkg/metrics"
@@ -50,6 +52,36 @@ import (
 	clientpkg "github.com/Project-HAMi/HAMi/pkg/util/client"
 	"github.com/Project-HAMi/HAMi/pkg/util/leaderelection"
 )
+
+func TestTPUChipMetrics(t *testing.T) {
+	chip := func(id string, healthy bool, used int64) *policy.DeviceListsScore {
+		return &policy.DeviceListsScore{Device: &device.DeviceUsage{
+			ID: id, DeviceVendor: googletpu.GoogleTPUDevice, Health: healthy, Used: used,
+		}}
+	}
+	provider := &fakeMetricsProvider{nodeUsage: map[string]*schedulerpkg.NodeUsage{
+		"tpu-node": {
+			Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Labels:      map[string]string{googletpu.AcceleratorLabel: "tpu-v5-lite-podslice", googletpu.TopologyLabel: "2x2"},
+				Annotations: map[string]string{common.DeviceCordonAnnotation: "chip-2"},
+			}},
+			Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+				chip("chip-0", true, 2), chip("chip-1", true, 0), chip("chip-2", true, 0), chip("chip-3", false, 0),
+			}},
+		},
+		"cpu-node": {},
+	}, quotaManager: device.NewQuotaManager(), podManager: device.NewPodManager()}
+	collector := ClusterManagerCollector{ClusterManager: &ClusterManager{}, metricsProvider: provider}
+	if err := promtestutil.CollectAndCompare(collector, strings.NewReader(`
+# HELP hami_node_tpu_chips TPU chip counts in HAMi's node inventory; eligible chips are healthy and not cordoned, reserved chips have HAMi reservations
+# TYPE hami_node_tpu_chips gauge
+hami_node_tpu_chips{accelerator="tpu-v5-lite-podslice",node="tpu-node",state="discovered",topology="2x2"} 4
+hami_node_tpu_chips{accelerator="tpu-v5-lite-podslice",node="tpu-node",state="eligible",topology="2x2"} 2
+hami_node_tpu_chips{accelerator="tpu-v5-lite-podslice",node="tpu-node",state="reserved",topology="2x2"} 1
+`), "hami_node_tpu_chips"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 type fakeMetricsProvider struct {
 	nodeUsage    map[string]*schedulerpkg.NodeUsage

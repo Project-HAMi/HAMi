@@ -490,21 +490,6 @@ func EncodeContainerDevices(cd ContainerDevices) string {
 	return tmp
 }
 
-func EncodeContainerDeviceType(cd ContainerDevices, t string) string {
-	var builder strings.Builder
-	for _, val := range cd {
-		if val.Type == t {
-			if builder.Len() > 0 {
-				builder.WriteString(OneContainerMultiDeviceSplitSymbol)
-			}
-			fmt.Fprintf(&builder, "%s,%s,%d,%d", val.UUID, val.Type, val.Usedmem, val.Usedcores)
-		}
-	}
-	tmp := builder.String()
-	klog.Infof("Encoded container Certain Device type: %s->%s", t, tmp)
-	return tmp
-}
-
 func EncodePodSingleDevice(pd PodSingleDevice) string {
 	res := ""
 	for _, ctrdevs := range pd {
@@ -633,16 +618,6 @@ func GetDevicesUUIDList(infos []*DeviceInfo) []string {
 	return uuids
 }
 
-// Deprecated: dynamic NVIDIA MIG constructs candidates from MigProfiles.
-func PlatternMIG(n *MigInUse, templates []Geometry, templateIdx int) {
-	for _, value := range templates[templateIdx] {
-		for range value.Count {
-			n.Index = int64(templateIdx)
-			n.UsageList = append(n.UsageList, MigTemplateUsage{Name: value.Name, Memory: value.Memory, Core: value.Core})
-		}
-	}
-}
-
 var registeredDevices = struct {
 	sync.Mutex
 	seen map[string]string
@@ -707,28 +682,6 @@ func AllocatableHealth(devType, nodeName string, allocatable, cardCount int64, a
 	}
 	observed := strconv.FormatInt(cardCount, 10) + "\n" + anno
 	return true, registerAnnoChanged(devType, nodeName, observed)
-}
-
-// Deprecated: new MIG allocations never encode template/slot indexes in UUIDs.
-func ExtractMigTemplatesFromUUID(uuid string) (int, int, error) {
-	left := strings.Index(uuid, "[")
-	right := strings.Index(uuid, "]")
-	if left < 0 || right <= left {
-		return -1, -1, fmt.Errorf("invalid legacy MIG UUID %q", uuid)
-	}
-	parts := strings.Split(uuid[left+1:right], "-")
-	if len(parts) != 2 {
-		return -1, -1, fmt.Errorf("invalid legacy MIG UUID %q", uuid)
-	}
-	templateIdx, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return -1, -1, err
-	}
-	slotIdx, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return -1, -1, err
-	}
-	return templateIdx, slotIdx, nil
 }
 
 // ErrInvalidDeviceRequest is returned by GenerateResourceRequests when a

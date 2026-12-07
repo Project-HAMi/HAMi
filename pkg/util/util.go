@@ -545,13 +545,6 @@ func IsPodTerminating(pod *corev1.Pod) bool {
 	return pod.DeletionTimestamp != nil
 }
 
-func AllContainersCreated(pod *corev1.Pod) bool {
-	if pod == nil {
-		return false
-	}
-	return len(pod.Status.ContainerStatuses) >= len(pod.Spec.Containers)
-}
-
 func IsSidecarContainer(c *corev1.Container) bool {
 	return c != nil && c.RestartPolicy != nil &&
 		*c.RestartPolicy == corev1.ContainerRestartPolicyAlways

@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -52,6 +53,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	metrics "github.com/Project-HAMi/HAMi/pkg/metrics"
@@ -138,6 +140,19 @@ type Scheduler struct {
 	// preemptionPlans keeps the devices Preempt planned for each pod, see
 	// nominatedReservations. Guarded by allocLock.
 	preemptionPlans map[k8stypes.UID]*preemptionPlan
+
+	// releasedReservations keeps, for each unbound pod whose reservation was
+	// released after a failed scheduling cycle, the allocation released, so
+	// informer events do not add it back (#3484). Guarded by releasedMu.
+	releasedReservations map[k8stypes.UID]releasedReservation
+	releasedMu           sync.Mutex
+
+	// allocationCleanups tracks the patches that clear released allocations
+	// from their pods.
+	allocationCleanups sync.WaitGroup
+	// allocationCleanupBackoff is the first wait before such a patch is tried
+	// again; zero means releasedAllocationRetryInitial.
+	allocationCleanupBackoff time.Duration
 
 	// timedOutPods keeps the bind-time of each pod counted as an allocate
 	// timeout, so a bind is counted once. Guarded by timeoutLock.
@@ -338,6 +353,17 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 		}
 	}
 
+	if s.reservationReleased(pod) {
+		// A failed scheduling cycle released this allocation (#3484); the
+		// pod keeps its annotations until they are cleared or a new Filter
+		// rewrites them.
+		klog.V(5).InfoS("Skipping a released reservation", "pod", klog.KObj(pod))
+		return
+	}
+	if pod.Spec.NodeName != "" {
+		s.forgetReleasedReservation(pod.UID)
+	}
+
 	rawDevices, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations)
 	if err != nil {
 		if pod.Spec.NodeName != "" {
@@ -346,6 +372,7 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 		klog.ErrorS(err, "failed to decode pod devices", "pod", klog.KObj(pod), "assignedNode", assignedNodeName, "nodeName", pod.Spec.NodeName)
 		return
 	}
+	device.AlignLegacyInitSlots(pod, rawDevices)
 
 	effectiveDevices := device.CollapseInitContainerUsage(pod, rawDevices)
 
@@ -363,7 +390,8 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 	if !ok {
 		return
 	}
-	if oldPod, ok := oldObj.(*corev1.Pod); ok {
+	oldPod, _ := oldObj.(*corev1.Pod)
+	if oldPod != nil {
 		s.observeAllocateResult(oldPod, newPod)
 	}
 
@@ -398,6 +426,13 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 	// stale pre-release snapshot after this handler records steady-state usage.
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
+
+	// kube-scheduler gave up this cycle after HAMi's Filter reserved
+	// devices, for example at a gang's Permit timeout. The extender API has
+	// no Unreserve, so release the reservation here (#3484).
+	if s.releaseOnSchedulingFailureLocked(oldPod, newPod) {
+		return
+	}
 
 	pi, exists := s.podManager.GetPod(newPod)
 	if !exists {
@@ -447,6 +482,7 @@ func (s *Scheduler) recordFilterWrite(uid k8stypes.UID, patch map[string]string)
 	written := map[string]string{
 		util.AssignedNodeAnnotations: patch[util.AssignedNodeAnnotations],
 		util.AssignedTimeAnnotations: patch[util.AssignedTimeAnnotations],
+		util.AllocationIDAnnotation:  patch[util.AllocationIDAnnotation],
 	}
 	for _, key := range device.SupportDevices {
 		if value, ok := patch[key]; ok {
@@ -549,6 +585,9 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 		}
 		delete(s.refitWrites, newPod.UID)
 	}
+	// A refit records positions in the annotation as written, so align only
+	// after comparing with it.
+	device.AlignLegacyInitSlots(newPod, rawDevices)
 	if !rewritten {
 		return rawDevices, true
 	}
@@ -700,6 +739,7 @@ func (s *Scheduler) releaseCompletedInitContainersLocked(pod *corev1.Pod, pi *de
 			klog.ErrorS(err, "failed to decode pod devices during shrink", "pod", klog.KObj(pod), "assignedNode", pod.Annotations[util.AssignedNodeAnnotations], "nodeName", pod.Spec.NodeName)
 			return
 		}
+		device.AlignLegacyInitSlots(pod, rawDevices)
 	}
 
 	steadyStateDevices := device.SteadyStateDeviceUsage(pod, rawDevices)
@@ -748,6 +788,7 @@ func (s *Scheduler) onDelPod(obj any) {
 // twice and eat into other pods' usage in the namespace (#3027). Pods the
 // scheduler does not track return without waiting for the lock.
 func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
+	s.forgetReleasedReservation(pod.UID)
 	if _, tracked := s.podManager.GetPod(pod); !tracked {
 		return
 	}
@@ -840,7 +881,7 @@ func (s *Scheduler) onAddQuota(obj any) {
 
 // onUpdateQuota applies both halves of the change under a single lock. Doing
 // this as a delete followed by an add leaves the limits zeroed in between, and
-// FitQuota reads a zero limit as no limit, so quota goes unenforced for the gap.
+// FitQuotaForPod reads a zero limit as no limit, so quota goes unenforced for the gap.
 func (s *Scheduler) onUpdateQuota(oldObj, newObj any) {
 	oldQuota, ok := asResourceQuota(oldObj)
 	if !ok {
@@ -1197,8 +1238,20 @@ func (s *Scheduler) refreshCordonAnnotation(node *corev1.Node) {
 }
 
 func (s *Scheduler) updateSchedulerLabel() {
-	schedulerSelector := labels.Set(map[string]string{util.HAMiComponentLabel: util.HAMiComponentScheduler}).AsSelector()
-	schedulerPods, err := s.podLister.Pods(os.Getenv("POD_NAMESPACE")).List(schedulerSelector)
+	namespace, podName := os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME")
+	if namespace == "" || podName == "" {
+		return
+	}
+	pods := s.podLister.Pods(namespace)
+	self, err := pods.Get(podName)
+	if err != nil {
+		klog.V(4).InfoS("Scheduler pod not available in cache", "pod", klog.KRef(namespace, podName), "err", err)
+		return
+	}
+	const instanceLabel = "app.kubernetes.io/instance"
+	schedulerSelector := labels.Set{util.HAMiComponentLabel: util.HAMiComponentScheduler}.AsSelector()
+	instance := self.Labels[instanceLabel]
+	schedulerPods, err := pods.List(schedulerSelector)
 	if err != nil {
 		klog.ErrorS(err, "Failed to list hami scheduler pods from lister",
 			"namespace", os.Getenv("POD_NAMESPACE"),
@@ -1209,7 +1262,10 @@ func (s *Scheduler) updateSchedulerLabel() {
 
 	for idx := range schedulerPods {
 		pod := schedulerPods[idx]
-		if pod.Name == os.Getenv("POD_NAME") {
+		if pod.Labels[instanceLabel] != instance {
+			continue
+		}
+		if pod.Name == podName {
 			// The pod is leader, apply the leader role label to it.
 			if pod.Labels == nil || pod.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueLeader {
 				err := util.PatchPodLabels(
@@ -1372,13 +1428,6 @@ func buildTransientNodeInfo(node *corev1.Node) (*device.NodeInfo, error) {
 		return nil, fmt.Errorf("node unregistered")
 	}
 	return nodeInfo, nil
-}
-
-func nodeNamesLen(nodeNames *[]string) int {
-	if nodeNames == nil {
-		return 0
-	}
-	return len(*nodeNames)
 }
 
 func nodeListLen(nodes *corev1.NodeList) int {
@@ -1587,37 +1636,6 @@ func (s *Scheduler) getSimulationNodesUsage(nodes *corev1.NodeList, task *corev1
 	return &candidateNodes, failedNodes, nil
 }
 
-func (s *Scheduler) getPodUsage() (map[string]device.PodUseDeviceStat, error) {
-	podUsageStat := make(map[string]device.PodUseDeviceStat)
-	pods, err := s.podLister.List(labels.NewSelector())
-	if err != nil {
-		return nil, err
-	}
-	for _, pod := range pods {
-		if pod.Status.Phase != corev1.PodSucceeded {
-			continue
-		}
-		podUseDeviceNum := 0
-		if v, ok := pod.Annotations[util.DeviceBindPhase]; ok && v == util.DeviceBindSuccess {
-			podUseDeviceNum = 1
-		}
-		nodeName := pod.Spec.NodeName
-		if _, ok := podUsageStat[nodeName]; !ok {
-			podUsageStat[nodeName] = device.PodUseDeviceStat{
-				TotalPod:     1,
-				UseDevicePod: podUseDeviceNum,
-			}
-		} else {
-			exist := podUsageStat[nodeName]
-			podUsageStat[nodeName] = device.PodUseDeviceStat{
-				TotalPod:     exist.TotalPod + 1,
-				UseDevicePod: exist.UseDevicePod + podUseDeviceNum,
-			}
-		}
-	}
-	return podUsageStat, nil
-}
-
 func (s *Scheduler) cleanupStalePodAllocation(pod *corev1.Pod) {
 	s.removePodAllocation(pod)
 }
@@ -1782,13 +1800,19 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 
 	tmppatch := map[string]string{
-		util.DeviceBindPhase:     "allocating",
 		util.BindTimeAnnotations: strconv.FormatInt(time.Now().Unix(), 10),
+	}
+	// GKE allocates TPU chips without reporting a HAMi device-plugin result.
+	if s.podAllocationType(current) != googletpu.GoogleTPUDevice {
+		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
 	}
 
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
+		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+			remote.ReleaseReservation(current)
+		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind
 		if e != nil {
@@ -2049,6 +2073,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	annotations := make(map[string]string)
 	annotations[util.AssignedNodeAnnotations] = m.NodeID
 	annotations[util.AssignedTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
+	annotations[util.AllocationIDAnnotation] = uuid.NewString()
 
 	for _, val := range device.GetDevices() {
 		val.PatchAnnotations(pod, &annotations, m.Devices)
@@ -2073,13 +2098,14 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			}
 			s.podManager.DelPod(pod)
 			if hasRGPU {
-				_ = rgpu.ReleaseNodeLock(nil, pod)
+				rgpu.ReleaseReservation(pod)
 			}
 			return nil, err
 		}
 		s.recordFilterWrite(pod.UID, annotations)
 		// The pod got devices, so drop its plan.
 		delete(s.preemptionPlans, pod.UID)
+		s.forgetReleasedReservation(pod.UID)
 	}
 
 	s.GetAllocationMetrics().ObserveAllocation("filter", deviceTypeForRequests(resourceReqs))

@@ -521,6 +521,20 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 			want: map[string]usage{"GPU0": {20000, 60, 1}},
 		},
 		{
+			// Annotations written before v2.9.0 have no init container slots.
+			name: "legacy layout after completed init", init: []corev1.Container{{Name: "init"}},
+			statuses: []corev1.ContainerStatus{succeeded("init")},
+			rows:     device.PodSingleDevice{allocation("GPU0", 4000, 10)},
+			want:     map[string]usage{"GPU0": {4000, 10, 1}}, released: true,
+		},
+		{
+			name:     "legacy layout with sidecar after completed init",
+			init:     []corev1.Container{{Name: "sidecar", RestartPolicy: &always}, {Name: "init"}},
+			statuses: []corev1.ContainerStatus{succeeded("init")},
+			rows:     device.PodSingleDevice{allocation("GPU0", 4000, 10)},
+			want:     map[string]usage{"GPU0": {4000, 10, 1}}, released: true,
+		},
+		{
 			name: "init failed", init: []corev1.Container{{Name: "init"}},
 			statuses: []corev1.ContainerStatus{{Name: "init", State: corev1.ContainerState{
 				Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
@@ -613,7 +627,7 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 					}
 					require.Equal(t, wantMemory, replayQuotaUsage(s, pod.Namespace, "hami.io/gpumem"))
 					require.Equal(t, wantCores, replayQuotaUsage(s, pod.Namespace, "hami.io/gpucores"))
-					if fit := s.quotaManager.FitQuota(pod.Namespace, 10000, 0, nvidia.NvidiaGPUDevice); fit != (wantMemory+10000 <= 25000) {
+					if fit := s.quotaManager.FitQuotaForPod(pod, 10000, 0, nvidia.NvidiaGPUDevice); fit != (wantMemory+10000 <= 25000) {
 						t.Errorf("quota fit = %t with restored usage %d", fit, wantMemory)
 					}
 				}

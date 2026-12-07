@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 
 	"gotest.tools/v3/assert"
@@ -696,7 +697,7 @@ func Test_Fit(t *testing.T) {
 			request: device.ContainerDeviceRequest{
 				Nums:             1,
 				Type:             "MR-V100",
-				Memreq:           512,
+				Memreq:           64,
 				MemPercentagereq: 0,
 				Coresreq:         50,
 			},
@@ -704,7 +705,136 @@ func Test_Fit(t *testing.T) {
 			wantOK:     false,
 			wantLen:    0,
 			wantDevIDs: []string{},
-			wantReason: "1/1 CardInsufficientMemory",
+			wantReason: "1/1 CardInsufficientCore",
+		},
+		{
+			name: "fit fail: time slicing exhausted",
+			devices: []*device.DeviceUsage{{
+				ID:        "dev-0",
+				Index:     0,
+				Used:      100,
+				Count:     100,
+				Usedmem:   0,
+				Totalmem:  128,
+				Totalcore: 100,
+				Usedcores: 0,
+				Numa:      0,
+				Type:      "MR-V100",
+				Health:    true,
+			}},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Type:     "MR-V100",
+				Memreq:   64,
+				Coresreq: 50,
+			},
+			annos:      map[string]string{},
+			wantOK:     false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardTimeSlicingExhausted",
+		},
+		{
+			name: "fit fail: exclusive core=100 conflicts with used device",
+			devices: []*device.DeviceUsage{{
+				ID:        "dev-0",
+				Index:     0,
+				Used:      1,
+				Count:     100,
+				Usedmem:   0,
+				Totalmem:  128,
+				Totalcore: 100,
+				Usedcores: 0,
+				Numa:      0,
+				Type:      "MR-V100",
+				Health:    true,
+			}},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Type:     "MR-V100",
+				Memreq:   64,
+				Coresreq: 100,
+			},
+			annos:      map[string]string{},
+			wantOK:     false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 ExclusiveDeviceAllocateConflict",
+		},
+		{
+			name: "fit fail: core=0 rejected on full GPU",
+			devices: []*device.DeviceUsage{{
+				ID:        "dev-0",
+				Index:     0,
+				Used:      1,
+				Count:     100,
+				Usedmem:   0,
+				Totalmem:  128,
+				Totalcore: 100,
+				Usedcores: 100,
+				Numa:      0,
+				Type:      "MR-V100",
+				Health:    true,
+			}},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Type:     "MR-V100",
+				Memreq:   64,
+				Coresreq: 0,
+			},
+			annos:      map[string]string{},
+			wantOK:     false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardComputeUnitsExhausted",
+		},
+		{
+			name: "fit fail: core limit above 100",
+			devices: []*device.DeviceUsage{{
+				ID:        "dev-0",
+				Index:     0,
+				Used:      0,
+				Count:     100,
+				Totalmem:  128,
+				Totalcore: 100,
+				Type:      "MR-V100",
+				Health:    true,
+			}},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Type:     "MR-V100",
+				Memreq:   64,
+				Coresreq: 101,
+			},
+			annos:      map[string]string{},
+			wantOK:     false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "core limit out of range",
+		},
+		{
+			name: "fit fail: insufficient cards for request",
+			devices: []*device.DeviceUsage{{
+				ID:        "dev-0",
+				Index:     0,
+				Used:      0,
+				Count:     100,
+				Totalmem:  128,
+				Totalcore: 100,
+				Type:      "MR-V100",
+				Health:    true,
+			}},
+			request: device.ContainerDeviceRequest{
+				Nums:     2,
+				Type:     "MR-V100",
+				Memreq:   64,
+				Coresreq: 50,
+			},
+			annos:      map[string]string{},
+			wantOK:     false,
+			wantLen:    1,
+			wantDevIDs: []string{},
+			wantReason: "1/1 AllocatedCardsInsufficientRequest",
 		},
 		{
 			name: "fit fail: type mismatch",
@@ -1188,4 +1318,45 @@ func TestNodeCleanUpRemovesHandshake(t *testing.T) {
 	assert.NilError(t, err)
 	_, ok := got.Annotations[dev.handshakeAnno]
 	assert.Equal(t, ok, false)
+}
+
+func TestInitIluvatarDevice(t *testing.T) {
+	prevEnable := enableIluvatar
+	t.Cleanup(func() { enableIluvatar = prevEnable })
+
+	cfg := []IluvatarConfig{
+		{
+			CommonWord:         "MR-V100-test",
+			ChipName:           "MR-V100",
+			ResourceCountName:  "iluvatar.ai/MR-V100-vgpu",
+			ResourceMemoryName: "iluvatar.ai/MR-V100.vMem",
+			ResourceCoreName:   "iluvatar.ai/MR-V100.vCore",
+		},
+	}
+
+	t.Run("disabled returns empty slice", func(t *testing.T) {
+		enableIluvatar = false
+		devs := InitIluvatarDevice(cfg)
+		assert.Equal(t, len(devs), 0)
+	})
+
+	t.Run("enabled initializes device annotations and maps", func(t *testing.T) {
+		enableIluvatar = true
+		t.Cleanup(func() {
+			delete(device.InRequestDevices, "MR-V100-test")
+			delete(device.SupportDevices, "MR-V100-test")
+			delete(util.HandshakeAnnos, "MR-V100-test")
+		})
+
+		devs := InitIluvatarDevice(cfg)
+		assert.Equal(t, len(devs), 1)
+		assert.Equal(t, devs[0].CommonWord(), "MR-V100-test")
+		assert.Equal(t, devs[0].nodeRegisterAnno, "hami.io/node-MR-V100-test-register")
+		assert.Equal(t, devs[0].useUUIDAnno, "hami.io/use-MR-V100-test-uuid")
+		assert.Equal(t, devs[0].noUseUUIDAnno, "hami.io/no-use-MR-V100-test-uuid")
+		assert.Equal(t, devs[0].handshakeAnno, "hami.io/node-handshake-MR-V100-test")
+		assert.Equal(t, device.InRequestDevices["MR-V100-test"], "hami.io/MR-V100-test-devices-to-allocate")
+		assert.Equal(t, device.SupportDevices["MR-V100-test"], "hami.io/MR-V100-test-devices-allocated")
+		assert.Equal(t, util.HandshakeAnnos["MR-V100-test"], "hami.io/node-handshake-MR-V100-test")
+	})
 }

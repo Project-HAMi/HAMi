@@ -37,12 +37,6 @@ type PodInfo struct {
 	Traceparent string
 }
 
-// PodUseDeviceStat counts pod use device info.
-type PodUseDeviceStat struct {
-	TotalPod     int // Count of all running pods on the current node
-	UseDevicePod int // Count of running pods that use devices
-}
-
 type PodManager struct {
 	pods  map[k8stypes.UID]*PodInfo
 	mutex sync.RWMutex

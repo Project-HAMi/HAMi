@@ -43,6 +43,28 @@ func isSidecarAt(pod *corev1.Pod, cidx int) bool {
 	return util.IsSidecarContainer(&pod.Spec.InitContainers[cidx])
 }
 
+// AlignLegacyInitSlots shifts allocations decoded from an annotation written
+// before v2.9.0, which held app containers only, behind one empty slot per init
+// container. Decoding keeps a trailing empty slot, so such an annotation has
+// len(Containers)+1 slots, while the current layout has len(InitContainers)
+// more. The check relies on that slot and fits decoded annotations only.
+func AlignLegacyInitSlots(pod *corev1.Pod, pd PodDevices) {
+	numInit := len(pod.Spec.InitContainers)
+	if numInit == 0 {
+		return
+	}
+	for devType, single := range pd {
+		if len(single) != len(pod.Spec.Containers)+1 {
+			continue
+		}
+		aligned := make(PodSingleDevice, 0, numInit+len(single))
+		for range numInit {
+			aligned = append(aligned, ContainerDevices{})
+		}
+		pd[devType] = append(aligned, single...)
+	}
+}
+
 // CollapseInitContainerUsage returns the effective device usage for a pod.
 func CollapseInitContainerUsage(pod *corev1.Pod, raw PodDevices) PodDevices {
 	if raw == nil {
@@ -91,11 +113,21 @@ func CollapseInitContainerUsage(pod *corev1.Pod, raw PodDevices) PodDevices {
 					s.peak.slots = max(s.peak.slots, s.sc.slots)
 				}
 			case cidx < numInit:
+				// Allocations of one init container run together, even when
+				// multiple entries refer to the same physical device.
+				perDevice := make(map[string]usage)
 				for _, dev := range ctrDevs {
-					s := get(dev.UUID)
-					s.peak.mem = max(s.peak.mem, s.sc.mem+dev.Usedmem)
-					s.peak.cores = max(s.peak.cores, s.sc.cores+dev.Usedcores)
-					s.peak.slots = max(s.peak.slots, s.sc.slots+slotsOf(dev))
+					u := perDevice[dev.UUID]
+					u.mem += dev.Usedmem
+					u.cores += dev.Usedcores
+					u.slots += slotsOf(dev)
+					perDevice[dev.UUID] = u
+				}
+				for uuid, u := range perDevice {
+					s := get(uuid)
+					s.peak.mem = max(s.peak.mem, s.sc.mem+u.mem)
+					s.peak.cores = max(s.peak.cores, s.sc.cores+u.cores)
+					s.peak.slots = max(s.peak.slots, s.sc.slots+u.slots)
 				}
 			default:
 				for _, dev := range ctrDevs {

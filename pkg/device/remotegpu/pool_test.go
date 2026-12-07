@@ -625,6 +625,8 @@ func TestPool_ReleaseGivesBackAPodsBooking(t *testing.T) {
 	assert.Assert(t, dev.pool.reserved("gpu-a/GPU-1"))
 
 	assert.NilError(t, dev.ReleaseNodeLock(nil, pod))
+	assert.Assert(t, dev.pool.reserved("gpu-a/GPU-1"), "there is no RemoteGPU node lock to release")
+	dev.ReleaseReservation(pod)
 	assert.Assert(t, !dev.pool.reserved("gpu-a/GPU-1"), "the failed attempt's card is free again")
 	assert.Assert(t, dev.pool.reserved("gpu-a/GPU-2"), "and nobody else's booking moved")
 }
