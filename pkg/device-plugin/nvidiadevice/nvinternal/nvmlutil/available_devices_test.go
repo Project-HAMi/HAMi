@@ -73,6 +73,56 @@ type testMIGParent struct {
 	device.Device
 }
 
+type testProfileParent struct {
+	device.Device
+	profiles []device.MigProfile
+}
+
+func (d testProfileParent) VisitMigProfiles(visit func(device.MigProfile) error) error {
+	for _, profile := range d.profiles {
+		if err := visit(profile); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestAvailableDevicesMIGProfilesSkipUnavailableAndDeduplicate(t *testing.T) {
+	profile := device.MigProfileInfo{C: 1, G: 1, GB: 5}
+	lib := &nvmlmock.Interface{
+		DeviceGetCountFunc: func() (int, nvml.Return) { return 3, nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+			if i == 0 {
+				return nil, nvml.ERROR_GPU_IS_LOST
+			}
+			return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }}, nvml.SUCCESS
+		},
+	}
+	a := AvailableDevices{Interface: testMIGDeviceLib{Interface: device.New(lib), dev: testProfileParent{profiles: []device.MigProfile{profile}}}, NVML: lib}
+	var profiles []string
+	err := a.VisitMigProfiles(func(p device.MigProfile) error { profiles = append(profiles, p.String()); return nil })
+	require.NoError(t, err)
+	require.Equal(t, []string{"1g.5gb"}, profiles)
+}
+
+func TestAvailableDevicesMIGProfilesPropagatesErrors(t *testing.T) {
+	profile := device.MigProfileInfo{C: 1, G: 1, GB: 5}
+	lib := &nvmlmock.Interface{
+		DeviceGetCountFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) {
+			return nil, nvml.ERROR_UNKNOWN
+		},
+	}
+	a := AvailableDevices{Interface: testMIGDeviceLib{Interface: device.New(lib), dev: testProfileParent{profiles: []device.MigProfile{profile}}}, NVML: lib}
+	require.ErrorIs(t, a.VisitMigProfiles(func(device.MigProfile) error { return nil }), nvml.ERROR_UNKNOWN)
+
+	lib.DeviceGetHandleByIndexFunc = func(int) (nvml.Device, nvml.Return) {
+		return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }}, nvml.SUCCESS
+	}
+	sentinel := errors.New("profile visitor failed")
+	require.ErrorIs(t, a.VisitMigProfiles(func(device.MigProfile) error { return sentinel }), sentinel)
+}
+
 func (testMIGParent) IsMigEnabled() (bool, error) { return false, nil }
 
 func (testMIGParent) VisitMigDevices(visit func(int, device.MigDevice) error) error {

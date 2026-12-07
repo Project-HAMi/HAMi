@@ -117,3 +117,20 @@ func (a AvailableDevices) VisitMigDevices(visit func(int, device.Device, int, de
 		return dev.VisitMigDevices(func(j int, mig device.MigDevice) error { return visit(i, dev, j, mig) })
 	})
 }
+
+// VisitMigProfiles discovers unique profiles without revisiting unavailable GPUs.
+func (a AvailableDevices) VisitMigProfiles(visit func(device.MigProfile) error) error {
+	visited := make(map[string]bool)
+	return a.VisitDevices(func(_ int, dev device.Device) error {
+		return dev.VisitMigProfiles(func(p device.MigProfile) error {
+			if visited[p.String()] {
+				return nil
+			}
+			if err := visit(p); err != nil {
+				return err
+			}
+			visited[p.String()] = true
+			return nil
+		})
+	})
+}
