@@ -362,7 +362,21 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 	if pod.Spec.NodeName != "" {
 		s.forgetReleasedReservation(pod.UID)
 	}
-
+	if pi, cached := s.podManager.GetPod(pod); cached {
+		// An add can be delivered after Filter has already cached a newer
+		// allocation. Reconcile it like an update instead of overwriting the
+		// cached devices without updating quota or respecting pending writes.
+		if s.syncNodeLocked(pod, pi, assignedNodeName) {
+			return
+		}
+		s.podManager.UpdatePod(pod)
+		s.quotaManager.RefreshPodScopes(pod)
+		rawDevices, current := s.syncAllocationLocked(pi.Pod, pod, pi)
+		if current {
+			s.releaseCompletedInitContainersLocked(pod, pi, rawDevices)
+		}
+		return
+	}
 	rawDevices, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations)
 	if err != nil {
 		if pod.Spec.NodeName != "" {
