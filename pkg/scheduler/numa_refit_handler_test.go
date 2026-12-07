@@ -423,7 +423,10 @@ func trackedUUID(t *testing.T, s *Scheduler) string {
 }
 
 func TestRefitNumaAllocationMovesReservation(t *testing.T) {
-	s, _ := refitFixture(t, 40000)
+	s, pod := refitFixture(t, 40000)
+	before, ok := s.podManager.GetPod(pod)
+	assert.Assert(t, ok)
+	s.podManager.AddPodWithRawDevices(pod, refitNode, before.Devices, before.Devices.DeepCopy())
 	captured, calls := stubRefitPatch(t, nil)
 
 	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
@@ -450,6 +453,7 @@ func TestRefitNumaAllocationMovesReservation(t *testing.T) {
 	assert.Equal(t, trackedUUID(t, s), "GPU-b")
 	pi, _ := s.podManager.GetPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: refitPodUID}})
 	assert.Equal(t, pi.InitContainerResourceReleased, false)
+	assert.Equal(t, pi.RawDevices[nvidia.NvidiaGPUDevice][0][0].UUID, "GPU-b")
 }
 
 func TestRefitNumaAllocationNoOpWhenAlreadyAllowed(t *testing.T) {

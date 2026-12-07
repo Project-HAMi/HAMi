@@ -343,7 +343,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 		// re-inflate the reservation back to the init peak, the same hazard
 		// PodManager.AddPod guards against on a re-add.
 		effective := effectivePodDeviceUsage(pod, rawDevices, pi.InitContainerResourceReleased)
-		if _, ok := s.podManager.ReplacePodDevices(key, effective); ok {
+		if _, ok := s.podManager.ReplacePodDevicesWithRaw(key, effective, rawDevices); ok {
 			s.quotaManager.AddUsage(pod, effective)
 			s.recordRefitWrite(key.UID, req.DeviceType, req.ContainerIndex, current)
 		} else {

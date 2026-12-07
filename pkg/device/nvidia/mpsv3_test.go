@@ -549,3 +549,20 @@ func TestMPSV3SchedulingRequiresNodeStrategy(t *testing.T) {
 		}
 	}
 }
+
+func TestMPSV3FitUsesReplacedRawGPUSet(t *testing.T) {
+	previous := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "mps-replaced", Name: "previous", Namespace: "default"}}
+	manager := device.NewPodManager()
+	old := device.PodDevices{NvidiaGPUDevice: {{{UUID: "GPU-a"}, {UUID: "GPU-b"}}}}
+	updated := device.PodDevices{NvidiaGPUDevice: {{{UUID: "GPU-a"}, {UUID: "GPU-c"}}}}
+	manager.AddPodWithRawDevices(previous, "node", old, old)
+	_, ok := manager.ReplacePodDevicesWithRaw(previous, updated, updated)
+	require.True(t, ok)
+	info, ok := manager.GetPod(previous)
+	require.True(t, ok)
+	dev := &device.DeviceUsage{ID: "GPU-c", Mode: MpsV3Mode, CustomInfo: map[string]any{MPSV3ComputeModeKey: MPSV3NamespaceCap}, PodInfos: []*device.PodInfo{info}}
+	_, ok = mpsV3Fits(&corev1.Pod{}, dev, 2, device.ContainerDevices{{UUID: "GPU-a"}}, 0, nil)
+	require.True(t, ok, "the updated GPU-a/GPU-c set should fit")
+	_, ok = mpsV3Fits(&corev1.Pod{}, dev, 2, device.ContainerDevices{{UUID: "GPU-b"}}, 0, nil)
+	require.False(t, ok, "a partial overlap with the updated set must be rejected")
+}

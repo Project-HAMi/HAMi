@@ -19,6 +19,9 @@ import (
 	"testing"
 
 	"gotest.tools/v3/assert"
+
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
 func TestDelayedInformerAddDoesNotOverwriteFilterReservation(t *testing.T) {
@@ -78,4 +81,21 @@ func TestInformerAddAcknowledgesOrEventuallyFollowsFilterWrite(t *testing.T) {
 		assert.Equal(t, quotaUsed(s), int64(2000))
 		assert.Equal(t, len(s.filterWrites), 0)
 	})
+}
+
+func TestInformerAddUpdatesRawAndEffectiveGPUSet(t *testing.T) {
+	pod := movePod()
+	s := moveReplica(t)
+	old := assignedTo(pod, moveNodeX, 1000)
+	s.onAddPod(old)
+	changed := old.DeepCopy()
+	devices := device.EncodePodSingleDevice(device.PodSingleDevice{{{UUID: "node-x-gpu-1", Type: nvidia.NvidiaGPUDevice, Usedmem: 1500}}})
+	changed.Annotations[device.SupportDevices[nvidia.NvidiaGPUDevice]] = devices
+	changed.Annotations[device.InRequestDevices[nvidia.NvidiaGPUDevice]] = devices
+	s.onAddPod(changed)
+	pi, found := s.podManager.GetPod(pod)
+	assert.Assert(t, found)
+	assert.Equal(t, pi.Devices[nvidia.NvidiaGPUDevice][0][0].UUID, "node-x-gpu-1")
+	assert.Equal(t, pi.RawDevices[nvidia.NvidiaGPUDevice][0][0].UUID, "node-x-gpu-1")
+	assert.Equal(t, quotaUsed(s), int64(1500))
 }

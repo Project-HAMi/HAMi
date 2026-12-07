@@ -45,3 +45,25 @@ func TestReplacePodDevicesUnknownPod(t *testing.T) {
 	_, ok := m.ReplacePodDevices(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "missing"}}, nil)
 	assert.Equal(t, ok, false)
 }
+
+func TestReplacePodDevicesWithRawPreservesInitRelease(t *testing.T) {
+	m := NewPodManager()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-uid", Name: "pod", Namespace: "ns"}}
+	original := PodDevices{"NVIDIA": {{{UUID: "GPU-a", Usedmem: 100}}}}
+	m.AddPodWithRawDevices(pod, "node-1", original, original.DeepCopy())
+	m.UpdatePodDevice(pod, original)
+	// Keep the init slot in raw usage while effective usage represents only
+	// the steady state after init resources have been released.
+	raw := PodDevices{"NVIDIA": {{{UUID: "GPU-init", Usedmem: 200}}, {{UUID: "GPU-b", Usedmem: 100}}}}
+	effective := PodDevices{"NVIDIA": {{{UUID: "GPU-b", Usedmem: 100}}}}
+	old, ok := m.ReplacePodDevicesWithRaw(pod, effective, raw)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, old["NVIDIA"][0][0].UUID, "GPU-a")
+	pi, found := m.GetPod(pod)
+	assert.Equal(t, found, true)
+	assert.Equal(t, pi.InitContainerResourceReleased, true)
+	assert.DeepEqual(t, pi.Devices, effective)
+	assert.DeepEqual(t, pi.RawDevices, raw)
+	_, ok = m.ReplacePodDevicesWithRaw(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "missing"}}, effective, raw)
+	assert.Equal(t, ok, false)
+}

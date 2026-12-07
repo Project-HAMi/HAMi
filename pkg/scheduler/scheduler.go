@@ -606,7 +606,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 	}
 
 	effective := effectivePodDeviceUsage(newPod, rawDevices, pi.InitContainerResourceReleased)
-	if oldDevices, ok := s.podManager.ReplacePodDevices(newPod, effective); ok {
+	if oldDevices, ok := s.podManager.ReplacePodDevicesWithRaw(newPod, effective, rawDevices); ok {
 		s.quotaManager.ReplaceUsage(newPod, oldDevices, effective)
 		klog.InfoS("Pod allocation rewritten, rebuilt devices from annotations",
 			"pod", klog.KObj(newPod),

@@ -204,6 +204,16 @@ func (m *PodManager) TakeAndDeletePod(pod *corev1.Pod) (*PodInfo, bool) {
 // InitContainerResourceReleased untouched, so a device swap (for example the
 // NUMA refit from #2080) does not disable the init-container usage shrink.
 func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices PodDevices) (oldDevices PodDevices, ok bool) {
+	return m.replacePodDevices(pod, newDevices, nil, false)
+}
+
+// ReplacePodDevicesWithRaw replaces effective and per-container usage together.
+// It leaves the init-container release flag unchanged.
+func (m *PodManager) ReplacePodDevicesWithRaw(pod *corev1.Pod, newDevices, rawDevices PodDevices) (oldDevices PodDevices, ok bool) {
+	return m.replacePodDevices(pod, newDevices, rawDevices, true)
+}
+
+func (m *PodManager) replacePodDevices(pod *corev1.Pod, newDevices, rawDevices PodDevices, replaceRaw bool) (oldDevices PodDevices, ok bool) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
@@ -213,6 +223,9 @@ func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices PodDevices) (
 	}
 	oldDevices = pi.Devices
 	pi.Devices = newDevices
+	if replaceRaw {
+		pi.RawDevices = rawDevices
+	}
 	return oldDevices, true
 }
 
