@@ -468,10 +468,14 @@ func MarshalNodeDevices(dlist []*DeviceInfo) string {
 	return string(data)
 }
 
+// UnMarshalNodeDevices decodes a node registration annotation. JSON null
+// entries are dropped, so callers never get a nil *DeviceInfo.
 func UnMarshalNodeDevices(str string) ([]*DeviceInfo, error) {
 	var dlist []*DeviceInfo
-	err := json.Unmarshal([]byte(str), &dlist)
-	return dlist, err
+	if err := json.Unmarshal([]byte(str), &dlist); err != nil {
+		return dlist, err
+	}
+	return slices.DeleteFunc(dlist, func(d *DeviceInfo) bool { return d == nil }), nil
 }
 
 func EncodeContainerDevices(cd ContainerDevices) string {

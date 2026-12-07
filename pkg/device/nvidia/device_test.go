@@ -869,8 +869,10 @@ func Test_GetNodeDevices(t *testing.T) {
 					},
 				},
 			},
+			// Zero devices without an error, so the scheduler prunes the
+			// node's stale NVIDIA cache entry.
 			want: []*device.DeviceInfo{},
-			err:  errors.New("no gpu found on node"),
+			err:  nil,
 		},
 		{
 			name: "no annotation",

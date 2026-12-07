@@ -351,17 +351,13 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 		klog.ErrorS(err, "failed to decode node devices", "node", n.Name, "device annotation", devEncoded)
 		return []*device.DeviceInfo{}, err
 	}
-	if len(nodedevices) == 0 {
-		klog.InfoS("no nvidia gpu device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
-	}
 	// The device plugin publishes one registration annotation whatever mode it
 	// runs in, and the remote-gpu backend reads the same annotation. Claiming a
 	// card that lupine is already serving would let this node hand the same
 	// physical GPU to a second pod.
 	local := make([]*device.DeviceInfo, 0, len(nodedevices))
 	for _, nodedevice := range nodedevices {
-		if nodedevice == nil || nodedevice.Mode == RemoteMode {
+		if nodedevice.Mode == RemoteMode {
 			continue
 		}
 		local = append(local, nodedevice)
@@ -371,10 +367,10 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 			"node", n.Name, "skipped", skipped, "kept", len(local))
 	}
 	if len(local) == 0 {
-		// Zero devices rather than an error: Scheduler.register prunes a stale
-		// cache entry only on a successful empty result, and skips the pruning
-		// on error. An error would leave a node that has just switched to
-		// serving lupine still advertising its cards here.
+		// Zero devices rather than an error, whether the annotation is empty,
+		// held only null entries, or lists only lupine-served GPUs:
+		// Scheduler.register prunes a stale cache entry only on a successful
+		// empty result, and skips the pruning on error.
 		return nil, nil
 	}
 	nodedevices = local

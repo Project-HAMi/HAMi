@@ -671,6 +671,19 @@ func TestGetMetaxSDevices(t *testing.T) {
 
 			expected: []*MetaxSDeviceInfo{},
 		},
+		{
+			name: "test null entries",
+			node: corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "normal",
+					Annotations: map[string]string{
+						MetaxSDeviceAnno: "[null]",
+					},
+				},
+			},
+
+			expected: []*MetaxSDeviceInfo{},
+		},
 	} {
 		t.Run(ts.name, func(t *testing.T) {
 			dev := &MetaxSDevices{}
