@@ -213,6 +213,26 @@ func TestClientDeliveryRejectsConflicts(t *testing.T) {
 		"initializer collision": func(p *corev1.Pod) {
 			p.Spec.InitContainers = []corev1.Container{{Name: clientVolumeName, Image: "mine"}}
 		},
+		"initializer environment collision": func(p *corev1.Pod) {
+			init := clientDeliveryContainer()
+			init.Env = nil
+			p.Spec.InitContainers = []corev1.Container{init}
+		},
+		"initializer args collision": func(p *corev1.Pod) {
+			init := clientDeliveryContainer()
+			init.Args = []string{"skip-delivery"}
+			p.Spec.InitContainers = []corev1.Container{init}
+		},
+		"initializer security context collision": func(p *corev1.Pod) {
+			init := clientDeliveryContainer()
+			init.SecurityContext = &corev1.SecurityContext{Privileged: new(bool)}
+			p.Spec.InitContainers = []corev1.Container{init}
+		},
+		"initializer pull policy collision": func(p *corev1.Pod) {
+			init := clientDeliveryContainer()
+			init.ImagePullPolicy = corev1.PullAlways
+			p.Spec.InitContainers = []corev1.Container{init}
+		},
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -224,6 +244,37 @@ func TestClientDeliveryRejectsConflicts(t *testing.T) {
 			}
 			if !reflect.DeepEqual(before, p) {
 				t.Fatal("conflict partly mutated Pod")
+			}
+		})
+	}
+}
+
+func TestClientDeliveryAcceptsAPIDefaultsOnReadmission(t *testing.T) {
+	d := clientTestDevice(t)
+	for _, tt := range []struct {
+		image  string
+		policy corev1.PullPolicy
+	}{{"lupine-client:test", corev1.PullIfNotPresent}, {"lupine-client:latest", corev1.PullAlways}} {
+		t.Run(tt.image, func(t *testing.T) {
+			RemoteGPUClientImage = tt.image
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{remoteClientContainer("app")}}}
+			if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+				t.Fatal(err)
+			}
+			FinalizeAdmission(pod)
+			if len(pod.Spec.InitContainers) != 1 {
+				t.Fatal("first admission did not add client delivery")
+			}
+			pod.Spec.InitContainers[0].ImagePullPolicy = tt.policy
+			pod.Spec.InitContainers[0].TerminationMessagePath = "/dev/termination-log"
+			pod.Spec.InitContainers[0].TerminationMessagePolicy = corev1.TerminationMessageReadFile
+			before := pod.DeepCopy()
+			if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+				t.Fatalf("readmission rejected API defaults: %v", err)
+			}
+			FinalizeAdmission(pod)
+			if !reflect.DeepEqual(pod, before) {
+				t.Fatal("readmission changed or duplicated client delivery")
 			}
 		})
 	}

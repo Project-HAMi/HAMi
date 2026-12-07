@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -122,7 +123,7 @@ func armClientLibraries(ctr *corev1.Container, pod *corev1.Pod) error {
 	}
 	expected := clientDeliveryContainer()
 	for _, c := range pod.Spec.InitContainers {
-		if c.Name == clientVolumeName && (c.Image != expected.Image || !reflect.DeepEqual(c.Command, expected.Command) || !reflect.DeepEqual(c.VolumeMounts, expected.VolumeMounts)) {
+		if c.Name == clientVolumeName && !sameClientDelivery(c, expected) {
 			return fmt.Errorf("reserved remote GPU init container %q conflicts with workload", clientVolumeName)
 		}
 	}
@@ -159,6 +160,26 @@ func armClientLibraries(ctr *corev1.Container, pod *corev1.Pod) error {
 		setEnv(ctr, corev1.EnvVar{Name: name, Value: clientMountPath + "/libcuda.so.1"})
 	}
 	return nil
+}
+
+// Kubernetes may set these standard container defaults after the first
+// admission pass. They do not change the delivery command or its environment.
+func sameClientDelivery(actual, expected corev1.Container) bool {
+	imageName := expected.Image[strings.LastIndex(expected.Image, "/")+1:]
+	defaultPullPolicy := corev1.PullIfNotPresent
+	if !strings.Contains(expected.Image, "@") && (!strings.Contains(imageName, ":") || strings.HasSuffix(imageName, ":latest")) {
+		defaultPullPolicy = corev1.PullAlways
+	}
+	if actual.ImagePullPolicy == defaultPullPolicy {
+		actual.ImagePullPolicy = ""
+	}
+	if actual.TerminationMessagePath == "/dev/termination-log" {
+		actual.TerminationMessagePath = ""
+	}
+	if actual.TerminationMessagePolicy == corev1.TerminationMessageReadFile {
+		actual.TerminationMessagePolicy = ""
+	}
+	return reflect.DeepEqual(actual, expected)
 }
 
 func addClientDelivery(pod *corev1.Pod) {
