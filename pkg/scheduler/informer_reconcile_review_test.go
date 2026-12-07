@@ -17,10 +17,13 @@ package scheduler
 
 import (
 	"maps"
+	"strings"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/record"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
@@ -149,4 +152,40 @@ func TestMalformedMovedAddKeepsPendingFilterWrite(t *testing.T) {
 	s.onAddPod(current)
 	assert.Equal(t, len(s.filterWrites), 0)
 	assert.Equal(t, trackedNode(s, pod), moveNodeY)
+}
+
+func TestMalformedBoundNodeMoveReportsWarningAndPreservesUsage(t *testing.T) {
+	s := moveReplica(t)
+	recorder := record.NewFakeRecorder(1)
+	s.eventRecorder = recorder
+	old := assignedTo(movePod(), moveNodeX, 1000)
+	s.onAddPod(old)
+	bad := assignedTo(old, moveNodeY, 2000)
+	bad.Spec.NodeName = moveNodeY
+	bad.Annotations[device.SupportDevices[nvidia.NvidiaGPUDevice]] = "malformed"
+	s.onAddPod(bad)
+	assert.Equal(t, trackedNode(s, old), moveNodeX)
+	assert.Equal(t, quotaUsed(s), int64(1000))
+	select {
+	case event := <-recorder.Events:
+		assert.Assert(t, strings.Contains(event, EventReasonAllocationDecodeFailed), "event: %s", event)
+		assert.Assert(t, strings.Contains(event, moveNodeY), "event: %s", event)
+	case <-time.After(time.Second):
+		t.Fatal("expected malformed allocation warning")
+	}
+}
+
+func TestMovedAddRejectsMismatchedPodIdentity(t *testing.T) {
+	s := moveReplica(t)
+	old := assignedTo(movePod(), moveNodeX, 1000)
+	s.onAddPod(old)
+	other := assignedTo(old, moveNodeY, 2000)
+	other.Name = "different-name"
+	s.onAddPod(other)
+	pi, ok := s.podManager.GetPod(old)
+	assert.Assert(t, ok)
+	assert.Equal(t, pi.Name, old.Name)
+	assert.Equal(t, pi.NodeID, moveNodeX)
+	assert.Equal(t, pi.Devices[nvidia.NvidiaGPUDevice][0][0].UUID, "node-x-gpu-0")
+	assert.Equal(t, quotaUsed(s), int64(1000))
 }

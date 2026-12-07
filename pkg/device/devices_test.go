@@ -2115,3 +2115,29 @@ func TestPodRequiresDevice(t *testing.T) {
 		})
 	}
 }
+
+func TestPodDeviceAnnotationAliasPrecedence(t *testing.T) {
+	const primary, first, second = "test/active", "test/legacy", "test/older"
+	previous := PodDeviceAnnoAliases
+	PodDeviceAnnoAliases = map[string][]string{primary: {primary, first, second}}
+	t.Cleanup(func() { PodDeviceAnnoAliases = previous })
+	for _, tc := range []struct {
+		name  string
+		annos map[string]string
+		want  string
+		found bool
+	}{
+		{"primary wins", map[string]string{primary: "active", first: "legacy"}, "active", true},
+		{"empty primary wins", map[string]string{primary: "", first: "legacy"}, "", true},
+		{"first alias wins", map[string]string{first: "legacy", second: "older"}, "legacy", true},
+		{"later alias", map[string]string{second: "older"}, "older", true},
+		{"empty alias is present", map[string]string{first: "", second: "older"}, "", true},
+		{"absent", nil, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := PodDeviceAnnotation(tc.annos, primary)
+			assert.Equal(t, got, tc.want)
+			assert.Equal(t, ok, tc.found)
+		})
+	}
+}
