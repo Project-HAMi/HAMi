@@ -383,7 +383,9 @@ func managedLimits(quota *corev1.ResourceQuota, logOverflow bool) map[string]int
 				}
 				continue
 			}
-			limits[dn] = scaled
+			if previous, found := limits[dn]; !found || scaled < previous {
+				limits[dn] = scaled
+			}
 			klog.V(4).InfoS("quota set:", "quotaName", quota.Name, "idx=", idx, "val", value)
 		}
 	}
@@ -478,10 +480,13 @@ func (q *QuotaManager) delQuotaLocked(quota *corev1.ResourceQuota) {
 // managedQuotaName maps a ResourceQuota key to the device resource it limits,
 // reporting false for keys this manager does not track.
 func managedQuotaName(idx corev1.ResourceName) (string, bool) {
-	if !strings.HasPrefix(idx.String(), "limits.") {
-		return "", false
+	dn, ok := strings.CutPrefix(idx.String(), "limits.")
+	if !ok {
+		dn, ok = strings.CutPrefix(idx.String(), "requests.")
+		if !ok {
+			return "", false
+		}
 	}
-	dn := strings.TrimPrefix(idx.String(), "limits.")
 	if !IsManagedQuota(dn) {
 		return "", false
 	}
