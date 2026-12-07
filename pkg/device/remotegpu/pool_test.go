@@ -303,6 +303,45 @@ func TestPool_InformerDelayKeepsRecentBooking(t *testing.T) {
 	assert.Assert(t, p.reserved("gpu-a/GPU-1"))
 }
 
+func TestPool_StalledInformerKeepsExpiredMissingPodBooking(t *testing.T) {
+	stubFleet(t, []corev1.Node{
+		lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)}),
+	}, nil, nil)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	p := newPool(DefaultLupinePort)
+	p.setPodLister(listerscorev1.NewPodLister(indexer), func() bool { return true })
+	p.endpoints["gpu-a"] = "10.0.0.5:14833"
+	p.hold("uid-p", "gpu-a/GPU-1")
+	ep, ok := p.assignEndpoint("gpu-a", "uid-p")
+	assert.Assert(t, ok)
+	b := p.held["gpu-a/GPU-1"]["uid-p"]
+	b.at = time.Now().Add(-2 * heldTTL)
+	p.held["gpu-a/GPU-1"]["uid-p"] = b
+	h := p.heldEndpoints["uid-p"]
+	h.at = b.at
+	p.heldEndpoints["uid-p"] = h
+
+	p.refresh(context.Background())
+	assert.Assert(t, p.booked("uid-p"), "a missing Pod may have bound while the watch was stalled")
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"))
+	assert.Equal(t, p.heldEndpoints["uid-p"].endpoint, ep)
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "workloads", UID: "uid-p", Annotations: map[string]string{
+			AllocatedAnnos:   device.EncodePodSingleDevice(device.PodSingleDevice{{{UUID: "gpu-a/GPU-1", Type: RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100}}}),
+			LupineServerAnno: ep,
+		}},
+		Spec: corev1.PodSpec{NodeName: "cpu-1"},
+	}
+	assert.NilError(t, indexer.Add(pod))
+	p.refreshNow(context.Background())
+	assert.Assert(t, !p.booked("uid-p"), "the observed allocation replaces the temporary hold")
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"))
+	assert.Assert(t, p.taken[ep])
+	_, endpointHeld := p.heldEndpoints["uid-p"]
+	assert.Assert(t, !endpointHeld)
+}
+
 func TestPool_StalledInformerWatchRetainsCachedReservations(t *testing.T) {
 	stubFleet(t, []corev1.Node{
 		lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)}),
