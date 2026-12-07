@@ -300,6 +300,9 @@ spec:
             - {{ . }}
             {{- end }}
             - --metrics-bind-address={{ .Values.devicePlugin.monitor.metricsBindAddress }}
+            {{- with .Values.devicePlugin.monitor.idleThreshold }}
+            - --idle-threshold={{ . }}
+            {{- end }}
           {{- $monitorSecurityContext := deepCopy (.Values.devicePlugin.monitor.securityContext | default dict) }}
           {{- if .Values.devicePlugin.monitor.migInstanceAccess }}
           {{- $_ := set $monitorSecurityContext "privileged" true }}

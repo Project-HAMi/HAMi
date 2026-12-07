@@ -80,6 +80,7 @@ func init() {
 	rootCmd.Flags().AddGoFlagSet(util.InitKlogFlags())
 	rootCmd.Flags().StringVar(&metricsBindAddress, "metrics-bind-address", ":9394", "The TCP address that the vGPUmonitor should bind to for serving prometheus metrics(e.g. 127.0.0.1:9394, :9394)")
 	rootCmd.Flags().BoolVar(&legacyMetrics, "legacy-metrics", false, "Emit legacy metric names alongside new ones for backward compatibility")
+	rootCmd.Flags().DurationVar(&idleThreshold, "idle-threshold", 0, "Annotate a Pod with hami.io/gpu-idle-since and record a GPUIdle Event when its vGPU containers have launched no CUDA kernel for this long (e.g. 30m); 0 disables it")
 	rootCmd.AddCommand(version.VersionCmd)
 	rootCmd.AddCommand(newDryRunCommand())
 }
@@ -90,12 +91,19 @@ func start() error {
 	if err := ValidateEnvVars(); err != nil {
 		return fmt.Errorf("failed to validate environment variables: %v", err)
 	}
+	if idleThreshold < 0 {
+		return fmt.Errorf("--idle-threshold must not be negative, got %s", idleThreshold)
+	}
 
 	containerLister, err := nvidia.NewContainerLister()
 	if err != nil {
 		return fmt.Errorf("failed to create container lister: %v", err)
 	}
 	defer containerLister.Close()
+	if idleThreshold > 0 {
+		idleSignal = newIdleTracker(containerLister.Clientset(), idleThreshold, os.Getenv(util.NodeNameEnvName))
+		klog.InfoS("Idle signal enabled", "threshold", idleThreshold)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

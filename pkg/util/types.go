@@ -27,6 +27,11 @@ const (
 	// AssignedTimeAnnotations cannot tell apart, are not taken for each other.
 	AllocationIDAnnotation = "hami.io/vgpu-allocation-id"
 
+	// GPUIdleSinceAnnotation is set by vGPUmonitor, when --idle-threshold is
+	// set, on a Pod whose containers have launched no CUDA kernel for longer
+	// than the threshold. The value is the RFC3339 time of the last launch.
+	GPUIdleSinceAnnotation = "hami.io/gpu-idle-since"
+
 	DeviceBindAllocating = "allocating"
 	DeviceBindFailed     = "failed"
 	DeviceBindSuccess    = "success"

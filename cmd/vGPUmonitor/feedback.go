@@ -201,6 +201,9 @@ func watchAndFeedback(ctx context.Context, lister *nvidia.ContainerLister, migLo
 				continue
 			}
 			Observe(lister)
+			if idleSignal != nil {
+				idleSignal.sync(ctx, lister)
+			}
 		}
 	}
 }
