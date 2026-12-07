@@ -213,6 +213,9 @@ type pool struct {
 	// key. Together they keep two server pods off one port.
 	taken         map[string]bool
 	heldEndpoints map[string]heldEndpoint
+	// binding holds the pod keys whose Bind is running. Their bookings do not
+	// age out, since Bind can wait on node locks for longer than heldTTL.
+	binding map[string]bool
 }
 
 // heldEndpoint is an endpoint booked for a pod's server.
@@ -278,6 +281,7 @@ func newPool(defaultPort int) *pool {
 		waiting:       map[types.UID]waiter{},
 		taken:         map[string]bool{},
 		heldEndpoints: map[string]heldEndpoint{},
+		binding:       map[string]bool{},
 	}
 }
 
@@ -530,7 +534,7 @@ func (p *pool) refresh(ctx context.Context) {
 	if listed {
 		for id, pods := range p.held {
 			for pod, b := range pods {
-				if _, seen := p.inUse[id][pod]; seen || time.Since(b.at) > heldTTL {
+				if _, seen := p.inUse[id][pod]; seen || (time.Since(b.at) > heldTTL && !p.binding[pod]) {
 					delete(pods, pod)
 				}
 			}
@@ -539,7 +543,7 @@ func (p *pool) refresh(ctx context.Context) {
 			}
 		}
 		for pod, h := range p.heldEndpoints {
-			if p.taken[h.endpoint] || time.Since(h.at) > heldTTL {
+			if p.taken[h.endpoint] || (time.Since(h.at) > heldTTL && !p.binding[pod]) {
 				delete(p.heldEndpoints, pod)
 			}
 		}
@@ -864,17 +868,41 @@ func (p *pool) book(pod, host string, devs device.ContainerDevices) {
 	}
 }
 
-// booked reports whether the pod still has a booking, which it keeps from
-// Filter until the pod list shows it bound or heldTTL runs out.
-func (p *pool) booked(pod string) bool {
+// pin reports whether the pod still has a booking, which it keeps from Filter
+// until the pod list shows it bound or heldTTL runs out, and if so keeps it
+// from ageing out until unpin.
+func (p *pool) pin(pod string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, pods := range p.held {
 		if _, ok := pods[pod]; ok {
+			p.binding[pod] = true
 			return true
 		}
 	}
 	return false
+}
+
+// unpin ends what pin started. A pod that bound gets a fresh heldTTL on its
+// booking, so it lasts until a pod list shows the pod on its node.
+func (p *pool) unpin(pod string, bound bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.binding, pod)
+	if !bound {
+		return
+	}
+	now := time.Now()
+	for _, pods := range p.held {
+		if b, ok := pods[pod]; ok {
+			b.at = now
+			pods[pod] = b
+		}
+	}
+	if h, ok := p.heldEndpoints[pod]; ok {
+		h.at = now
+		p.heldEndpoints[pod] = h
+	}
 }
 
 // release gives back every card booked for a pod. The scheduler calls this

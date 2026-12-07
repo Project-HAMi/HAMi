@@ -386,6 +386,12 @@ func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
 }
 
+// UnpinReservation lets a booking pinned by ValidateReservedServer age out
+// again, from now if the pod bound.
+func (dev *RemoteGPUDevices) UnpinReservation(pod *corev1.Pod, bound bool) {
+	dev.pool.unpin(podKey(pod), bound)
+}
+
 // podUID is the identity a booking is filed under.
 func podUID(pod *corev1.Pod) types.UID {
 	if pod == nil {
@@ -490,9 +496,9 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 }
 
 // ValidateReservedServer verifies that a reserved RemoteGPU allocation is
-// still booked and still belongs to a server selected by the Pod. Bind calls
-// this after Filter has recorded the allocation, before Kubernetes commits the
-// Pod to its node.
+// still booked and still belongs to a server selected by the Pod, and pins the
+// booking until UnpinReservation. Bind calls this after Filter has recorded the
+// allocation, before Kubernetes commits the Pod to its node.
 func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated device.PodDevices) error {
 	selector, err := lupineServerSelector(pod)
 	if err != nil {
@@ -513,7 +519,7 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 	// The booking is what keeps the pod's cards from other pods until it is
 	// bound. One that ran out before Bind, after heldTTL, may have let another
 	// pod onto them, so the pod is fitted again instead.
-	if !dev.pool.booked(podKey(pod)) {
+	if !dev.pool.pin(podKey(pod)) {
 		return fmt.Errorf("the RemoteGPU booking for this pod has expired before Bind")
 	}
 	return nil

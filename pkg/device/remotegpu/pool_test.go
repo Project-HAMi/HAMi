@@ -1292,3 +1292,51 @@ func TestPool_EndpointBookingLastsUntilThePodListHasIt(t *testing.T) {
 	other, _ := p.assignEndpoint("gpu-a", "y")
 	assert.Assert(t, other != ep, "the listed pod holds it")
 }
+
+// Bind can wait on node locks past heldTTL. The booking and endpoint stay held
+// while it runs, and a pod that bound gets a fresh heldTTL to show up listed.
+func TestPool_PinnedBookingOutlivesHeldTTL(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	listPods = func(context.Context) ([]corev1.Pod, error) { return nil, nil }
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	age := func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, pods := range p.held {
+			for pod, b := range pods {
+				b.at = time.Now().Add(-heldTTL - time.Second)
+				pods[pod] = b
+			}
+		}
+		for pod, h := range p.heldEndpoints {
+			h.at = time.Now().Add(-heldTTL - time.Second)
+			p.heldEndpoints[pod] = h
+		}
+	}
+	refresh := func() {
+		p.forcedAt = time.Time{}
+		p.refreshNow(context.Background())
+	}
+
+	for _, bound := range []bool{true, false} {
+		p.hold("uid-p", "gpu-a/GPU-1")
+		_, ok := p.assignEndpoint("gpu-a", "uid-p")
+		assert.Assert(t, ok)
+		assert.Assert(t, p.pin("uid-p"))
+		age()
+		refresh()
+		assert.Assert(t, p.reserved("gpu-a/GPU-1"), "a running Bind keeps the card")
+		assert.Equal(t, len(p.heldEndpoints), 1, "a running Bind keeps the endpoint")
+
+		p.unpin("uid-p", bound)
+		refresh()
+		assert.Equal(t, p.reserved("gpu-a/GPU-1"), bound, "bound=%v", bound)
+		assert.Equal(t, len(p.heldEndpoints) == 1, bound, "bound=%v", bound)
+		age()
+		refresh()
+		assert.Assert(t, !p.reserved("gpu-a/GPU-1"))
+		assert.Equal(t, len(p.heldEndpoints), 0)
+	}
+	assert.Assert(t, !p.pin("uid-p"), "nothing left to pin")
+}
