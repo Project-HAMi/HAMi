@@ -7,7 +7,7 @@ require (
 	github.com/NVIDIA/go-dcgm v1.4801.1
 	github.com/NVIDIA/go-gpuallocator v0.6.0
 	github.com/NVIDIA/go-nvlib v0.13.0
-	github.com/NVIDIA/go-nvml v0.13.4-1
+	github.com/NVIDIA/go-nvml v0.13.5-0
 	github.com/NVIDIA/k8s-device-plugin v0.20.2
 	github.com/NVIDIA/nvidia-container-toolkit v1.20.2
 	github.com/ccoveille/go-safecast/v2 v2.1.0
