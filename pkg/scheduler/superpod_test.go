@@ -607,6 +607,7 @@ func TestHostResourceFitLimitsPodLifecycle(t *testing.T) {
 		{name: "unbound active reservation", phase: corev1.PodPending, cached: true, want: 2},
 		{name: "unbound terminating reservation", phase: corev1.PodPending, terminating: true, cached: true, want: 4},
 		{name: "terminal pod", phase: corev1.PodSucceeded, bound: true, cached: true, want: 4},
+		{name: "failed pod", phase: corev1.PodFailed, bound: true, cached: true, want: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: "default"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}}}}}}
