@@ -37,6 +37,7 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
@@ -260,14 +261,33 @@ func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.
 }
 
 func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
-	count, ok := resourceValue(ctr, RemoteGPUResourceCount)
-	if !ok || count <= 0 {
-		// No device requested (or an explicit zero) is device-less, not
-		// invalid. See the nvidia backend.
+	countQty, found := resourceQuantity(ctr, RemoteGPUResourceCount)
+	if !found {
 		return device.ContainerDeviceRequest{}, nil
 	}
+	count, ok := countQty.AsInt64()
+	if !ok {
+		klog.ErrorS(nil, "remotegpu device count request is not a plain integer", "container", ctr.Name, "request", countQty.String())
+		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: fmt.Sprintf("device count %s is not a plain integer", countQty.String())}
+	}
+	if count == 0 {
+		// An explicit zero count is device-less, not invalid. See the nvidia
+		// backend.
+		return device.ContainerDeviceRequest{}, nil
+	}
+	if count < 0 {
+		klog.ErrorS(nil, "remotegpu device count request is out of range", "container", ctr.Name, "request", count)
+		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: fmt.Sprintf("device count %d is out of range", count)}
+	}
+
+	// Missing or zero memory means no memory limit
 	var memreq int64
-	if mem, ok := resourceValue(ctr, RemoteGPUResourceMemory); ok && mem > 0 {
+	if memQty, found := resourceQuantity(ctr, RemoteGPUResourceMemory); found {
+		mem, ok := memQty.AsInt64()
+		if !ok || mem < 0 {
+			klog.ErrorS(nil, "remotegpu memory request is not a non-negative integer", "container", ctr.Name, "request", memQty.String())
+			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: fmt.Sprintf("memory request %s is not a non-negative integer", memQty.String())}
+		}
 		memreq = mem
 	}
 	return device.ContainerDeviceRequest{
@@ -896,20 +916,25 @@ func podFits(cards []cardState, requests []phasedRequest) (fits, contended bool)
 	return true, false
 }
 
-// resourceValue reads a resource from limits, falling back to requests.
-func resourceValue(ctr *corev1.Container, name string) (int64, bool) {
+// resourceQuantity reads a resource from limits, falling back to requests.
+func resourceQuantity(ctr *corev1.Container, name string) (resource.Quantity, bool) {
 	if name == "" || ctr == nil {
-		return 0, false
+		return resource.Quantity{}, false
 	}
 	v, ok := ctr.Resources.Limits[corev1.ResourceName(name)]
 	if !ok {
 		v, ok = ctr.Resources.Requests[corev1.ResourceName(name)]
 	}
+	return v, ok
+}
+
+// resourceValue reads a resource from limits, falling back to requests.
+func resourceValue(ctr *corev1.Container, name string) (int64, bool) {
+	v, ok := resourceQuantity(ctr, name)
 	if !ok {
 		return 0, false
 	}
-	n, ok := v.AsInt64()
-	return n, ok
+	return v.AsInt64()
 }
 
 // rejectForeignWorkloadIdentity refuses a workload identity admission would
