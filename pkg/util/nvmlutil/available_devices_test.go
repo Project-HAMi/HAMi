@@ -235,7 +235,7 @@ func TestUnknownErrorFailsClosedWithHealthyPeer(t *testing.T) {
 	require.ErrorIs(t, err, nvml.ERROR_UNKNOWN)
 }
 
-func TestReviewMIGModeOriginalUnknownIsNotMasked(t *testing.T) {
+func TestUnavailableMIGModeOriginalUnknownIsNotMasked(t *testing.T) {
 	calls := 0
 	lib := &nvmlmock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
 		return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) {
@@ -320,3 +320,33 @@ type failingDeviceLib struct {
 }
 
 func (f failingDeviceLib) NewDevice(nvml.Device) (device.Device, error) { return nil, f.err }
+
+func TestAvailableDevicesHonorsGoNVLibSkippedDeviceOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deviceName string
+		options    []device.Option
+		want       []int
+	}{
+		{name: "default skipped device", deviceName: "NVIDIA DGX Display", want: []int{1}},
+		{name: "custom skipped device", deviceName: "custom display", options: []device.Option{device.WithSkippedDevices("custom display")}, want: []int{1}},
+		{name: "custom option replaces default", deviceName: "NVIDIA DGX Display", options: []device.Option{device.WithSkippedDevices("custom display")}, want: []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lib := &nvmlmock.Interface{
+				DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS },
+				DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+					name := "compute GPU"
+					if i == 0 {
+						name = tc.deviceName
+					}
+					return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return name, nvml.SUCCESS }}, nvml.SUCCESS
+				},
+			}
+			a := AvailableDevices{Interface: device.New(lib, tc.options...), NVML: lib, DeviceOptions: tc.options}
+			var indices []int
+			require.NoError(t, a.VisitDevices(func(i int, _ device.Device) error { indices = append(indices, i); return nil }))
+			require.Equal(t, tc.want, indices)
+		})
+	}
+}

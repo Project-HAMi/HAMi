@@ -52,7 +52,7 @@ import (
 
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/imex"
-	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
+	"github.com/Project-HAMi/HAMi/pkg/util/nvmlutil"
 )
 
 const (

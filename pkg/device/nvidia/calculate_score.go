@@ -24,7 +24,7 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/klog/v2"
 
-	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
+	"github.com/Project-HAMi/HAMi/pkg/util/nvmlutil"
 )
 
 // Device represents a GPU device as reported by NVML, including all of its

@@ -43,7 +43,6 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/info"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nodepodinformer"
-	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/plugin"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/rm"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/vgpucache"
@@ -52,6 +51,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 	flagutil "github.com/Project-HAMi/HAMi/pkg/util/flag"
+	"github.com/Project-HAMi/HAMi/pkg/util/nvmlutil"
 )
 
 type options struct {
@@ -492,7 +492,7 @@ func startPlugins(
 	nvmllib := nvml.New(
 		nvml.WithLibraryPath(driverRoot.tryResolveLibrary("libnvidia-ml.so.1")),
 	)
-	devicelib := nvmlutil.AvailableDevices{Interface: device.New(nvmllib), NVML: nvmllib, CheckMIGMode: true}
+	devicelib := newDeviceLibrary(nvmllib)
 	infolib := nvinfo.New(
 		nvinfo.WithNvmlLib(nvmllib),
 		nvinfo.WithDeviceLib(devicelib),
@@ -787,4 +787,9 @@ func startVGPUCacheEvents(ctx context.Context, kubeClient kubernetes.Interface, 
 			klog.ErrorS(nil, "vGPU cache warning queue is full; notification dropped", "message", message)
 		}
 	}
+}
+
+// newDeviceLibrary applies the same availability checks to every startup user.
+func newDeviceLibrary(lib nvml.Interface, opts ...device.Option) device.Interface {
+	return nvmlutil.AvailableDevices{Interface: device.New(lib, opts...), NVML: lib, CheckMIGMode: true, DeviceOptions: opts}
 }

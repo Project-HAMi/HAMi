@@ -29,7 +29,7 @@ func TestMigManagerLifecycle(t *testing.T) {
 	if len(lib.InitCalls()) != 0 {
 		t.Fatal("construction initialized NVML")
 	}
-	if _, _, err := m.deviceInventory(); err == nil {
+	if _, err := m.deviceInventory(); err == nil {
 		t.Fatal("query before Init succeeded")
 	}
 	m.Shutdown()
@@ -40,7 +40,7 @@ func TestMigManagerLifecycle(t *testing.T) {
 			}
 		}
 		for i := 0; i < 3; i++ {
-			if _, _, err := m.deviceInventory(); err != nil {
+			if _, err := m.deviceInventory(); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := m.nvmlBusyGPUs(); err != nil {
@@ -112,7 +112,7 @@ func TestMigManagerShutdownDrainsQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	queryDone := make(chan error, 1)
-	go func() { _, _, err := m.deviceInventory(); queryDone <- err }()
+	go func() { _, err := m.deviceInventory(); queryDone <- err }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):

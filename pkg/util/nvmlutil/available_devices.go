@@ -35,7 +35,40 @@ type AvailableDevices struct {
 	// Skipped accumulates unavailable indices for the duration of one discovery.
 	Skipped      map[int]struct{}
 	CheckMIGMode bool
+	// DeviceOptions are forwarded to go-nvlib's per-device skip check.
+	DeviceOptions []device.Option
 }
+
+func (a AvailableDevices) skipUnavailable(index int, ret nvml.Return, unavailable *int) bool {
+	if !IsUnavailable(ret) {
+		return false
+	}
+	*unavailable++
+	if a.Skipped != nil {
+		a.Skipped[index] = struct{}{}
+	}
+	klog.Warningf("Skipping unavailable GPU %d: %v", index, ret)
+	return true
+}
+
+// singleDeviceNVML lets go-nvlib apply its own skipped-device options to one
+// preflighted handle without losing its physical index in the outer loop.
+type singleDeviceNVML struct {
+	nvml.Interface
+	dev nvml.Device
+}
+
+func (s singleDeviceNVML) DeviceGetCount() (int, nvml.Return) { return 1, nvml.SUCCESS }
+func (s singleDeviceNVML) DeviceGetHandleByIndex(int) (nvml.Device, nvml.Return) {
+	return s.dev, nvml.SUCCESS
+}
+
+type namedDevice struct {
+	nvml.Device
+	name string
+}
+
+func (d namedDevice) GetName() (string, nvml.Return) { return d.name, nvml.SUCCESS }
 
 func (a AvailableDevices) VisitDevices(visit func(int, device.Device) error) error {
 	count, ret := a.NVML.DeviceGetCount()
@@ -44,33 +77,27 @@ func (a AvailableDevices) VisitDevices(visit func(int, device.Device) error) err
 	}
 	available := 0
 	unavailable := 0
-	for i := 0; i < count; i++ {
+	for i := range count {
 		raw, ret := a.NVML.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
-			if IsUnavailable(ret) {
-				unavailable++
-				if a.Skipped != nil {
-					a.Skipped[i] = struct{}{}
-				}
-				klog.Warningf("Skipping unavailable GPU %d: %v", i, ret)
+			if a.skipUnavailable(i, ret, &unavailable) {
 				continue
 			}
 			return fmt.Errorf("get device %d: %w", i, ret)
 		}
 		name, ret := raw.GetName()
 		if ret != nvml.SUCCESS {
-			if IsUnavailable(ret) {
-				unavailable++
-				if a.Skipped != nil {
-					a.Skipped[i] = struct{}{}
-				}
-				klog.Warningf("Skipping unavailable GPU %d: %v", i, ret)
+			if a.skipUnavailable(i, ret, &unavailable) {
 				continue
 			}
 			return fmt.Errorf("get device %d name: %w", i, ret)
 		}
-		// Match go-nvlib's default list of non-compute display devices.
-		if name == "DGX Display" || name == "NVIDIA DGX Display" {
+		included := false
+		checker := device.New(singleDeviceNVML{Interface: a.NVML, dev: namedDevice{Device: raw, name: name}}, a.DeviceOptions...)
+		if err := checker.VisitDevices(func(int, device.Device) error { included = true; return nil }); err != nil {
+			return fmt.Errorf("check device %d: %w", i, err)
+		}
+		if !included {
 			continue
 		}
 		dev, err := a.NewDevice(raw)
@@ -80,12 +107,7 @@ func (a AvailableDevices) VisitDevices(visit func(int, device.Device) error) err
 		if a.CheckMIGMode {
 			_, _, ret := raw.GetMigMode()
 			if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED && ret != nvml.ERROR_FUNCTION_NOT_FOUND {
-				if IsUnavailable(ret) {
-					unavailable++
-					if a.Skipped != nil {
-						a.Skipped[i] = struct{}{}
-					}
-					klog.Warningf("Skipping GPU %d with unavailable MIG mode: %v", i, ret)
+				if a.skipUnavailable(i, ret, &unavailable) {
 					continue
 				}
 				return fmt.Errorf("get device %d MIG mode: %w", i, ret)

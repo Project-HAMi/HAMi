@@ -18,7 +18,6 @@ import (
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/rm"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
@@ -26,18 +25,6 @@ import (
 type mixedMIGInfo struct{ nvinfo.Interface }
 
 func (mixedMIGInfo) HasNvml() (bool, string) { return true, "" }
-
-type mixedMIGDeviceLib struct{ device.Interface }
-
-func (mixedMIGDeviceLib) NewDevice(nvml.Device) (device.Device, error) {
-	return mixedMIGDevice{}, nil
-}
-
-type mixedMIGDevice struct{ device.Device }
-
-func (mixedMIGDevice) VisitMigProfiles(visit func(device.MigProfile) error) error {
-	return visit(device.MigProfileInfo{C: 1, G: 1, GB: 5})
-}
 
 func TestMixedMIGDefaultResourcesWithUnavailableGPU(t *testing.T) {
 	lib := &nvmlmock.Interface{
@@ -49,12 +36,19 @@ func TestMixedMIGDefaultResourcesWithUnavailableGPU(t *testing.T) {
 				return nil, nvml.ERROR_GPU_IS_LOST
 			}
 			return &nvmlmock.Device{
-				GetNameFunc:    func() (string, nvml.Return) { return "GPU", nvml.SUCCESS },
-				GetMigModeFunc: func() (int, int, nvml.Return) { return 1, 1, nvml.SUCCESS },
+				GetNameFunc:       func() (string, nvml.Return) { return "GPU", nvml.SUCCESS },
+				GetMigModeFunc:    func() (int, int, nvml.Return) { return 1, 1, nvml.SUCCESS },
+				GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 40 << 30}, nvml.SUCCESS },
+				GetGpuInstanceProfileInfoFunc: func(i int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+					if i == nvml.GPU_INSTANCE_PROFILE_1_SLICE {
+						return nvml.GpuInstanceProfileInfo{MemorySizeMB: 5 * 1024}, nvml.SUCCESS
+					}
+					return nvml.GpuInstanceProfileInfo{}, nvml.ERROR_NOT_SUPPORTED
+				},
 			}, nvml.SUCCESS
 		},
 	}
-	devices := nvmlutil.AvailableDevices{Interface: mixedMIGDeviceLib{Interface: device.New(lib)}, NVML: lib, CheckMIGMode: true}
+	devices := newDeviceLibrary(lib, device.WithVerifySymbols(false))
 	strategy, resourceName := spec.MigStrategyMixed, "nvidia.com/gpu"
 	failOnInit := true
 	config := nvidia.DeviceConfig{Config: &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{MigStrategy: &strategy, FailOnInitError: &failOnInit}}}, ResourceName: &resourceName}

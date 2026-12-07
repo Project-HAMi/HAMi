@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIssue3510InventorySkipsLostDevice(t *testing.T) {
+func TestUnavailableInventorySkipsLostDevice(t *testing.T) {
 	devices := make([]*nvmlmock.Device, 4)
 	for i := range devices {
 		devices[i] = &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS }}
@@ -43,13 +43,12 @@ func TestIssue3510InventorySkipsLostDevice(t *testing.T) {
 	})
 	require.NoError(t, m.Init())
 	t.Cleanup(m.Shutdown)
-	count, names, err := m.deviceInventory()
+	count, err := m.deviceInventory()
 	require.NoError(t, err)
 	require.Equal(t, 4, count)
-	require.Equal(t, []string{"NVIDIA A100", "", "NVIDIA A100", "NVIDIA A100"}, names)
 }
 
-func TestIssue3510InventoryFailures(t *testing.T) {
+func TestUnavailableInventoryFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		returns   []nvml.Return
@@ -74,7 +73,7 @@ func TestIssue3510InventoryFailures(t *testing.T) {
 			})
 			require.NoError(t, m.Init())
 			t.Cleanup(m.Shutdown)
-			_, _, err := m.deviceInventory()
+			_, err := m.deviceInventory()
 			if tc.wantError {
 				require.Error(t, err)
 			} else {
@@ -84,7 +83,7 @@ func TestIssue3510InventoryFailures(t *testing.T) {
 	}
 }
 
-func TestIssue3510RecoverySkipsUnavailableIdleGPU(t *testing.T) {
+func TestUnavailableRecoverySkipsUnavailableIdleGPU(t *testing.T) {
 	device := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }}
 	m := newMigInstanceManager(&nvmlmock.Interface{
 		InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS },
@@ -102,7 +101,7 @@ func TestIssue3510RecoverySkipsUnavailableIdleGPU(t *testing.T) {
 	require.Error(t, m.RestoreAllocations(2, nil, map[string]migOwnershipRecord{"existing": {}}, false))
 }
 
-func TestIssue3510DisableMIGSkipsUnavailableBeforeMutation(t *testing.T) {
+func TestUnavailableDisableMIGSkipsUnavailableBeforeMutation(t *testing.T) {
 	dev := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }}
 	m := newMigInstanceManager(&nvmlmock.Interface{
 		InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS },
@@ -120,7 +119,7 @@ func TestIssue3510DisableMIGSkipsUnavailableBeforeMutation(t *testing.T) {
 	require.Equal(t, []int{1}, disabled)
 }
 
-func TestIssue3510RecoveryDoesNotSkipFailureAfterPreflight(t *testing.T) {
+func TestUnavailableRecoveryDoesNotSkipFailureAfterPreflight(t *testing.T) {
 	calls := 0
 	dev := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }}
 	m := newMigInstanceManager(&nvmlmock.Interface{
@@ -138,7 +137,7 @@ func TestIssue3510RecoveryDoesNotSkipFailureAfterPreflight(t *testing.T) {
 	require.ErrorIs(t, m.RestoreAllocations(1, nil, nil, false), nvml.ERROR_GPU_IS_LOST)
 }
 
-func TestIssue3510RecoveryAllowsOwnershipOnAccessibleGPU(t *testing.T) {
+func TestUnavailableRecoveryAllowsOwnershipOnAccessibleGPU(t *testing.T) {
 	healthy := &nvmlmock.Device{
 		GetIndexFunc:   func() (int, nvml.Return) { return 1, nvml.SUCCESS },
 		GetUUIDFunc:    func() (string, nvml.Return) { return "GPU-healthy", nvml.SUCCESS },
@@ -175,11 +174,11 @@ func TestIssue3510RecoveryAllowsOwnershipOnAccessibleGPU(t *testing.T) {
 	require.Error(t, m.RestoreAllocations(2, nil, owned, false))
 }
 
-type issue3510Platform struct{ info.Interface }
+type unavailableTestPlatform struct{ info.Interface }
 
-func (issue3510Platform) ResolvePlatform() info.Platform { return info.PlatformNVML }
+func (unavailableTestPlatform) ResolvePlatform() info.Platform { return info.PlatformNVML }
 
-func TestIssue3510ResourceManagerFeedsHealthyRegistration(t *testing.T) {
+func TestUnavailableResourceManagerFeedsHealthyRegistration(t *testing.T) {
 	gpus := map[int]nvml.Device{}
 	for _, index := range []int{0, 2} {
 		i := index
@@ -216,7 +215,7 @@ func TestIssue3510ResourceManagerFeedsHealthyRegistration(t *testing.T) {
 	}
 	strategy := spec.MigStrategyNone
 	cfg := &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{MigStrategy: &strategy}}, Resources: spec.Resources{GPUs: []spec.Resource{{Pattern: "*", Name: "nvidia.com/gpu"}}}}
-	managers, err := rm.NewNVMLResourceManagers(issue3510Platform{}, lib, device.New(lib, device.WithVerifySymbols(false)), cfg)
+	managers, err := rm.NewNVMLResourceManagers(unavailableTestPlatform{}, lib, device.New(lib, device.WithVerifySymbols(false)), cfg)
 	require.NoError(t, err)
 	require.Len(t, managers, 1)
 	manager := newMigInstanceManager(lib)
@@ -235,7 +234,7 @@ func TestIssue3510ResourceManagerFeedsHealthyRegistration(t *testing.T) {
 
 	previousClient, previousNode := client.KubeClient, util.NodeName
 	t.Cleanup(func() { client.KubeClient, util.NodeName = previousClient, previousNode })
-	util.NodeName = "issue3510-node"
+	util.NodeName = "unavailableTest-node"
 	client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: util.NodeName}})
 	t.Setenv("ENABLE_TOPOLOGY_SCORE", "false")
 	changed, err := plugin.RegisterInAnnotation()
@@ -249,7 +248,7 @@ func TestIssue3510ResourceManagerFeedsHealthyRegistration(t *testing.T) {
 	require.NotContains(t, annotation, "GPU-1")
 }
 
-func TestIssue3510MIGRecoveryAndDisableSkipUnavailableModeBeforeMutation(t *testing.T) {
+func TestUnavailableMIGRecoveryAndDisableSkipUnavailableModeBeforeMutation(t *testing.T) {
 	for _, status := range []nvml.Return{nvml.ERROR_GPU_IS_LOST, nvml.ERROR_RESET_REQUIRED} {
 		t.Run(status.Error(), func(t *testing.T) {
 			broken := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, status }}
@@ -277,7 +276,7 @@ func TestIssue3510MIGRecoveryAndDisableSkipUnavailableModeBeforeMutation(t *test
 	}
 }
 
-func TestReviewInventorySkipsDeviceLostAfterHandleAcquisition(t *testing.T) {
+func TestUnavailableInventorySkipsDeviceLostAfterHandleAcquisition(t *testing.T) {
 	m := newMigInstanceManager(&nvmlmock.Interface{
 		InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS },
 		DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS },
@@ -292,8 +291,7 @@ func TestReviewInventorySkipsDeviceLostAfterHandleAcquisition(t *testing.T) {
 	})
 	require.NoError(t, m.Init())
 	t.Cleanup(m.Shutdown)
-	count, names, err := m.deviceInventory()
+	count, err := m.deviceInventory()
 	require.NoError(t, err)
 	require.Equal(t, 2, count)
-	require.Equal(t, []string{"", "healthy"}, names)
 }

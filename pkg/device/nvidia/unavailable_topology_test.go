@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIssue3510TopologySkipsUnavailableGPU(t *testing.T) {
+func TestUnavailableTopologySkipsUnavailableGPU(t *testing.T) {
 	gpu := &mock.Device{
 		GetNameFunc:    func() (string, nvml.Return) { return "GPU", nvml.SUCCESS },
 		GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
@@ -38,7 +38,7 @@ func TestIssue3510TopologySkipsUnavailableGPU(t *testing.T) {
 	require.Equal(t, "GPU-healthy", scores[0].UUID)
 }
 
-func TestIssue3510TopologyPreservesPhysicalLinkIndices(t *testing.T) {
+func TestUnavailableTopologyPreservesPhysicalLinkIndices(t *testing.T) {
 	makeGPU := func(uuid string) nvml.Device {
 		return &mock.Device{
 			GetNameFunc:                   func() (string, nvml.Return) { return "GPU", nvml.SUCCESS },
@@ -64,7 +64,7 @@ func TestIssue3510TopologyPreservesPhysicalLinkIndices(t *testing.T) {
 	require.Equal(t, 40, scores[1].Score["GPU-0"])
 }
 
-func TestReviewTopologySkipsUnavailableMIGMode(t *testing.T) {
+func TestUnavailableTopologySkipsUnavailableMIGMode(t *testing.T) {
 	healthy := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return "GPU-healthy", nvml.SUCCESS }, GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }, GetTopologyCommonAncestorFunc: func(nvml.Device) (nvml.GpuTopologyLevel, nvml.Return) { return 0, nvml.ERROR_GPU_IS_LOST }}
 	bad := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return "GPU-bad", nvml.SUCCESS }, GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_RESET_REQUIRED }, GetTopologyCommonAncestorFunc: func(nvml.Device) (nvml.GpuTopologyLevel, nvml.Return) { return 0, nvml.ERROR_GPU_IS_LOST }}
 	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
@@ -78,7 +78,7 @@ func TestReviewTopologySkipsUnavailableMIGMode(t *testing.T) {
 	require.Len(t, scores, 1)
 }
 
-func TestReviewTopologyRejectsUnexpectedMIGError(t *testing.T) {
+func TestUnavailableTopologyRejectsUnexpectedMIGError(t *testing.T) {
 	gpu := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_UNKNOWN }}
 	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS }}
 	_, _, err := CalculateGPUScoreWithNVML(lib, []string{"GPU-0"})

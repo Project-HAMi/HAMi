@@ -493,7 +493,7 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		return fmt.Errorf("initialize device-plugin NVML session (operating mode %q): %w", plugin.operatingMode, err)
 	}
 
-	deviceNumbers, deviceNames, err := plugin.migMgr.deviceInventory()
+	deviceNumbers, err := plugin.migMgr.deviceInventory()
 	if err != nil {
 		return err
 	}
@@ -507,7 +507,7 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		return fmt.Errorf("remove MIG apply lock: %w", err)
 	}
 
-	if err = plugin.applyStartupMigMode(deviceNumbers, deviceNames); err != nil {
+	if err = plugin.applyStartupMigMode(deviceNumbers); err != nil {
 		return err
 	}
 
@@ -947,7 +947,7 @@ func (plugin *NvidiaDevicePlugin) runMigAnnotationReconciler(interval time.Durat
 // because it only controls exposed scheduling profiles. Enabling remains
 // best-effort so a busy card can keep running instances; disabling fails the
 // start cycle so hami-core is never advertised while GPUs remain in MIG.
-func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceNames []string) error {
+func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int) error {
 	if plugin.migMgr == nil {
 		return fmt.Errorf("MIG manager is not configured")
 	}

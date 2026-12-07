@@ -24,7 +24,7 @@ import (
 	cdspec "tags.cncf.io/container-device-interface/specs-go"
 )
 
-func TestIssue3510AvailableParents(t *testing.T) {
+func TestUnavailableAvailableParents(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		results []nvml.Return
@@ -54,24 +54,24 @@ func TestIssue3510AvailableParents(t *testing.T) {
 	}
 }
 
-type issue3510RedirectSpec struct {
+type unavailableTestRedirectSpec struct {
 	nvcdispec.Interface
 	dir       string
 	savedPath string
 }
 
-func (s *issue3510RedirectSpec) Save(path string) error {
+func (s *unavailableTestRedirectSpec) Save(path string) error {
 	s.savedPath = filepath.Join(s.dir, filepath.Base(path))
 	return s.Interface.Save(s.savedPath)
 }
 
-type issue3510SpecGenerator struct {
+type unavailableTestSpecGenerator struct {
 	dir       string
 	ids       []string
-	generated *issue3510RedirectSpec
+	generated *unavailableTestRedirectSpec
 }
 
-func (g *issue3510SpecGenerator) GetSpec(ids ...string) (nvcdispec.Interface, error) {
+func (g *unavailableTestSpecGenerator) GetSpec(ids ...string) (nvcdispec.Interface, error) {
 	g.ids = append([]string(nil), ids...)
 	devices := make([]cdspec.Device, 0, len(ids))
 	for _, id := range ids {
@@ -85,12 +85,12 @@ func (g *issue3510SpecGenerator) GetSpec(ids ...string) (nvcdispec.Interface, er
 	if err != nil {
 		return nil, err
 	}
-	g.generated = &issue3510RedirectSpec{Interface: spec, dir: g.dir}
+	g.generated = &unavailableTestRedirectSpec{Interface: spec, dir: g.dir}
 	return g.generated, nil
 }
 
-func TestIssue3510DynamicCDISpecContainsOnlyAccessibleParents(t *testing.T) {
-	g := &issue3510SpecGenerator{dir: t.TempDir()}
+func TestUnavailableDynamicCDISpecContainsOnlyAccessibleParents(t *testing.T) {
+	g := &unavailableTestSpecGenerator{dir: t.TempDir()}
 	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 3, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
 		if i == 1 {
 			return nil, nvml.ERROR_GPU_IS_LOST
@@ -112,7 +112,7 @@ func TestIssue3510DynamicCDISpecContainsOnlyAccessibleParents(t *testing.T) {
 	require.Equal(t, int64(2), saved.Devices[1].ContainerEdits.DeviceNodes[0].Minor)
 }
 
-func TestIssue3510CDISkipsParentWithUnavailableName(t *testing.T) {
+func TestUnavailableCDISkipsParentWithUnavailableName(t *testing.T) {
 	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
 		if i == 0 {
 			return &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "", nvml.ERROR_GPU_IS_LOST }}, nvml.SUCCESS
@@ -124,7 +124,7 @@ func TestIssue3510CDISkipsParentWithUnavailableName(t *testing.T) {
 	require.Equal(t, []string{"GPU-1"}, ids)
 }
 
-func TestIssue3510CDISkipsParentWithUnavailableMIGMode(t *testing.T) {
+func TestUnavailableCDISkipsParentWithUnavailableMIGMode(t *testing.T) {
 	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 3, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
 		return &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return fmt.Sprintf("GPU-%d", i), nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) {
 			if i == 1 {
@@ -144,7 +144,7 @@ type failingIssue3510Spec struct{ nvcdi.SpecGenerator }
 func (f failingIssue3510Spec) GetSpec(...string) (nvcdispec.Interface, error) {
 	return nil, fmt.Errorf("spec generator failure")
 }
-func TestReviewDynamicCDIPropagatesSpecError(t *testing.T) {
+func TestUnavailableDynamicCDIPropagatesSpecError(t *testing.T) {
 	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) {
 		return &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }, GetUUIDFunc: func() (string, nvml.Return) { return "GPU-0", nvml.SUCCESS }}, nvml.SUCCESS
 	}}
@@ -152,7 +152,7 @@ func TestReviewDynamicCDIPropagatesSpecError(t *testing.T) {
 	require.NotPanics(t, func() { err := h.CreateSpecFile(); require.ErrorContains(t, err, "spec generator failure") })
 }
 
-func TestReviewDynamicCDIDiscoveryErrors(t *testing.T) {
+func TestUnavailableDynamicCDIDiscoveryErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		count      int

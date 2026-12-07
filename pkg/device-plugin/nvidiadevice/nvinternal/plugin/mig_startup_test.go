@@ -623,7 +623,7 @@ func TestHamiCoreStartupWithoutPodSync(t *testing.T) {
 			liveCalls := 0
 			p.listNodePods = func() ([]*corev1.Pod, error) { return nil, nodepodinformer.ErrNotSynced }
 			p.listLiveNodePods = func() ([]*corev1.Pod, error) { liveCalls++; return nil, nodepodinformer.ErrNotSynced }
-			err := p.applyStartupMigMode(1, nil)
+			err := p.applyStartupMigMode(1)
 			if tc.wantError {
 				require.Error(t, err)
 			} else {

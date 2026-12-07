@@ -15,7 +15,7 @@ import (
 	"fmt"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
-	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
+	"github.com/Project-HAMi/HAMi/pkg/util/nvmlutil"
 	"k8s.io/klog/v2"
 )
 

@@ -16,7 +16,7 @@ import (
 	"strings"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
-	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/nvmlutil"
+	"github.com/Project-HAMi/HAMi/pkg/util/nvmlutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
@@ -187,17 +187,16 @@ func deviceHasProcesses(dev nvml.Device) bool {
 }
 
 // deviceInventory borrows the manager session for the startup scan.
-func (m *MigInstanceManager) deviceInventory() (int, []string, error) {
+func (m *MigInstanceManager) deviceInventory() (int, error) {
 	done, err := m.beginOperation()
 	if err != nil {
-		return 0, nil, err
+		return 0, err
 	}
 	defer done()
 	count, ret := m.nvmllib.DeviceGetCount()
 	if ret != nvml.SUCCESS {
-		return 0, nil, fmt.Errorf("get device count: %s", nvml.ErrorString(ret))
+		return 0, fmt.Errorf("get device count: %s", nvml.ErrorString(ret))
 	}
-	names := make([]string, count)
 	usable := 0
 	for i := 0; i < count; i++ {
 		dev, ret := m.nvmllib.DeviceGetHandleByIndex(i)
@@ -206,21 +205,20 @@ func (m *MigInstanceManager) deviceInventory() (int, []string, error) {
 				klog.InfoS("skipping unavailable GPU during inventory", "gpu", i, "error", ret)
 				continue
 			}
-			return 0, nil, fmt.Errorf("get device %d: %s", i, nvml.ErrorString(ret))
+			return 0, fmt.Errorf("get device %d: %s", i, nvml.ErrorString(ret))
 		}
-		name, ret := dev.GetName()
+		_, ret = dev.GetName()
 		if ret != nvml.SUCCESS {
 			if nvmlutil.IsUnavailable(ret) {
 				klog.InfoS("skipping unavailable GPU during inventory", "gpu", i, "error", ret)
 				continue
 			}
-			return 0, nil, fmt.Errorf("get device %d name: %s", i, nvml.ErrorString(ret))
+			return 0, fmt.Errorf("get device %d name: %s", i, nvml.ErrorString(ret))
 		}
-		names[i] = name
 		usable++
 	}
 	if count > 0 && usable == 0 {
-		return 0, nil, fmt.Errorf("no usable GPUs found during inventory")
+		return 0, fmt.Errorf("no usable GPUs found during inventory")
 	}
-	return count, names, nil
+	return count, nil
 }

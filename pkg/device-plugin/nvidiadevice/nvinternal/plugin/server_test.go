@@ -1688,13 +1688,13 @@ func TestDynamicMIGRecoveryWaitsForSnapshotAndRetriesPublication(t *testing.T) {
 		deviceListStrategies: strategies, cdiHandler: handler,
 		listNodePods: func() ([]*corev1.Pod, error) { return nil, nodepodinformer.ErrNotSynced },
 	}
-	require.NoError(t, plugin.applyStartupMigMode(0, nil))
+	require.NoError(t, plugin.applyStartupMigMode(0))
 	require.False(t, plugin.migPrimed)
 	require.Equal(t, "MIG-existing", handler.live[0].MIGUUID)
 	require.Zero(t, specCalls)
 	plugin.listNodePods = func() ([]*corev1.Pod, error) { return nil, nil }
 	plugin.listLiveNodePods = plugin.listNodePods
-	require.ErrorIs(t, plugin.applyStartupMigMode(0, nil), specErr)
+	require.ErrorIs(t, plugin.applyStartupMigMode(0), specErr)
 	require.False(t, plugin.migPrimed)
 	require.Equal(t, 1, specCalls)
 	for _, delay := range []time.Duration{5, 10, 20, 40, 60, 60} {

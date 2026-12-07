@@ -361,7 +361,9 @@ func updateDeviceMapWithReplicas(replicatedResources *spec.ReplicatedResources, 
 
 	// Begin by walking replicatedResources.Resources and building a map of just the resource names.
 	names := make(map[spec.ResourceName]bool)
+	ruleCount := make(map[spec.ResourceName]int)
 	for _, r := range replicatedResources.Resources {
+		ruleCount[r.Name]++
 		names[r.Name] = true
 	}
 
@@ -372,41 +374,56 @@ func updateDeviceMapWithReplicas(replicatedResources *spec.ReplicatedResources, 
 		}
 	}
 
-	// Resolve every rule before copying unshared devices. A resource can have
-	// multiple rules, so an original selected by any rule must not be restored
-	// by a different rule with no available selections.
-	selected := make(map[spec.ResourceName]map[string]struct{})
-	selections := make([][]string, len(replicatedResources.Resources))
-	for i, r := range replicatedResources.Resources {
+	// Walk shared Resources and update devices in the device map as appropriate.
+	for _, resource := range replicatedResources.Resources {
+		r := resource
+		// Get the IDs of the devices we want to replicate from oDevices
 		ids, err := oDevices.getIDsOfDevicesToReplicate(&r, unavailable)
 		if err != nil {
 			return nil, fmt.Errorf("unable to get IDs of devices to replicate for '%v' resource: %v", r.Name, err)
 		}
-		selections[i] = ids
-		if selected[r.Name] == nil {
-			selected[r.Name] = make(map[string]struct{})
-		}
-		for _, id := range ids {
-			selected[r.Name][id] = struct{}{}
-		}
-	}
-
-	for name, ids := range selected {
-		for id, d := range oDevices[name] {
-			if _, replicated := ids[id]; !replicated {
-				devices.insert(name, d)
+		// Skip any resources not matched in oDevices
+		if len(ids) == 0 {
+			// If the only selected devices are known unavailable, preserve other
+			// GPUs for the single-rule case without restoring selected originals
+			// from another rule for the same resource.
+			knownUnavailable := unavailable != nil && len(r.Devices.List) > 0 && ruleCount[r.Name] == 1
+			for _, ref := range r.Devices.List {
+				if !knownUnavailable {
+					break
+				}
+				if ref.IsUUID() {
+					knownUnavailable = unavailable.lostUUID != nil && unavailable.lostUUID(string(ref))
+				} else if ref.IsGPUIndex() || ref.IsMigIndex() {
+					parent, err := strconv.Atoi(strings.SplitN(string(ref), ":", 2)[0])
+					_, skipped := unavailable.indices[parent]
+					knownUnavailable = err == nil && skipped
+				} else {
+					knownUnavailable = false
+				}
 			}
+			if knownUnavailable {
+				for _, d := range oDevices[r.Name] {
+					devices.insert(r.Name, d)
+				}
+			}
+			continue
 		}
-	}
 
-	for i, r := range replicatedResources.Resources {
+		// Add any devices we don't want replicated directly into the device map.
+		for _, d := range oDevices[r.Name].Difference(oDevices[r.Name].Subset(ids)) {
+			devices.insert(r.Name, d)
+		}
+
+		// Create replicated devices add them to the device map.
+		// Rename the resource for replicated devices as requested.
 		name := r.Name
 		if r.Rename != "" {
 			name = r.Rename
 		}
-		for _, id := range selections[i] {
-			for replica := 0; replica < r.Replicas; replica++ {
-				annotatedID := string(NewAnnotatedID(id, replica))
+		for _, id := range ids {
+			for i := 0; i < r.Replicas; i++ {
+				annotatedID := string(NewAnnotatedID(id, i))
 				replicatedDevice := *(oDevices[r.Name][id])
 				replicatedDevice.ID = annotatedID
 				replicatedDevice.Replicas = r.Replicas
