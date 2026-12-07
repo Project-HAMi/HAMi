@@ -772,6 +772,7 @@ If the user asks in English, answer in English.
 | `hami_node_gpu_memory_allocated_ratio` / `nodeGPUMemoryPercentage` | Memory allocation ratio on the GPU | device |
 | `hami_node_gpu_overview` / `nodeGPUOverview` | Combined single-device overview | device |
 | `hami_node_gpu_mig_instance_info` / `nodeGPUMigInstance` | MIG/MPS sharing-mode instance information | device |
+| `hami_node_tpu_chips` | Google TPU chips of a node by `state`: `discovered` counts every chip, `eligible` the healthy chips that are not cordoned, `reserved` the chips a HAMi reservation holds | node |
 | `hami_vgpu_core_allocated_ratio` / `vGPUCoreAllocated` | GPU core share allocated to a pod on one device | pod/device |
 | `hami_vgpu_memory_allocated_bytes` / `vGPUMemoryAllocated` | GPU memory allocated to a pod on one device | pod/device |
 | `hami_resource_quota_used` / `QuotaUsed` | Namespace-level quota usage | namespace |
