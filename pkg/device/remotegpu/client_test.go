@@ -375,14 +375,15 @@ func TestClientDeliveryWaitsForTheServer(t *testing.T) {
 func TestClientDeliveryRejectsAlteredReservedInitializer(t *testing.T) {
 	d := clientTestDevice(t)
 	cases := map[string]func(*corev1.Container){
-		"environment":        func(c *corev1.Container) { c.Env = nil },
-		"args":               func(c *corev1.Container) { c.Args = []string{"unexpected"} },
-		"security context":   func(c *corev1.Container) { c.SecurityContext = &corev1.SecurityContext{Privileged: new(true)} },
-		"pull policy":        func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullAlways },
-		"termination path":   func(c *corev1.Container) { c.TerminationMessagePath = "/unexpected" },
-		"termination policy": func(c *corev1.Container) { c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError },
-		"resources": func(c *corev1.Container) {
-			c.Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+		"image":         func(c *corev1.Container) { c.Image = "other" },
+		"command":       func(c *corev1.Container) { c.Command = []string{"other"} },
+		"environment":   func(c *corev1.Container) { c.Env = nil },
+		"args":          func(c *corev1.Container) { c.Args = []string{"unexpected"} },
+		"missing mount": func(c *corev1.Container) { c.VolumeMounts = nil },
+		"mount source":  func(c *corev1.Container) { c.VolumeMounts[0].Name = "other" },
+		"mount options": func(c *corev1.Container) { c.VolumeMounts[0].ReadOnly = true },
+		"conflicting extra mount": func(c *corev1.Container) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/lupine-lib"})
 		},
 	}
 	for name, change := range cases {
@@ -396,6 +397,40 @@ func TestClientDeliveryRejectsAlteredReservedInitializer(t *testing.T) {
 			}
 			if !reflect.DeepEqual(before, pod) {
 				t.Fatal("pod changed on rejection")
+			}
+		})
+	}
+}
+
+func TestClientDeliveryReadmissionWithAdmissionMutations(t *testing.T) {
+	d := clientTestDevice(t)
+	cases := map[string]func(*corev1.Container){
+		"empty resource maps": func(c *corev1.Container) {
+			c.Resources.Requests = corev1.ResourceList{}
+			c.Resources.Limits = corev1.ResourceList{}
+		},
+		"AlwaysPullImages": func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullAlways },
+		"LimitRanger": func(c *corev1.Container) {
+			c.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+			c.Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")}
+		},
+		"service account mount": func(c *corev1.Container) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "kube-api-access-abcde", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{remoteClientContainer("app")}}}
+			if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+				t.Fatal(err)
+			}
+			mutate(&pod.Spec.InitContainers[0])
+			before := pod.DeepCopy()
+			if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, pod) {
+				t.Fatal("readmission changed pod")
 			}
 		})
 	}

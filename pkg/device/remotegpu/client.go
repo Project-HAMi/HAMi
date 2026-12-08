@@ -19,7 +19,6 @@ package remotegpu
 import (
 	"fmt"
 	"reflect"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -110,25 +109,22 @@ func clientDeliveryContainer() corev1.Container {
 	}
 }
 
-// sameClientDelivery accepts Kubernetes defaults while comparing every container field.
+// sameClientDelivery checks delivery fields while allowing admission-added defaults.
 func sameClientDelivery(actual, expected corev1.Container) bool {
-	if actual.ImagePullPolicy != "" {
-		image, _, hasDigest := strings.Cut(expected.Image, "@")
-		last := image[strings.LastIndex(image, "/")+1:]
-		_, tag, hasTag := strings.Cut(last, ":")
-		policy := corev1.PullIfNotPresent
-		if tag == "latest" || (!hasTag && !hasDigest) {
-			policy = corev1.PullAlways
+	if actual.Image != expected.Image || !reflect.DeepEqual(actual.Command, expected.Command) ||
+		!reflect.DeepEqual(actual.Args, expected.Args) || !reflect.DeepEqual(actual.Env, expected.Env) {
+		return false
+	}
+	found := false
+	for _, mount := range actual.VolumeMounts {
+		if mount.MountPath == expected.VolumeMounts[0].MountPath {
+			if !reflect.DeepEqual(mount, expected.VolumeMounts[0]) {
+				return false
+			}
+			found = true
 		}
-		expected.ImagePullPolicy = policy
 	}
-	if actual.TerminationMessagePath != "" {
-		expected.TerminationMessagePath = corev1.TerminationMessagePathDefault
-	}
-	if actual.TerminationMessagePolicy != "" {
-		expected.TerminationMessagePolicy = corev1.TerminationMessageReadFile
-	}
-	return reflect.DeepEqual(actual, expected)
+	return found
 }
 
 // Validate collisions before modifying the container. Never silently use a
