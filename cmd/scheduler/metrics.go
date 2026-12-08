@@ -68,11 +68,17 @@ type ClusterManagerCollector struct {
 
 const normalizedCoreLimit = 100
 
-// normalizeAMDCoreMetrics converts AMD physical CU counts to the percentage
-// unit used by HAMi's core ratio metrics. Other devices keep their existing
-// metric values.
-func normalizeAMDCoreMetrics(deviceType string, total, allocated int64) (float64, float64) {
-	if !strings.HasPrefix(strings.ToUpper(deviceType), "AMD") || total <= 0 {
+// normalizeCoreMetrics converts AMD physical CU counts, and the core bit masks
+// of backends that implement device.CoreMaskAccounting, to the percentage unit
+// used by HAMi's core ratio metrics. Other devices keep their existing metric
+// values.
+func normalizeCoreMetrics(deviceType string, total, allocated int64) (float64, float64) {
+	if accounting, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
+		total, allocated = accounting.CountAllocatedCores(total), accounting.CountAllocatedCores(allocated)
+	} else if !strings.HasPrefix(strings.ToUpper(deviceType), "AMD") {
+		return float64(total), float64(allocated)
+	}
+	if total <= 0 {
 		return float64(total), float64(allocated)
 	}
 	return normalizedCoreLimit, math.Ceil(float64(allocated) / float64(total) * normalizedCoreLimit)
@@ -219,7 +225,7 @@ var remoteGPUServers = func() []remotegpu.PoolServer {
 
 // collectNodeMetrics emits node-level GPU metrics (memory/core limits and
 // allocations, sharing counts, MIG instances and overview) for every device on
-// every node. AMD core values are normalized to a percentage.
+// every node. AMD and core-mask core values are normalized to a percentage.
 func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric, nu *map[string]*schedulerpkg.NodeUsage, legacy bool) {
 	nodevGPUMemoryLimitDesc := prometheus.NewDesc(
 		"hami_gpu_memory_limit_bytes",
@@ -325,7 +331,7 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 				// pool once, by server.
 				continue
 			}
-			coreLimit, coreAllocated := normalizeAMDCoreMetrics(devs.Device.Type, devs.Device.Totalcore, devs.Device.Usedcores)
+			coreLimit, coreAllocated := normalizeCoreMetrics(devs.Device.Type, devs.Device.Totalcore, devs.Device.Usedcores)
 			if devs.Device.Mode == "mig" {
 				for _, allocation := range devs.Device.MigAllocationsInUse {
 					if !allocation.RuntimeReady {
@@ -443,8 +449,8 @@ func (cc ClusterManagerCollector) collectQuotaMetrics(ch chan<- prometheus.Metri
 }
 
 // collectContainerMetrics emits per-container vGPU metrics for all scheduled
-// pods. AMD core allocations are normalized to a percentage via
-// normalizeAMDCoreMetrics (issue #2518); legacy metrics keep raw values.
+// pods. AMD and core-mask allocations are normalized to a percentage via
+// normalizeCoreMetrics (issue #2518); legacy metrics keep raw values.
 func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, deviceMetaByUUID map[string]deviceMeta, legacy bool) {
 	// PodManager only ever stores the pod's collapsed device usage, a single
 	// entry per device type, so there is no per-container breakdown to label
@@ -512,7 +518,7 @@ func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.M
 					if err := sendMetric(ch, ctrvGPUdeviceAllocatedMemoryDesc, prometheus.GaugeValue, usedMemBytes, containerLabels...); err != nil {
 						klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedMemoryDesc metric: %v", err)
 					}
-					_, ctrCoreAllocated := normalizeAMDCoreMetrics(meta.deviceType, meta.totalcore, ctrdevval.Usedcores)
+					_, ctrCoreAllocated := normalizeCoreMetrics(meta.deviceType, meta.totalcore, ctrdevval.Usedcores)
 					if err := sendMetric(ch, ctrvGPUdeviceAllocatedCoreDesc, prometheus.GaugeValue, ctrCoreAllocated, containerLabels...); err != nil {
 						klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedCoreDesc metric: %v", err)
 					}

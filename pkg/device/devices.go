@@ -249,6 +249,16 @@ type CoreMaskAccounting interface {
 	CountAllocatedCores(allocated int64) int64
 }
 
+// CoreCount returns how many cores a Usedcores or Totalcore value of a
+// devType device stands for. Backends that implement CoreMaskAccounting store
+// bit masks in these fields; the others already store counts.
+func CoreCount(devType string, cores int64) int64 {
+	if accounting, ok := GetDevices()[devType].(CoreMaskAccounting); ok {
+		return accounting.CountAllocatedCores(cores)
+	}
+	return cores
+}
+
 type ContainerDevices []ContainerDevice
 type ContainerDeviceRequests map[string]ContainerDeviceRequest
 

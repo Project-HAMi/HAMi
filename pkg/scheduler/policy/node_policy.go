@@ -156,17 +156,17 @@ func (ns *NodeScore) SnapshotDevice(devices DeviceUsageList) []*device.DeviceUsa
 
 func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 	used, usedCore, usedMem := int64(0), int64(0), int64(0)
-	for _, device := range devices.DeviceLists {
-		used += device.Device.Used
-		usedCore += device.Device.Usedcores
-		usedMem += device.Device.Usedmem
+	for _, ds := range devices.DeviceLists {
+		used += ds.Device.Used
+		usedCore += device.CoreCount(ds.Device.DeviceVendor, ds.Device.Usedcores)
+		usedMem += ds.Device.Usedmem
 	}
 	klog.V(2).Infof("node %s used %d, usedCore %d, usedMem %d,", ns.NodeID, used, usedCore, usedMem)
 
 	total, totalCore, totalMem := int64(0), int64(0), int64(0)
 	for _, deviceLists := range devices.DeviceLists {
 		total += deviceLists.Device.Count
-		totalCore += deviceLists.Device.Totalcore
+		totalCore += device.CoreCount(deviceLists.Device.DeviceVendor, deviceLists.Device.Totalcore)
 		totalMem += deviceLists.Device.Totalmem
 	}
 	if total == 0 || totalCore == 0 || totalMem == 0 {

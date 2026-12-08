@@ -45,6 +45,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
+	"github.com/Project-HAMi/HAMi/pkg/device/tecorigin"
 	versionmetrics "github.com/Project-HAMi/HAMi/pkg/metrics"
 	schedulerpkg "github.com/Project-HAMi/HAMi/pkg/scheduler"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -1486,4 +1487,78 @@ func formatFloat(v float64) string {
 		return "0"
 	}
 	return "1"
+}
+
+func TestCoreMaskMetricsCountCores(t *testing.T) {
+	// Tecorigin keeps core bit masks in Totalcore and Usedcores. A 4-core card
+	// (0b1111) with cores 2 and 3 in use (0b1100) is half allocated, so its core
+	// metrics must read 100 and 50 like any other device, not 15 and 12.
+	prevDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = prevDevices })
+	device.DevicesMap = map[string]device.Devices{
+		tecorigin.TecoDevice: tecorigin.InitTecoDevice(tecorigin.TecoConfig{}),
+	}
+
+	nodeUsage := map[string]*schedulerpkg.NodeUsage{
+		"node-1": {
+			Devices: policy.DeviceUsageList{
+				DeviceLists: []*policy.DeviceListsScore{
+					{
+						Device: &device.DeviceUsage{
+							ID:           "teco-0",
+							Count:        4,
+							Used:         2,
+							Totalmem:     1024,
+							Totalcore:    0b1111,
+							Usedcores:    0b1100,
+							Type:         tecorigin.TecoCommonWord,
+							DeviceVendor: tecorigin.TecoCommonWord,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	pm := device.NewPodManager()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "teco-pod", Namespace: "default", UID: k8stypes.UID("uid-teco")},
+	}
+	pm.AddPod(pod, "node-1", device.PodDevices{
+		tecorigin.TecoDevice: device.PodSingleDevice{
+			device.ContainerDevices{
+				{UUID: "teco-0", Type: tecorigin.TecoDevice, Usedcores: 0b1100},
+			},
+		},
+	})
+
+	collector := ClusterManagerCollector{
+		ClusterManager: &ClusterManager{LegacyMetrics: false},
+		metricsProvider: &fakeMetricsProvider{
+			nodeUsage:    nodeUsage,
+			quotaManager: device.NewQuotaManager(),
+			podManager:   pm,
+		},
+	}
+
+	want := `
+# HELP hami_gpu_core_allocated_ratio Device core allocated for a certain GPU
+# TYPE hami_gpu_core_allocated_ratio gauge
+hami_gpu_core_allocated_ratio{device_index="0",device_type="Tecorigin",device_uuid="teco-0",node="node-1"} 50
+# HELP hami_gpu_core_limit_ratio Device core limit for a certain GPU
+# TYPE hami_gpu_core_limit_ratio gauge
+hami_gpu_core_limit_ratio{device_index="0",device_type="Tecorigin",device_uuid="teco-0",node="node-1"} 100
+# HELP hami_vgpu_core_allocated_ratio vGPU core allocated from a pod
+# TYPE hami_vgpu_core_allocated_ratio gauge
+hami_vgpu_core_allocated_ratio{device_uuid="teco-0",namespace="default",node="node-1",pod="teco-pod"} 50
+`
+	if err := promtestutil.CollectAndCompare(
+		collector,
+		strings.NewReader(want),
+		"hami_gpu_core_allocated_ratio",
+		"hami_gpu_core_limit_ratio",
+		"hami_vgpu_core_allocated_ratio",
+	); err != nil {
+		t.Fatalf("unexpected collecting result:\n%s", err)
+	}
 }
