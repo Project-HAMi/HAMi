@@ -779,6 +779,9 @@ func (s *Scheduler) onDelPod(obj any) {
 	// allocation, keyed by the immutable UID, is the cleanup source of truth.
 	s.clearAllocateTimeout(pod)
 	s.clearFilterFailure(pod)
+	if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+		remote.ReleaseReservation(pod)
+	}
 	s.removePodAllocation(pod)
 }
 

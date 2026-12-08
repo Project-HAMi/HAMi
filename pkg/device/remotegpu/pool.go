@@ -65,8 +65,9 @@ const (
 
 	poolTTL = 15 * time.Second
 
-	// heldTTL is the minimum age before an unobserved booking can expire.
-	// Informer-backed refreshes retain bookings for Pods missing from the cache.
+	// heldTTL is the minimum age before a booking can expire after an
+	// authoritative API Pod list. Informer-backed refreshes retain bookings
+	// until the cache observes their allocation or sends a delete event.
 	heldTTL = 2 * poolTTL
 
 	// forceInterval rate limits the pod list a failing Fit may ask for. One
@@ -467,7 +468,6 @@ func (p *pool) refresh(ctx context.Context) {
 	// not make the allocations of its running Pods appear released.
 	var inUse map[string]map[string]share
 	var taken map[string]bool
-	var observed map[string]bool
 	// listed says the pod list actually ran. A booking is only expired against
 	// a list that happened; expiring it against one that failed would hand a
 	// bound pod's card to a second pod.
@@ -479,7 +479,7 @@ func (p *pool) refresh(ctx context.Context) {
 	} else if len(nodes) == 0 && podLister == nil {
 		inUse, taken = map[string]map[string]share{}, map[string]bool{}
 	} else {
-		inUse, taken, observed, listed = reservations(ctx, previousInUse, previousTaken, podLister, podSynced)
+		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken, podLister, podSynced)
 	}
 	if !listed {
 		// Only unchanged servers covered by a successful Pod list can keep
@@ -542,13 +542,15 @@ func (p *pool) refresh(ctx context.Context) {
 	p.busy = busy
 	p.scrapes = scrapes
 	p.fetchedAt = time.Now()
-	// A synchronized informer can still be stale. A missing Pod may have
-	// bound after the watch stalled, so keep its holds until it is observed.
-	// A direct API list retains its existing expiry behavior.
+	// A synchronized informer can still be stale. A cached unbound Pod may
+	// have bound after its watch stalled, and a missing Pod may have bound
+	// before it appeared in the cache. Keep either hold until the cache sees
+	// the allocation or its delete handler releases it. A direct API list
+	// retains its existing expiry behavior.
 	if listed {
 		for id, pods := range p.held {
 			for pod, b := range pods {
-				if _, seen := p.inUse[id][pod]; seen || (time.Since(b.at) > heldTTL && (podLister == nil || observed[pod])) {
+				if _, seen := p.inUse[id][pod]; seen || (podLister == nil && time.Since(b.at) > heldTTL) {
 					delete(pods, pod)
 				}
 			}
@@ -557,7 +559,7 @@ func (p *pool) refresh(ctx context.Context) {
 			}
 		}
 		for pod, h := range p.heldEndpoints {
-			if (podLister == nil || observed[pod]) && (p.taken[h.endpoint] || time.Since(h.at) > heldTTL) {
+			if p.taken[h.endpoint] || (podLister == nil && time.Since(h.at) > heldTTL) {
 				delete(p.heldEndpoints, pod)
 			}
 		}
@@ -657,39 +659,34 @@ func decodeNodeGPUs(n *corev1.Node) ([]*device.DeviceInfo, error) {
 // that client pods and their Lupine servers hold. previous and previousTaken
 // are returned unchanged on a list error, so a transient API error does not
 // free every reservation, and the last return says whether the list ran at all.
-func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool, podLister listerscorev1.PodLister, podSynced cache.InformerSynced) (map[string]map[string]share, map[string]bool, map[string]bool, bool) {
+func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool, podLister listerscorev1.PodLister, podSynced cache.InformerSynced) (map[string]map[string]share, map[string]bool, bool) {
 	held := map[string]map[string]share{}
 	taken := map[string]bool{}
-	var observed map[string]bool
 	if podLister != nil {
 		if podSynced == nil || !podSynced() {
 			klog.ErrorS(errPodInformerNotSynced, "remotegpu: scheduler pod informer is not synced, keeping previous reservations")
-			return previous, previousTaken, nil, false
+			return previous, previousTaken, false
 		}
 		var err error
 		pods, err := podLister.List(labels.Everything())
 		if err != nil {
 			klog.ErrorS(err, "remotegpu: failed to list pods from scheduler informer, keeping previous reservations")
-			return previous, previousTaken, nil, false
+			return previous, previousTaken, false
 		}
-		observed = make(map[string]bool, len(pods))
 		for _, pod := range pods {
-			if pod != nil {
-				observed[podKey(pod)] = true
-			}
 			addPodReservations(pod, held, taken)
 		}
 	} else {
 		listedPods, err := listPods(ctx)
 		if err != nil {
 			klog.ErrorS(err, "remotegpu: failed to list pods, keeping previous reservations")
-			return previous, previousTaken, nil, false
+			return previous, previousTaken, false
 		}
 		for i := range listedPods {
 			addPodReservations(&listedPods[i], held, taken)
 		}
 	}
-	return held, taken, observed, true
+	return held, taken, true
 }
 
 func addPodReservations(pod *corev1.Pod, held map[string]map[string]share, taken map[string]bool) {

@@ -142,6 +142,34 @@ func TestRemoteGPU_FinalBindFailureReleasesBooking(t *testing.T) {
 	assert.Equal(t, other.Annotations[remotegpu.LupineServerAnno], endpoint, "the failed Pod's endpoint is reusable")
 }
 
+func TestRemoteGPU_PodDeletionReleasesBooking(t *testing.T) {
+	gpuNode := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	pod := remoteGPUPod("deleted", 1, 0)
+	next := remoteGPUPod("next", 1, 0)
+	dev := setupRemoteGPUScheduler(t, gpuNode, clientNode, pod, next)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod, next)
+
+	filtered, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, *filtered.NodeNames, []string{clientNode.Name})
+	assert.Check(t, dev.Inspect()[0].Reserved, "the scheduled pod holds the card before deletion")
+	booked, err := client.KubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	endpoint := booked.Annotations[remotegpu.LupineServerAnno]
+	assert.Assert(t, endpoint != "")
+
+	s.onDelPod(pod)
+	assert.Check(t, !dev.Inspect()[0].Reserved, "the delete handler releases the pod's GPU and endpoint booking")
+
+	filtered, err = s.Filter(extenderv1.ExtenderArgs{Pod: next, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, *filtered.NodeNames, []string{clientNode.Name})
+	other, err := client.KubeClient.CoreV1().Pods(next.Namespace).Get(t.Context(), next.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, other.Annotations[remotegpu.LupineServerAnno], endpoint, "the deleted Pod's endpoint is reusable")
+}
+
 // These tests drive the real scoring path (buildNodeUsage -> calcScore ->
 // fitInDevices -> Fit -> AddResourceUsage) with only the apiserver faked, so
 // they cover the seams a package-local unit test cannot: DeviceVendor keying,

@@ -390,7 +390,7 @@ func (dev *RemoteGPUDevices) ReleaseNodeLock(_ *corev1.Node, _ *corev1.Pod) erro
 }
 
 // ReleaseReservation gives back a Pod's GPU and endpoint booking after a
-// terminal scheduling failure.
+// terminal scheduling failure or Pod deletion.
 func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
 }

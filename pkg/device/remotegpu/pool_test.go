@@ -386,7 +386,7 @@ func TestPool_InformerReleasesOnlyDeletedOwnersEndpoint(t *testing.T) {
 	assert.Assert(t, p.taken["10.0.0.5:14836"])
 }
 
-func TestPool_ExpiredPendingInformerBookingIsReleased(t *testing.T) {
+func TestPool_StaleUnboundInformerPodKeepsBooking(t *testing.T) {
 	node := lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})
 	stubFleet(t, []corev1.Node{node}, nil, nil)
 	p := newPool(DefaultLupinePort)
@@ -403,9 +403,9 @@ func TestPool_ExpiredPendingInformerBookingIsReleased(t *testing.T) {
 	h.at = b.at
 	p.heldEndpoints["uid-p"] = h
 	p.refresh(context.Background())
-	assert.Assert(t, !p.booked("uid-p"), "an expired booking for an unbound pending pod is released")
+	assert.Assert(t, p.booked("uid-p"), "a cached unbound Pod may have bound after the watch stalled")
 	_, endpointHeld := p.heldEndpoints["uid-p"]
-	assert.Assert(t, !endpointHeld, "the expired endpoint booking is released too")
+	assert.Assert(t, endpointHeld, "the endpoint booking remains protected with the GPU booking")
 }
 
 func TestPool_SyncedEmptyPodInformerReleasesReservations(t *testing.T) {
