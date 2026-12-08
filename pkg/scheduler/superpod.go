@@ -371,9 +371,9 @@ func (s *Scheduler) countFittingPods(
 			}
 			if demand.memoryPercentage > 0 {
 				percentPerSlot := ceilDiv(demand.memoryPercentage, demand.slots)
-				memoryPerSlot = saturatingAdd(
-					memoryPerSlot,
-					ceilDiv(saturatingMultiply(usage.Totalmem, percentPerSlot), 100))
+				// Fit truncates fractional MB. Keep the 1 MB minimum for backends such as AMD.
+				memoryPerSlot = saturatingAdd(memoryPerSlot,
+					max(saturatingMultiply(usage.Totalmem, percentPerSlot)/100, 1))
 			}
 			if memoryPerSlot > 0 {
 				deviceCapacity = min(deviceCapacity,
