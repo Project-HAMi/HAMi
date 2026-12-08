@@ -143,8 +143,12 @@ func (c *Collector) collect() ([]prometheus.Metric, error) {
 	// A pod whose server cannot be read is left out, rather than reported
 	// with no usage, and the collection counts as failed.
 	byServer := map[string][]*corev1.Pod{}
+	var failed error
 	for _, pod := range pods {
-		if url := c.serverURL(pod); url != "" {
+		url, err := c.serverURL(pod)
+		if err != nil {
+			failed = errors.Join(failed, err)
+		} else if url != "" {
 			byServer[url] = append(byServer[url], pod)
 		}
 	}
@@ -160,7 +164,6 @@ func (c *Collector) collect() ([]prometheus.Metric, error) {
 	wg.Wait()
 	families := map[string]*dto.MetricFamily{}
 	var scraped []*corev1.Pod
-	var failed error
 	for i, url := range urls {
 		if errs[i] != nil {
 			failed = errors.Join(failed, fmt.Errorf("%s: %w", url, errs[i]))
@@ -207,15 +210,15 @@ func (c *Collector) collect() ([]prometheus.Metric, error) {
 
 // serverURL is the metrics endpoint of a pod's Lupine server, when the pod
 // has cards on this node.
-func (c *Collector) serverURL(pod *corev1.Pod) string {
+func (c *Collector) serverURL(pod *corev1.Pod) (string, error) {
 	if len(allocations(c.Node, []*corev1.Pod{pod})) == 0 {
-		return ""
+		return "", nil
 	}
 	_, port, err := net.SplitHostPort(pod.Annotations[remote.LupineServerAnno])
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("pod %s/%s has no valid Lupine server address: %w", pod.Namespace, pod.Name, err)
 	}
-	return "http://" + net.JoinHostPort(c.Host, port) + "/metrics"
+	return "http://" + net.JoinHostPort(c.Host, port) + "/metrics", nil
 }
 
 func (c *Collector) scrape(url string) (map[string]*dto.MetricFamily, error) {
