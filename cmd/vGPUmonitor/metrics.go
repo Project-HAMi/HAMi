@@ -51,6 +51,22 @@ type ClusterManager struct {
 // ClusterManagerCollector implements the Collector interface.
 type ClusterManagerCollector struct {
 	ClusterManager *ClusterManager
+	nvml           *gpuNVML
+}
+
+// gpuNVML contains the library calls needed to enumerate GPUs.
+type gpuNVML struct {
+	init          func() nvml.Return
+	shutdown      func() nvml.Return
+	deviceCount   func() (int, nvml.Return)
+	deviceByIndex func(int) (nvml.Device, nvml.Return)
+}
+
+func (cc ClusterManagerCollector) gpuLibrary() gpuNVML {
+	if cc.nvml != nil {
+		return *cc.nvml
+	}
+	return gpuNVML{nvml.Init, nvml.Shutdown, nvml.DeviceGetCount, nvml.DeviceGetHandleByIndex}
 }
 
 // Descriptors used by the ClusterManagerCollector below.
@@ -283,7 +299,7 @@ func (cc ClusterManagerCollector) collectGPUInfo(ch chan<- prometheus.Metric) er
 	if err := cc.initNVML(); err != nil {
 		return err
 	}
-	defer nvml.Shutdown()
+	defer cc.gpuLibrary().shutdown()
 
 	devnum, err := cc.getDeviceCount()
 	if err != nil {
@@ -300,7 +316,7 @@ func (cc ClusterManagerCollector) collectGPUInfo(ch chan<- prometheus.Metric) er
 }
 
 func (cc ClusterManagerCollector) initNVML() error {
-	nvret := nvml.Init()
+	nvret := cc.gpuLibrary().init()
 	if nvret != nvml.SUCCESS {
 		return fmt.Errorf("nvml Init err: %s", nvml.ErrorString(nvret))
 	}
@@ -308,7 +324,7 @@ func (cc ClusterManagerCollector) initNVML() error {
 }
 
 func (cc ClusterManagerCollector) getDeviceCount() (int, error) {
-	devnum, nvret := nvml.DeviceGetCount()
+	devnum, nvret := cc.gpuLibrary().deviceCount()
 	if nvret != nvml.SUCCESS {
 		return 0, fmt.Errorf("nvml GetDeviceCount err: %s", nvml.ErrorString(nvret))
 	}
@@ -350,7 +366,7 @@ func (cc ClusterManagerCollector) resolveGPUDeviceIdentity(hdev nvml.Device) (gp
 }
 
 func (cc ClusterManagerCollector) collectGPUDeviceMetrics(ch chan<- prometheus.Metric, index int) error {
-	hdev, nvret := nvml.DeviceGetHandleByIndex(index)
+	hdev, nvret := cc.gpuLibrary().deviceByIndex(index)
 	if nvret != nvml.SUCCESS {
 		return fmt.Errorf("nvml DeviceGetHandleByIndex err: %s", nvml.ErrorString(nvret))
 	}
