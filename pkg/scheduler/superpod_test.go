@@ -535,6 +535,27 @@ func TestCountFittingPods(t *testing.T) {
 		assert.Equal(t, int64(3), count(t, node, pod))
 	})
 
+	t.Run("percentage memory fits at the same MB boundary as NVIDIA Fit", func(t *testing.T) {
+		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 1)
+		gpu := node.Devices.DeviceLists[0].Device
+		gpu.Totalmem = 8192
+		gpu.Usedmem = 8192 - 2703 // 33% of 8192 MB is charged as 2703 MB.
+		pod := makeGPUPod("pod", "superpod-percent-rounding", "", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		delete(limits, "hami.io/gpumem")
+		limits["hami.io/gpumem-percentage"] = resource.MustParse("33")
+
+		requests, err := device.Resourcereqs(pod)
+		assert.NilError(t, err)
+		backend := device.GetDevices()[nvidia.NvidiaGPUDevice]
+		fit, _, reason := backend.Fit([]*device.DeviceUsage{gpu}, requests[0][nvidia.NvidiaGPUDevice], pod, node.NodeInfo, nil)
+		assert.Assert(t, fit, "%s", reason)
+		assert.Equal(t, int64(1), count(t, node, pod))
+
+		gpu.Usedmem++
+		assert.Equal(t, int64(0), count(t, node, pod))
+	})
+
 	t.Run("caps device capacity by host resource limit", func(t *testing.T) {
 		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 0)
 		pod := makeGPUPod("pod", "default", "task-1", 1)
