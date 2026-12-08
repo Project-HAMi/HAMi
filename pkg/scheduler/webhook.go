@@ -119,7 +119,7 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 			found, err := val.MutateAdmission(c, pod)
 			if err != nil {
 				klog.Errorf("validating pod failed:%s", err.Error())
-				return admission.Errored(http.StatusInternalServerError, err)
+				return admission.Denied(err.Error())
 			}
 			hasResource = hasResource || found
 			isolated = isolated || found && val.CommonWord() != googletpu.GoogleTPUCommonWord
@@ -133,7 +133,7 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 			found, err := val.MutateAdmission(c, pod)
 			if err != nil {
 				klog.Errorf("validating pod failed:%s", err.Error())
-				return admission.Errored(http.StatusInternalServerError, err)
+				return admission.Denied(err.Error())
 			}
 			hasResource = hasResource || found
 			isolated = isolated || found && val.CommonWord() != googletpu.GoogleTPUCommonWord
