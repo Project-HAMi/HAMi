@@ -581,8 +581,8 @@ func TestHostGPUMetricsError(t *testing.T) {
 	// PR #2732 (collectGPUDeviceMetrics used to return on the first error,
 	// which skipped every collector after it for that device).
 	ch := make(chan prometheus.Metric, 10)
-	if err := cc.collectGPUEccErrorMetrics(ch, mockDev, 0, identity); err != nil {
-		t.Fatalf("expected nil error for ECC even when unknown error occurs (it continues), got: %v", err)
+	if err := cc.collectGPUEccErrorMetrics(ch, mockDev, 0, identity); err == nil {
+		t.Fatal("expected an error for failed ECC queries")
 	}
 	close(ch)
 	for range ch {
