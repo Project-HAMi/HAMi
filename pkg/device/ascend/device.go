@@ -403,7 +403,10 @@ func (dev *Devices) checkType(annos map[string]string, d device.DeviceUsage, n d
 }
 
 func (dev *Devices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
-	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, n.Annotations[dev.nodeRegisterAnno])
+	// Both capabilities affect the device core budget and the cached Node
+	// used by Fit, even if the registration annotation itself did not change.
+	fingerprint := fmt.Sprintf("%q:%t:%t", n.Annotations[dev.nodeRegisterAnno], dev.nodeSupportsHamiCore(n), dev.nodeSupportsENPU(n))
+	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, fingerprint)
 }
 
 func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
