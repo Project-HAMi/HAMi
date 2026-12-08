@@ -89,6 +89,7 @@ type Scheduler struct {
 	leaderNotify chan struct{}
 
 	kubeClient              kubernetes.Interface
+	remoteGPU               *remotegpu.RemoteGPUDevices
 	informerFactory         informers.SharedInformerFactory
 	podLister               listerscorev1.PodLister
 	nodeLister              listerscorev1.NodeLister
@@ -779,8 +780,8 @@ func (s *Scheduler) onDelPod(obj any) {
 	// allocation, keyed by the immutable UID, is the cleanup source of truth.
 	s.clearAllocateTimeout(pod)
 	s.clearFilterFailure(pod)
-	if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
-		remote.ReleaseReservation(pod)
+	if s.remoteGPU != nil {
+		s.remoteGPU.ReleaseReservation(pod)
 	}
 	s.removePodAllocation(pod)
 }
@@ -936,6 +937,7 @@ func (s *Scheduler) Start() error {
 	// Preempt looks up the victims of a request by UID.
 	podInformer := informerFactory.Core().V1().Pods().Informer()
 	if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+		s.remoteGPU = remote
 		remote.SetPodLister(s.podLister, podInformer.HasSynced)
 	}
 	if err := podInformer.AddIndexers(cache.Indexers{podUIDIndex: indexPodByUID}); err != nil {

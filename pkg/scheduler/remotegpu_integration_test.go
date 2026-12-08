@@ -282,6 +282,9 @@ func remoteGPUBindScheduler(t *testing.T, nodes []*corev1.Node, pods ...*corev1.
 	t.Helper()
 
 	s := NewScheduler()
+	remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
+	assert.Assert(t, ok)
+	s.remoteGPU = remote
 	s.kubeClient = client.KubeClient
 	factory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour)
 	s.nodeLister = factory.Core().V1().Nodes().Lister()
