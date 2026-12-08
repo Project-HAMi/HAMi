@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -109,6 +110,27 @@ func clientDeliveryContainer() corev1.Container {
 	}
 }
 
+// sameClientDelivery accepts Kubernetes defaults while comparing every container field.
+func sameClientDelivery(actual, expected corev1.Container) bool {
+	if actual.ImagePullPolicy != "" {
+		image, _, hasDigest := strings.Cut(expected.Image, "@")
+		last := image[strings.LastIndex(image, "/")+1:]
+		_, tag, hasTag := strings.Cut(last, ":")
+		policy := corev1.PullIfNotPresent
+		if tag == "latest" || (!hasTag && !hasDigest) {
+			policy = corev1.PullAlways
+		}
+		expected.ImagePullPolicy = policy
+	}
+	if actual.TerminationMessagePath != "" {
+		expected.TerminationMessagePath = corev1.TerminationMessagePathDefault
+	}
+	if actual.TerminationMessagePolicy != "" {
+		expected.TerminationMessagePolicy = corev1.TerminationMessageReadFile
+	}
+	return reflect.DeepEqual(actual, expected)
+}
+
 // Validate collisions before modifying the container. Never silently use a
 // user-owned volume or initializer as the source of the injected driver.
 func armClientLibraries(ctr *corev1.Container, pod *corev1.Pod) error {
@@ -122,7 +144,7 @@ func armClientLibraries(ctr *corev1.Container, pod *corev1.Pod) error {
 	}
 	expected := clientDeliveryContainer()
 	for _, c := range pod.Spec.InitContainers {
-		if c.Name == clientVolumeName && (c.Image != expected.Image || !reflect.DeepEqual(c.Command, expected.Command) || !reflect.DeepEqual(c.VolumeMounts, expected.VolumeMounts)) {
+		if c.Name == clientVolumeName && !sameClientDelivery(c, expected) {
 			return fmt.Errorf("reserved remote GPU init container %q conflicts with workload", clientVolumeName)
 		}
 	}

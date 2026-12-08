@@ -371,3 +371,66 @@ func TestClientDeliveryWaitsForTheServer(t *testing.T) {
 		t.Fatalf("nvidia-smi ran %q times, want 2", runs)
 	}
 }
+
+func TestClientDeliveryRejectsAlteredReservedInitializer(t *testing.T) {
+	d := clientTestDevice(t)
+	cases := map[string]func(*corev1.Container){
+		"environment":        func(c *corev1.Container) { c.Env = nil },
+		"args":               func(c *corev1.Container) { c.Args = []string{"unexpected"} },
+		"security context":   func(c *corev1.Container) { c.SecurityContext = &corev1.SecurityContext{Privileged: new(true)} },
+		"pull policy":        func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullAlways },
+		"termination path":   func(c *corev1.Container) { c.TerminationMessagePath = "/unexpected" },
+		"termination policy": func(c *corev1.Container) { c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError },
+		"resources": func(c *corev1.Container) {
+			c.Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+		},
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			init := clientDeliveryContainer()
+			change(&init)
+			pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: []corev1.Container{init}, Containers: []corev1.Container{remoteClientContainer("app")}}}
+			before := pod.DeepCopy()
+			if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err == nil {
+				t.Fatal("altered initializer accepted")
+			}
+			if !reflect.DeepEqual(before, pod) {
+				t.Fatal("pod changed on rejection")
+			}
+		})
+	}
+}
+
+func TestClientDeliveryReadmissionWithAPIDefaults(t *testing.T) {
+	d := clientTestDevice(t)
+	for _, tc := range []struct {
+		image  string
+		policy corev1.PullPolicy
+	}{
+		{"lupine-client:test", corev1.PullIfNotPresent},
+		{"registry.example:5000/lupine-client", corev1.PullAlways},
+		{"lupine-client:latest", corev1.PullAlways},
+		{"lupine-client@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", corev1.PullIfNotPresent},
+		{"lupine-client:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", corev1.PullAlways},
+	} {
+		image := tc.image
+		t.Run(image, func(t *testing.T) {
+			RemoteGPUClientImage = image
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{remoteClientContainer("app")}}}
+			if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+				t.Fatal(err)
+			}
+			c := &pod.Spec.InitContainers[0]
+			c.ImagePullPolicy = tc.policy
+			c.TerminationMessagePath = corev1.TerminationMessagePathDefault
+			c.TerminationMessagePolicy = corev1.TerminationMessageReadFile
+			before := pod.DeepCopy()
+			if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, pod) {
+				t.Fatal("readmission changed pod")
+			}
+		})
+	}
+}
