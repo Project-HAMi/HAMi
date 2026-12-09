@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -207,8 +208,13 @@ func (dev *RemoteGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 // pod spec is replaced: neither the endpoint nor the cards are known until
 // placement.
 func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.Pod) (bool, error) {
-	if _, ok := resourceValue(ctr, RemoteGPUResourceCount); !ok {
+	if _, found := resourceQuantity(ctr, RemoteGPUResourceCount); !found {
 		return false, nil
+	}
+	// The API server checks these quantities only after mutating admission,
+	// and accepts a whole number past int64 that the scheduler cannot read.
+	if _, _, err := requestedCards(ctr); err != nil {
+		return false, err
 	}
 	if err := armClientLibraries(ctr, pod); err != nil {
 		return false, err
@@ -261,34 +267,17 @@ func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.
 }
 
 func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
-	countQty, found := resourceQuantity(ctr, RemoteGPUResourceCount)
-	if !found {
-		return device.ContainerDeviceRequest{}, nil
-	}
-	count, ok := countQty.AsInt64()
-	if !ok {
-		klog.ErrorS(nil, "remotegpu device count request is not a plain integer", "container", ctr.Name, "request", countQty.String())
-		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: fmt.Sprintf("device count %s is not a plain integer", countQty.String())}
+	// Admission rejects an invalid request. A pod admitted without the webhook
+	// is rejected here instead of being placed without a card.
+	count, memreq, err := requestedCards(ctr)
+	if err != nil {
+		klog.ErrorS(err, "invalid remotegpu request")
+		return device.ContainerDeviceRequest{}, err
 	}
 	if count == 0 {
-		// An explicit zero count is device-less, not invalid. See the nvidia
-		// backend.
+		// No device requested (or an explicit zero) is device-less, not
+		// invalid. See the nvidia backend.
 		return device.ContainerDeviceRequest{}, nil
-	}
-	if count < 0 {
-		klog.ErrorS(nil, "remotegpu device count request is out of range", "container", ctr.Name, "request", count)
-		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: fmt.Sprintf("device count %d is out of range", count)}
-	}
-
-	// Missing or zero memory means no memory limit
-	var memreq int64
-	if memQty, found := resourceQuantity(ctr, RemoteGPUResourceMemory); found {
-		mem, ok := memQty.AsInt64()
-		if !ok || mem < 0 {
-			klog.ErrorS(nil, "remotegpu memory request is not a non-negative integer", "container", ctr.Name, "request", memQty.String())
-			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: fmt.Sprintf("memory request %s is not a non-negative integer", memQty.String())}
-		}
-		memreq = mem
 	}
 	return device.ContainerDeviceRequest{
 		Nums: count,
@@ -596,12 +585,12 @@ func PodRequestsRemoteGPU(pod *corev1.Pod) bool {
 		return false
 	}
 	for i := range pod.Spec.InitContainers {
-		if count, found := resourceValue(&pod.Spec.InitContainers[i], RemoteGPUResourceCount); found && count > 0 {
+		if count, _ := resourceValue(&pod.Spec.InitContainers[i], RemoteGPUResourceCount); count > 0 {
 			return true
 		}
 	}
 	for i := range pod.Spec.Containers {
-		if count, found := resourceValue(&pod.Spec.Containers[i], RemoteGPUResourceCount); found && count > 0 {
+		if count, _ := resourceValue(&pod.Spec.Containers[i], RemoteGPUResourceCount); count > 0 {
 			return true
 		}
 	}
@@ -928,13 +917,32 @@ func resourceQuantity(ctr *corev1.Container, name string) (resource.Quantity, bo
 	return v, ok
 }
 
-// resourceValue reads a resource from limits, falling back to requests.
-func resourceValue(ctr *corev1.Container, name string) (int64, bool) {
+// resourceValue reads a resource from limits, falling back to requests, as a
+// whole number between 0 and MaxInt64. A missing resource is 0. AsInt64 is not
+// enough: it refuses 1000m and 9223372036854775807, which are whole numbers.
+func resourceValue(ctr *corev1.Container, name string) (int64, error) {
 	v, ok := resourceQuantity(ctr, name)
 	if !ok {
-		return 0, false
+		return 0, nil
 	}
-	return v.AsInt64()
+	n := v.Value()
+	if n < 0 || v.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) != 0 {
+		return 0, fmt.Errorf("%s %s is not a whole number between 0 and %d", name, v.String(), int64(math.MaxInt64))
+	}
+	return n, nil
+}
+
+// requestedCards reads a container's RemoteGPU count and per-card memory.
+// Memory is read only with a positive count; zero memory means no limit.
+func requestedCards(ctr *corev1.Container) (count, memory int64, err error) {
+	count, err = resourceValue(ctr, RemoteGPUResourceCount)
+	if err == nil && count > 0 {
+		memory, err = resourceValue(ctr, RemoteGPUResourceMemory)
+	}
+	if err != nil {
+		return 0, 0, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: err.Error()}
+	}
+	return count, memory, nil
 }
 
 // rejectForeignWorkloadIdentity refuses a workload identity admission would

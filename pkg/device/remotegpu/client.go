@@ -186,7 +186,7 @@ func FinalizeAdmission(pod *corev1.Pod) {
 	hasRemoteGPU := false
 	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for _, c := range containers {
-			if count, ok := resourceValue(&c, RemoteGPUResourceCount); ok && count > 0 {
+			if count, _ := resourceValue(&c, RemoteGPUResourceCount); count > 0 {
 				hasRemoteGPU = true
 			}
 		}

@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -996,7 +997,12 @@ func TestGenerateResourceRequests(t *testing.T) {
 	assert.Equal(t, empty.Nums, int64(0))
 }
 
-func TestGenerateResourceRequestsRejectsInvalidQuantities(t *testing.T) {
+// The API server rejects fractions and negatives only after mutating
+// admission, and accepts a whole number past int64. Admission has to deny
+// those: a count it cannot read used to skip admission, and the pod was then
+// placed by the default scheduler without a card. The scheduler rejects them
+// too, for a pod admitted without the webhook.
+func TestRequestQuantities(t *testing.T) {
 	dev := InitRemoteGPUDevice(testConfig())
 	count := corev1.ResourceName(RemoteGPUResourceCount)
 	mem := corev1.ResourceName(RemoteGPUResourceMemory)
@@ -1005,122 +1011,52 @@ func TestGenerateResourceRequestsRejectsInvalidQuantities(t *testing.T) {
 	tests := []struct {
 		name        string
 		limits      corev1.ResourceList
-		requests    corev1.ResourceList
+		wantMutated bool
 		wantNums    int64
-		wantMemReq  int64
+		wantMemreq  int64
 		wantInvalid bool
 	}{
-		// Count
-		{
-			name: "missing count is device-less",
-		},
-		{
-			name:   "explicit zero count is device-less",
-			limits: corev1.ResourceList{count: q("0")},
-		},
-		{
-			name:       "positive count and memory are accepted",
-			limits:     corev1.ResourceList{count: q("2"), mem: q("2000")},
-			wantNums:   2,
-			wantMemReq: 2000,
-		},
-		{
-			name:        "fractional count is rejected",
-			limits:      corev1.ResourceList{count: q("0.5")},
-			wantInvalid: true,
-		},
-		{
-			name:        "milli-unit fractional count is rejected",
-			limits:      corev1.ResourceList{count: q("500m")},
-			wantInvalid: true,
-		},
-		{
-			name:        "negative count is rejected",
-			limits:      corev1.ResourceList{count: q("-1")},
-			wantInvalid: true,
-		},
-		{
-			name:        "count overflowing int64 is rejected",
-			limits:      corev1.ResourceList{count: q("9223372036854775808")},
-			wantInvalid: true,
-		},
-
-		// Memory, with a valid count
-		{
-			name:     "missing memory means no memory limit",
-			limits:   corev1.ResourceList{count: q("1")},
-			wantNums: 1,
-		},
-		{
-			name:     "explicit zero memory means no memory limit",
-			limits:   corev1.ResourceList{count: q("1"), mem: q("0")},
-			wantNums: 1,
-		},
-		{
-			name:        "fractional memory is rejected",
-			limits:      corev1.ResourceList{count: q("1"), mem: q("1.5")},
-			wantInvalid: true,
-		},
-		{
-			name:        "negative memory is rejected",
-			limits:      corev1.ResourceList{count: q("1"), mem: q("-100")},
-			wantInvalid: true,
-		},
-		{
-			name:        "memory overflowing int64 is rejected",
-			limits:      corev1.ResourceList{count: q("1"), mem: q("9223372036854775808")},
-			wantInvalid: true,
-		},
-
-		// Requests are used when limits are absent
-		{
-			name:     "valid count in requests only is accepted",
-			requests: corev1.ResourceList{count: q("2")},
-			wantNums: 2,
-		},
-		{
-			name:        "fractional count in requests only is rejected",
-			requests:    corev1.ResourceList{count: q("0.5")},
-			wantInvalid: true,
-		},
-		{
-			name:        "negative memory in requests only is rejected",
-			requests:    corev1.ResourceList{count: q("1"), mem: q("-1")},
-			wantInvalid: true,
-		},
-		{
-			name:     "limits take precedence over an invalid request",
-			limits:   corev1.ResourceList{count: q("1")},
-			requests: corev1.ResourceList{count: q("0.5")},
-			wantNums: 1,
-		},
+		{name: "missing count"},
+		{name: "zero count", limits: corev1.ResourceList{count: q("0m")}, wantMutated: true},
+		{name: "count and memory", limits: corev1.ResourceList{count: q("1000m"), mem: q("3000")}, wantMutated: true, wantNums: 1, wantMemreq: 3000},
+		{name: "largest count", limits: corev1.ResourceList{count: q("9223372036854775807")}, wantMutated: true, wantNums: math.MaxInt64},
+		{name: "zero memory", limits: corev1.ResourceList{count: q("1"), mem: q("0")}, wantMutated: true, wantNums: 1},
+		{name: "memory without a card", limits: corev1.ResourceList{count: q("0"), mem: q("1e19")}, wantMutated: true},
+		{name: "fractional count", limits: corev1.ResourceList{count: q("500m")}, wantInvalid: true},
+		{name: "negative count", limits: corev1.ResourceList{count: q("-1")}, wantInvalid: true},
+		{name: "count past int64", limits: corev1.ResourceList{count: q("9223372036854775808")}, wantInvalid: true},
+		{name: "count far past int64", limits: corev1.ResourceList{count: q("1e19")}, wantInvalid: true},
+		{name: "negative memory", limits: corev1.ResourceList{count: q("1"), mem: q("-100")}, wantInvalid: true},
+		{name: "memory past int64", limits: corev1.ResourceList{count: q("1"), mem: q("9223372036854775808")}, wantInvalid: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctr := &corev1.Container{
-				Name:      "worker",
-				Resources: corev1.ResourceRequirements{Limits: tt.limits, Requests: tt.requests},
-			}
+			ctr := &corev1.Container{Name: "worker", Resources: corev1.ResourceRequirements{Limits: tt.limits}}
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{*ctr}}}
 
-			req, err := dev.GenerateResourceRequests(ctr)
+			mutated, err := dev.MutateAdmission(&pod.Spec.Containers[0], pod)
+			req, reqErr := dev.GenerateResourceRequests(ctr)
 
 			if tt.wantInvalid {
-				var invalid *device.ErrInvalidDeviceRequest
-				assert.Assert(t, errors.As(err, &invalid), "expected ErrInvalidDeviceRequest, got %v", err)
+				for _, err := range []error{err, reqErr} {
+					var invalid *device.ErrInvalidDeviceRequest
+					assert.Assert(t, errors.As(err, &invalid), "expected ErrInvalidDeviceRequest, got %v", err)
+				}
+				assert.Equal(t, mutated, false)
+				assert.Equal(t, len(pod.Spec.Containers[0].Env), 0)
+				assert.Equal(t, len(pod.Labels), 0)
 				assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
 				return
 			}
-
 			assert.NilError(t, err)
+			assert.NilError(t, reqErr)
+			assert.Equal(t, mutated, tt.wantMutated)
 			if tt.wantNums == 0 {
 				assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
 				return
 			}
-			assert.Equal(t, req.Nums, tt.wantNums)
-			assert.Equal(t, req.Memreq, tt.wantMemReq)
-			assert.Equal(t, req.Type, RemoteGPUCommonWord)
-			assert.Equal(t, req.Coresreq, int64(100))
+			assert.DeepEqual(t, req, device.ContainerDeviceRequest{Nums: tt.wantNums, Type: RemoteGPUCommonWord, Memreq: tt.wantMemreq, Coresreq: 100})
 		})
 	}
 }
