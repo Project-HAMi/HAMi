@@ -38,10 +38,10 @@ func TestRecoveryPreservesLockReplacedAfterInspection(t *testing.T) {
 		age           time.Duration
 		replaceOnRead int
 	}{
-		{"expired before release", -10 * time.Minute, 2},
-		{"expired during release", -10 * time.Minute, 3},
-		{"dangling before release", 0, 2},
-		{"dangling during release", 0, 3},
+		{"regression: expired before release", -10 * time.Minute, 2},
+		{"existing behavior: expired during release", -10 * time.Minute, 3},
+		{"regression: dangling before release", 0, 2},
+		{"existing behavior: dangling during release", 0, 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			previous := client.KubeClient
