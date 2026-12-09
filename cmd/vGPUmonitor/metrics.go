@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -502,6 +503,12 @@ func (cc ClusterManagerCollector) collectGPUEccErrorMetrics(ch chan<- prometheus
 	return errors.Join(errs...)
 }
 
+var (
+	// newProcessInventory is replaced in tests.
+	newProcessInventory        = nvidia.NewProcessInventory
+	inventoryUnavailableLogged atomic.Bool
+)
+
 func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheus.Metric) error {
 	nodeName := os.Getenv(util.NodeNameEnvName)
 	if nodeName == "" {
@@ -522,6 +529,18 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 	// path guards against, just on the read side instead of the write side.
 	cc.ClusterManager.containerLister.Lock()
 	defer cc.ClusterManager.containerLister.UnLock()
+
+	inventory, err := newProcessInventory()
+	if err != nil {
+		// Without hostPID this fails on every collection: say it once.
+		if inventoryUnavailableLogged.CompareAndSwap(false, true) {
+			klog.Infof("Not checking HAMi-core slots for exited processes: %v", err)
+		} else {
+			klog.V(4).Infof("Not checking HAMi-core slots for exited processes: %v", err)
+		}
+	} else {
+		defer inventory.Close()
+	}
 
 	containers := cc.ClusterManager.containerLister.ListContainers()
 	containerMap := make(map[string][]*nvidia.ContainerUsage) // podUID -> containers
@@ -558,6 +577,15 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 			for _, c := range podContainers {
 				if c.ContainerName == ctr.Name {
 					klog.V(5).Infof("Processing Container %s in Pod %s/%s", ctr.Name, pod.Namespace, pod.Name)
+					if inventory != nil {
+						if live, err := inventory.LiveUsage(c, pod); err != nil {
+							klog.Warningf("Not checking HAMi-core slots of container %s in Pod %s/%s for exited processes: %v", ctr.Name, pod.Namespace, pod.Name, err)
+						} else {
+							usage := *c
+							usage.Info = live
+							c = &usage
+						}
+					}
 					if err := cc.collectContainerMetrics(ch, pod, ctr, c, nowSec); err != nil {
 						klog.Errorf("Failed to collect metrics for container %s in Pod %s/%s: %v", ctr.Name, pod.Namespace, pod.Name, err)
 						failed++

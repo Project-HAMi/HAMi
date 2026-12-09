@@ -88,6 +88,8 @@ type sharedRegionT struct {
 
 type Spec struct {
 	sr *sharedRegionT
+	// exited holds the PIDs of slots to leave out of the device totals.
+	exited map[int32]struct{}
 }
 
 func (s Spec) DeviceMax() int {
@@ -106,10 +108,49 @@ func (s Spec) activeProcs() []shrregProcSlotT {
 	return s.sr.procs[:n]
 }
 
+// counted reports whether a slot's usage belongs in the device totals.
+func (s Spec) counted(status, pid int32) bool {
+	if status == 0 {
+		return false
+	}
+	_, gone := s.exited[pid]
+	return !gone
+}
+
+// BusyProcesses returns the container PIDs of the slots in use that report
+// device memory or SM utilization. A process only has either while it holds a
+// CUDA context, so NVML lists every one of them that is still running.
+func (s Spec) BusyProcesses() []int32 {
+	var pids []int32
+	for _, p := range s.activeProcs() {
+		if p.status == 0 || p.pid <= 0 {
+			continue
+		}
+		for idx := range p.used {
+			if p.used[idx].total > 0 || p.deviceUtil[idx].smUtil > 0 {
+				pids = append(pids, p.pid)
+				break
+			}
+		}
+	}
+	return pids
+}
+
+// WithoutProcesses returns a Spec whose device totals leave out the slots of
+// the given container PIDs. HAMi-core clears a slot's status when its process
+// exits normally, but not when the process ends with _exit or a signal.
+func (s Spec) WithoutProcesses(pids []int32) Spec {
+	exited := make(map[int32]struct{}, len(pids))
+	for _, pid := range pids {
+		exited[pid] = struct{}{}
+	}
+	return Spec{sr: s.sr, exited: exited}
+}
+
 func (s Spec) DeviceMemoryContextSize(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].contextSize
@@ -120,7 +161,7 @@ func (s Spec) DeviceMemoryContextSize(idx int) uint64 {
 func (s Spec) DeviceMemoryModuleSize(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].moduleSize
@@ -131,7 +172,7 @@ func (s Spec) DeviceMemoryModuleSize(idx int) uint64 {
 func (s Spec) DeviceMemoryBufferSize(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].bufferSize
@@ -142,7 +183,7 @@ func (s Spec) DeviceMemoryBufferSize(idx int) uint64 {
 func (s Spec) DeviceMemoryOffset(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].offset
@@ -153,7 +194,7 @@ func (s Spec) DeviceMemoryOffset(idx int) uint64 {
 func (s Spec) DeviceMemoryTotal(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].total
@@ -164,7 +205,7 @@ func (s Spec) DeviceMemoryTotal(idx int) uint64 {
 func (s Spec) DeviceSmUtil(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.deviceUtil[idx].smUtil

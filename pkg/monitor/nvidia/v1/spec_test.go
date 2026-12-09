@@ -17,6 +17,7 @@ limitations under the License.
 package v1
 
 import (
+	"reflect"
 	"sync"
 	"testing"
 	"unsafe"
@@ -1421,5 +1422,56 @@ func TestSpec_CorruptProcnumIsClamped(t *testing.T) {
 			assert.Equal(t, tt.expected, s.DeviceMemoryTotal(0))
 			assert.Equal(t, tt.expected, s.DeviceSmUtil(0))
 		})
+	}
+}
+
+func TestSpec_BusyProcesses(t *testing.T) {
+	sr := &sharedRegionT{num: 2, procnum: 5}
+	sr.procs[0] = shrregProcSlotT{pid: 10, status: 1}
+	sr.procs[0].used[1].total = 100
+	sr.procs[1] = shrregProcSlotT{pid: 20, status: 1}
+	sr.procs[1].deviceUtil[0].smUtil = 30
+	sr.procs[2] = shrregProcSlotT{pid: 30, status: 1} // no context yet
+	sr.procs[3] = shrregProcSlotT{pid: 40, status: 0} // exited normally
+	sr.procs[3].used[0].total = 100
+	sr.procs[4] = shrregProcSlotT{pid: 0, status: 1} // pid not set
+	sr.procs[4].used[0].total = 100
+	sr.procs[5] = shrregProcSlotT{pid: 60, status: 1} // beyond procnum
+	sr.procs[5].used[0].total = 100
+	got := Spec{sr: sr}.BusyProcesses()
+	if !reflect.DeepEqual(got, []int32{10, 20}) {
+		t.Errorf("BusyProcesses() = %v, want [10 20]", got)
+	}
+}
+
+// WithoutProcesses leaves the listed slots out of every total and keeps the
+// shared region and the original Spec unchanged.
+func TestSpec_WithoutProcesses(t *testing.T) {
+	sr := &sharedRegionT{num: 1, procnum: 3}
+	set := func(i int, pid, status int32, v uint64) {
+		sr.procs[i].pid = pid
+		sr.procs[i].status = status
+		sr.procs[i].used[0] = deviceMemory{contextSize: v, moduleSize: v, bufferSize: v, offset: v, total: v}
+		sr.procs[i].deviceUtil[0].smUtil = v
+	}
+	set(0, 10, 1, 1)
+	set(1, 20, 1, 10)
+	set(2, 30, 0, 100)
+	s := Spec{sr: sr}
+	w := s.WithoutProcesses([]int32{20, 99})
+	for name, got := range map[string][2]uint64{
+		"context": {w.DeviceMemoryContextSize(0), s.DeviceMemoryContextSize(0)},
+		"module":  {w.DeviceMemoryModuleSize(0), s.DeviceMemoryModuleSize(0)},
+		"buffer":  {w.DeviceMemoryBufferSize(0), s.DeviceMemoryBufferSize(0)},
+		"offset":  {w.DeviceMemoryOffset(0), s.DeviceMemoryOffset(0)},
+		"total":   {w.DeviceMemoryTotal(0), s.DeviceMemoryTotal(0)},
+		"sm util": {w.DeviceSmUtil(0), s.DeviceSmUtil(0)},
+	} {
+		if got != [2]uint64{1, 11} {
+			t.Errorf("%s: without = %d, original = %d; want 1 and 11", name, got[0], got[1])
+		}
+	}
+	if sr.procs[1].status != 1 {
+		t.Error("WithoutProcesses changed the shared region")
 	}
 }
