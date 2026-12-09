@@ -1562,3 +1562,50 @@ hami_vgpu_core_allocated_ratio{device_uuid="teco-0",namespace="default",node="no
 		t.Fatalf("unexpected collecting result:\n%s", err)
 	}
 }
+
+func TestCoreMaskMetricsSkipUnknownDevice(t *testing.T) {
+	// The pod still holds a Tecorigin card, but the card's node is no longer in
+	// the snapshot (the node was removed before its pods). Without the card's
+	// capacity the mask 0b1100 cannot be turned into a percentage, so no core
+	// sample is reported for the container, while memory still is.
+	prevDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = prevDevices })
+	device.DevicesMap = map[string]device.Devices{
+		tecorigin.TecoDevice: tecorigin.InitTecoDevice(tecorigin.TecoConfig{}),
+	}
+
+	pm := device.NewPodManager()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "teco-pod", Namespace: "default", UID: k8stypes.UID("uid-teco")},
+	}
+	pm.AddPod(pod, "node-gone", device.PodDevices{
+		tecorigin.TecoDevice: device.PodSingleDevice{
+			device.ContainerDevices{
+				{UUID: "teco-0", Type: tecorigin.TecoDevice, Usedmem: 256, Usedcores: 0b1100},
+			},
+		},
+	})
+
+	collector := ClusterManagerCollector{
+		ClusterManager: &ClusterManager{LegacyMetrics: false},
+		metricsProvider: &fakeMetricsProvider{
+			nodeUsage:    map[string]*schedulerpkg.NodeUsage{},
+			quotaManager: device.NewQuotaManager(),
+			podManager:   pm,
+		},
+	}
+
+	want := `
+# HELP hami_vgpu_memory_allocated_bytes vGPU memory allocated from a pod
+# TYPE hami_vgpu_memory_allocated_bytes gauge
+hami_vgpu_memory_allocated_bytes{device_uuid="teco-0",namespace="default",node="node-gone",pod="teco-pod"} 2.68435456e+08
+`
+	if err := promtestutil.CollectAndCompare(
+		collector,
+		strings.NewReader(want),
+		"hami_vgpu_core_allocated_ratio",
+		"hami_vgpu_memory_allocated_bytes",
+	); err != nil {
+		t.Fatalf("unexpected collecting result:\n%s", err)
+	}
+}

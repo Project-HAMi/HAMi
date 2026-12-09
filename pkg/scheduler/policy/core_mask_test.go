@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/tecorigin"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -72,6 +73,59 @@ func TestComputeScoreCountsMaskedCores(t *testing.T) {
 		ds.ComputeScore(device.ContainerDeviceRequests{}, weights)
 		if ds.Score != want {
 			t.Errorf("used cores %04b: score = %v, want %v", mask, ds.Score, want)
+		}
+	}
+}
+
+// registerNeuron makes the AWS Neuron backend, whose Usedcores and Totalcore
+// are core bit masks, visible through device.GetDevices for the test.
+func registerNeuron(t *testing.T) {
+	t.Helper()
+	prev := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = prev })
+	device.DevicesMap = map[string]device.Devices{
+		awsneuron.AWSNeuronDevice: awsneuron.InitAWSNeuronDevice(awsneuron.AWSNeuronConfig{}),
+	}
+}
+
+// neuronCard mirrors what the AWS Neuron backend reports: a 2-core device
+// with no device memory (Devmem is 0). One core is in use; usedMask says which.
+func neuronCard(usedMask int64) *device.DeviceUsage {
+	return &device.DeviceUsage{
+		ID:           "neuron-0",
+		Count:        2,
+		Used:         1,
+		Totalcore:    0b11,
+		Usedcores:    usedMask,
+		Totalmem:     0,
+		Type:         awsneuron.AWSNeuronDevice,
+		DeviceVendor: awsneuron.AWSNeuronCommonWord,
+	}
+}
+
+func TestComputeDefaultScoreWithoutDeviceMemory(t *testing.T) {
+	registerNeuron(t)
+	// 1 of 2 slots and 1 of 2 cores are in use; memory is not reported.
+	want := float32(util.Weight) * (0.5 + 0.5)
+	for _, mask := range []int64{0b01, 0b10} {
+		ns := &NodeScore{NodeID: "n"}
+		ns.ComputeDefaultScore(DeviceUsageList{DeviceLists: []*DeviceListsScore{{Device: neuronCard(mask)}}})
+		if ns.Score != want {
+			t.Errorf("used cores %02b: score = %v, want %v", mask, ns.Score, want)
+		}
+	}
+}
+
+func TestComputeScoreWithoutDeviceMemory(t *testing.T) {
+	registerNeuron(t)
+	weights := util.DeviceScoringWeights{Slot: 1, Core: 1, Memory: 1}
+	// No request: 1 of 2 slots and 1 of 2 cores are in use; memory is not reported.
+	want := float32(util.Weight) * (0.5 + 0.5)
+	for _, mask := range []int64{0b01, 0b10} {
+		ds := &DeviceListsScore{Device: neuronCard(mask)}
+		ds.ComputeScore(device.ContainerDeviceRequests{}, weights)
+		if ds.Score != want {
+			t.Errorf("used cores %02b: score = %v, want %v", mask, ds.Score, want)
 		}
 	}
 }

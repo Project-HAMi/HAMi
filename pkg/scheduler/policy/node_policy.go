@@ -169,13 +169,19 @@ func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 		totalCore += device.CoreCount(deviceLists.Device.DeviceVendor, deviceLists.Device.Totalcore)
 		totalMem += deviceLists.Device.Totalmem
 	}
-	if total == 0 || totalCore == 0 || totalMem == 0 {
+	if total == 0 || totalCore == 0 {
 		ns.Score = 0
 		return
 	}
 	useScore := float32(used) / float32(total)
 	coreScore := float32(usedCore) / float32(totalCore)
-	memScore := float32(usedMem) / float32(totalMem)
+	// Some backends (AWS Neuron) do not report device memory. Leave the
+	// memory term out instead of zeroing the whole score, so slot and core
+	// usage still rank the node.
+	memScore := float32(0)
+	if totalMem > 0 {
+		memScore = float32(usedMem) / float32(totalMem)
+	}
 	ns.Score = float32(util.Weight) * (useScore + coreScore + memScore)
 	klog.V(2).Infof("node %s computer default score is %f", ns.NodeID, ns.Score)
 }

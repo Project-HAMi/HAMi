@@ -518,9 +518,16 @@ func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.M
 					if err := sendMetric(ch, ctrvGPUdeviceAllocatedMemoryDesc, prometheus.GaugeValue, usedMemBytes, containerLabels...); err != nil {
 						klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedMemoryDesc metric: %v", err)
 					}
-					_, ctrCoreAllocated := normalizeCoreMetrics(meta.deviceType, meta.totalcore, ctrdevval.Usedcores)
-					if err := sendMetric(ch, ctrvGPUdeviceAllocatedCoreDesc, prometheus.GaugeValue, ctrCoreAllocated, containerLabels...); err != nil {
-						klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedCoreDesc metric: %v", err)
+					// A core-mask backend's Usedcores can only be turned into a percentage
+					// with the device's capacity. When the device is no longer in the
+					// snapshot (its node was removed before its pods), skip the sample
+					// rather than report a raw mask in a percentage metric.
+					_, coreMask := device.GetDevices()[ctrdevval.Type].(device.CoreMaskAccounting)
+					if found || !coreMask {
+						_, ctrCoreAllocated := normalizeCoreMetrics(meta.deviceType, meta.totalcore, ctrdevval.Usedcores)
+						if err := sendMetric(ch, ctrvGPUdeviceAllocatedCoreDesc, prometheus.GaugeValue, ctrCoreAllocated, containerLabels...); err != nil {
+							klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedCoreDesc metric: %v", err)
+						}
 					}
 					if legacy {
 						legacyLabels := []string{val.Namespace, val.NodeID, val.Name, fmt.Sprint(ctridx), ctrdevval.UUID}
