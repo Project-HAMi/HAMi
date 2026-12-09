@@ -198,7 +198,7 @@ func (ds *DeviceListsScore) DeepCopy() *DeviceListsScore {
 }
 
 func (ds *DeviceListsScore) ComputeScore(requests device.ContainerDeviceRequests, weights util.DeviceScoringWeights) {
-	if ds.Device == nil || ds.Device.Count == 0 || ds.Device.Totalcore == 0 || ds.Device.Totalmem == 0 {
+	if ds.Device == nil || ds.Device.Count == 0 || ds.Device.Totalcore == 0 {
 		ds.Score = 0
 		return
 	}
@@ -232,8 +232,15 @@ func (ds *DeviceListsScore) ComputeScore(requests device.ContainerDeviceRequests
 	klog.V(2).Infof("device %s user %d, userCore %d, userMem %d,", ds.Device.ID, ds.Device.Used, ds.Device.Usedcores, ds.Device.Usedmem)
 
 	usedScore := float32(request+ds.Device.Used) / float32(ds.Device.Count)
-	coreScore := float32(core+ds.Device.Usedcores) / float32(ds.Device.Totalcore)
-	memScore := float32(mem+ds.Device.Usedmem) / float32(ds.Device.Totalmem)
+	usedCores := device.CoreCount(ds.Device.DeviceVendor, ds.Device.Usedcores)
+	totalCores := device.CoreCount(ds.Device.DeviceVendor, ds.Device.Totalcore)
+	coreScore := float32(core+usedCores) / float32(totalCores)
+	// Some backends (AWS Neuron) do not report device memory; leave the
+	// memory term out instead of zeroing the whole score.
+	memScore := float32(0)
+	if ds.Device.Totalmem > 0 {
+		memScore = float32(mem+ds.Device.Usedmem) / float32(ds.Device.Totalmem)
+	}
 	ds.Score = float32(util.Weight) * (float32(weights.Slot)*usedScore + float32(weights.Core)*coreScore + float32(weights.Memory)*memScore)
 	klog.V(2).Infof("device %s computer score is %f", ds.Device.ID, ds.Score)
 }
