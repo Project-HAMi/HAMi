@@ -557,7 +557,8 @@ func (dev *NvidiaGPUDevices) defaultExclusiveCoreIfNeeded(ctr *corev1.Container)
 	}
 
 	countName := corev1.ResourceName(dev.config.ResourceCountName)
-	if countName == "" || !resourcePresent(ctr, countName) {
+	count, present := resourceQuantity(ctr, countName)
+	if !present || count.IsZero() {
 		return false
 	}
 
