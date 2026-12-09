@@ -403,6 +403,15 @@ func TestClientDeliveryRejectsAlteredReservedInitializer(t *testing.T) {
 		"executable mount": func(c *corev1.Container) {
 			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/usr/bin/nvidia-smi"})
 		},
+		"extended resource limit": func(c *corev1.Container) {
+			c.Resources.Limits = corev1.ResourceList{"example.com/gpu": resource.MustParse("1")}
+		},
+		"extended resource request": func(c *corev1.Container) {
+			c.Resources.Requests = corev1.ResourceList{"example.com/gpu": resource.MustParse("1")}
+		},
+		"resource claim": func(c *corev1.Container) {
+			c.Resources.Claims = []corev1.ResourceClaim{{Name: "claim"}}
+		},
 		"unexpected field":   func(c *corev1.Container) { c.Stdin = true },
 		"pull never":         func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullNever },
 		"termination path":   func(c *corev1.Container) { c.TerminationMessagePath = "/other" },
@@ -443,6 +452,10 @@ func TestClientDeliveryReadmissionWithAdmissionMutations(t *testing.T) {
 		"empty resource maps": func(c *corev1.Container) {
 			c.Resources.Requests = corev1.ResourceList{}
 			c.Resources.Limits = corev1.ResourceList{}
+		},
+		"standard resource defaults": func(c *corev1.Container) {
+			c.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("128Mi"), corev1.ResourceEphemeralStorage: resource.MustParse("1Gi")}
+			c.Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("256Mi"), corev1.ResourceEphemeralStorage: resource.MustParse("2Gi")}
 		},
 		"AlwaysPullImages": func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullAlways },
 		"LimitRanger": func(c *corev1.Container) {

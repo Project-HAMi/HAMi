@@ -113,8 +113,20 @@ func clientDeliveryContainer() corev1.Container {
 // sameClientDelivery compares the initializer after normalizing known admission changes.
 func sameClientDelivery(actual, expected corev1.Container) bool {
 	actual = *actual.DeepCopy()
-	// LimitRanger and other admission plugins can set resource requirements.
-	actual.Resources = expected.Resources
+	expected = *expected.DeepCopy()
+	// LimitRanger can default these standard resources; compare all others.
+	for _, resources := range []*corev1.ResourceRequirements{&actual.Resources, &expected.Resources} {
+		for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+			delete(resources.Requests, name)
+			delete(resources.Limits, name)
+		}
+		if len(resources.Requests) == 0 {
+			resources.Requests = nil
+		}
+		if len(resources.Limits) == 0 {
+			resources.Limits = nil
+		}
+	}
 	if actual.ImagePullPolicy != "" && actual.ImagePullPolicy != corev1.PullAlways && actual.ImagePullPolicy != corev1.PullIfNotPresent {
 		return false
 	}
