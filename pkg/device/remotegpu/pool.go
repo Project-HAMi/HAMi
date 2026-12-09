@@ -454,6 +454,8 @@ func (p *pool) refresh(ctx context.Context) {
 	// not make the allocations of its running Pods appear released.
 	var inUse map[string]map[string]share
 	var taken map[string]bool
+	// claims maps each listed pod to the endpoint it holds.
+	var claims map[string]string
 	// listed says the pod list actually ran. A booking is only expired against
 	// a list that happened; expiring it against one that failed would hand a
 	// bound pod's card to a second pod.
@@ -461,7 +463,7 @@ func (p *pool) refresh(ctx context.Context) {
 	if len(nodes) == 0 {
 		inUse, taken = map[string]map[string]share{}, map[string]bool{}
 	} else {
-		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken)
+		inUse, taken, claims, listed = reservations(ctx, previousInUse, previousTaken)
 	}
 	if !listed {
 		// Only unchanged servers covered by a successful Pod list can keep
@@ -542,8 +544,11 @@ func (p *pool) refresh(ctx context.Context) {
 				delete(p.held, id)
 			}
 		}
+		// Like a card, an endpoint stays booked until its own pod is listed
+		// holding it. Its server is created before the pod binds and can be
+		// listed first, then fail or be removed before the pod is listed.
 		for pod, h := range p.heldEndpoints {
-			if p.taken[h.endpoint] || (time.Since(h.at) > heldTTL && !p.binding[pod]) {
+			if claims[pod] == h.endpoint || (time.Since(h.at) > heldTTL && !p.binding[pod]) {
 				delete(p.heldEndpoints, pod)
 			}
 		}
@@ -640,17 +645,19 @@ func decodeNodeGPUs(n *corev1.Node) ([]*device.DeviceInfo, error) {
 // reservations reads back every allocation the scheduler has already written
 // into a pod annotation, so a device booked for a pod on one client node is not
 // handed out again to a pod landing on another. It also collects the endpoints
-// that client pods and their Lupine servers hold. previous and previousTaken
-// are returned unchanged on a list error, so a transient API error does not
-// free every reservation, and the last return says whether the list ran at all.
-func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool) (map[string]map[string]share, map[string]bool, bool) {
+// that client pods and their Lupine servers hold, and by pod key the endpoint
+// each listed pod holds. previous and previousTaken are returned unchanged on a
+// list error, so a transient API error does not free every reservation, and the
+// last return says whether the list ran at all.
+func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool) (map[string]map[string]share, map[string]bool, map[string]string, bool) {
 	pods, err := listPods(ctx)
 	if err != nil {
 		klog.ErrorS(err, "remotegpu: failed to list pods, keeping previous reservations")
-		return previous, previousTaken, false
+		return previous, previousTaken, nil, false
 	}
 	held := map[string]map[string]share{}
 	taken := map[string]bool{}
+	claims := map[string]string{}
 	for i := range pods {
 		pod := &pods[i]
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
@@ -668,6 +675,7 @@ func reservations(ctx context.Context, previous map[string]map[string]share, pre
 		// long as it runs, even after its client is gone.
 		if ep := pod.Annotations[LupineServerAnno]; ep != "" {
 			taken[ep] = true
+			claims[podKey(pod)] = ep
 		}
 		for id, g := range podShares(pod) {
 			if held[id] == nil {
@@ -677,7 +685,7 @@ func reservations(ctx context.Context, previous map[string]map[string]share, pre
 			held[id][podKey(pod)] = g
 		}
 	}
-	return held, taken, true
+	return held, taken, claims, true
 }
 
 // podShares reads what a pod holds of each card from its allocation

@@ -1283,7 +1283,7 @@ func TestPool_EndpointBookingLastsUntilThePodListHasIt(t *testing.T) {
 	p.refreshNow(context.Background())
 	assert.Equal(t, len(p.heldEndpoints), 1, "the pod list has not caught up")
 	pods = []corev1.Pod{{
-		ObjectMeta: metav1.ObjectMeta{Name: "x", Annotations: map[string]string{LupineServerAnno: ep}},
+		ObjectMeta: metav1.ObjectMeta{Name: "x", UID: "x", Annotations: map[string]string{LupineServerAnno: ep}},
 		Spec:       corev1.PodSpec{NodeName: "cpu-1"},
 	}}
 	p.forcedAt = time.Time{}
@@ -1339,4 +1339,70 @@ func TestPool_PinnedBookingOutlivesHeldTTL(t *testing.T) {
 		assert.Equal(t, len(p.heldEndpoints), 0)
 	}
 	assert.Assert(t, !p.pin("uid-p"), "nothing left to pin")
+}
+
+// Bind starts a pod's server before it binds the pod, so the pod list can show
+// the server holding the endpoint while the pod itself is not placed yet. The
+// server can then fail or be removed before the pod is listed; the endpoint
+// must stay booked for the pod until the list shows the pod holding it.
+func TestPool_EndpointStaysBookedUntilItsOwnPodIsListed(t *testing.T) {
+	var pods []corev1.Pod
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	listPods = func(context.Context) ([]corev1.Pod, error) { return pods, nil }
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	refresh := func() {
+		p.forcedAt = time.Time{}
+		p.refreshNow(context.Background())
+	}
+	withEndpoint := func(uid, node, ep string, phase corev1.PodPhase) corev1.Pod {
+		return corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: uid, UID: types.UID(uid), Annotations: map[string]string{LupineServerAnno: ep}},
+			Spec:       corev1.PodSpec{NodeName: node},
+			Status:     corev1.PodStatus{Phase: phase},
+		}
+	}
+
+	for _, gone := range []string{"failed", "removed"} {
+		t.Run(gone, func(t *testing.T) {
+			p.hold("uid-p", "gpu-a/GPU-1")
+			ep, ok := p.assignEndpoint("gpu-a", "uid-p")
+			assert.Assert(t, ok)
+			assert.Assert(t, p.pin("uid-p"))
+
+			// The server is listed; the pod still waits in Bind.
+			pods = []corev1.Pod{withEndpoint("uid-p", "", ep, corev1.PodPending), withEndpoint("server-p", "gpu-a", ep, corev1.PodRunning)}
+			refresh()
+			if gone == "failed" {
+				pods[1].Status.Phase = corev1.PodFailed
+			} else {
+				pods = pods[:1]
+			}
+			refresh()
+			other, ok := p.assignEndpoint("gpu-a", "uid-q")
+			assert.Assert(t, ok)
+			assert.Assert(t, other != ep, "the endpoint of a pod still in Bind went to another pod")
+
+			// After Bind, until the pod list shows the pod placed.
+			p.unpin("uid-p", true)
+			refresh()
+			other, _ = p.assignEndpoint("gpu-a", "uid-q")
+			assert.Assert(t, other != ep, "the endpoint of a bound pod not listed yet went to another pod")
+
+			// Once the pod is listed holding it, the pod list keeps it taken.
+			pods = []corev1.Pod{withEndpoint("uid-p", "cpu-1", ep, corev1.PodRunning)}
+			refresh()
+			p.mu.Lock()
+			_, booked := p.heldEndpoints["uid-p"]
+			p.mu.Unlock()
+			assert.Assert(t, !booked, "the listed pod's booking is dropped")
+			other, _ = p.assignEndpoint("gpu-a", "uid-q")
+			assert.Assert(t, other != ep, "the listed pod holds it")
+
+			p.release("uid-p")
+			p.release("uid-q")
+			pods = nil
+			refresh()
+		})
+	}
 }
