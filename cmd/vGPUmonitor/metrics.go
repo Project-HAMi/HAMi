@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -50,6 +51,22 @@ type ClusterManager struct {
 // ClusterManagerCollector implements the Collector interface.
 type ClusterManagerCollector struct {
 	ClusterManager *ClusterManager
+	nvml           *gpuNVML
+}
+
+// gpuNVML contains the library calls needed to enumerate GPUs.
+type gpuNVML struct {
+	init          func() nvml.Return
+	shutdown      func() nvml.Return
+	deviceCount   func() (int, nvml.Return)
+	deviceByIndex func(int) (nvml.Device, nvml.Return)
+}
+
+func (cc ClusterManagerCollector) gpuLibrary() gpuNVML {
+	if cc.nvml != nil {
+		return *cc.nvml
+	}
+	return gpuNVML{nvml.Init, nvml.Shutdown, nvml.DeviceGetCount, nvml.DeviceGetHandleByIndex}
 }
 
 // Descriptors used by the ClusterManagerCollector below.
@@ -282,24 +299,24 @@ func (cc ClusterManagerCollector) collectGPUInfo(ch chan<- prometheus.Metric) er
 	if err := cc.initNVML(); err != nil {
 		return err
 	}
-	defer nvml.Shutdown()
+	defer cc.gpuLibrary().shutdown()
 
 	devnum, err := cc.getDeviceCount()
 	if err != nil {
 		return err
 	}
 
+	var errs []error
 	for ii := range devnum {
 		if err := cc.collectGPUDeviceMetrics(ch, ii); err != nil {
-			klog.Error("Failed to collect metrics for GPU device ", ii, ": ", err)
+			errs = append(errs, fmt.Errorf("GPU device %d: %w", ii, err))
 		}
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 func (cc ClusterManagerCollector) initNVML() error {
-	nvret := nvml.Init()
+	nvret := cc.gpuLibrary().init()
 	if nvret != nvml.SUCCESS {
 		return fmt.Errorf("nvml Init err: %s", nvml.ErrorString(nvret))
 	}
@@ -307,7 +324,7 @@ func (cc ClusterManagerCollector) initNVML() error {
 }
 
 func (cc ClusterManagerCollector) getDeviceCount() (int, error) {
-	devnum, nvret := nvml.DeviceGetCount()
+	devnum, nvret := cc.gpuLibrary().deviceCount()
 	if nvret != nvml.SUCCESS {
 		return 0, fmt.Errorf("nvml GetDeviceCount err: %s", nvml.ErrorString(nvret))
 	}
@@ -349,41 +366,31 @@ func (cc ClusterManagerCollector) resolveGPUDeviceIdentity(hdev nvml.Device) (gp
 }
 
 func (cc ClusterManagerCollector) collectGPUDeviceMetrics(ch chan<- prometheus.Metric, index int) error {
-	hdev, nvret := nvml.DeviceGetHandleByIndex(index)
+	hdev, nvret := cc.gpuLibrary().deviceByIndex(index)
 	if nvret != nvml.SUCCESS {
 		return fmt.Errorf("nvml DeviceGetHandleByIndex err: %s", nvml.ErrorString(nvret))
 	}
 
+	return cc.collectGPUDeviceMetricsForDevice(ch, hdev, index)
+}
+
+func (cc ClusterManagerCollector) collectGPUDeviceMetricsForDevice(ch chan<- prometheus.Metric, hdev nvml.Device, index int) error {
 	identity, err := cc.resolveGPUDeviceIdentity(hdev)
 	if err != nil {
 		return err
 	}
 
-	// Each collector below is independent: a failure in one (e.g.
-	// temperature, which not every GPU/driver combination supports) must not
-	// prevent the others (e.g. power, ECC) from being collected for this
-	// device, so failures are logged rather than returned.
-	if err := cc.collectGPUMemoryMetrics(ch, hdev, index, identity); err != nil {
-		klog.Errorf("Failed to collect GPU memory metrics for device %d: %v", index, err)
+	// Keep collecting independent metrics even if one NVML query fails.
+	var errs []error
+	for _, collect := range []func(chan<- prometheus.Metric, nvml.Device, int, gpuDeviceIdentity) error{
+		cc.collectGPUMemoryMetrics, cc.collectGPUUtilizationMetrics,
+		cc.collectGPUTemperatureMetrics, cc.collectGPUPowerMetrics, cc.collectGPUEccErrorMetrics,
+	} {
+		if err := collect(ch, hdev, index, identity); err != nil {
+			errs = append(errs, err)
+		}
 	}
-
-	if err := cc.collectGPUUtilizationMetrics(ch, hdev, index, identity); err != nil {
-		klog.Errorf("Failed to collect GPU utilization metrics for device %d: %v", index, err)
-	}
-
-	if err := cc.collectGPUTemperatureMetrics(ch, hdev, index, identity); err != nil {
-		klog.Errorf("Failed to collect GPU temperature metrics for device %d: %v", index, err)
-	}
-
-	if err := cc.collectGPUPowerMetrics(ch, hdev, index, identity); err != nil {
-		klog.Errorf("Failed to collect GPU power metrics for device %d: %v", index, err)
-	}
-
-	if err := cc.collectGPUEccErrorMetrics(ch, hdev, index, identity); err != nil {
-		klog.Errorf("Failed to collect GPU ECC error metrics for device %d: %v", index, err)
-	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 func (cc ClusterManagerCollector) collectGPUMemoryMetrics(ch chan<- prometheus.Metric, hdev nvml.Device, index int, identity gpuDeviceIdentity) error {
@@ -469,6 +476,7 @@ func (cc ClusterManagerCollector) collectGPUPowerMetrics(ch chan<- prometheus.Me
 }
 
 func (cc ClusterManagerCollector) collectGPUEccErrorMetrics(ch chan<- prometheus.Metric, hdev nvml.Device, index int, identity gpuDeviceIdentity) error {
+	var errs []error
 	for _, entry := range []struct {
 		errorType nvml.MemoryErrorType
 		label     string
@@ -482,7 +490,7 @@ func (cc ClusterManagerCollector) collectGPUEccErrorMetrics(ch chan<- prometheus
 			continue
 		}
 		if nvret != nvml.SUCCESS {
-			klog.Errorf("nvml GetTotalEccErrors (%s) err for device %d: %s", entry.label, index, nvml.ErrorString(nvret))
+			errs = append(errs, fmt.Errorf("nvml GetTotalEccErrors (%s) for device %d: %s", entry.label, index, nvml.ErrorString(nvret)))
 			continue
 		}
 
@@ -491,7 +499,7 @@ func (cc ClusterManagerCollector) collectGPUEccErrorMetrics(ch chan<- prometheus
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheus.Metric) error {
