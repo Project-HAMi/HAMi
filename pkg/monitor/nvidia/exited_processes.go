@@ -221,7 +221,7 @@ func siblingContainerIDs(pod *corev1.Pod, name string) map[string]struct{} {
 	if pod == nil {
 		return ids
 	}
-	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses, pod.Status.EphemeralContainerStatuses} {
 		for _, status := range statuses {
 			if status.Name == name {
 				continue

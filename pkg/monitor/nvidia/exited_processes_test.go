@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -444,8 +445,12 @@ func TestSiblingContainerIDs(t *testing.T) {
 	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses,
 		corev1.ContainerStatus{Name: "waiting"},
 		corev1.ContainerStatus{Name: "bad", ContainerID: "containerd://not-an-id"})
+	debugCID := strings.Repeat("d", 64)
+	pod.Status.EphemeralContainerStatuses = []corev1.ContainerStatus{{Name: "debugger", ContainerID: "containerd://" + debugCID}}
 	got := siblingContainerIDs(pod, "main")
-	if _, ok := got[otherCID]; !ok || len(got) != 1 {
-		t.Errorf("siblingContainerIDs = %v, want only %s", got, otherCID)
+	_, init := got[otherCID]
+	_, debug := got[debugCID]
+	if !init || !debug || len(got) != 2 {
+		t.Errorf("siblingContainerIDs = %v, want %s and %s", got, otherCID, debugCID)
 	}
 }
