@@ -61,8 +61,9 @@ type ProcessInventory struct {
 	// devicePIDs lists the PIDs of the processes NVML reports on a GPU.
 	devicePIDs func(uuid string) (map[uint32]struct{}, error)
 	// readProcess reads the procfs entry of a PID that devicePIDs returned.
+	// It is read for every lookup: a cached entry could describe an earlier
+	// process with the same PID.
 	readProcess func(pid uint32) (gpuProcess, error)
-	processes   map[uint32]gpuProcess
 	shutdown    func()
 }
 
@@ -106,7 +107,6 @@ func newProcessInventory(devicePIDs func(string) (map[uint32]struct{}, error), r
 	return &ProcessInventory{
 		devicePIDs:  devicePIDs,
 		readProcess: readProcess,
-		processes:   map[uint32]gpuProcess{},
 		shutdown:    shutdown,
 	}
 }
@@ -123,20 +123,30 @@ func (inv *ProcessInventory) Close() {
 // container's Pod; its status tells the other containers of the Pod apart. When
 // that cannot be decided it returns an error and the caller keeps c.Info.
 func (inv *ProcessInventory) LiveUsage(c *ContainerUsage, pod *corev1.Pod) (UsageInfo, error) {
+	// The slots are copied before NVML is asked, and the totals come from that
+	// copy: a process NVML does not list had no context left when the copy was
+	// taken, while one that creates a context again later is counted live.
+	var snapshot UsageInfo
 	var busy []int32
 	switch s := c.Info.(type) {
 	case v1.Spec:
-		busy = s.BusyProcesses()
+		if len(s.BusyProcesses()) == 0 {
+			return c.Info, nil
+		}
+		frozen := s.Snapshot()
+		snapshot, busy = frozen, frozen.BusyProcesses()
 	case v0.Spec:
-		busy = s.BusyProcesses()
+		if len(s.BusyProcesses()) == 0 {
+			return c.Info, nil
+		}
+		frozen := s.Snapshot()
+		snapshot, busy = frozen, frozen.BusyProcesses()
 	default:
 		return c.Info, nil
 	}
 	if len(busy) == 0 {
 		return c.Info, nil
 	}
-	// Busy slots are read before NVML is asked, so a process that is still
-	// running when NVML answers holds the context that gave it that usage.
 	running, err := inv.runningProcesses(c, siblingContainerIDs(pod, c.ContainerName))
 	if err != nil {
 		return c.Info, err
@@ -151,7 +161,7 @@ func (inv *ProcessInventory) LiveUsage(c *ContainerUsage, pod *corev1.Pod) (Usag
 		return c.Info, nil
 	}
 	klog.V(4).InfoS("Leaving out HAMi-core slots of exited processes", "podUID", c.PodUID, "container", c.ContainerName, "pids", exited)
-	switch s := c.Info.(type) {
+	switch s := snapshot.(type) {
 	case v1.Spec:
 		return s.WithoutProcesses(exited), nil
 	case v0.Spec:
@@ -177,8 +187,17 @@ func (inv *ProcessInventory) runningProcesses(c *ContainerUsage, siblings map[st
 			return nil, err
 		}
 		for pid := range pids {
-			p, err := inv.process(pid)
+			p, err := inv.readProcess(pid)
 			if processExited(err) {
+				// procfs mounted with hidepid hides other users' processes.
+				// Only a PID NVML no longer lists has exited.
+				current, err := inv.devicePIDs(uuid)
+				if err != nil {
+					return nil, err
+				}
+				if _, listed := current[pid]; listed {
+					return nil, fmt.Errorf("PID %d is on the GPU but not visible in procfs", pid)
+				}
 				continue
 			}
 			if err != nil {
@@ -232,17 +251,6 @@ func siblingContainerIDs(pod *corev1.Pod, name string) map[string]struct{} {
 		}
 	}
 	return ids
-}
-
-func (inv *ProcessInventory) process(pid uint32) (gpuProcess, error) {
-	if p, ok := inv.processes[pid]; ok {
-		return p, nil
-	}
-	p, err := inv.readProcess(pid)
-	if err == nil {
-		inv.processes[pid] = p
-	}
-	return p, err
 }
 
 // containerDeviceUUIDs returns the GPUs recorded in a shared region.

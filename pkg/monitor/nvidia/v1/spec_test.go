@@ -1475,3 +1475,31 @@ func TestSpec_WithoutProcesses(t *testing.T) {
 		t.Error("WithoutProcesses changed the shared region")
 	}
 }
+
+// Snapshot freezes the process slots; later writes to the region do not change
+// its totals, and WithoutProcesses keeps the frozen slots.
+func TestSpec_Snapshot(t *testing.T) {
+	sr := &sharedRegionT{num: 1, procnum: 2}
+	sr.procs[0] = shrregProcSlotT{pid: 10, status: 1}
+	sr.procs[0].used[0].total = 100
+	sr.procs[1] = shrregProcSlotT{pid: 20, status: 1}
+	sr.procs[1].used[0].total = 1000
+	live := Spec{sr: sr}
+	snap := live.Snapshot()
+	sr.procs[0].used[0].total = 500
+	sr.procs[1].used[0].total = 3000
+	sr.procnum = 1
+	if got := snap.DeviceMemoryTotal(0); got != 1100 {
+		t.Errorf("snapshot total = %d, want 1100", got)
+	}
+	if got := snap.WithoutProcesses([]int32{20}).DeviceMemoryTotal(0); got != 100 {
+		t.Errorf("snapshot without 20 = %d, want 100", got)
+	}
+	if got := live.DeviceMemoryTotal(0); got != 500 {
+		t.Errorf("live total = %d, want 500", got)
+	}
+	empty := Spec{sr: &sharedRegionT{}}.Snapshot()
+	if got := empty.DeviceMemoryTotal(0); got != 0 {
+		t.Errorf("empty snapshot total = %d, want 0", got)
+	}
+}

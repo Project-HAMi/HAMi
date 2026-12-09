@@ -213,12 +213,6 @@ func TestLiveUsageLeavesOutExitedProcesses(t *testing.T) {
 			gpuPIDs: []uint32{1010},
 			want:    100,
 		},
-		{
-			name:      "process gone from procfs counts as exited",
-			processes: func(t *testing.T, root string) { fakeProcess(t, root, 1010, "1010\t10", mine) },
-			gpuPIDs:   []uint32{1010, 2020},
-			want:      100,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -452,5 +446,98 @@ func TestSiblingContainerIDs(t *testing.T) {
 	_, debug := got[debugCID]
 	if !init || !debug || len(got) != 2 {
 		t.Errorf("siblingContainerIDs = %v, want %s and %s", got, otherCID, debugCID)
+	}
+}
+
+// A PID NVML lists without a procfs entry has only exited if NVML stops
+// listing it. procfs mounted with hidepid hides other users' live processes.
+func TestLiveUsageRechecksPIDsMissingFromProcfs(t *testing.T) {
+	root := t.TempDir()
+	fakeProcess(t, root, 1010, "1010\t10", fmt.Sprintf(podCgroupFmt, testPodUID, testCID))
+	slots := []testSlot{{pid: 10, status: 1, total: []uint64{100}}, {pid: 20, status: 1, total: []uint64{1000}}}
+
+	// 2020 exits between the GPU inventory and the procfs read.
+	calls := 0
+	exiting := func(string) (map[uint32]struct{}, error) {
+		calls++
+		if calls == 1 {
+			return map[uint32]struct{}{1010: {}, 2020: {}}, nil
+		}
+		return map[uint32]struct{}{1010: {}}, nil
+	}
+	live, err := NewProcessInventoryForTest(exiting, root).LiveUsage(v1Usage([]string{testGPU}, slots...), testPod())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := live.DeviceMemoryTotal(0); got != 100 {
+		t.Errorf("exited PID: DeviceMemoryTotal = %d, want 100", got)
+	}
+
+	// 2020 stays listed but has no visible procfs entry.
+	hidden := func(string) (map[uint32]struct{}, error) {
+		return map[uint32]struct{}{1010: {}, 2020: {}}, nil
+	}
+	live, err = NewProcessInventoryForTest(hidden, root).LiveUsage(v1Usage([]string{testGPU}, slots...), testPod())
+	if err == nil {
+		t.Fatal("a listed PID hidden from procfs returned no error")
+	}
+	if got := live.DeviceMemoryTotal(0); got != 1100 {
+		t.Errorf("hidden PID: DeviceMemoryTotal = %d, want 1100", got)
+	}
+}
+
+// The totals come from the slots as they were before NVML was asked. A process
+// that had no context when NVML answered and allocates again right after is
+// counted on the next collection, not left out with its new usage.
+func TestLiveUsageCountsTheSlotsReadBeforeNVML(t *testing.T) {
+	root := t.TempDir()
+	fakeProcess(t, root, 1010, "1010\t10", fmt.Sprintf(podCgroupFmt, testPodUID, testCID))
+	region := regionBytes(v1Layout, []string{testGPU}, []testSlot{
+		{pid: 10, status: 1, total: []uint64{100}},
+		{pid: 20, status: 1, total: []uint64{1000}},
+	})
+	c := &ContainerUsage{PodUID: testPodUID, ContainerName: "main", Info: v1.CastSpec(region)}
+	slot := func(i int) []byte { return region[v1Layout.procs+i*v1Layout.slot:] }
+	total := func(i int) []byte { return slot(i)[v1Layout.used+v1Layout.totalOff:] }
+	inv := NewProcessInventoryForTest(func(string) (map[uint32]struct{}, error) {
+		// While NVML answers, PID 20 creates a context again and PID 10
+		// allocates more.
+		binary.LittleEndian.PutUint64(total(1), 3000)
+		binary.LittleEndian.PutUint64(total(0), 500)
+		return map[uint32]struct{}{1010: {}}, nil
+	}, root)
+	live, err := inv.LiveUsage(c, testPod())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := live.DeviceMemoryTotal(0); got != 100 {
+		t.Errorf("DeviceMemoryTotal = %d, want the 100 read before NVML", got)
+	}
+	if got := c.Info.DeviceMemoryTotal(0); got != 3500 {
+		t.Errorf("live DeviceMemoryTotal = %d, want 3500", got)
+	}
+}
+
+// procfs is read again for every container: a PID can be reused between the
+// GPU inventories of two containers.
+func TestLiveUsageRereadsProcfsForEveryContainer(t *testing.T) {
+	root := t.TempDir()
+	fakeProcess(t, root, 1010, "1010\t10", fmt.Sprintf(podCgroupFmt, otherPodUID, testCID))
+	inv := NewProcessInventoryForTest(func(string) (map[uint32]struct{}, error) {
+		return map[uint32]struct{}{1010: {}}, nil
+	}, root)
+	other := v1Usage([]string{testGPU}, testSlot{pid: 10, status: 1, total: []uint64{100}})
+	other.PodUID = otherPodUID
+	if _, err := inv.LiveUsage(other, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Host PID 1010 is now a process of this container.
+	fakeProcess(t, root, 1010, "1010\t10", fmt.Sprintf(podCgroupFmt, testPodUID, testCID))
+	live, err := inv.LiveUsage(v1Usage([]string{testGPU}, testSlot{pid: 10, status: 1, total: []uint64{100}}), testPod())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := live.DeviceMemoryTotal(0); got != 100 {
+		t.Errorf("DeviceMemoryTotal = %d, want 100", got)
 	}
 }

@@ -17,6 +17,7 @@ limitations under the License.
 package v0
 
 import (
+	"slices"
 	"sync/atomic"
 	"unsafe"
 )
@@ -76,6 +77,9 @@ type Spec struct {
 	sr *sharedRegionT
 	// exited holds the PIDs of slots to leave out of the device totals.
 	exited map[int32]struct{}
+	// procs, when frozen, replaces the live process slots.
+	procs  []shrregProcSlotT
+	frozen bool
 }
 
 func (s Spec) DeviceMax() int {
@@ -90,6 +94,9 @@ func (s Spec) DeviceNum() int {
 // the shared-memory region and may be corrupt (negative or larger than the
 // backing array); clamp it to a valid range so slicing can never panic.
 func (s Spec) activeProcs() []shrregProcSlotT {
+	if s.frozen {
+		return s.procs
+	}
 	n := min(max(int(s.sr.procnum), 0), len(s.sr.procs))
 	return s.sr.procs[:n]
 }
@@ -122,6 +129,12 @@ func (s Spec) BusyProcesses() []int32 {
 	return pids
 }
 
+// Snapshot returns a Spec whose device totals come from a copy of the process
+// slots in use now. Limits, UUIDs and the other fields stay live.
+func (s Spec) Snapshot() Spec {
+	return Spec{sr: s.sr, exited: s.exited, procs: slices.Clone(s.activeProcs()), frozen: true}
+}
+
 // WithoutProcesses returns a Spec whose device totals leave out the slots of
 // the given container PIDs. HAMi-core clears a slot's status when its process
 // exits normally, but not when the process ends with _exit or a signal.
@@ -130,7 +143,7 @@ func (s Spec) WithoutProcesses(pids []int32) Spec {
 	for _, pid := range pids {
 		exited[pid] = struct{}{}
 	}
-	return Spec{sr: s.sr, exited: exited}
+	return Spec{sr: s.sr, exited: exited, procs: s.procs, frozen: s.frozen}
 }
 
 func (s Spec) DeviceMemoryContextSize(idx int) uint64 {
