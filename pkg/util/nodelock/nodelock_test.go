@@ -747,6 +747,7 @@ func TestConcurrentNodeLocks(t *testing.T) {
 	}
 
 	nodeALock.Unlock()
+	nodeLocks.putLock("node-a")
 
 	if err := <-nodeAResult; err != nil {
 		t.Fatalf("LockNode for node-a failed after releasing lock: %v", err)
@@ -791,6 +792,7 @@ func TestSetNodeLockRaceIsRetryable(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	raceLock.Unlock()
+	nodeLocks.putLock(nodeName)
 	wg.Wait()
 	close(results)
 	var successes, contentions int
@@ -815,10 +817,13 @@ func TestCleanupNodeLockOnNodeDelete(t *testing.T) {
 	nodeLocks = newNodeLockManager()
 	first := nodeLocks.getLock("to-be-deleted")
 	if first == nil {
+		nodeLocks.putLock("to-be-deleted")
 		t.Fatalf("expected non-nil mutex from getLock")
 	}
+	nodeLocks.putLock("to-be-deleted")
 	CleanupNodeLock("to-be-deleted")
 	second := nodeLocks.getLock("to-be-deleted")
+	defer nodeLocks.putLock("to-be-deleted")
 	if second == nil {
 		t.Fatalf("expected non-nil mutex from getLock after cleanup")
 	}
@@ -1018,6 +1023,7 @@ func TestLockNodeExpiredRecoveryRace(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 	alignLock.Unlock()
+	nodeLocks.putLock(nodeName)
 	wg.Wait()
 	close(results)
 
@@ -1103,6 +1109,7 @@ func TestLockNodeDanglingRecoveryRace(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 	alignLock.Unlock()
+	nodeLocks.putLock(nodeName)
 	wg.Wait()
 	close(results)
 

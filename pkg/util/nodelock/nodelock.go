@@ -70,14 +70,18 @@ var (
 // operations on different nodes while maintaining mutual exclusion for
 // operations on the same node.
 type nodeLockManager struct {
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	mu      sync.Mutex
+	locks   map[string]*sync.Mutex
+	refs    map[string]int
+	retired map[string]bool
 }
 
 // newNodeLockManager returns a nodeLockManager with its lock map initialized.
 func newNodeLockManager() nodeLockManager {
 	return nodeLockManager{
-		locks: make(map[string]*sync.Mutex),
+		locks:   make(map[string]*sync.Mutex),
+		refs:    make(map[string]int),
+		retired: make(map[string]bool),
 	}
 }
 
@@ -90,18 +94,35 @@ func (m *nodeLockManager) getLock(nodeName string) *sync.Mutex {
 	if _, ok := m.locks[nodeName]; !ok {
 		m.locks[nodeName] = &sync.Mutex{}
 	}
+	m.refs[nodeName]++
 	return m.locks[nodeName]
 }
 
-// deleteLock removes the lock entry for a specific node from the manager.
-// It is safe to call regardless of whether a lock exists. Removing the entry
-// does not affect any goroutine that may still hold or wait on the returned
-// mutex pointer; the mutex object itself is not deallocated by deletion from
-// the map.
+// putLock releases a reference acquired by getLock, including references held
+// by goroutines waiting to enter the critical section.
+func (m *nodeLockManager) putLock(nodeName string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refs[nodeName]--
+	if m.refs[nodeName] == 0 {
+		delete(m.refs, nodeName)
+		if m.retired[nodeName] {
+			delete(m.locks, nodeName)
+			delete(m.retired, nodeName)
+		}
+	}
+}
+
+// deleteLock defers removal while operations hold or wait on the mutex.
 func (m *nodeLockManager) deleteLock(nodeName string) {
 	m.mu.Lock()
-	delete(m.locks, nodeName)
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if m.refs[nodeName] > 0 {
+		m.retired[nodeName] = true
+	} else {
+		delete(m.locks, nodeName)
+		delete(m.retired, nodeName)
+	}
 }
 
 // CleanupNodeLock deletes in-memory lock bookkeeping for a node. This should
@@ -138,6 +159,7 @@ func SetNodeLock(nodeName string, lockname string, pods *corev1.Pod) error {
 	}
 	// Acquire per-node lock instead of global lock
 	nodeLock := nodeLocks.getLock(nodeName)
+	defer nodeLocks.putLock(nodeName)
 	nodeLock.Lock()
 	defer nodeLock.Unlock()
 
@@ -191,6 +213,7 @@ func ReleaseNodeLock(nodeName string, lockname string, pod *corev1.Pod, skipNode
 	}
 	// Acquire per-node lock instead of global lock
 	nodeLock := nodeLocks.getLock(nodeName)
+	defer nodeLocks.putLock(nodeName)
 	nodeLock.Lock()
 	defer nodeLock.Unlock()
 
@@ -301,6 +324,7 @@ func LockNode(nodeName string, lockname string, pods *corev1.Pod) error {
 	}
 	// Acquire per-node lock instead of global lock
 	nodeLock := nodeLocks.getLock(nodeName)
+	defer nodeLocks.putLock(nodeName)
 	nodeLock.Lock()
 	defer nodeLock.Unlock()
 
