@@ -1018,14 +1018,18 @@ func TestRequestQuantities(t *testing.T) {
 	}{
 		{name: "missing count"},
 		{name: "zero count", limits: corev1.ResourceList{count: q("0m")}, wantMutated: true},
+		{name: "zero count with a huge exponent", limits: corev1.ResourceList{count: q("0e1000000")}, wantMutated: true},
 		{name: "count and memory", limits: corev1.ResourceList{count: q("1000m"), mem: q("3000")}, wantMutated: true, wantNums: 1, wantMemreq: 3000},
 		{name: "largest count", limits: corev1.ResourceList{count: q("9223372036854775807")}, wantMutated: true, wantNums: math.MaxInt64},
+		{name: "count at the largest exponent", limits: corev1.ResourceList{count: q("9e18")}, wantMutated: true, wantNums: 9e18},
 		{name: "zero memory", limits: corev1.ResourceList{count: q("1"), mem: q("0")}, wantMutated: true, wantNums: 1},
 		{name: "memory without a card", limits: corev1.ResourceList{count: q("0"), mem: q("1e19")}, wantMutated: true},
 		{name: "fractional count", limits: corev1.ResourceList{count: q("500m")}, wantInvalid: true},
 		{name: "negative count", limits: corev1.ResourceList{count: q("-1")}, wantInvalid: true},
 		{name: "count past int64", limits: corev1.ResourceList{count: q("9223372036854775808")}, wantInvalid: true},
 		{name: "count far past int64", limits: corev1.ResourceList{count: q("1e19")}, wantInvalid: true},
+		{name: "count with a huge exponent", limits: corev1.ResourceList{count: q("1e1000000")}, wantInvalid: true},
+		{name: "count with a tiny exponent", limits: corev1.ResourceList{count: q("1e-1000000")}, wantInvalid: true},
 		{name: "negative memory", limits: corev1.ResourceList{count: q("1"), mem: q("-100")}, wantInvalid: true},
 		{name: "memory past int64", limits: corev1.ResourceList{count: q("1"), mem: q("9223372036854775808")}, wantInvalid: true},
 	}

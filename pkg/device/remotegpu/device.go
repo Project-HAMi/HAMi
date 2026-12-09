@@ -922,11 +922,18 @@ func resourceQuantity(ctr *corev1.Container, name string) (resource.Quantity, bo
 // enough: it refuses 1000m and 9223372036854775807, which are whole numbers.
 func resourceValue(ctr *corev1.Container, name string) (int64, error) {
 	v, ok := resourceQuantity(ctr, name)
-	if !ok {
+	if !ok || v.Sign() == 0 {
 		return 0, nil
 	}
-	n := v.Value()
-	if n < 0 || v.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) != 0 {
+	// A value scaled by 10^19 or more is past MaxInt64. Refusing it before
+	// Cmp keeps an exponent such as 1e1000000 from a costly rescale.
+	whole := v.Sign() > 0 && v.AsDec().Scale() >= -18
+	var n int64
+	if whole {
+		n = v.Value()
+		whole = v.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) == 0
+	}
+	if !whole {
 		return 0, fmt.Errorf("%s %s is not a whole number between 0 and %d", name, v.String(), int64(math.MaxInt64))
 	}
 	return n, nil
