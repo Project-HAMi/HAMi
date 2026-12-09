@@ -250,6 +250,16 @@ func snapshotPeakUsage(devices policy.DeviceUsageList) map[string]peakUsageSnaps
 	return peakUsage
 }
 
+// peakCores merges the core usage of two scheduling phases on one device.
+// Core-mask backends union the masks, since the phases can hold different
+// core IDs. Other backends keep the larger count.
+func peakCores(dev *device.DeviceUsage, a, b int64) int64 {
+	if accounting, ok := device.GetDevices()[dev.DeviceVendor].(device.CoreMaskAccounting); ok {
+		return accounting.AccumulateCores(a, b)
+	}
+	return max(a, b)
+}
+
 func updatePeakUsage(peakUsage map[string]peakUsageSnapshot, nodeCopy *NodeUsage) {
 	for _, dl := range nodeCopy.Devices.DeviceLists {
 		id := dl.Device.ID
@@ -265,9 +275,7 @@ func updatePeakUsage(peakUsage map[string]peakUsageSnapshot, nodeCopy *NodeUsage
 		if dl.Device.Used > p.used {
 			p.used = dl.Device.Used
 		}
-		if dl.Device.Usedcores > p.usedcores {
-			p.usedcores = dl.Device.Usedcores
-		}
+		p.usedcores = peakCores(dl.Device, p.usedcores, dl.Device.Usedcores)
 		if dl.Device.Usedmem > p.usedmem {
 			p.usedmem = dl.Device.Usedmem
 		}
@@ -297,9 +305,7 @@ func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[strin
 			if p.used > finalUsed {
 				finalUsed = p.used
 			}
-			if p.usedcores > finalCores {
-				finalCores = p.usedcores
-			}
+			finalCores = peakCores(dl.Device, finalCores, p.usedcores)
 			if p.usedmem > finalMem {
 				finalMem = p.usedmem
 			}
