@@ -382,6 +382,41 @@ func TestClientDeliveryRejectsAlteredReservedInitializer(t *testing.T) {
 		"missing mount": func(c *corev1.Container) { c.VolumeMounts = nil },
 		"mount source":  func(c *corev1.Container) { c.VolumeMounts[0].Name = "other" },
 		"mount options": func(c *corev1.Container) { c.VolumeMounts[0].ReadOnly = true },
+		"envFrom": func(c *corev1.Container) {
+			c.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "delivery-env"}}}}
+		},
+		"security context": func(c *corev1.Container) {
+			privileged := true
+			c.SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+		},
+		"restart policy": func(c *corev1.Container) {
+			policy := corev1.ContainerRestartPolicyAlways
+			c.RestartPolicy = &policy
+		},
+		"lifecycle": func(c *corev1.Container) {
+			c.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+		},
+		"working directory": func(c *corev1.Container) { c.WorkingDir = "/other" },
+		"library source mount": func(c *corev1.Container) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/opt/lupine/lib"})
+		},
+		"executable mount": func(c *corev1.Container) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/usr/bin/nvidia-smi"})
+		},
+		"unexpected field":   func(c *corev1.Container) { c.Stdin = true },
+		"pull never":         func(c *corev1.Container) { c.ImagePullPolicy = corev1.PullNever },
+		"termination path":   func(c *corev1.Container) { c.TerminationMessagePath = "/other" },
+		"termination policy": func(c *corev1.Container) { c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError },
+		"writable service account mount": func(c *corev1.Container) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "kube-api-access-abcde", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount"})
+		},
+		"service account subpath": func(c *corev1.Container) {
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "kube-api-access-abcde", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true, SubPath: "other"})
+		},
+		"duplicate service account mount": func(c *corev1.Container) {
+			mount := corev1.VolumeMount{Name: "kube-api-access-abcde", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true}
+			c.VolumeMounts = append(c.VolumeMounts, mount, mount)
+		},
 		"conflicting extra mount": func(c *corev1.Container) {
 			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "other", MountPath: "/lupine-lib"})
 		},

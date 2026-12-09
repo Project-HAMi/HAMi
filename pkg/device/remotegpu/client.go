@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -109,22 +110,39 @@ func clientDeliveryContainer() corev1.Container {
 	}
 }
 
-// sameClientDelivery checks delivery fields while allowing admission-added defaults.
+// sameClientDelivery compares the initializer after normalizing known admission changes.
 func sameClientDelivery(actual, expected corev1.Container) bool {
-	if actual.Image != expected.Image || !reflect.DeepEqual(actual.Command, expected.Command) ||
-		!reflect.DeepEqual(actual.Args, expected.Args) || !reflect.DeepEqual(actual.Env, expected.Env) {
+	actual = *actual.DeepCopy()
+	// LimitRanger and other admission plugins can set resource requirements.
+	actual.Resources = expected.Resources
+	if actual.ImagePullPolicy != "" && actual.ImagePullPolicy != corev1.PullAlways && actual.ImagePullPolicy != corev1.PullIfNotPresent {
 		return false
 	}
-	found := false
+	actual.ImagePullPolicy = expected.ImagePullPolicy
+	if actual.TerminationMessagePath != "" && actual.TerminationMessagePath != corev1.TerminationMessagePathDefault {
+		return false
+	}
+	actual.TerminationMessagePath = expected.TerminationMessagePath
+	if actual.TerminationMessagePolicy != "" && actual.TerminationMessagePolicy != corev1.TerminationMessageReadFile {
+		return false
+	}
+	actual.TerminationMessagePolicy = expected.TerminationMessagePolicy
+
+	mounts := make([]corev1.VolumeMount, 0, len(actual.VolumeMounts))
+	serviceAccountMount := false
 	for _, mount := range actual.VolumeMounts {
-		if mount.MountPath == expected.VolumeMounts[0].MountPath {
-			if !reflect.DeepEqual(mount, expected.VolumeMounts[0]) {
+		if strings.HasPrefix(mount.Name, "kube-api-access-") && mount.MountPath == "/var/run/secrets/kubernetes.io/serviceaccount" &&
+			mount.ReadOnly && reflect.DeepEqual(mount, corev1.VolumeMount{Name: mount.Name, MountPath: mount.MountPath, ReadOnly: true}) {
+			if serviceAccountMount {
 				return false
 			}
-			found = true
+			serviceAccountMount = true
+			continue
 		}
+		mounts = append(mounts, mount)
 	}
-	return found
+	actual.VolumeMounts = mounts
+	return reflect.DeepEqual(actual, expected)
 }
 
 // Validate collisions before modifying the container. Never silently use a
