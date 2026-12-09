@@ -56,6 +56,8 @@ func TestUnavailableInventoryFailures(t *testing.T) {
 	}{
 		{"healthy", []nvml.Return{nvml.SUCCESS, nvml.SUCCESS}, false},
 		{"multiple unavailable", []nvml.Return{nvml.ERROR_GPU_IS_LOST, nvml.ERROR_RESET_REQUIRED, nvml.SUCCESS}, false},
+		{"unknown with healthy peer", []nvml.Return{nvml.ERROR_UNKNOWN, nvml.SUCCESS}, false},
+		{"all unknown", []nvml.Return{nvml.ERROR_UNKNOWN}, true},
 		{"all unavailable", []nvml.Return{nvml.ERROR_GPU_IS_LOST, nvml.ERROR_RESET_REQUIRED}, true},
 		{"unexpected error", []nvml.Return{nvml.SUCCESS, nvml.ERROR_NO_PERMISSION}, true},
 	} {
@@ -249,7 +251,7 @@ func TestUnavailableResourceManagerFeedsHealthyRegistration(t *testing.T) {
 }
 
 func TestUnavailableMIGRecoveryAndDisableSkipUnavailableModeBeforeMutation(t *testing.T) {
-	for _, status := range []nvml.Return{nvml.ERROR_GPU_IS_LOST, nvml.ERROR_RESET_REQUIRED} {
+	for _, status := range []nvml.Return{nvml.ERROR_GPU_IS_LOST, nvml.ERROR_RESET_REQUIRED, nvml.ERROR_UNKNOWN} {
 		t.Run(status.Error(), func(t *testing.T) {
 			broken := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, status }}
 			healthy := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }}
@@ -265,6 +267,9 @@ func TestUnavailableMIGRecoveryAndDisableSkipUnavailableModeBeforeMutation(t *te
 			require.NoError(t, m.Init())
 			t.Cleanup(m.Shutdown)
 			require.NoError(t, m.RestoreAllocations(2, nil, nil, false))
+			needsDisable, err := m.needsMigDisable(2)
+			require.NoError(t, err)
+			require.False(t, needsDisable)
 			disabled, err := m.DisableIdleGPUs(2, nil)
 			require.NoError(t, err)
 			require.Equal(t, []int{1}, disabled)

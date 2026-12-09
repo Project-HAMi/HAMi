@@ -967,7 +967,7 @@ func (m *MigInstanceManager) needsMigDisable(deviceCount int) (bool, error) {
 		if err != nil {
 			var ret nvml.Return
 			if errors.As(err, &ret) && nvmlutil.IsUnavailable(ret) {
-				klog.InfoS("skipping unavailable GPU while inspecting MIG mode", "gpu", gpuIndex, "error", err)
+				klog.Warningf("Skipping unavailable GPU %d while inspecting MIG mode: %v", gpuIndex, err)
 				continue
 			}
 			return false, err

@@ -26,6 +26,8 @@ func TestAvailableDevicesPreservesIndices(t *testing.T) {
 	}{
 		{"healthy", []nvml.Return{nvml.SUCCESS, nvml.SUCCESS}, []int{0, 1}, false},
 		{"lost", []nvml.Return{nvml.SUCCESS, nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS}, []int{0, 2}, false},
+		{"unknown with healthy peers", []nvml.Return{nvml.SUCCESS, nvml.ERROR_UNKNOWN, nvml.SUCCESS}, []int{0, 2}, false},
+		{"all unknown", []nvml.Return{nvml.ERROR_UNKNOWN}, nil, true},
 		{"multiple", []nvml.Return{nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS, nvml.ERROR_RESET_REQUIRED}, []int{1}, false},
 		{"all unavailable", []nvml.Return{nvml.ERROR_GPU_IS_LOST}, nil, true},
 		{"unexpected", []nvml.Return{nvml.ERROR_NO_PERMISSION}, nil, true},
@@ -110,11 +112,11 @@ func TestAvailableDevicesMIGProfilesPropagatesErrors(t *testing.T) {
 	lib := &nvmlmock.Interface{
 		DeviceGetCountFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS },
 		DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) {
-			return nil, nvml.ERROR_UNKNOWN
+			return nil, nvml.ERROR_NO_PERMISSION
 		},
 	}
 	a := AvailableDevices{Interface: testMIGDeviceLib{Interface: device.New(lib), dev: testProfileParent{profiles: []device.MigProfile{profile}}}, NVML: lib}
-	require.ErrorIs(t, a.VisitMigProfiles(func(device.MigProfile) error { return nil }), nvml.ERROR_UNKNOWN)
+	require.ErrorIs(t, a.VisitMigProfiles(func(device.MigProfile) error { return nil }), nvml.ERROR_NO_PERMISSION)
 
 	lib.DeviceGetHandleByIndexFunc = func(int) (nvml.Device, nvml.Return) {
 		return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }}, nvml.SUCCESS
@@ -195,7 +197,6 @@ func TestAvailableDevicesMIGModeErrorsFailClosed(t *testing.T) {
 		returns []nvml.Return
 	}{
 		{"permission denied", []nvml.Return{nvml.ERROR_NO_PERMISSION, nvml.ERROR_NO_PERMISSION}},
-		{"unknown driver failure", []nvml.Return{nvml.ERROR_UNKNOWN, nvml.ERROR_UNKNOWN}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -220,22 +221,7 @@ func TestAvailableDevicesMIGModeErrorsFailClosed(t *testing.T) {
 	}
 }
 
-func TestUnknownErrorFailsClosedWithHealthyPeer(t *testing.T) {
-	lib := &nvmlmock.Interface{
-		DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS },
-		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
-			if i == 1 {
-				return nil, nvml.ERROR_UNKNOWN
-			}
-			return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }}, nvml.SUCCESS
-		},
-	}
-	a := AvailableDevices{Interface: device.New(lib, device.WithVerifySymbols(false)), NVML: lib}
-	err := a.VisitDevices(func(int, device.Device) error { return nil })
-	require.ErrorIs(t, err, nvml.ERROR_UNKNOWN)
-}
-
-func TestUnavailableMIGModeOriginalUnknownIsNotMasked(t *testing.T) {
+func TestUnavailableMIGModeOriginalPermissionErrorIsNotMasked(t *testing.T) {
 	calls := 0
 	lib := &nvmlmock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
 		return &nvmlmock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) {
@@ -244,7 +230,7 @@ func TestUnavailableMIGModeOriginalUnknownIsNotMasked(t *testing.T) {
 			}
 			calls++
 			if calls == 1 {
-				return 0, 0, nvml.ERROR_UNKNOWN
+				return 0, 0, nvml.ERROR_NO_PERMISSION
 			}
 			return 0, 0, nvml.ERROR_GPU_IS_LOST
 		}}, nvml.SUCCESS
@@ -262,6 +248,8 @@ func TestAvailableDevicesNameAndMIGFailures(t *testing.T) {
 		wantErr               nvml.Return
 	}{
 		{"lost while reading name", nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS, true, nvml.SUCCESS},
+		{"unknown while reading name", nvml.ERROR_UNKNOWN, nvml.SUCCESS, true, nvml.SUCCESS},
+		{"unknown while reading MIG mode", nvml.SUCCESS, nvml.ERROR_UNKNOWN, true, nvml.SUCCESS},
 		{"name permission denied", nvml.ERROR_NO_PERMISSION, nvml.SUCCESS, false, nvml.ERROR_NO_PERMISSION},
 		{"reset while reading MIG mode", nvml.SUCCESS, nvml.ERROR_RESET_REQUIRED, true, nvml.SUCCESS},
 		{"unsupported MIG mode", nvml.SUCCESS, nvml.ERROR_NOT_SUPPORTED, false, nvml.SUCCESS},

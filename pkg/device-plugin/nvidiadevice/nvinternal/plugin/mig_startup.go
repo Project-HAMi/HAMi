@@ -202,7 +202,7 @@ func (m *MigInstanceManager) deviceInventory() (int, error) {
 		dev, ret := m.nvmllib.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
 			if nvmlutil.IsUnavailable(ret) {
-				klog.InfoS("skipping unavailable GPU during inventory", "gpu", i, "error", ret)
+				klog.Warningf("Skipping unavailable GPU %d during inventory: %v", i, ret)
 				continue
 			}
 			return 0, fmt.Errorf("get device %d: %s", i, nvml.ErrorString(ret))
@@ -210,7 +210,7 @@ func (m *MigInstanceManager) deviceInventory() (int, error) {
 		_, ret = dev.GetName()
 		if ret != nvml.SUCCESS {
 			if nvmlutil.IsUnavailable(ret) {
-				klog.InfoS("skipping unavailable GPU during inventory", "gpu", i, "error", ret)
+				klog.Warningf("Skipping unavailable GPU %d during inventory: %v", i, ret)
 				continue
 			}
 			return 0, fmt.Errorf("get device %d name: %s", i, nvml.ErrorString(ret))

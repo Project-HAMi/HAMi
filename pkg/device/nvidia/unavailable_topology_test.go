@@ -79,8 +79,8 @@ func TestUnavailableTopologySkipsUnavailableMIGMode(t *testing.T) {
 }
 
 func TestUnavailableTopologyRejectsUnexpectedMIGError(t *testing.T) {
-	gpu := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_UNKNOWN }}
+	gpu := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NO_PERMISSION }}
 	lib := &mock.Interface{DeviceGetCountFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS }}
 	_, _, err := CalculateGPUScoreWithNVML(lib, []string{"GPU-0"})
-	require.ErrorIs(t, err, nvml.ERROR_UNKNOWN)
+	require.ErrorIs(t, err, nvml.ERROR_NO_PERMISSION)
 }
