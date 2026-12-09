@@ -274,7 +274,7 @@ lupine_client_device_utilization_percent{client_id="7",device_uuid="GPU-a"} 30`,
 	}{
 		{hostMemoryTotal, "GPU-a", 4000},
 		{hostMemoryTotal, "GPU-idle", 4000},
-		{clients, "GPU-a", 4},
+		{clients, "GPU-a", 1},
 		{clients, "GPU-other", 1},
 		{clients, "GPU-idle", 0},
 		// The anonymous client and the Pod UID that no longer exists.
@@ -531,8 +531,8 @@ func TestScrapesEveryServerOnTheNode(t *testing.T) {
 		t.Fatalf("no %s for GPU-a", name)
 		return 0
 	}
-	if got := onCard("hami_remote_gpu_clients"); got != 8 {
-		t.Fatalf("clients = %v, want 8", got)
+	if got := onCard("hami_remote_gpu_clients"); got != 2 {
+		t.Fatalf("clients = %v, want 2", got)
 	}
 	if got := onCard("hami_remote_gpu_unattributed_memory_used_bytes"); got != 4*9999 {
 		t.Fatalf("unattributed memory = %v, want %v", got, 4*9999)

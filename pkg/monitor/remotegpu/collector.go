@@ -61,7 +61,7 @@ var droppedSamples = prometheus.NewDesc("hami_remote_gpumonitor_dropped_samples"
 
 var deviceLabels = []string{"node", "device_index", "device_uuid", "device_type"}
 var hostMemoryTotal = prometheus.NewDesc("hami_host_gpu_memory_total_bytes", "GPU device memory capacity in bytes, as the device plugin registered it", deviceLabels, nil)
-var clients = prometheus.NewDesc("hami_remote_gpu_clients", "Lupine clients using memory on the GPU", deviceLabels, nil)
+var clients = prometheus.NewDesc("hami_remote_gpu_clients", "Lupine servers using memory on the GPU", deviceLabels, nil)
 var unattributedMemory = prometheus.NewDesc("hami_remote_gpu_unattributed_memory_used_bytes", "GPU memory used by Lupine clients that match no HAMi allocation", deviceLabels, nil)
 var unattributedUtilization = prometheus.NewDesc("hami_remote_gpu_unattributed_utilization_ratio", "GPU utilization of Lupine clients that match no HAMi allocation (0-100)", deviceLabels, nil)
 var connections = prometheus.NewDesc("hami_remote_gpu_server_connections", "Lupine clients connected to the server", []string{"node"}, nil)
@@ -544,7 +544,7 @@ func adapt(node string, families map[string]*dto.MetricFamily, pods []*corev1.Po
 				if cardClients[uuid] == nil {
 					cardClients[uuid] = map[string]struct{}{}
 				}
-				cardClients[uuid][l[serverLabel]+" "+l["client_id"]] = struct{}{}
+				cardClients[uuid][l[serverLabel]] = struct{}{}
 			}
 			if _, ok := assigned[l["client_id"]][uuid]; !ok {
 				// A workload ID that matches no allocation is a stranger, even
