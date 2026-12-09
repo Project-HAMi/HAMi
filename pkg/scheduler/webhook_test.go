@@ -1793,6 +1793,9 @@ func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 	} {
@@ -1898,6 +1901,9 @@ func TestPatchedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 	} {
