@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -994,6 +995,74 @@ func TestGenerateResourceRequests(t *testing.T) {
 	empty, err := dev.GenerateResourceRequests(&corev1.Container{})
 	assert.NilError(t, err)
 	assert.Equal(t, empty.Nums, int64(0))
+}
+
+// The API server rejects fractions and negatives only after mutating
+// admission, and accepts a whole number past int64. Admission has to deny
+// those: a count it cannot read used to skip admission, and the pod was then
+// placed by the default scheduler without a card. The scheduler rejects them
+// too, for a pod admitted without the webhook.
+func TestRequestQuantities(t *testing.T) {
+	dev := InitRemoteGPUDevice(testConfig())
+	count := corev1.ResourceName(RemoteGPUResourceCount)
+	mem := corev1.ResourceName(RemoteGPUResourceMemory)
+	q := resource.MustParse
+
+	tests := []struct {
+		name        string
+		limits      corev1.ResourceList
+		wantMutated bool
+		wantNums    int64
+		wantMemreq  int64
+		wantInvalid bool
+	}{
+		{name: "missing count"},
+		{name: "zero count", limits: corev1.ResourceList{count: q("0m")}, wantMutated: true},
+		{name: "zero count with a huge exponent", limits: corev1.ResourceList{count: q("0e1000000")}, wantMutated: true},
+		{name: "count and memory", limits: corev1.ResourceList{count: q("1000m"), mem: q("3000")}, wantMutated: true, wantNums: 1, wantMemreq: 3000},
+		{name: "largest count", limits: corev1.ResourceList{count: q("9223372036854775807")}, wantMutated: true, wantNums: math.MaxInt64},
+		{name: "count at the largest exponent", limits: corev1.ResourceList{count: q("9e18")}, wantMutated: true, wantNums: 9e18},
+		{name: "zero memory", limits: corev1.ResourceList{count: q("1"), mem: q("0")}, wantMutated: true, wantNums: 1},
+		{name: "memory without a card", limits: corev1.ResourceList{count: q("0"), mem: q("1e19")}, wantMutated: true},
+		{name: "fractional count", limits: corev1.ResourceList{count: q("500m")}, wantInvalid: true},
+		{name: "negative count", limits: corev1.ResourceList{count: q("-1")}, wantInvalid: true},
+		{name: "count past int64", limits: corev1.ResourceList{count: q("9223372036854775808")}, wantInvalid: true},
+		{name: "count far past int64", limits: corev1.ResourceList{count: q("1e19")}, wantInvalid: true},
+		{name: "count with a huge exponent", limits: corev1.ResourceList{count: q("1e1000000")}, wantInvalid: true},
+		{name: "count with a tiny exponent", limits: corev1.ResourceList{count: q("1e-1000000")}, wantInvalid: true},
+		{name: "negative memory", limits: corev1.ResourceList{count: q("1"), mem: q("-100")}, wantInvalid: true},
+		{name: "memory past int64", limits: corev1.ResourceList{count: q("1"), mem: q("9223372036854775808")}, wantInvalid: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := &corev1.Container{Name: "worker", Resources: corev1.ResourceRequirements{Limits: tt.limits}}
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{*ctr}}}
+
+			mutated, err := dev.MutateAdmission(&pod.Spec.Containers[0], pod)
+			req, reqErr := dev.GenerateResourceRequests(ctr)
+
+			if tt.wantInvalid {
+				for _, err := range []error{err, reqErr} {
+					var invalid *device.ErrInvalidDeviceRequest
+					assert.Assert(t, errors.As(err, &invalid), "expected ErrInvalidDeviceRequest, got %v", err)
+				}
+				assert.Equal(t, mutated, false)
+				assert.Equal(t, len(pod.Spec.Containers[0].Env), 0)
+				assert.Equal(t, len(pod.Labels), 0)
+				assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
+				return
+			}
+			assert.NilError(t, err)
+			assert.NilError(t, reqErr)
+			assert.Equal(t, mutated, tt.wantMutated)
+			if tt.wantNums == 0 {
+				assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
+				return
+			}
+			assert.DeepEqual(t, req, device.ContainerDeviceRequest{Nums: tt.wantNums, Type: RemoteGPUCommonWord, Memreq: tt.wantMemreq, Coresreq: 100})
+		})
+	}
 }
 
 // Each pod gets its own server, on a port above the node's own one.
