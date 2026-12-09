@@ -265,6 +265,29 @@ func TestLoadConfigRemoteGPUSessionImagePullSecrets(t *testing.T) {
 	})
 }
 
+func TestLoadConfigENPUPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name, yamlValue, wantPolicy string
+	}{
+		{name: "canonical policy", yamlValue: "elastic", wantPolicy: "elastic"},
+		{name: "text alias", yamlValue: "' FIXED_SHARE '", wantPolicy: " FIXED_SHARE "},
+		{name: "numeric alias", yamlValue: "3", wantPolicy: "3"},
+		{name: "empty string", yamlValue: "''", wantPolicy: ""},
+		{name: "whitespace-only string", yamlValue: "' '", wantPolicy: " "},
+		{name: "null", yamlValue: "null", wantPolicy: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "device-config.yaml")
+			config := "vnpus:\n  enpuPolicy: " + test.yamlValue + "\n"
+			assert.NilError(t, os.WriteFile(path, []byte(config), 0o600))
+
+			configData, err := LoadConfig(path)
+			assert.NilError(t, err)
+			assert.Equal(t, configData.VNPUs.EnpuPolicy, test.wantPolicy)
+		})
+	}
+}
+
 func TestLoadConfigRejectsInvalidFields(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -283,6 +306,11 @@ func TestLoadConfigRejectsInvalidFields(t *testing.T) {
 			name:    "invalid Ascend mode",
 			config:  "vnpus:\n  hamiVnpuMode: enup\n",
 			wantErr: "vnpus.hamiVnpuMode",
+		},
+		{
+			name:    "invalid Ascend ENPU policy",
+			config:  "vnpus:\n  enpuPolicy: elatsic\n",
+			wantErr: `vnpus.enpuPolicy: invalid ENPU scheduling policy "elatsic"`,
 		},
 		{
 			name:    "removed Ascend ENPU flag",
