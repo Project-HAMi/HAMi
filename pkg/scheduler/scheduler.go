@@ -1831,12 +1831,14 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	// change). Validate it only after fail is available: rejection must release
 	// this Pod's short-lived pool booking just like every other bind failure.
 	remote, hasRemote := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
-	remoteReserved := false
+	remoteReserved, bound := false, false
 	if pi, reserved := s.podManager.GetPod(current); reserved && hasRemote {
 		if err := remote.ValidateReservedServer(current, pi.Devices); err != nil {
 			klog.ErrorS(err, "Reserved RemoteGPU server no longer matches pod selector", "pod", klog.KObj(current))
 			return fail(err)
 		}
+		// The booking stays pinned while Bind runs, which can outlast heldTTL.
+		defer func() { remote.UnpinReservation(current, bound) }()
 		remoteReserved = len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0
 	}
 
@@ -1877,6 +1879,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		return fail(err)
 	}
 	bindSpan.End()
+	bound = true
 
 	s.GetAllocationMetrics().ObserveAllocation("bind", s.podAllocationType(current))
 	s.recordScheduleBindingResultEvent(current, EventReasonBindingSucceed, []string{args.Node}, nil)

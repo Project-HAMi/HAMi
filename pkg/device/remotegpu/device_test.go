@@ -1377,9 +1377,13 @@ func TestValidateReservedServer_RequiresTheBooking(t *testing.T) {
 	annos := map[string]string{}
 	dev.PatchAnnotations(pod, &annos, allocated)
 	assert.NilError(t, dev.ValidateReservedServer(pod, allocated))
+	assert.Assert(t, dev.pool.binding["uid-p"], "Bind pins the booking")
+	dev.UnpinReservation(pod, false)
+	assert.Assert(t, !dev.pool.binding["uid-p"])
 
 	dev.pool.release(pod.UID)
 	assert.ErrorContains(t, dev.ValidateReservedServer(pod, allocated), "booking")
+	assert.Assert(t, !dev.pool.binding["uid-p"], "nothing to pin")
 }
 
 // A later container of the pod may be the one another pod is in the way of.
