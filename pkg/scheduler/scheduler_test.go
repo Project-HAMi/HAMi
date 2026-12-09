@@ -3548,6 +3548,11 @@ func Test_Bind_NonPodGroupPodDoesNotRetry(t *testing.T) {
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
 # HELP hami_scheduler_bind_rollbacks_total HAMi bind operations that released a reservation after failure.
 # TYPE hami_scheduler_bind_rollbacks_total counter
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
 hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
 `), "hami_scheduler_allocation_failures_total", "hami_scheduler_bind_rollbacks_total"))
 }

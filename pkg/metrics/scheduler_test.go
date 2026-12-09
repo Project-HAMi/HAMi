@@ -39,6 +39,12 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="no
 # HELP hami_scheduler_bind_rollbacks_total HAMi bind operations that released a reservation after failure.
 # TYPE hami_scheduler_bind_rollbacks_total counter
 hami_scheduler_bind_rollbacks_total{device_type="NVIDIA",failure_reason="bind",phase="bind"} 1
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="lock",phase="bind"} 0
 `)
 	if err := promtestutil.CollectAndCompare(m, want,
 		"hami_scheduler_allocations_total",
@@ -201,5 +207,31 @@ hami_scheduler_preemption_duration_seconds_count{device_type="NVIDIA"} 3
 		"hami_scheduler_preemption_duration_seconds",
 	); err != nil {
 		t.Fatalf("unexpected preemption metrics:\n%s", err)
+	}
+}
+
+func TestBindRollbackCountersInitialized(t *testing.T) {
+	m := NewSchedulerOutcomeMetrics()
+	m.InitDeviceType("NVIDIA")
+	want := strings.NewReader(`
+# HELP hami_scheduler_bind_rollbacks_total HAMi bind operations that released a reservation after failure.
+# TYPE hami_scheduler_bind_rollbacks_total counter
+hami_scheduler_bind_rollbacks_total{device_type="NVIDIA",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="NVIDIA",failure_reason="bind",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="NVIDIA",failure_reason="lock",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="lock",phase="bind"} 0
+`)
+	if err := promtestutil.CollectAndCompare(m, want, "hami_scheduler_bind_rollbacks_total"); err != nil {
+		t.Fatalf("rollback counters were not initialized: %v", err)
+	}
+	m.ObserveBindRollback("bind", "NVIDIA", FailureReasonLock)
+	m.InitDeviceType("NVIDIA")
+	if got := promtestutil.ToFloat64(m.bindRollbacks.With(m.labels("bind", "NVIDIA", FailureReasonLock))); got != 1 {
+		t.Fatalf("reinitialization changed rollback count: got %v, want 1", got)
 	}
 }

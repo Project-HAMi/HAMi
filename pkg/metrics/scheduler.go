@@ -77,7 +77,7 @@ func newSchedulerCounter(name, help string) *prometheus.CounterVec {
 
 // NewSchedulerOutcomeMetrics creates the metrics used by the scheduler.
 func NewSchedulerOutcomeMetrics() *SchedulerOutcomeMetrics {
-	return &SchedulerOutcomeMetrics{
+	m := &SchedulerOutcomeMetrics{
 		allocations:        newSchedulerCounter("hami_scheduler_allocations_total", "Successful HAMi device allocations."),
 		allocationFailures: newSchedulerCounter("hami_scheduler_allocation_failures_total", "HAMi device allocation failures."),
 		bindRollbacks:      newSchedulerCounter("hami_scheduler_bind_rollbacks_total", "HAMi bind operations that released a reservation after failure."),
@@ -94,6 +94,10 @@ func NewSchedulerOutcomeMetrics() *SchedulerOutcomeMetrics {
 			Buckets: preemptionDurationBuckets,
 		}, []string{"device_type"}),
 	}
+	for _, deviceType := range []string{"unknown", "mixed"} {
+		m.initBindRollbacks(deviceType)
+	}
+	return m
 }
 
 // labels builds the bounded labels shared by every scheduler outcome counter.
@@ -110,12 +114,20 @@ func (m *SchedulerOutcomeMetrics) InitDeviceType(deviceType string) {
 			m.allocationFailures.With(m.labels(phase, deviceType, reason)).Add(0)
 		}
 	}
+	m.initBindRollbacks(deviceType)
 	m.allocationDuration.WithLabelValues(deviceType)
 	m.preemptions.With(m.labels(preemptPhase, deviceType, FailureReasonNone)).Add(0)
 	for _, reason := range preemptionFailureReasons {
 		m.preemptionFailures.With(m.labels(preemptPhase, deviceType, reason)).Add(0)
 	}
 	m.preemptionDuration.WithLabelValues(deviceType)
+}
+
+// initBindRollbacks exports the reasons recorded by the bind rollback path.
+func (m *SchedulerOutcomeMetrics) initBindRollbacks(deviceType string) {
+	for _, reason := range []SchedulerFailureReason{FailureReasonLock, FailureReasonAnnotationPatch, FailureReasonBind} {
+		m.bindRollbacks.With(m.labels("bind", deviceType, reason)).Add(0)
+	}
 }
 
 // ObserveAllocation records a successful allocation.
