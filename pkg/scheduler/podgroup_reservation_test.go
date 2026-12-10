@@ -32,8 +32,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -567,4 +569,54 @@ func TestReleasedAllocationPatchEmptyID(t *testing.T) {
 	require.NoError(t, err)
 	_, err = patch.Apply(newer)
 	require.Error(t, err)
+}
+
+func TestBindFailureAfterPatchClearsBindPhaseAndReleasesReservation(t *testing.T) {
+	podA := gangPod("job-a", 1)
+	podB := gangPod("job-b", 1)
+	s, kubeClient := gangScheduler(t, 1, podA, podB)
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: gangNode}}
+	_, err := kubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+	require.NoError(t, err)
+	factory := informers.NewSharedInformerFactoryWithOptions(kubeClient, time.Hour)
+	require.NoError(t, factory.Core().V1().Nodes().Informer().GetIndexer().Add(node))
+	require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Add(podA))
+	require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Add(podB))
+	s.nodeLister = factory.Core().V1().Nodes().Lister()
+	s.podLister = factory.Core().V1().Pods().Lister()
+	s.eventRecorder = record.NewFakeRecorder(10)
+
+	kubeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "binding" {
+			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), podA.Name, fmt.Errorf("node deleted"))
+		}
+		return false, nil, nil
+	})
+
+	require.True(t, gangFilter(t, s, podA), "podA should reserve the single GPU")
+
+	patchedPodA := livePod(t, kubeClient, podA)
+	require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Update(patchedPodA))
+
+	res, err := s.Bind(extenderv1.ExtenderBindingArgs{
+		PodName:      podA.Name,
+		PodNamespace: podA.Namespace,
+		PodUID:       podA.UID,
+		Node:         gangNode,
+	})
+	require.NoError(t, err)
+	require.Contains(t, res.Error, "node deleted")
+
+	// DeviceBindPhase and BindTimeAnnotations must be cleared so kube-scheduler's
+	// scheduling failure update can release podA's GPU and quota reservations.
+	afterBind := livePod(t, kubeClient, podA)
+	require.NotContains(t, afterBind.Annotations, util.DeviceBindPhase)
+	require.NotContains(t, afterBind.Annotations, util.BindTimeAnnotations)
+
+	permitTimeout(t, s, kubeClient, podA)
+
+	_, stillHeld := s.podManager.GetPod(podA)
+	require.False(t, stillHeld, "podA reservation must be released after failed Bind + scheduling failure")
+	require.True(t, gangFilter(t, s, podB), "podB must fit once podA's reservation is released")
 }

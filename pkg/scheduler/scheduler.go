@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -1739,6 +1740,51 @@ func (s *Scheduler) verifyBindTarget(args extenderv1.ExtenderBindingArgs, curren
 	return nil
 }
 
+// clearBindPhaseAnnotations removes the in-flight bind markers written by
+// this Bind attempt if they are still present on the pod, so a subsequent
+// scheduling-failure update is not blocked by a stale DeviceBindAllocating.
+func (s *Scheduler) clearBindPhaseAnnotations(pod *corev1.Pod, bindTime string, hasBindPhase bool) {
+	if pod == nil {
+		return
+	}
+	kubeClient := s.kubeClient
+	if kubeClient == nil {
+		kubeClient = client.GetClient()
+	}
+	if kubeClient == nil {
+		return
+	}
+	type operation struct {
+		Op    string `json:"op"`
+		Path  string `json:"path"`
+		Value any    `json:"value,omitempty"`
+	}
+	esc := func(key string) string {
+		return "/metadata/annotations/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
+	}
+	ops := []operation{
+		{Op: "test", Path: "/metadata/uid", Value: string(pod.UID)},
+		{Op: "test", Path: esc(util.BindTimeAnnotations), Value: bindTime},
+	}
+	if hasBindPhase {
+		ops = append(ops,
+			operation{Op: "test", Path: esc(util.DeviceBindPhase), Value: util.DeviceBindAllocating},
+			operation{Op: "remove", Path: esc(util.DeviceBindPhase)},
+		)
+	}
+	ops = append(ops, operation{Op: "remove", Path: esc(util.BindTimeAnnotations)})
+	patchBytes, err := json.Marshal(ops)
+	if err != nil {
+		klog.ErrorS(err, "Failed to marshal bind-phase cleanup patch", "pod", klog.KObj(pod))
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), releasedAllocationPatchTimeout)
+	defer cancel()
+	if _, err := kubeClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, k8stypes.JSONPatchType, patchBytes, metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		klog.V(2).InfoS("Could not clear bind-phase annotations after bind failure", "pod", klog.KObj(pod), "err", err)
+	}
+}
+
 // Bind validates and commits a reserved device allocation to the target node.
 func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.ExtenderBindingResult, error) {
 	klog.InfoS("Attempting to bind pod to node", "pod", args.PodName, "namespace", args.PodNamespace, "node", args.Node)
@@ -1803,9 +1849,13 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	if s.podAllocationType(current) != googletpu.GoogleTPUDevice {
 		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
 	}
+	annotationsPatched := false
 
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
+		if annotationsPatched {
+			s.clearBindPhaseAnnotations(current, tmppatch[util.BindTimeAnnotations], tmppatch[util.DeviceBindPhase] == util.DeviceBindAllocating)
+		}
 		s.releaseAllDevices(node, current)
 		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
 			remote.ReleaseReservation(current)
@@ -1858,6 +1908,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		klog.ErrorS(err, "Failed to patch pod annotations", "pod", klog.KObj(current))
 		return fail(fmt.Errorf("%w: %v", errBindAnnotationPatch, err))
 	}
+	annotationsPatched = true
 	patchSpan.End()
 
 	// The pod's Lupine server starts while the pod does.
@@ -2074,6 +2125,10 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	annotations[util.AssignedNodeAnnotations] = m.NodeID
 	annotations[util.AssignedTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
 	annotations[util.AllocationIDAnnotation] = uuid.NewString()
+	if pod.Annotations[util.DeviceBindPhase] == util.DeviceBindAllocating {
+		annotations[util.DeviceBindPhase] = ""
+		annotations[util.BindTimeAnnotations] = ""
+	}
 
 	for _, val := range device.GetDevices() {
 		val.PatchAnnotations(pod, &annotations, m.Devices)
