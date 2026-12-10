@@ -95,6 +95,7 @@ func NewSchedulerOutcomeMetrics() *SchedulerOutcomeMetrics {
 		}, []string{"device_type"}),
 	}
 	for _, deviceType := range []string{"unknown", "mixed"} {
+		m.initAllocationFailures(deviceType)
 		m.initBindRollbacks(deviceType)
 	}
 	return m
@@ -108,12 +109,10 @@ func (m *SchedulerOutcomeMetrics) labels(phase, deviceType string, reason Schedu
 // InitDeviceType exports zero values for the outcomes of a device type, so
 // rate() sees the first increase of each series.
 func (m *SchedulerOutcomeMetrics) InitDeviceType(deviceType string) {
-	for phase, reasons := range allocationFailureReasons {
+	for phase := range allocationFailureReasons {
 		m.allocations.With(m.labels(phase, deviceType, FailureReasonNone)).Add(0)
-		for _, reason := range reasons {
-			m.allocationFailures.With(m.labels(phase, deviceType, reason)).Add(0)
-		}
 	}
+	m.initAllocationFailures(deviceType)
 	m.initBindRollbacks(deviceType)
 	m.allocationDuration.WithLabelValues(deviceType)
 	m.preemptions.With(m.labels(preemptPhase, deviceType, FailureReasonNone)).Add(0)
@@ -121,6 +120,15 @@ func (m *SchedulerOutcomeMetrics) InitDeviceType(deviceType string) {
 		m.preemptionFailures.With(m.labels(preemptPhase, deviceType, reason)).Add(0)
 	}
 	m.preemptionDuration.WithLabelValues(deviceType)
+}
+
+// initAllocationFailures exports zero values for each supported phase and reason.
+func (m *SchedulerOutcomeMetrics) initAllocationFailures(deviceType string) {
+	for phase, reasons := range allocationFailureReasons {
+		for _, reason := range reasons {
+			m.allocationFailures.With(m.labels(phase, deviceType, reason)).Add(0)
+		}
+	}
 }
 
 // initBindRollbacks exports the reasons recorded by the bind rollback path.

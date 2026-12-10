@@ -35,6 +35,26 @@ func TestSchedulerOutcomeMetrics(t *testing.T) {
 hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phase="filter"} 1
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="no_fit",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="internal",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="annotation_patch",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="lookup",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="identity",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="device_plugin",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="timeout",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="no_fit",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="internal",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="annotation_patch",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lookup",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="identity",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lock",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="device_plugin",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="timeout",phase="allocate"} 0
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="no_fit",phase="filter"} 1
 # HELP hami_scheduler_bind_rollbacks_total HAMi bind operations that released a reservation after failure.
 # TYPE hami_scheduler_bind_rollbacks_total counter
@@ -75,6 +95,26 @@ func TestSchedulerFailureReasons(t *testing.T) {
 	want := strings.NewReader(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="no_fit",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="internal",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="annotation_patch",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="lookup",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="identity",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="device_plugin",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="timeout",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="no_fit",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="internal",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="annotation_patch",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lookup",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="identity",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lock",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="device_plugin",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="timeout",phase="allocate"} 0
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="annotation_patch",phase="filter"} 1
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="bind",phase="filter"} 1
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="conflict",phase="filter"} 1
@@ -135,6 +175,26 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phase="filter"} 0
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="no_fit",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="internal",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="annotation_patch",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="lookup",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="identity",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="device_plugin",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="mixed",failure_reason="timeout",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="no_fit",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="internal",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="annotation_patch",phase="filter"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lookup",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="identity",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lock",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="device_plugin",phase="allocate"} 0
+hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="timeout",phase="allocate"} 0
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="annotation_patch",phase="bind"} 0
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="annotation_patch",phase="filter"} 0
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="bind",phase="bind"} 0
@@ -233,5 +293,31 @@ hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="lock",
 	m.InitDeviceType("NVIDIA")
 	if got := promtestutil.ToFloat64(m.bindRollbacks.With(m.labels("bind", "NVIDIA", FailureReasonLock))); got != 1 {
 		t.Fatalf("reinitialization changed rollback count: got %v, want 1", got)
+	}
+}
+
+func TestAllocationFailuresInitializeUnknownAndMixed(t *testing.T) {
+	m := NewSchedulerOutcomeMetrics()
+	if got := promtestutil.CollectAndCount(m, "hami_scheduler_allocation_failures_total"); got != 20 {
+		t.Fatalf("initial allocation failure series = %d, want 20", got)
+	}
+	for _, deviceType := range []string{"unknown", "mixed"} {
+		for phase, reasons := range allocationFailureReasons {
+			for _, reason := range reasons {
+				if got := promtestutil.ToFloat64(m.allocationFailures.With(m.labels(phase, deviceType, reason))); got != 0 {
+					t.Fatalf("initial %s/%s/%s = %v, want 0", deviceType, phase, reason, got)
+				}
+				m.ObserveAllocationFailure(phase, deviceType, reason)
+			}
+		}
+		m.InitDeviceType(deviceType)
+		m.InitDeviceType(deviceType)
+		for phase, reasons := range allocationFailureReasons {
+			for _, reason := range reasons {
+				if got := promtestutil.ToFloat64(m.allocationFailures.With(m.labels(phase, deviceType, reason))); got != 1 {
+					t.Fatalf("reinitialized %s/%s/%s = %v, want 1", deviceType, phase, reason, got)
+				}
+			}
+		}
 	}
 }

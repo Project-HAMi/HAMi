@@ -1190,7 +1190,7 @@ func Test_register_InitsOutcomeMetricsForNodeDevices(t *testing.T) {
 	s.register(labels.Everything())
 
 	require.Equal(t, 3, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocations_total"))
-	require.Equal(t, 10, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocation_failures_total"))
+	require.Equal(t, 30, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocation_failures_total"))
 	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
 # HELP hami_scheduler_allocations_total Successful HAMi device allocations.
 # TYPE hami_scheduler_allocations_total counter
@@ -2403,11 +2403,11 @@ func Test_Filter_EvictsStaleEntry(t *testing.T) {
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{}})
 	require.NoError(t, err)
 	require.Empty(t, result.NodeNames)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="no_fit",phase="filter"} 1
-`), "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocation_failures_total"))
 	_, inCache := s.podManager.GetPod(pod)
 	assert.Equal(t, false, inCache)
 	for _, v := range *s.quotaManager.GetResourceQuota()[pod.Namespace] {
@@ -2893,7 +2893,7 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="de
 
 			s.onUpdatePod(oldPod, newPod)
 
-			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 		})
 	}
@@ -3022,7 +3022,7 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="ti
 
 			s.observeAllocateTimeouts(now)
 
-			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocation_failures_total"))
 		})
 	}
@@ -3054,7 +3054,7 @@ func Test_observeAllocateTimeouts_CountsEachBindOnce(t *testing.T) {
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="timeout",phase="allocate"} %d
 `, n)
-		require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(want),
+		require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(want)),
 			"hami_scheduler_allocation_failures_total"))
 	}
 
@@ -3101,11 +3101,11 @@ func Test_WatchAllocateTimeouts(t *testing.T) {
 	s.podLister = informerFactory.Core().V1().Pods().Lister()
 	require.NoError(t, informerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod))
 	counted := func() bool {
-		return promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+		return promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="timeout",phase="allocate"} 1
-`), "hami_scheduler_allocation_failures_total") == nil
+`)), "hami_scheduler_allocation_failures_total") == nil
 	}
 
 	done := make(chan struct{})
@@ -3221,7 +3221,7 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 
 			s.onUpdatePod(oldPod, newPod)
 
-			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 			require.Equal(t, test.wantDuration, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocation_duration_seconds"))
 			require.Empty(t, s.timedOutPods)
@@ -3400,11 +3400,11 @@ func Test_Bind_DelPodOnGetPodFailure(t *testing.T) {
 
 	podsAfter, _ := s.podManager.ListPodsUID()
 	require.Empty(t, podsAfter)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lookup",phase="bind"} 1
-`), "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocation_failures_total"))
 }
 
 func Test_Bind_DelPodOnGetNodeFailure(t *testing.T) {
@@ -3460,11 +3460,11 @@ func Test_Bind_DelPodOnGetNodeFailure(t *testing.T) {
 
 	podsAfter, _ := s.podManager.ListPodsUID()
 	require.Empty(t, podsAfter)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lookup",phase="bind"} 1
-`), "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocation_failures_total"))
 }
 
 type bindLockMockDevice struct {
@@ -3542,7 +3542,7 @@ func Test_Bind_NonPodGroupPodDoesNotRetry(t *testing.T) {
 	require.Contains(t, res.Error, "node lock contention")
 	require.Equal(t, int32(1), mock.lockCalls.Load(),
 		"non-PodGroup pod must not retry LockNode")
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
@@ -3554,7 +3554,7 @@ hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="lock",ph
 hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
 hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
 hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
-`), "hami_scheduler_allocation_failures_total", "hami_scheduler_bind_rollbacks_total"))
+`)), "hami_scheduler_allocation_failures_total", "hami_scheduler_bind_rollbacks_total"))
 }
 
 func Test_Bind_SuccessCountsAllocation(t *testing.T) {
@@ -3570,11 +3570,11 @@ func Test_Bind_SuccessCountsAllocation(t *testing.T) {
 	res, err := s.Bind(args)
 	require.NoError(t, err)
 	require.Empty(t, res.Error)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocations_total Successful HAMi device allocations.
 # TYPE hami_scheduler_allocations_total counter
 hami_scheduler_allocations_total{device_type="unknown",failure_reason="none",phase="bind"} 1
-`), "hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 }
 
 func Test_Bind_PodGroupPodRetriesOnContention(t *testing.T) {
@@ -4211,4 +4211,28 @@ func TestSchedulerStopIsIdempotent(t *testing.T) {
 	default:
 		t.Fatal("Stop did not close stopCh")
 	}
+}
+
+// withInitialAllocationFailures includes zero-valued constructor series in metric expectations.
+func withInitialAllocationFailures(want string) string {
+	const header = "# TYPE hami_scheduler_allocation_failures_total counter\n"
+	if !strings.Contains(want, header) {
+		want += "\n# HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.\n" + header
+	}
+	reasons := map[string][]string{
+		"filter":   {"no_fit", "internal", "annotation_patch"},
+		"bind":     {"lookup", "identity", "lock", "annotation_patch", "bind"},
+		"allocate": {"device_plugin", "timeout"},
+	}
+	for _, deviceType := range []string{"unknown", "mixed"} {
+		for phase, names := range reasons {
+			for _, reason := range names {
+				series := fmt.Sprintf("hami_scheduler_allocation_failures_total{device_type=\"%s\",failure_reason=\"%s\",phase=\"%s\"}", deviceType, reason, phase)
+				if !strings.Contains(want, series) {
+					want += series + " 0\n"
+				}
+			}
+		}
+	}
+	return want
 }
