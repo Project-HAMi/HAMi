@@ -138,4 +138,18 @@ func TestCollectPodAndContainerInfoLeavesOutExitedProcesses(t *testing.T) {
 	if got := collectMemoryUsed(t, info); got != 1100 {
 		t.Errorf("without a process inventory: memory used = %v, want 1100", got)
 	}
+	if !inventoryUnavailableLogged.Load() {
+		t.Error("an inventory outage was not marked as logged")
+	}
+
+	// A working inventory ends the outage, so the next one is logged again.
+	newProcessInventory = func() (*nvidia.ProcessInventory, error) {
+		return nvidia.NewProcessInventoryForTest(func(string) (map[uint32]struct{}, error) {
+			return map[uint32]struct{}{1010: {}}, nil
+		}, root), nil
+	}
+	collectMemoryUsed(t, info)
+	if inventoryUnavailableLogged.Load() {
+		t.Error("a working inventory did not reset the outage log")
+	}
 }

@@ -532,13 +532,14 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 
 	inventory, err := newProcessInventory()
 	if err != nil {
-		// Without hostPID this fails on every collection: say it once.
+		// Without hostPID this fails on every collection: say it once per outage.
 		if inventoryUnavailableLogged.CompareAndSwap(false, true) {
 			klog.Infof("Not checking HAMi-core slots for exited processes: %v", err)
 		} else {
 			klog.V(5).Infof("Not checking HAMi-core slots for exited processes: %v", err)
 		}
 	} else {
+		inventoryUnavailableLogged.Store(false)
 		defer inventory.Close()
 	}
 
