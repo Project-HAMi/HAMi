@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 
@@ -51,6 +52,7 @@ type registered struct {
 const (
 	registerAnnotation  = "hami.io/node-amd-register"
 	allocatedAnnotation = "hami.io/amd-devices-allocated"
+	cordonAnnotation    = "hami.io/device-cordon"
 )
 
 // These tests need a cluster with HAMi installed and at least one node where
@@ -300,6 +302,39 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 		}
 		create(newPod("amd-no-uuid", gpus(nil), map[string]string{"amd.com/nouse-gpu-uuid": strings.Join(ids, ",")}))
 		stuckWith("amd-no-uuid", "CardUuidMismatch")
+	})
+
+	// cordon writes the node's hami.io/device-cordon annotation, or removes it for no ids.
+	cordon := func(ids ...string) {
+		value := "null"
+		if len(ids) > 0 {
+			raw, err := json.Marshal(strings.Join(ids, ","))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			value = string(raw)
+		}
+		patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, cordonAnnotation, value)
+		_, err := clientSet.CoreV1().Nodes().Patch(context.TODO(), nodeName, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	}
+
+	ginkgo.It("skips GPUs cordoned on the node", func() {
+		ids := make([]string, 0, len(all))
+		for _, d := range all {
+			ids = append(ids, d.ID)
+		}
+		ginkgo.DeferCleanup(func() { cordon() })
+
+		cordon(ids...)
+		create(newPod("amd-cordoned", gpus(nil), nil))
+		stuckWith("amd-cordoned", "CardCordoned")
+
+		// a new pod, so the check does not wait for kube-scheduler to retry the pending one
+		free := ids[len(ids)-1]
+		cordon(ids[:len(ids)-1]...)
+		create(newPod("amd-uncordoned", gpus(nil), nil))
+		got := allocation("amd-uncordoned")
+		gomega.Expect(got).To(gomega.HaveLen(1))
+		gomega.Expect(got[0].UUID).To(gomega.Equal(free))
 	})
 })
 
