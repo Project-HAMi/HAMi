@@ -59,6 +59,8 @@ var _ = ginkgo.Describe("device cordon", func() {
 				clientSet *kubernetes.Clientset
 				nodeName  string
 				ids       []string
+				// the cordon an operator had set on the node before the run
+				previous string
 			)
 
 			ginkgo.BeforeAll(func() {
@@ -73,6 +75,7 @@ var _ = ginkgo.Describe("device cordon", func() {
 						continue
 					}
 					nodeName = n.Name
+					previous = n.Annotations[cordonAnnotation]
 					for _, d := range devices {
 						ids = append(ids, d.ID)
 					}
@@ -88,20 +91,41 @@ var _ = ginkgo.Describe("device cordon", func() {
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				}
 				ginkgo.DeferCleanup(func() {
-					cordon(clientSet, nodeName, "")
+					cordon(clientSet, nodeName, previous)
 					_ = clientSet.CoreV1().Namespaces().Delete(context.TODO(), namespace, metav1.DeleteOptions{})
 				})
 			})
 
+			// remove deletes a pod the spec placed, if it still exists.
+			remove := func(name string) {
+				err := clientSet.CoreV1().Pods(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+				if !apierrors.IsNotFound(err) {
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				}
+			}
+
 			// place creates a pod with a small share of one GPU, so pods other specs
 			// left behind cannot crowd it out, and waits until the scheduler allocates
 			// it or rejects it for CardCordoned. It returns the allocation, or "".
+			// Node affinity keeps the pod on the cordoned node; spec.nodeName would
+			// skip the scheduler.
 			place := func(name string) string {
 				pod := &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 					Spec: corev1.PodSpec{
 						SchedulerName: envOr("HAMI_SCHEDULER_NAME", utils.HamiScheduler),
 						RestartPolicy: corev1.RestartPolicyNever,
+						Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+								NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+									MatchFields: []corev1.NodeSelectorRequirement{{
+										Key:      "metadata.name",
+										Operator: corev1.NodeSelectorOpIn,
+										Values:   []string{nodeName},
+									}},
+								}},
+							},
+						}},
 						Containers: []corev1.Container{{
 							Name:  "pause",
 							Image: envOr("CORDON_E2E_IMAGE", "registry.k8s.io/pause:3.10"),
@@ -115,7 +139,7 @@ var _ = ginkgo.Describe("device cordon", func() {
 				}
 				_, err := utils.CreatePod(clientSet, pod, namespace)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				ginkgo.DeferCleanup(func() { _ = utils.DeletePod(clientSet, namespace, name) })
+				ginkgo.DeferCleanup(func() { remove(name) })
 
 				var allocated string
 				gomega.Eventually(func() bool {
@@ -133,6 +157,12 @@ var _ = ginkgo.Describe("device cordon", func() {
 					}
 					return false
 				}, 2*time.Minute, 2*time.Second).Should(gomega.BeTrue(), "the scheduler neither allocated nor rejected %s", name)
+				if allocated == "" {
+					// A rejected pod stays pending and the scheduler retries it, so once
+					// the next step lifts part of the cordon it would take a share of the
+					// free GPU and could crowd out the pod that step places.
+					remove(name)
+				}
 				return allocated
 			}
 			// until places new pods until want accepts the allocation. The scheduler
@@ -145,7 +175,7 @@ var _ = ginkgo.Describe("device cordon", func() {
 						return allocated
 					}
 					gomega.Expect(i).To(gomega.BeNumerically("<", 5), "the scheduler still ignores the cordon after %d pods", i)
-					_ = utils.DeletePod(clientSet, namespace, fmt.Sprintf("%s-%d", prefix, i))
+					remove(fmt.Sprintf("%s-%d", prefix, i))
 				}
 			}
 
