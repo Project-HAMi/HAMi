@@ -19,8 +19,10 @@ package remotegpu
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 )
 
 const (
@@ -109,6 +111,53 @@ func clientDeliveryContainer() corev1.Container {
 	}
 }
 
+// sameClientDelivery compares the initializer after normalizing known admission changes.
+func sameClientDelivery(actual, expected corev1.Container) bool {
+	actual = *actual.DeepCopy()
+	expected = *expected.DeepCopy()
+	// LimitRanger can default these standard resources; compare all others.
+	for _, resources := range []*corev1.ResourceRequirements{&actual.Resources, &expected.Resources} {
+		for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+			delete(resources.Requests, name)
+			delete(resources.Limits, name)
+		}
+		if len(resources.Requests) == 0 {
+			resources.Requests = nil
+		}
+		if len(resources.Limits) == 0 {
+			resources.Limits = nil
+		}
+	}
+	if actual.ImagePullPolicy != "" && actual.ImagePullPolicy != corev1.PullAlways && actual.ImagePullPolicy != corev1.PullIfNotPresent {
+		return false
+	}
+	actual.ImagePullPolicy = expected.ImagePullPolicy
+	if actual.TerminationMessagePath != "" && actual.TerminationMessagePath != corev1.TerminationMessagePathDefault {
+		return false
+	}
+	actual.TerminationMessagePath = expected.TerminationMessagePath
+	if actual.TerminationMessagePolicy != "" && actual.TerminationMessagePolicy != corev1.TerminationMessageReadFile {
+		return false
+	}
+	actual.TerminationMessagePolicy = expected.TerminationMessagePolicy
+
+	mounts := make([]corev1.VolumeMount, 0, len(actual.VolumeMounts))
+	serviceAccountMount := false
+	for _, mount := range actual.VolumeMounts {
+		if strings.HasPrefix(mount.Name, "kube-api-access-") && mount.MountPath == "/var/run/secrets/kubernetes.io/serviceaccount" &&
+			mount.ReadOnly && reflect.DeepEqual(mount, corev1.VolumeMount{Name: mount.Name, MountPath: mount.MountPath, ReadOnly: true}) {
+			if serviceAccountMount {
+				return false
+			}
+			serviceAccountMount = true
+			continue
+		}
+		mounts = append(mounts, mount)
+	}
+	actual.VolumeMounts = mounts
+	return apiequality.Semantic.DeepEqual(actual, expected)
+}
+
 // Validate collisions before modifying the container. Never silently use a
 // user-owned volume or initializer as the source of the injected driver.
 func armClientLibraries(ctr *corev1.Container, pod *corev1.Pod) error {
@@ -122,7 +171,7 @@ func armClientLibraries(ctr *corev1.Container, pod *corev1.Pod) error {
 	}
 	expected := clientDeliveryContainer()
 	for _, c := range pod.Spec.InitContainers {
-		if c.Name == clientVolumeName && (c.Image != expected.Image || !reflect.DeepEqual(c.Command, expected.Command) || !reflect.DeepEqual(c.VolumeMounts, expected.VolumeMounts)) {
+		if c.Name == clientVolumeName && !sameClientDelivery(c, expected) {
 			return fmt.Errorf("reserved remote GPU init container %q conflicts with workload", clientVolumeName)
 		}
 	}
