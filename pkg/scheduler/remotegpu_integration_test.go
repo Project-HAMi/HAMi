@@ -844,3 +844,49 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 		assert.Equal(t, len(scores.NodeList) == 1, tc.fits, "request %d MiB next to 30000 MiB on a 40000 MiB card", tc.mem)
 	}
 }
+
+func TestRemoteGPU_BindStartServerFailureClearsBindPhaseAndReleasesReservation(t *testing.T) {
+	gpuA := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	pod := remoteGPUPod("start-server-fail", 1, 0)
+	dev := setupRemoteGPUScheduler(t, gpuA, clientNode, pod)
+	t.Setenv("POD_NAMESPACE", "")
+
+	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuA, clientNode}, pod)
+	s.quotaManager = &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}
+	s.allocationCleanupBackoff = time.Millisecond
+
+	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.Check(t, dev.Inspect()[0].Reserved, "Filter must book the fleet card")
+
+	dq := s.quotaManager.GetResourceQuota()[pod.Namespace]
+	assert.Assert(t, dq != nil && (*dq)[remotegpu.RemoteGPUResourceMemory] != nil)
+	assert.Equal(t, (*dq)[remotegpu.RemoteGPUResourceMemory].Used, int64(40000))
+
+	patched, err := client.KubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(pod, patched)
+
+	bound, err := s.Bind(extenderv1.ExtenderBindingArgs{
+		PodName:      pod.Name,
+		PodNamespace: pod.Namespace,
+		PodUID:       pod.UID,
+		Node:         clientNode.Name,
+	})
+	assert.NilError(t, err)
+	assert.Assert(t, bound.Error != "", "Bind should fail when remote.StartServer errors")
+
+	afterBind, err := client.KubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasPhase := afterBind.Annotations[util.DeviceBindPhase]
+	_, hasTime := afterBind.Annotations[util.BindTimeAnnotations]
+	assert.Assert(t, !hasPhase, "DeviceBindPhase must be cleared after StartServer failure")
+	assert.Assert(t, !hasTime, "BindTimeAnnotations must be cleared after StartServer failure")
+	assert.Check(t, !dev.Inspect()[0].Reserved, "fleet card booking must be released after StartServer failure")
+
+	s.onUpdatePod(patched, withSchedulingFailure(afterBind, "binding failed"))
+	_, stillHeld := s.podManager.GetPod(pod)
+	assert.Check(t, !stillHeld, "pod reservation must be released after StartServer failure + scheduling failure")
+	assert.Equal(t, (*s.quotaManager.GetResourceQuota()[pod.Namespace])[remotegpu.RemoteGPUResourceMemory].Used, int64(0))
+}

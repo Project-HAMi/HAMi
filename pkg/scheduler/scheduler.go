@@ -1740,9 +1740,72 @@ func (s *Scheduler) verifyBindTarget(args extenderv1.ExtenderBindingArgs, curren
 	return nil
 }
 
+const (
+	// bindPhaseCleanupAttempts and bindPhaseCleanupTimeout bound the
+	// synchronous retries that clear allocating bind markers after a failed
+	// Bind so kube-scheduler's PodScheduled=False update can reclaim the
+	// reservation immediately.
+	bindPhaseCleanupAttempts     = 5
+	bindPhaseCleanupTimeout      = 5 * time.Second
+	bindPhaseCleanupRetryInitial = 50 * time.Millisecond
+	bindPhaseCleanupRetryMax     = 400 * time.Millisecond
+)
+
+// buildBindPhaseCleanupPatch returns a conditional JSON patch clearing the
+// bind-phase markers written by this attempt when live still refers to the
+// same unbound pod. It returns false when already bound, replaced, or moved.
+// buildBindPhaseCleanupPatch returns a conditional JSON patch removing the
+// in-flight bind markers written by this Bind attempt when live still refers
+// to the same unbound pod in that attempt.
+func buildBindPhaseCleanupPatch(live *corev1.Pod, expectedUID k8stypes.UID, bindTime string, hasBindPhase bool) ([]byte, bool, error) {
+	// Skip pods that were deleted/recreated, already bound on the API server
+	// (e.g., a binding request committed despite a client-side error), or moved
+	// onto another scheduling attempt.
+	if live == nil ||
+		live.UID != expectedUID ||
+		live.Spec.NodeName != "" ||
+		live.Annotations[util.BindTimeAnnotations] != bindTime {
+		return nil, false, nil
+	}
+	if hasBindPhase && live.Annotations[util.DeviceBindPhase] != util.DeviceBindAllocating {
+		return nil, false, nil
+	}
+	type operation struct {
+		Op    string `json:"op"`
+		Path  string `json:"path"`
+		Value any    `json:"value,omitempty"`
+	}
+	esc := func(key string) string {
+		return "/metadata/annotations/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
+	}
+	ops := []operation{
+		{Op: "test", Path: "/metadata/uid", Value: string(expectedUID)},
+	}
+	if live.ResourceVersion != "" {
+		// Pin resourceVersion so a concurrent Binding that sets spec.nodeName
+		// between Get and Patch rejects the patch cleanly instead of clearing
+		// bind markers off a bound pod.
+		ops = append(ops, operation{Op: "test", Path: "/metadata/resourceVersion", Value: live.ResourceVersion})
+	}
+	ops = append(ops, operation{Op: "test", Path: esc(util.BindTimeAnnotations), Value: bindTime})
+	if hasBindPhase {
+		ops = append(ops,
+			operation{Op: "test", Path: esc(util.DeviceBindPhase), Value: util.DeviceBindAllocating},
+			operation{Op: "remove", Path: esc(util.DeviceBindPhase)},
+		)
+	}
+	ops = append(ops, operation{Op: "remove", Path: esc(util.BindTimeAnnotations)})
+	patchBytes, err := json.Marshal(ops)
+	if err != nil {
+		return nil, false, err
+	}
+	return patchBytes, true, nil
+}
+
 // clearBindPhaseAnnotations removes the in-flight bind markers written by
-// this Bind attempt if they are still present on the pod, so a subsequent
-// scheduling-failure update is not blocked by a stale DeviceBindAllocating.
+// this Bind attempt while the pod remains unbound, retrying transient failures
+// so a subsequent scheduling-failure update is not blocked by a stale
+// DeviceBindAllocating.
 func (s *Scheduler) clearBindPhaseAnnotations(pod *corev1.Pod, bindTime string, hasBindPhase bool) {
 	if pod == nil {
 		return
@@ -1754,35 +1817,55 @@ func (s *Scheduler) clearBindPhaseAnnotations(pod *corev1.Pod, bindTime string, 
 	if kubeClient == nil {
 		return
 	}
-	type operation struct {
-		Op    string `json:"op"`
-		Path  string `json:"path"`
-		Value any    `json:"value,omitempty"`
+
+	backoff := s.allocationCleanupBackoff
+	if backoff <= 0 || backoff > bindPhaseCleanupRetryMax {
+		backoff = bindPhaseCleanupRetryInitial
 	}
-	esc := func(key string) string {
-		return "/metadata/annotations/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
-	}
-	ops := []operation{
-		{Op: "test", Path: "/metadata/uid", Value: string(pod.UID)},
-		{Op: "test", Path: esc(util.BindTimeAnnotations), Value: bindTime},
-	}
-	if hasBindPhase {
-		ops = append(ops,
-			operation{Op: "test", Path: esc(util.DeviceBindPhase), Value: util.DeviceBindAllocating},
-			operation{Op: "remove", Path: esc(util.DeviceBindPhase)},
-		)
-	}
-	ops = append(ops, operation{Op: "remove", Path: esc(util.BindTimeAnnotations)})
-	patchBytes, err := json.Marshal(ops)
-	if err != nil {
-		klog.ErrorS(err, "Failed to marshal bind-phase cleanup patch", "pod", klog.KObj(pod))
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), releasedAllocationPatchTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), bindPhaseCleanupTimeout)
 	defer cancel()
-	if _, err := kubeClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, k8stypes.JSONPatchType, patchBytes, metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		klog.V(2).InfoS("Could not clear bind-phase annotations after bind failure", "pod", klog.KObj(pod), "err", err)
+
+	pods := kubeClient.CoreV1().Pods(pod.Namespace)
+	var lastErr error
+	for attempt := range bindPhaseCleanupAttempts {
+		if attempt > 0 {
+			select {
+			case <-s.stopCh:
+				klog.ErrorS(lastErr, "Scheduler stopped before clearing bind-phase annotations after bind failure; reservations may remain held", "pod", klog.KObj(pod))
+				return
+			case <-ctx.Done():
+				klog.ErrorS(lastErr, "Timed out clearing bind-phase annotations after bind failure; reservations may remain held", "pod", klog.KObj(pod))
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(2*backoff, bindPhaseCleanupRetryMax)
+		}
+
+		live, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			lastErr = err
+			klog.V(2).InfoS("Retrying pod lookup to clear bind-phase annotations after bind failure", "pod", klog.KObj(pod), "attempt", attempt+1, "err", err)
+			continue
+		}
+		patchBytes, ok, err := buildBindPhaseCleanupPatch(live, pod.UID, bindTime, hasBindPhase)
+		if err != nil {
+			klog.ErrorS(err, "Failed to marshal bind-phase cleanup patch; reservations may remain held", "pod", klog.KObj(pod))
+			return
+		}
+		if !ok {
+			return
+		}
+		_, err = pods.Patch(ctx, pod.Name, k8stypes.JSONPatchType, patchBytes, metav1.PatchOptions{})
+		if err == nil || apierrors.IsNotFound(err) {
+			return
+		}
+		lastErr = err
+		klog.V(2).InfoS("Retrying bind-phase annotation cleanup after bind failure", "pod", klog.KObj(pod), "attempt", attempt+1, "err", err)
 	}
+	klog.ErrorS(lastErr, "Failed to clear bind-phase annotations after bind failure; reservations may remain held", "pod", klog.KObj(pod))
 }
 
 // Bind validates and commits a reserved device allocation to the target node.
@@ -2127,6 +2210,8 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	annotations[util.AllocationIDAnnotation] = uuid.NewString()
 	if pod.Annotations[util.DeviceBindPhase] == util.DeviceBindAllocating {
 		annotations[util.DeviceBindPhase] = ""
+		annotations[util.BindTimeAnnotations] = ""
+	} else if pod.Annotations[util.BindTimeAnnotations] != "" {
 		annotations[util.BindTimeAnnotations] = ""
 	}
 
