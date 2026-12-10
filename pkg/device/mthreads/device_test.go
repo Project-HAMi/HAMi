@@ -1948,3 +1948,56 @@ func Test_MutateAdmissionMixedDeliveryCrossList(t *testing.T) {
 		})
 	}
 }
+
+// Admission rewrites the sGPU core limit, and extended resources must have
+// equal requests and limits. The API server's defaulting does not overwrite a
+// request that is already set, so the rewritten limit has to be mirrored into
+// the request.
+func Test_MutateAdmissionKeepsCoreRequestInSync(t *testing.T) {
+	InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	dev := &MthreadsDevices{}
+	cores := corev1.ResourceName(MthreadsResourceCores)
+	newCtr := func(resources map[string]string) *corev1.Container {
+		rl := corev1.ResourceList{}
+		for k, v := range resources {
+			rl[corev1.ResourceName(k)] = resource.MustParse(v)
+		}
+		return &corev1.Container{Resources: corev1.ResourceRequirements{
+			Limits:   rl.DeepCopy(),
+			Requests: rl.DeepCopy(),
+		}}
+	}
+
+	// Two cards with an explicit core request: the limit is pinned to a full
+	// card per slice, and the request must follow.
+	ctr := newCtr(map[string]string{"mthreads.com/vgpu": "2", "mthreads.com/sgpu-core": "8"})
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	limit, request := ctr.Resources.Limits[cores], ctr.Resources.Requests[cores]
+	assert.Equal(t, "32", limit.String())
+	assert.Equal(t, limit.String(), request.String(), "core request must match the rewritten limit")
+
+	// One card without sgpu-memory takes the same path for a single card.
+	ctr = newCtr(map[string]string{"mthreads.com/vgpu": "1", "mthreads.com/sgpu-core": "8"})
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	limit, request = ctr.Resources.Limits[cores], ctr.Resources.Requests[cores]
+	assert.Equal(t, "16", limit.String())
+	assert.Equal(t, limit.String(), request.String(), "core request must match the rewritten limit")
+
+	// Without a core request the API server defaults one from the new limit,
+	// so admission must not invent one.
+	ctr = newCtr(map[string]string{"mthreads.com/vgpu": "2"})
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	if _, ok := ctr.Resources.Requests[cores]; ok {
+		t.Error("admission added a core request although the pod set none")
+	}
+}
