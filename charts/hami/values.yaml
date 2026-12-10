@@ -753,7 +753,7 @@ devices:
     # or its part before the first `.` is not at least two characters ending in `g`. The part after the `.` is not checked.
     # A profile that passes this check but names a slice count the GPU does not support, such as `5g.20gb`, is skipped on the node.
     # Setting this value replaces the whole default list.
-    # @default -- Profiles for A30, A100, H100, H20, GH200, H200, B200, and RTX PRO 6000 Blackwell Server Edition
+    # @default -- Profiles for A30, A100, H100, GH200, H200, H20, GB200, B200, and RTX PRO 6000 Blackwell Server Edition
     migProfileAllowlist:
       - models: [ "A30" ]
         profiles: [ "1g.6gb", "2g.12gb", "4g.24gb" ]
@@ -765,10 +765,14 @@ devices:
         profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb" ]
       - models: [ "H100-PCIE-94GB", "H100-SXM5-94GB", "H100 NVL"]
         profiles: [ "1g.12gb", "2g.24gb", "3g.47gb", "4g.47gb", "7g.94gb" ]
-      - models: [ "H20", "H100 on GH200"]
+      - models: [ "GH200 120GB", "GH200 480GB" ]
         profiles: [ "1g.12gb", "2g.24gb", "3g.48gb", "4g.48gb", "7g.96gb" ]
-      - models: [ "H200 NVL", "H200-SXM5"]
+      - models: [ "H200" ]
         profiles: [ "1g.18gb", "2g.35gb", "3g.71gb", "4g.71gb", "7g.141gb" ]
+      - models: [ "H20" ]
+        profiles: [ "1g.12gb", "2g.24gb", "3g.48gb", "4g.48gb", "7g.96gb" ]
+      - models: [ "GB200" ]
+        profiles: [ "1g.23gb", "2g.47gb", "3g.93gb", "4g.93gb", "7g.186gb" ]
       - models: [ "B200" ]
         profiles: [ "1g.23gb", "2g.45gb", "3g.90gb", "4g.90gb", "7g.180gb" ]
       - models: [ "RTX PRO 6000 Blackwell Server Edition" ]
