@@ -1349,7 +1349,7 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 
 			s.RefitNumaAllocation(context.Background(), request, token)
 
-			assert.NilError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			assert.NilError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 		})
 	}
