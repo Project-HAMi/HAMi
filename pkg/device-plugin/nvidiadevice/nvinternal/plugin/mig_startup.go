@@ -185,7 +185,9 @@ func deviceHasProcesses(dev nvml.Device) bool {
 	return true
 }
 
-// deviceInventory borrows the manager session for the startup scan.
+// deviceInventory borrows the manager session for the startup scan. A GPU
+// that is lost or needs a reset keeps its slot with an empty name, so the
+// indices stay aligned with NVML. It fails if no GPU is usable.
 func (m *MigInstanceManager) deviceInventory() (int, []string, error) {
 	done, err := m.beginOperation()
 	if err != nil {
@@ -197,16 +199,35 @@ func (m *MigInstanceManager) deviceInventory() (int, []string, error) {
 		return 0, nil, fmt.Errorf("get device count: %s", nvml.ErrorString(ret))
 	}
 	names := make([]string, 0, count)
+	usable := 0
+	var skipErr error
 	for i := 0; i < count; i++ {
-		dev, ret := m.nvmllib.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			return 0, nil, fmt.Errorf("get device %d: %s", i, nvml.ErrorString(ret))
-		}
-		name, ret := dev.GetName()
-		if ret != nvml.SUCCESS {
-			return 0, nil, fmt.Errorf("get device %d name: %s", i, nvml.ErrorString(ret))
+		name, ret, err := deviceName(m.nvmllib, i)
+		if err != nil {
+			if !nvidia.IsUnusableGPU(ret) {
+				return 0, nil, err
+			}
+			klog.Warningf("Skipping GPU %d: %v", i, err)
+			skipErr = err
+		} else {
+			usable++
 		}
 		names = append(names, name)
 	}
+	if usable == 0 && skipErr != nil {
+		return 0, nil, fmt.Errorf("no usable GPU: %w", skipErr)
+	}
 	return count, names, nil
+}
+
+func deviceName(lib nvml.Interface, i int) (string, nvml.Return, error) {
+	dev, ret := lib.DeviceGetHandleByIndex(i)
+	if ret != nvml.SUCCESS {
+		return "", ret, fmt.Errorf("get device %d: %s", i, nvml.ErrorString(ret))
+	}
+	name, ret := dev.GetName()
+	if ret != nvml.SUCCESS {
+		return "", ret, fmt.Errorf("get device %d name: %s", i, nvml.ErrorString(ret))
+	}
+	return name, nvml.SUCCESS, nil
 }
