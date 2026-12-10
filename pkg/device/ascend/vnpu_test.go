@@ -106,6 +106,7 @@ func TestVNPUModeRejectsInvalidConfig(t *testing.T) {
 		{name: "boolean mode", config: "hamiVnpuMode: false", wantErr: "vnpus.hamiVnpuMode"},
 		{name: "list mode", config: "hamiVnpuMode: [enpu]", wantErr: "cannot unmarshal"},
 		{name: "invalid mode with legacy", config: "hamiVnpuMode: invalid\nhamiVnpuCore: true", wantErr: "vnpus.hamiVnpuMode"},
+		{name: "invalid ENPU policy", config: "enpuPolicy: elatsic", wantErr: `vnpus.enpuPolicy: invalid ENPU scheduling policy "elatsic"`},
 		{name: "removed ENPU flag", config: "enpu: true", wantErr: "field enpu not found"},
 		{name: "unknown field", config: "hamiVnpuMdoe: enpu", wantErr: "field hamiVnpuMdoe not found"},
 		{name: "duplicate mode", config: "hamiVnpuMode: enpu\nhamiVnpuMode: template", wantErr: "hamiVnpuMode already set"},

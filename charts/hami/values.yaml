@@ -1132,7 +1132,7 @@ devices:
     # -- Positive integer virtual-device slots per physical Ascend NPU in hami-core and ENPU modes. Requires an ascend-device-plugin version supporting vnpus.deviceSplitCount (introduced in [#144](https://github.com/Project-HAMi/ascend-device-plugin/pull/144)). A positive node vDeviceCount takes precedence; ENPU is capped at 100. Template mode keeps its template calculation.
     deviceSplitCount: 10
     # -- Default ENPU policy: `fixed-share`, `elastic`, or `best-effort`; numeric string aliases `"1"`, `"2"`, and `"3"` are accepted.
-    # Empty uses `elastic`. A Pod's `huawei.com/enpu-policy` overrides this value; invalid policies are rejected for ENPU workloads.
+    # Empty uses `elastic`. A Pod's `huawei.com/enpu-policy` overrides this value. Helm rejects invalid values during rendering.
     enpuPolicy: elastic
     # -- Enable Ascend support in the HAMi scheduler and add `devices.ascend.customresources` to the bundled kube-scheduler's extender configuration.
     # Install the Ascend device plugin separately; this chart does not deploy it.

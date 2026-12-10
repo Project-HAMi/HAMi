@@ -156,7 +156,7 @@ data:
     vnpus:
       deviceSplitCount: {{ .Values.devices.ascend.deviceSplitCount | int64 }}
       hamiVnpuMode: {{ include "hami-vgpu.ascendVnpuMode" . | quote }}
-      enpuPolicy: {{ .Values.devices.ascend.enpuPolicy | default "elastic" | quote }}
+      enpuPolicy: {{ include "hami-vgpu.ascendEnpuPolicy" . | quote }}
       overwriteEnv: {{ .Values.scheduler.overwriteEnv | default "false" }}
       runtimeClassName: "{{ .Values.devices.ascend.runtimeClassName }}"
       configs:

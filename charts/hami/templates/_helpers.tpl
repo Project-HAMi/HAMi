@@ -393,6 +393,22 @@ Returns a YAML list that can be used directly or converted to JSON via fromYaml 
 {{- $mode -}}
 {{- end -}}
 
+{{/* Keep the policy aliases in sync with validENPUPolicy in pkg/device/ascend/device.go. */}}
+{{- define "hami-vgpu.ascendEnpuPolicy" -}}
+{{- $value := .Values.devices.ascend.enpuPolicy -}}
+{{- $policy := "" -}}
+{{- if ne $value nil -}}
+  {{- $policy = toString $value -}}
+{{- end -}}
+{{- $normalized := lower (trim $policy) -}}
+{{- if eq $normalized "" -}}
+  {{- $policy = "elastic" -}}
+{{- else if not (has $normalized (list "1" "fixed" "fixed-share" "fixed_share" "2" "elastic" "3" "best-effort" "best_effort" "besteffort")) -}}
+  {{- fail (printf "devices.ascend.enpuPolicy: invalid ENPU scheduling policy %q (expected fixed-share, elastic, best-effort, or a supported alias)" $policy) -}}
+{{- end -}}
+{{- $policy -}}
+{{- end -}}
+
 {{/*
 hygon resource prefix. Empty means hcu. The value is one lowercase alphanumeric
 token and must contain "cu". Device plugin must advertise the same prefix.
@@ -499,6 +515,7 @@ is not hcu. Any other explicit value is kept.
 {{- end -}}
 {{/* Validate values even when device-config.content overrides the generated config. */}}
 {{- $_ := include "hami-vgpu.ascendVnpuMode" . -}}
+{{- $_ := include "hami-vgpu.ascendEnpuPolicy" . -}}
 {{- $count := .Values.devices.ascend.deviceSplitCount -}}
 {{- $integer := int64 $count -}}
 {{- $numeric := has (kindOf $count) (list "int" "int64" "float64") -}}
