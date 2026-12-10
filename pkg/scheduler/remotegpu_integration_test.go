@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gotest.tools/v3/assert"
@@ -168,6 +169,46 @@ func TestRemoteGPU_PodDeletionReleasesBooking(t *testing.T) {
 	other, err := client.KubeClient.CoreV1().Pods(next.Namespace).Get(t.Context(), next.Name, metav1.GetOptions{})
 	assert.NilError(t, err)
 	assert.Equal(t, other.Annotations[remotegpu.LupineServerAnno], endpoint, "the deleted Pod's endpoint is reusable")
+}
+
+// slowLockDevice makes Bind wait on its node lock past heldTTL.
+type slowLockDevice struct{ bindLockMockDevice }
+
+func (*slowLockDevice) LockNode(_ *corev1.Node, _ *corev1.Pod) error {
+	time.Sleep(time.Minute)
+	return nil
+}
+
+// A pod whose Bind outlasted heldTTL keeps its card until the pod list shows
+// it bound, so the next pod is not given the same card.
+func TestRemoteGPU_SlowBindKeepsTheCard(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "hami")
+	synctest.Test(t, func(t *testing.T) {
+		gpuNode := lupineServerNode("gpu-a", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+		clientNode := gpulessNode("cpu-1")
+		pod := remoteGPUPod("slow", 1, 0)
+		next := remoteGPUPod("next", 1, 0)
+		setupRemoteGPUScheduler(t, gpuNode, clientNode, pod, next)
+		s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod, next)
+		device.DevicesMap["zz-slow-lock"] = &slowLockDevice{}
+		fakeClient, ok := client.KubeClient.(*fake.Clientset)
+		assert.Assert(t, ok)
+		// The binding succeeds, but the pod list has not caught up with it.
+		fakeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return action.GetSubresource() == "binding", nil, nil
+		})
+
+		_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+		assert.NilError(t, err)
+		bound, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name})
+		assert.NilError(t, err)
+		assert.Equal(t, bound.Error, "")
+		s.removePodAllocation(pod) // Leave the booking as the only holder of the card.
+
+		filtered, err := s.Filter(extenderv1.ExtenderArgs{Pod: next, NodeNames: &[]string{clientNode.Name}})
+		assert.NilError(t, err)
+		assert.Assert(t, filtered.NodeNames == nil || len(*filtered.NodeNames) == 0, "the bound pod keeps its card")
+	})
 }
 
 // These tests drive the real scoring path (buildNodeUsage -> calcScore ->

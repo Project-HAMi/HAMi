@@ -219,6 +219,9 @@ type pool struct {
 	// key. Together they keep two server pods off one port.
 	taken         map[string]bool
 	heldEndpoints map[string]heldEndpoint
+	// binding holds the pod keys whose Bind is running. Their bookings do not
+	// age out, since Bind can wait on node locks for longer than heldTTL.
+	binding map[string]bool
 }
 
 // heldEndpoint is an endpoint booked for a pod's server.
@@ -284,6 +287,7 @@ func newPool(defaultPort int) *pool {
 		waiting:       map[types.UID]waiter{},
 		taken:         map[string]bool{},
 		heldEndpoints: map[string]heldEndpoint{},
+		binding:       map[string]bool{},
 	}
 }
 
@@ -468,6 +472,8 @@ func (p *pool) refresh(ctx context.Context) {
 	// not make the allocations of its running Pods appear released.
 	var inUse map[string]map[string]share
 	var taken map[string]bool
+	// claims maps each listed pod to the endpoint it holds.
+	var claims map[string]string
 	// listed says the pod list actually ran. A booking is only expired against
 	// a list that happened; expiring it against one that failed would hand a
 	// bound pod's card to a second pod.
@@ -479,7 +485,7 @@ func (p *pool) refresh(ctx context.Context) {
 	} else if len(nodes) == 0 && podLister == nil {
 		inUse, taken = map[string]map[string]share{}, map[string]bool{}
 	} else {
-		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken, podLister, podSynced)
+		inUse, taken, claims, listed = reservations(ctx, previousInUse, previousTaken, podLister, podSynced)
 	}
 	if !listed {
 		// Only unchanged servers covered by a successful Pod list can keep
@@ -542,15 +548,13 @@ func (p *pool) refresh(ctx context.Context) {
 	p.busy = busy
 	p.scrapes = scrapes
 	p.fetchedAt = time.Now()
-	// A synchronized informer can still be stale. A cached unbound Pod may
-	// have bound after its watch stalled, and a missing Pod may have bound
-	// before it appeared in the cache. Keep either hold until the cache sees
-	// the allocation or its delete handler releases it. A direct API list
-	// retains its existing expiry behavior.
+	// An informer can remain stale after binding completes. Keep its bookings
+	// until the owner's allocation is reconstructed or a delete releases them.
+	// Direct lists retain upstream's TTL expiration and Bind pinning behavior.
 	if listed {
 		for id, pods := range p.held {
 			for pod, b := range pods {
-				if _, seen := p.inUse[id][pod]; seen || (podLister == nil && time.Since(b.at) > heldTTL) {
+				if _, seen := p.inUse[id][pod]; seen || (podLister == nil && time.Since(b.at) > heldTTL && !p.binding[pod]) {
 					delete(pods, pod)
 				}
 			}
@@ -558,8 +562,11 @@ func (p *pool) refresh(ctx context.Context) {
 				delete(p.held, id)
 			}
 		}
+		// Like a card, an endpoint stays booked until its own pod is listed
+		// holding it. Its server is created before the pod binds and can be
+		// listed first, then fail or be removed before the pod is listed.
 		for pod, h := range p.heldEndpoints {
-			if p.taken[h.endpoint] || (podLister == nil && time.Since(h.at) > heldTTL) {
+			if claims[pod] == h.endpoint || (podLister == nil && time.Since(h.at) > heldTTL && !p.binding[pod]) {
 				delete(p.heldEndpoints, pod)
 			}
 		}
@@ -656,40 +663,42 @@ func decodeNodeGPUs(n *corev1.Node) ([]*device.DeviceInfo, error) {
 // reservations reads back every allocation the scheduler has already written
 // into a pod annotation, so a device booked for a pod on one client node is not
 // handed out again to a pod landing on another. It also collects the endpoints
-// that client pods and their Lupine servers hold. previous and previousTaken
-// are returned unchanged on a list error, so a transient API error does not
-// free every reservation, and the last return says whether the list ran at all.
-func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool, podLister listerscorev1.PodLister, podSynced cache.InformerSynced) (map[string]map[string]share, map[string]bool, bool) {
+// that client pods and their Lupine servers hold, and by pod key the endpoint
+// each listed pod holds. previous and previousTaken are returned unchanged on a
+// list error, so a transient API error does not free every reservation, and the
+// last return says whether the list ran at all.
+func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool, podLister listerscorev1.PodLister, podSynced cache.InformerSynced) (map[string]map[string]share, map[string]bool, map[string]string, bool) {
 	held := map[string]map[string]share{}
 	taken := map[string]bool{}
+	claims := map[string]string{}
 	if podLister != nil {
 		if podSynced == nil || !podSynced() {
 			klog.ErrorS(errPodInformerNotSynced, "remotegpu: scheduler pod informer is not synced, keeping previous reservations")
-			return previous, previousTaken, false
+			return previous, previousTaken, nil, false
 		}
 		var err error
 		pods, err := podLister.List(labels.Everything())
 		if err != nil {
 			klog.ErrorS(err, "remotegpu: failed to list pods from scheduler informer, keeping previous reservations")
-			return previous, previousTaken, false
+			return previous, previousTaken, nil, false
 		}
 		for _, pod := range pods {
-			addPodReservations(pod, held, taken)
+			addPodReservations(pod, held, taken, claims)
 		}
 	} else {
 		listedPods, err := listPods(ctx)
 		if err != nil {
 			klog.ErrorS(err, "remotegpu: failed to list pods, keeping previous reservations")
-			return previous, previousTaken, false
+			return previous, previousTaken, nil, false
 		}
 		for i := range listedPods {
-			addPodReservations(&listedPods[i], held, taken)
+			addPodReservations(&listedPods[i], held, taken, claims)
 		}
 	}
-	return held, taken, true
+	return held, taken, claims, true
 }
 
-func addPodReservations(pod *corev1.Pod, held map[string]map[string]share, taken map[string]bool) {
+func addPodReservations(pod *corev1.Pod, held map[string]map[string]share, taken map[string]bool, claims map[string]string) {
 	if pod == nil {
 		return
 	}
@@ -708,6 +717,7 @@ func addPodReservations(pod *corev1.Pod, held map[string]map[string]share, taken
 	// long as it runs, even after its client is gone.
 	if ep := pod.Annotations[LupineServerAnno]; ep != "" {
 		taken[ep] = true
+		claims[podKey(pod)] = ep
 	}
 	for id, g := range podShares(pod) {
 		if held[id] == nil {
@@ -906,7 +916,8 @@ func (p *pool) book(pod, host string, devs device.ContainerDevices) {
 	}
 }
 
-// booked reports whether the pod still has a booking.
+// booked reports whether the pod still has a booking without changing its
+// expiration state. Bind uses pin to keep a booking alive while it runs.
 func (p *pool) booked(pod string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -916,6 +927,43 @@ func (p *pool) booked(pod string) bool {
 		}
 	}
 	return false
+}
+
+// pin reports whether the pod still has a booking, which it keeps from Filter
+// until the pod list shows it bound or heldTTL runs out, and if so keeps it
+// from ageing out until unpin.
+func (p *pool) pin(pod string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pods := range p.held {
+		if _, ok := pods[pod]; ok {
+			p.binding[pod] = true
+			return true
+		}
+	}
+	return false
+}
+
+// unpin ends what pin started. A pod that bound gets a fresh heldTTL on its
+// booking, so it lasts until a pod list shows the pod on its node.
+func (p *pool) unpin(pod string, bound bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.binding, pod)
+	if !bound {
+		return
+	}
+	now := time.Now()
+	for _, pods := range p.held {
+		if b, ok := pods[pod]; ok {
+			b.at = now
+			pods[pod] = b
+		}
+	}
+	if h, ok := p.heldEndpoints[pod]; ok {
+		h.at = now
+		p.heldEndpoints[pod] = h
+	}
 }
 
 // release gives back every card booked for a pod. The scheduler calls this

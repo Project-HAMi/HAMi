@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -37,6 +38,7 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
@@ -208,8 +210,13 @@ func (dev *RemoteGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 // pod spec is replaced: neither the endpoint nor the cards are known until
 // placement.
 func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.Pod) (bool, error) {
-	if _, ok := resourceValue(ctr, RemoteGPUResourceCount); !ok {
+	if _, found := resourceQuantity(ctr, RemoteGPUResourceCount); !found {
 		return false, nil
+	}
+	// The API server checks these quantities only after mutating admission,
+	// and accepts a whole number past int64 that the scheduler cannot read.
+	if _, _, err := requestedCards(ctr); err != nil {
+		return false, err
 	}
 	if err := armClientLibraries(ctr, pod); err != nil {
 		return false, err
@@ -262,15 +269,17 @@ func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.
 }
 
 func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
-	count, ok := resourceValue(ctr, RemoteGPUResourceCount)
-	if !ok || count <= 0 {
+	// Admission rejects an invalid request. A pod admitted without the webhook
+	// is rejected here instead of being placed without a card.
+	count, memreq, err := requestedCards(ctr)
+	if err != nil {
+		klog.ErrorS(err, "invalid remotegpu request")
+		return device.ContainerDeviceRequest{}, err
+	}
+	if count == 0 {
 		// No device requested (or an explicit zero) is device-less, not
 		// invalid. See the nvidia backend.
 		return device.ContainerDeviceRequest{}, nil
-	}
-	var memreq int64
-	if mem, ok := resourceValue(ctr, RemoteGPUResourceMemory); ok && mem > 0 {
-		memreq = mem
 	}
 	return device.ContainerDeviceRequest{
 		Nums: count,
@@ -395,6 +404,12 @@ func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
 }
 
+// UnpinReservation lets a booking pinned by ValidateReservedServer age out
+// again, from now if the pod bound.
+func (dev *RemoteGPUDevices) UnpinReservation(pod *corev1.Pod, bound bool) {
+	dev.pool.unpin(podKey(pod), bound)
+}
+
 // podUID is the identity a booking is filed under.
 func podUID(pod *corev1.Pod) types.UID {
 	if pod == nil {
@@ -499,9 +514,9 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 }
 
 // ValidateReservedServer verifies that a reserved RemoteGPU allocation is
-// still booked and still belongs to a server selected by the Pod. Bind calls
-// this after Filter has recorded the allocation, before Kubernetes commits the
-// Pod to its node.
+// still booked and still belongs to a server selected by the Pod, and pins the
+// booking until UnpinReservation. Bind calls this after Filter has recorded the
+// allocation, before Kubernetes commits the Pod to its node.
 func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated device.PodDevices) error {
 	selector, err := lupineServerSelector(pod)
 	if err != nil {
@@ -522,7 +537,7 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 	// The booking is what keeps the pod's cards from other pods until it is
 	// bound. One that ran out before Bind, after heldTTL, may have let another
 	// pod onto them, so the pod is fitted again instead.
-	if !dev.pool.booked(podKey(pod)) {
+	if !dev.pool.pin(podKey(pod)) {
 		return fmt.Errorf("the RemoteGPU booking for this pod has expired before Bind")
 	}
 	return nil
@@ -585,12 +600,12 @@ func PodRequestsRemoteGPU(pod *corev1.Pod) bool {
 		return false
 	}
 	for i := range pod.Spec.InitContainers {
-		if count, found := resourceValue(&pod.Spec.InitContainers[i], RemoteGPUResourceCount); found && count > 0 {
+		if count, _ := resourceValue(&pod.Spec.InitContainers[i], RemoteGPUResourceCount); count > 0 {
 			return true
 		}
 	}
 	for i := range pod.Spec.Containers {
-		if count, found := resourceValue(&pod.Spec.Containers[i], RemoteGPUResourceCount); found && count > 0 {
+		if count, _ := resourceValue(&pod.Spec.Containers[i], RemoteGPUResourceCount); count > 0 {
 			return true
 		}
 	}
@@ -905,20 +920,51 @@ func podFits(cards []cardState, requests []phasedRequest) (fits, contended bool)
 	return true, false
 }
 
-// resourceValue reads a resource from limits, falling back to requests.
-func resourceValue(ctr *corev1.Container, name string) (int64, bool) {
+// resourceQuantity reads a resource from limits, falling back to requests.
+func resourceQuantity(ctr *corev1.Container, name string) (resource.Quantity, bool) {
 	if name == "" || ctr == nil {
-		return 0, false
+		return resource.Quantity{}, false
 	}
 	v, ok := ctr.Resources.Limits[corev1.ResourceName(name)]
 	if !ok {
 		v, ok = ctr.Resources.Requests[corev1.ResourceName(name)]
 	}
-	if !ok {
-		return 0, false
+	return v, ok
+}
+
+// resourceValue reads a resource from limits, falling back to requests, as a
+// whole number between 0 and MaxInt64. A missing resource is 0. AsInt64 is not
+// enough: it refuses 1000m and 9223372036854775807, which are whole numbers.
+func resourceValue(ctr *corev1.Container, name string) (int64, error) {
+	v, ok := resourceQuantity(ctr, name)
+	if !ok || v.Sign() == 0 {
+		return 0, nil
 	}
-	n, ok := v.AsInt64()
-	return n, ok
+	// A value scaled by 10^19 or more is past MaxInt64. Refusing it before
+	// Cmp keeps an exponent such as 1e1000000 from a costly rescale.
+	whole := v.Sign() > 0 && v.AsDec().Scale() >= -18
+	var n int64
+	if whole {
+		n = v.Value()
+		whole = v.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) == 0
+	}
+	if !whole {
+		return 0, fmt.Errorf("%s %s is not a whole number between 0 and %d", name, v.String(), int64(math.MaxInt64))
+	}
+	return n, nil
+}
+
+// requestedCards reads a container's RemoteGPU count and per-card memory.
+// Memory is read only with a positive count; zero memory means no limit.
+func requestedCards(ctr *corev1.Container) (count, memory int64, err error) {
+	count, err = resourceValue(ctr, RemoteGPUResourceCount)
+	if err == nil && count > 0 {
+		memory, err = resourceValue(ctr, RemoteGPUResourceMemory)
+	}
+	if err != nil {
+		return 0, 0, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: err.Error()}
+	}
+	return count, memory, nil
 }
 
 // rejectForeignWorkloadIdentity refuses a workload identity admission would

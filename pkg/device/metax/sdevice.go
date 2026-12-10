@@ -537,6 +537,7 @@ func (sdev *MetaxSDevices) getMetaxSDevices(n corev1.Node) ([]*MetaxSDeviceInfo,
 		klog.ErrorS(err, "failed to unmarshal metax sdevices", "node", n.Name, "sdevice annotation", anno)
 		return []*MetaxSDeviceInfo{}, err
 	}
+	metaxSDevices = slices.DeleteFunc(metaxSDevices, func(d *MetaxSDeviceInfo) bool { return d == nil })
 
 	if len(metaxSDevices) == 0 {
 		klog.InfoS("no metax sgpu device found", "node", n.Name, "sdevice annotation", anno)

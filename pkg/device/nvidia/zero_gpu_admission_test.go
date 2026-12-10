@@ -1,0 +1,68 @@
+/*
+Copyright 2026 The HAMi Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package nvidia
+
+import (
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+)
+
+func TestDefaultExclusiveCoreOnlyForPositiveGPUCount(t *testing.T) {
+	dev := &NvidiaGPUDevices{config: NvidiaConfig{ResourceCountName: "nvidia.com/gpu", ResourceCoreName: "nvidia.com/gpucores", ResourceMemoryName: "nvidia.com/gpumem", ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage"}}
+	for _, tc := range []struct {
+		name, count string
+		want        bool
+	}{
+		{name: "zero count", count: "0", want: false},
+		{name: "one GPU", count: "1", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctr := &corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse(tc.count)}}}
+			got := dev.defaultExclusiveCoreIfNeeded(ctr)
+			if got != tc.want {
+				t.Fatalf("default injected = %t, want %t", got, tc.want)
+			}
+			_, exists := ctr.Resources.Limits[corev1.ResourceName("nvidia.com/gpucores")]
+			if exists != tc.want {
+				t.Fatalf("GPU core limit present = %t, want %t", exists, tc.want)
+			}
+		})
+	}
+}
+
+func TestMutateAdmissionDoesNotDefaultCoresForZeroGPUCount(t *testing.T) {
+	dev := &NvidiaGPUDevices{config: NvidiaConfig{ResourceCountName: "nvidia.com/gpu", ResourceCoreName: "nvidia.com/gpucores", ResourceMemoryName: "nvidia.com/gpumem", ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage"}}
+	ctr := &corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0")}}}
+	pod := &corev1.Pod{}
+	for range 2 {
+		if _, err := dev.MutateAdmission(ctr, pod); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := ctr.Resources.Limits["nvidia.com/gpucores"]; exists {
+			t.Fatal("zero-GPU container gained a GPU core limit")
+		}
+	}
+	req, err := dev.GenerateResourceRequests(ctr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Nums != 0 {
+		t.Fatalf("GPU count = %d, want 0", req.Nums)
+	}
+}

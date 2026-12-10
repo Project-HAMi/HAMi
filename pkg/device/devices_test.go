@@ -666,6 +666,36 @@ func TestUnMarshalNodeDevices(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "null entries are dropped",
+			args: args{
+				str: "[null,{\"index\":1,\"id\":\"id-1\",\"count\":1,\"devmem\":1024,\"devcore\":10,\"type\":\"type\",\"health\":true},null]",
+			},
+			want: []*DeviceInfo{
+				{
+					Index:   1,
+					ID:      "id-1",
+					Count:   1,
+					Devmem:  1024,
+					Devcore: 10,
+					Type:    "type",
+					Health:  true,
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:    "only null entries",
+			args:    args{str: "[null]"},
+			want:    []*DeviceInfo{},
+			wantErr: false,
+		},
+		{
+			name:    "invalid json",
+			args:    args{str: "[{"},
+			want:    nil,
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

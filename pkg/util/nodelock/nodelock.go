@@ -194,10 +194,10 @@ func ReleaseNodeLock(nodeName string, lockname string, pod *corev1.Pod, skipNode
 	nodeLock.Lock()
 	defer nodeLock.Unlock()
 
-	return releaseNodeLockLocked(nodeName, lockname, pod, skipNodeLockOwnerCheck)
+	return releaseNodeLockLocked(nodeName, lockname, pod, skipNodeLockOwnerCheck, nil)
 }
 
-func releaseNodeLockLocked(nodeName string, lockname string, pod *corev1.Pod, skipNodeLockOwnerCheck bool) error {
+func releaseNodeLockLocked(nodeName string, lockname string, pod *corev1.Pod, skipNodeLockOwnerCheck bool, expectedLock *string) error {
 	ctx := context.Background()
 	node, err := client.GetClient().CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
@@ -208,6 +208,9 @@ func releaseNodeLockLocked(nodeName string, lockname string, pod *corev1.Pod, sk
 	if !ok {
 		return nil
 	}
+	if expectedLock != nil && lockStr != *expectedLock {
+		return fmt.Errorf("node %s lock changed during recovery: %w", nodeName, ErrNodeLockContention)
+	}
 	lockOwner := NodeLockSep + GeneratePodNamespaceName(pod, NodeLockSep)
 	// Keep backward compatibility with the legacy format, which is simply a timestamp
 	if !skipNodeLockOwnerCheck && strings.Contains(lockStr, NodeLockSep) && !strings.HasSuffix(lockStr, lockOwner) {
@@ -217,8 +220,7 @@ func releaseNodeLockLocked(nodeName string, lockname string, pod *corev1.Pod, sk
 
 	released := false
 	err = retry.OnError(DefaultStrategy, func(err error) bool {
-		// Retry on any error
-		return true
+		return !IsNodeLockContention(err)
 	}, func() error {
 		node, err = client.GetClient().CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 		if err != nil {
@@ -228,6 +230,9 @@ func releaseNodeLockLocked(nodeName string, lockname string, pod *corev1.Pod, sk
 		currentLock, ok := node.Annotations[NodeLockKey]
 		if !ok {
 			return nil
+		}
+		if expectedLock != nil && currentLock != *expectedLock {
+			return fmt.Errorf("node %s lock changed during recovery: %w", nodeName, ErrNodeLockContention)
 		}
 		if skipNodeLockOwnerCheck || !strings.Contains(currentLock, NodeLockSep) {
 			if currentLock != lockStr {
@@ -360,7 +365,8 @@ func LockNode(nodeName string, lockname string, pods *corev1.Pod) error {
 	}
 
 	if skipOwnerCheck {
-		err = releaseNodeLockLocked(nodeName, lockname, pods, true)
+		inspectedLock := node.Annotations[NodeLockKey]
+		err = releaseNodeLockLocked(nodeName, lockname, pods, true, &inspectedLock)
 		if err != nil {
 			klog.ErrorS(err, "Failed to release node lock", "node", nodeName)
 			return err
