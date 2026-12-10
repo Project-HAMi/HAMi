@@ -67,10 +67,7 @@ func NewNVMLResourceManagers(infolib info.Interface, nvmllib nvml.Interface, dev
 	}()
 
 	skipped := make(map[int]struct{})
-	unavailable := &unavailableDevices{indices: skipped, lostUUID: func(uuid string) bool {
-		_, ret := nvmllib.DeviceGetHandleByUUID(uuid)
-		return nvmlutil.IsUnavailable(ret)
-	}}
+	unavailable := &unavailableDevices{indices: skipped}
 	deviceMap, err := newDeviceMap(infolib, nvmlutil.AvailableDevices{Interface: devicelib, NVML: nvmllib, Skipped: skipped, CheckMIGMode: true}, config, unavailable)
 	if err != nil {
 		return nil, fmt.Errorf("error building device map: %v", err)

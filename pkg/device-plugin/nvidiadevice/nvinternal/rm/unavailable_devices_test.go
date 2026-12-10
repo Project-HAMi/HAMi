@@ -22,27 +22,6 @@ import (
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
-func TestUnavailableReplicaSelectionSkipsOnlyKnownUnavailableIndices(t *testing.T) {
-	devices := DeviceMap{"nvidia.com/gpu": Devices{
-		"GPU-0": &Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0"}, Index: "0"},
-		"GPU-2": &Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-2"}, Index: "2"},
-	}}
-	config := &spec.ReplicatedResources{Resources: []spec.ReplicatedResource{{Name: "nvidia.com/gpu", Devices: spec.ReplicatedDevices{List: []spec.ReplicatedDeviceRef{"1", "2"}}, Replicas: 2}}}
-	result, err := updateDeviceMapWithReplicas(config, devices, &unavailableDevices{indices: map[int]struct{}{1: {}}})
-	require.NoError(t, err)
-	require.Contains(t, result["nvidia.com/gpu"], "GPU-0")
-	require.Contains(t, result["nvidia.com/gpu"], string(NewAnnotatedID("GPU-2", 0)))
-	require.Contains(t, result["nvidia.com/gpu"], string(NewAnnotatedID("GPU-2", 1)))
-	_, err = updateDeviceMapWithReplicas(config, devices, &unavailableDevices{indices: map[int]struct{}{}})
-	require.ErrorContains(t, err, "no matching device at index: 1")
-	config.Resources[0].Devices.List = []spec.ReplicatedDeviceRef{"1"}
-	result, err = updateDeviceMapWithReplicas(config, devices, &unavailableDevices{indices: map[int]struct{}{1: {}}})
-	require.NoError(t, err)
-	require.Len(t, result["nvidia.com/gpu"], 2)
-	require.Contains(t, result["nvidia.com/gpu"], "GPU-0")
-	require.Contains(t, result["nvidia.com/gpu"], "GPU-2")
-}
-
 type unavailableTestDeviceInfo struct{ id string }
 
 func (d unavailableTestDeviceInfo) GetUUID() (string, error)              { return d.id, nil }
@@ -105,57 +84,6 @@ func TestUnavailableNVMLResourceManagersDiscoverHealthyDevices(t *testing.T) {
 	require.Equal(t, "2", devices["GPU-2"].Index)
 	require.Equal(t, []string{"/dev/nvidia2"}, devices["GPU-2"].Paths)
 	require.Equal(t, "Healthy", devices["GPU-2"].Health)
-}
-
-func TestUnavailableReplicaSelectionSkipsOnlyConfirmedLostUUID(t *testing.T) {
-	const lost = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-	const unknown = "GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-	const healthy = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
-	devices := DeviceMap{"nvidia.com/gpu": Devices{healthy: &Device{Device: kubeletdevicepluginv1beta1.Device{ID: healthy}, Index: "2"}}}
-	config := &spec.ReplicatedResources{Resources: []spec.ReplicatedResource{{Name: "nvidia.com/gpu", Devices: spec.ReplicatedDevices{List: []spec.ReplicatedDeviceRef{lost, healthy}}, Replicas: 2}}}
-	unavailable := &unavailableDevices{lostUUID: func(uuid string) bool { return uuid == lost }}
-	result, err := updateDeviceMapWithReplicas(config, devices, unavailable)
-	require.NoError(t, err)
-	require.Contains(t, result["nvidia.com/gpu"], string(NewAnnotatedID(healthy, 0)))
-	config.Resources[0].Devices.List = []spec.ReplicatedDeviceRef{unknown, healthy}
-	_, err = updateDeviceMapWithReplicas(config, devices, unavailable)
-	require.ErrorContains(t, err, "no matching device with UUID")
-}
-
-func TestUnavailableResourceManagerChecksLostUUIDWithoutHidingUnknown(t *testing.T) {
-	const lost = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-	const unknown = "GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-	const healthy = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
-	lib := &mock.Interface{
-		InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS },
-		DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS },
-		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
-			if i == 0 {
-				return nil, nvml.ERROR_GPU_IS_LOST
-			}
-			return &mock.Device{
-				GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return healthy, nvml.SUCCESS },
-				GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }, GetMinorNumberFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS },
-				GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
-				GetCudaComputeCapabilityFunc: func() (int, int, nvml.Return) { return 8, 0, nvml.SUCCESS },
-			}, nvml.SUCCESS
-		},
-		DeviceGetHandleByUUIDFunc: func(uuid string) (nvml.Device, nvml.Return) {
-			if uuid == lost {
-				return nil, nvml.ERROR_GPU_IS_LOST
-			}
-			return nil, nvml.ERROR_NOT_FOUND
-		},
-	}
-	strategy := spec.MigStrategyNone
-	cfg := &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{MigStrategy: &strategy}}, Resources: spec.Resources{GPUs: []spec.Resource{{Pattern: "*", Name: "nvidia.com/gpu"}}}, Sharing: spec.Sharing{TimeSlicing: spec.ReplicatedResources{Resources: []spec.ReplicatedResource{{Name: "nvidia.com/gpu", Devices: spec.ReplicatedDevices{List: []spec.ReplicatedDeviceRef{lost, healthy}}, Replicas: 2}}}}}
-	managers, err := NewNVMLResourceManagers(unavailableTestInfo{}, lib, device.New(lib, device.WithVerifySymbols(false)), cfg)
-	require.NoError(t, err)
-	require.Len(t, managers, 1)
-	require.Len(t, managers[0].Devices(), 2)
-	cfg.Sharing.TimeSlicing.Resources[0].Devices.List[0] = unknown
-	_, err = NewNVMLResourceManagers(unavailableTestInfo{}, lib, device.New(lib, device.WithVerifySymbols(false)), cfg)
-	require.ErrorContains(t, err, "no matching device with UUID")
 }
 
 func TestUnavailableRemovesFullAndMIGDevicesForUnavailableParent(t *testing.T) {
@@ -227,21 +155,6 @@ func TestUnavailableDiscoverySkipsUnavailableMIGMode(t *testing.T) {
 	}
 }
 
-func TestUnavailableReplicaUUIDResetRequired(t *testing.T) {
-	const lost = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-	const healthy = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
-	lib := &mock.Interface{InitFunc: func() nvml.Return { return nvml.SUCCESS }, ShutdownFunc: func() nvml.Return { return nvml.SUCCESS }, DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS }, DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
-		if i == 0 {
-			return nil, nvml.ERROR_RESET_REQUIRED
-		}
-		return &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return healthy, nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }, GetMinorNumberFunc: func() (int, nvml.Return) { return 1, nvml.SUCCESS }, GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS }, GetCudaComputeCapabilityFunc: func() (int, int, nvml.Return) { return 8, 0, nvml.SUCCESS }}, nvml.SUCCESS
-	}, DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return nil, nvml.ERROR_RESET_REQUIRED }}
-	strategy := spec.MigStrategyNone
-	cfg := &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{MigStrategy: &strategy}}, Resources: spec.Resources{GPUs: []spec.Resource{{Pattern: "*", Name: "nvidia.com/gpu"}}}, Sharing: spec.Sharing{TimeSlicing: spec.ReplicatedResources{Resources: []spec.ReplicatedResource{{Name: "nvidia.com/gpu", Devices: spec.ReplicatedDevices{List: []spec.ReplicatedDeviceRef{lost, healthy}}, Replicas: 2}}}}}
-	_, err := NewNVMLResourceManagers(unavailableTestInfo{}, lib, device.New(lib, device.WithVerifySymbols(false)), cfg)
-	require.NoError(t, err)
-}
-
 func TestUnavailablePreferredAllocationSkipsLostGPU(t *testing.T) {
 	const healthy = "GPU-cccccccc-cccc-cccc-cccc-cccccccccccc"
 	gpu := &mock.Device{GetNameFunc: func() (string, nvml.Return) { return "GPU", nvml.SUCCESS }, GetUUIDFunc: func() (string, nvml.Return) { return healthy, nvml.SUCCESS }, GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS }, GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }}
@@ -284,27 +197,4 @@ func TestUnavailableRemovingUnavailableParentsPreservesAndPrunesResources(t *tes
 	require.Contains(t, devices, spec.ResourceName("nvidia.com/gpu"))
 	require.NoError(t, devices.removeUnavailableParents(map[int]struct{}{1: {}}))
 	require.Empty(t, devices)
-}
-
-func TestUnavailableReplicaRuleDoesNotRestoreSelectedOriginals(t *testing.T) {
-	for _, lostFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("lost-first-%v", lostFirst), func(t *testing.T) {
-			devices := DeviceMap{"nvidia.com/gpu": Devices{
-				"GPU-0": &Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0"}, Index: "0"},
-				"GPU-2": &Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-2"}, Index: "2"},
-			}}
-			selected := spec.ReplicatedResource{Name: "nvidia.com/gpu", Devices: spec.ReplicatedDevices{List: []spec.ReplicatedDeviceRef{"0"}}, Replicas: 2}
-			lost := spec.ReplicatedResource{Name: "nvidia.com/gpu", Devices: spec.ReplicatedDevices{List: []spec.ReplicatedDeviceRef{"1"}}, Replicas: 2}
-			rules := []spec.ReplicatedResource{selected, lost}
-			if lostFirst {
-				rules[0], rules[1] = rules[1], rules[0]
-			}
-			result, err := updateDeviceMapWithReplicas(&spec.ReplicatedResources{Resources: rules}, devices, &unavailableDevices{indices: map[int]struct{}{1: {}}})
-			require.NoError(t, err)
-			require.NotContains(t, result["nvidia.com/gpu"], "GPU-0")
-			require.Contains(t, result["nvidia.com/gpu"], string(NewAnnotatedID("GPU-0", 0)))
-			require.Contains(t, result["nvidia.com/gpu"], string(NewAnnotatedID("GPU-0", 1)))
-			require.Contains(t, result["nvidia.com/gpu"], "GPU-2")
-		})
-	}
 }
