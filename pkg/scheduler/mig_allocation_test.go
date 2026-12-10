@@ -113,6 +113,38 @@ func TestGetNodesUsageRestoresUnconsumedMigReservations(t *testing.T) {
 	}
 }
 
+// TestApplyPeakUsagePreservesMigAllocations covers successive scoreNode calls
+// on a shared NodeUsage (topology gang simulation): Used alone is not enough
+// when MIG placements are fragmented.
+func TestApplyPeakUsagePreservesMigAllocations(t *testing.T) {
+	placement := device.MigAllocation{
+		Profile:   "1g.5gb",
+		Placement: device.MigPlacement{Start: 6, Size: 1},
+	}
+	node := &NodeUsage{Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{{
+		Device: &device.DeviceUsage{ID: "GPU-a", Count: 7, Totalmem: 40960, Totalcore: 100, Mode: nvidia.MigMode},
+	}}}}
+	app := &NodeUsage{Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{{
+		Device: &device.DeviceUsage{
+			ID: "GPU-a", Count: 7, Used: 1, Usedmem: 5120, Usedcores: 14,
+			Totalmem: 40960, Totalcore: 100, Mode: nvidia.MigMode,
+			MigAllocationsInUse: []device.MigAllocation{placement},
+		},
+	}}}}
+
+	peak := snapshotPeakUsage(node.Devices)
+	updatePeakUsage(peak, app)
+	applyPeakUsage(node, app, peak)
+
+	got := node.Devices.DeviceLists[0].Device
+	if got.Used != 1 || got.Usedmem != 5120 || got.Usedcores != 14 {
+		t.Fatalf("usage after applyPeakUsage = used=%d mem=%d cores=%d", got.Used, got.Usedmem, got.Usedcores)
+	}
+	if len(got.MigAllocationsInUse) != 1 || got.MigAllocationsInUse[0] != placement {
+		t.Fatalf("MigAllocationsInUse after applyPeakUsage = %+v, want %+v", got.MigAllocationsInUse, placement)
+	}
+}
+
 func twoNvidiaDeviceRequest(mode string) (*corev1.Pod, device.ContainerDeviceRequest, device.ContainerDeviceRequests) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

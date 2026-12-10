@@ -150,7 +150,7 @@ func TestTopologyHardGangLease(t *testing.T) {
 	assert.False(t, ok, "a live topology view alone must not require Domain Lease")
 
 	domain := withTopo.topologySnapshot().tree.Chain("gang-a")[1].String()
-	group := topologyGroupKey(hard)
+	group = topologyGroupKey(hard)
 	require.True(t, withTopo.topologyDomainLease.TryClaim(domain, group, 2, nil, []string{"gang-a", "gang-b"}))
 	_, _, ok = withTopo.topologyHardGangNeedsLease(hard)
 	assert.True(t, ok, "an owned Domain Lease claim requires ProtectBind")

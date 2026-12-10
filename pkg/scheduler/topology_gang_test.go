@@ -19,6 +19,7 @@ package scheduler
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -601,4 +602,59 @@ func TestTopologyGangFilterRejectsDuplicateAssignments(t *testing.T) {
 	for _, nodeName := range []string{"node0", "node1"} {
 		assert.Equal(t, 1, common.ParseReason(failedNodes[nodeName])[common.GangTopologyNotFit])
 	}
+}
+
+// TestTopologyGangSearchNodesIncludesNominatedReservations ensures expanded
+// sibling nodes count devices held for a higher-priority nominated Pod, matching
+// the live Filter candidate snapshot.
+func TestTopologyGangSearchNodesIncludesNominatedReservations(t *testing.T) {
+	oldDevicesMap := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = oldDevicesMap })
+	device.DevicesMap = map[string]device.Devices{gangTestDeviceType: &gangTestDevice{}}
+
+	fabric := gangFabric()
+	scheduler := topologyTestScheduler(t, fabric)
+	for _, node := range fabric {
+		scheduler.addNode(node.Name, &device.NodeInfo{
+			ID:   node.Name,
+			Node: node,
+			Devices: map[string][]device.DeviceInfo{
+				gangTestDeviceType: {{
+					ID: node.Name + "-dev", Index: 0, Count: 1, Devcore: 100,
+					Type: gangTestDeviceType, Health: true,
+				}},
+			},
+		})
+	}
+
+	prioHigh := int32(100)
+	prioLow := int32(10)
+	high := gangTestPod("high", 60)
+	high.Spec.Priority = &prioHigh
+	high.Status.NominatedNodeName = "gang-b"
+	task := gangTestPod("task", 40)
+	task.Spec.Priority = &prioLow
+
+	scheduler.podLister = newTestPodLister(t, high, task)
+	scheduler.preemptionPlans = map[types.UID]*preemptionPlan{
+		high.UID: {
+			pod: high,
+			at:  time.Now(),
+			nodes: map[string]plannedDevices{
+				"gang-b": {devices: device.PodDevices{
+					gangTestDeviceType: {{{UUID: "gang-b-dev", Type: gangTestDeviceType, Usedcores: 60}}},
+				}},
+			},
+		},
+	}
+
+	anchor := scheduler.GetNodes([]string{"gang-a"})["gang-a"]
+	require.NotNil(t, anchor)
+	candidates := map[string]*NodeUsage{"gang-a": buildNodeUsage(anchor, task)}
+	out := scheduler.topologyGangSearchNodes(&topologyPlan{view: scheduler.topologySnapshot()}, task, candidates, 1)
+
+	require.Contains(t, out, "gang-b")
+	usage := out["gang-b"].Devices.DeviceLists[0].Device
+	assert.Equal(t, int64(1), usage.Used)
+	assert.Equal(t, int64(60), usage.Usedcores)
 }

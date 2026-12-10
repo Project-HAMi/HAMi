@@ -232,10 +232,8 @@ func topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, oth
 	if len(term.Namespaces) == 0 && term.NamespaceSelector == nil {
 		return otherNS == podNS
 	}
-	for _, ns := range term.Namespaces {
-		if ns == otherNS {
-			return true
-		}
+	if slices.Contains(term.Namespaces, otherNS) {
+		return true
 	}
 	if term.NamespaceSelector == nil {
 		return false
@@ -383,15 +381,15 @@ func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, mem
 		seen[index] = struct{}{}
 		assignedPods = append(assignedPods, members[index].pod)
 	}
-	for i := range len(assignedPods) {
-		for j := i + 1; j < len(assignedPods); j++ {
-			if topologyGangAntiAffinityConflicts(assignedPods[i], assignedPods[j]) {
+	for i, pod := range assignedPods {
+		for _, other := range assignedPods[i+1:] {
+			if topologyGangAntiAffinityConflicts(pod, other) {
 				return false
 			}
 		}
 		for _, placed := range placedPods {
 			if placed != nil && placed.Spec.NodeName == nodeID &&
-				topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
+				topologyGangAntiAffinityConflicts(pod, placed) {
 				return false
 			}
 		}
@@ -461,7 +459,7 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 	for nodeID := range *nodes {
 		anchors[nodeID] = struct{}{}
 	}
-	searchNodes := s.topologyGangSearchNodes(plan, *nodes, highest)
+	searchNodes := s.topologyGangSearchNodes(plan, task, *nodes, highest)
 	assignments := make(map[string]topologyGangNodeFit, len(searchNodes))
 	for nodeID, usage := range searchNodes {
 		assignments[nodeID] = s.topologyGangNodeAssignment(nodeID, usage, members, plan.placedPods)
@@ -557,7 +555,10 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 // topologyGangSearchNodes expands the extender candidate set with other nodes
 // that share an allowed topology domain, so siblings can be scored against
 // nodes kube-scheduler did not offer as anchors for the current Pod.
-func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, candidates map[string]*NodeUsage, highest int) map[string]*NodeUsage {
+// Expanded siblings include the same nominated-device reservations live Filter
+// applies to the candidate set, so gang feasibility does not ignore capacity
+// held for a higher-priority nominated Pod.
+func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, task *corev1.Pod, candidates map[string]*NodeUsage, highest int) map[string]*NodeUsage {
 	out := make(map[string]*NodeUsage, len(candidates))
 	maps.Copy(out, candidates)
 	if s == nil || plan == nil || plan.view == nil || plan.view.tree == nil {
@@ -589,7 +590,10 @@ func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, candidates map[s
 	if s.podManager != nil {
 		podsInfo = s.podManager.ListPodsInfo()
 	}
-	extra, _, _, err := s.nodesUsageFrom(&need, nil, podsInfo, nil)
+	if task != nil {
+		podsInfo = append(podsInfo, s.nominatedReservations(task)...)
+	}
+	extra, _, _, err := s.nodesUsageFrom(&need, task, podsInfo, nil)
 	if err != nil || extra == nil {
 		klog.V(4).InfoS("topology gang sibling usage unavailable", "err", err, "siblings", len(need))
 		return out
@@ -684,13 +688,15 @@ func topologyGangSameNodes(a, b []string) bool {
 }
 
 // topologyGangRemapDomain finds a domain key in index that covers the same
-// node set a claim previously protected.
+// node set a claim previously protected. Keys are sorted so that when several
+// tiers cover the same nodes the result is stable; map iteration would pick
+// an arbitrary tier. Lexicographic order prefers the lowest tier.
 func topologyGangRemapDomain(index map[string][]string, nodes []string) string {
 	if len(index) == 0 || len(nodes) == 0 {
 		return ""
 	}
-	for key, have := range index {
-		if topologyGangSameNodes(nodes, have) {
+	for _, key := range slices.Sorted(maps.Keys(index)) {
+		if topologyGangSameNodes(nodes, index[key]) {
 			return key
 		}
 	}

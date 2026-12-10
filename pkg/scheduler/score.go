@@ -18,6 +18,7 @@ package scheduler
 import (
 	"fmt"
 	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -236,6 +237,10 @@ type peakUsageSnapshot struct {
 	used      int64
 	usedcores int64
 	usedmem   int64
+	// mig preserves fragmented MIG placements. Used/cores/mem alone cannot
+	// describe which slices are taken, so successive scoreNode calls on a
+	// shared NodeUsage would otherwise reuse the same placement.
+	mig []device.MigAllocation
 }
 
 func snapshotPeakUsage(devices policy.DeviceUsageList) map[string]peakUsageSnapshot {
@@ -245,6 +250,7 @@ func snapshotPeakUsage(devices policy.DeviceUsageList) map[string]peakUsageSnaps
 			used:      dl.Device.Used,
 			usedcores: dl.Device.Usedcores,
 			usedmem:   dl.Device.Usedmem,
+			mig:       slices.Clone(dl.Device.MigAllocationsInUse),
 		}
 	}
 	return peakUsage
@@ -259,17 +265,27 @@ func updatePeakUsage(peakUsage map[string]peakUsageSnapshot, nodeCopy *NodeUsage
 				used:      dl.Device.Used,
 				usedcores: dl.Device.Usedcores,
 				usedmem:   dl.Device.Usedmem,
+				mig:       slices.Clone(dl.Device.MigAllocationsInUse),
 			}
 			continue
 		}
+		grew := false
 		if dl.Device.Used > p.used {
 			p.used = dl.Device.Used
+			grew = true
 		}
 		if dl.Device.Usedcores > p.usedcores {
 			p.usedcores = dl.Device.Usedcores
+			grew = true
 		}
 		if dl.Device.Usedmem > p.usedmem {
 			p.usedmem = dl.Device.Usedmem
+			grew = true
+		}
+		// Keep the MIG layout from the snapshot that raised occupancy, and
+		// otherwise prefer denser placement sets from concurrent init peaks.
+		if grew || len(dl.Device.MigAllocationsInUse) > len(p.mig) {
+			p.mig = slices.Clone(dl.Device.MigAllocationsInUse)
 		}
 		peakUsage[id] = p
 	}
@@ -288,10 +304,12 @@ func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[strin
 		finalUsed := int64(0)
 		finalCores := int64(0)
 		finalMem := int64(0)
+		var mig []device.MigAllocation
 		if appDev != nil {
 			finalUsed = appDev.Used
 			finalCores = appDev.Usedcores
 			finalMem = appDev.Usedmem
+			mig = slices.Clone(appDev.MigAllocationsInUse)
 		}
 		if p, ok := peakUsage[id]; ok {
 			if p.used > finalUsed {
@@ -303,10 +321,16 @@ func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[strin
 			if p.usedmem > finalMem {
 				finalMem = p.usedmem
 			}
+			// Init-container peaks live only in peakUsage; keep their MIG
+			// occupancy when it is denser than the surviving app copy.
+			if len(p.mig) > len(mig) {
+				mig = slices.Clone(p.mig)
+			}
 		}
 		dl.Device.Used = finalUsed
 		dl.Device.Usedcores = finalCores
 		dl.Device.Usedmem = finalMem
+		dl.Device.MigAllocationsInUse = mig
 	}
 }
 
