@@ -509,3 +509,32 @@ func TestPreemptRoute_ReturnsCandidates(t *testing.T) {
 		t.Errorf("expected a JSON answer, got Content-Type %q", contentType)
 	}
 }
+
+func TestBindRoute_PropagatesRequestContextCancellation(t *testing.T) {
+	s := syncedScheduler(t)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bind-cancel", Namespace: "default", UID: "bind-cancel-uid"}}
+	if _, err := client.KubeClient.CoreV1().Pods(pod.Namespace).Create(t.Context(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("failed to create pod: %v", err)
+	}
+
+	// Wait for the informer to observe the newly created pod.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		body := `{"PodName":"bind-cancel","PodNamespace":"default","PodUID":"bind-cancel-uid","Node":"node-1"}`
+		req := httptest.NewRequest("POST", "/bind", strings.NewReader(body)).WithContext(ctx)
+		w := httptest.NewRecorder()
+		Bind(s)(w, req, nil)
+
+		var result extenderv1.ExtenderBindingResult
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatalf("failed to unmarshal bind response: %v", err)
+		}
+		if strings.Contains(result.Error, "canceled") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected /bind route to propagate canceled r.Context() to BindWithContext")
+}

@@ -41,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -3628,6 +3629,208 @@ func Test_Bind_PodGroupPodNonContentionErrorDoesNotRetry(t *testing.T) {
 	require.Contains(t, res.Error, "apiserver 500")
 	require.Equal(t, int32(1), mock.lockCalls.Load(),
 		"non-contention error must not trigger retry")
+}
+
+func Test_BindWithContext_CancelsDuringNodeLockRetry(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-cancel", Namespace: "default", UID: types.UID("uid-cancel"),
+			Labels: map[string]string{util.PodGroupLabel: "my-training-job"},
+		},
+	}
+	mock := &bindLockMockDevice{lockErr: errContention}
+	s, args, cleanup := setupBindLockRetryTest(t, 10*time.Second, pod, mock)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	res, err := s.BindWithContext(ctx, args)
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.Contains(t, res.Error, "canceled")
+	require.Less(t, elapsed, 2*time.Second, "canceled Bind must not wait for full NodeLockRetryTimeout")
+}
+
+func Test_Bind_RejectsRescheduledPodAfterNodeLockWait(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-rescheduled", Namespace: "default", UID: types.UID("uid-rescheduled"),
+			Labels:      map[string]string{util.PodGroupLabel: "my-training-job"},
+			Annotations: map[string]string{util.AssignedNodeAnnotations: "node1"},
+		},
+	}
+	var lockAttempt atomic.Int32
+	mock := &bindLockMockDevice{}
+	s, args, cleanup := setupBindLockRetryTest(t, 3*time.Second, pod, mock)
+	defer cleanup()
+
+	customMock := &transactionMockDevice{
+		name: "bind-lock-mock",
+		lockErrFunc: func(attempt int64) error {
+			if attempt == 1 {
+				lockAttempt.Add(1)
+				return errContention
+			}
+			return nil
+		},
+	}
+	device.DevicesMap["bind-lock-mock"] = customMock
+	s.podManager.AddPod(pod, "node1", device.PodDevices{})
+
+	bindBound := atomic.Bool{}
+	s.kubeClient.(*fake.Clientset).PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "binding" {
+			bindBound.Store(true)
+		}
+		return false, nil, nil
+	})
+
+	done := make(chan struct {
+		res *extenderv1.ExtenderBindingResult
+		err error
+	}, 1)
+	go func() {
+		res, err := s.Bind(args)
+		done <- struct {
+			res *extenderv1.ExtenderBindingResult
+			err error
+		}{res, err}
+	}()
+
+	require.Eventually(t, func() bool { return lockAttempt.Load() >= 1 }, time.Second, 10*time.Millisecond)
+
+	s.allocLock.Lock()
+	s.podManager.DelPod(pod)
+	s.podManager.AddPod(pod, "node2", device.PodDevices{})
+	s.allocLock.Unlock()
+	_, err := s.kubeClient.CoreV1().Pods(pod.Namespace).Patch(
+		context.Background(), pod.Name, types.MergePatchType,
+		[]byte(`{"metadata":{"annotations":{"`+util.AssignedNodeAnnotations+`":"node2"}}}`),
+		metav1.PatchOptions{},
+	)
+	require.NoError(t, err)
+
+	got := <-done
+	require.NoError(t, got.err)
+	require.Contains(t, got.res.Error, "node2")
+	require.False(t, bindBound.Load(), "stale Bind must not bind pod to node1 after reschedule to node2")
+	require.GreaterOrEqual(t, customMock.releaseCalls.Load(), int32(1), "node1 lock must be released")
+
+	pi, reserved := s.podManager.GetPod(pod)
+	require.True(t, reserved)
+	require.Equal(t, "node2", pi.NodeID)
+}
+
+func Test_Bind_RejectsReleasedReservationAfterNodeLockWait(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-released", Namespace: "default", UID: types.UID("uid-released"),
+			Labels:      map[string]string{util.PodGroupLabel: "my-training-job"},
+			Annotations: map[string]string{util.AssignedNodeAnnotations: "node1", util.AssignedTimeAnnotations: "100"},
+		},
+	}
+	var lockAttempt atomic.Int32
+	mock := &bindLockMockDevice{}
+	s, args, cleanup := setupBindLockRetryTest(t, 3*time.Second, pod, mock)
+	defer cleanup()
+
+	customMock := &transactionMockDevice{
+		name: "bind-lock-mock",
+		lockErrFunc: func(attempt int64) error {
+			if attempt == 1 {
+				lockAttempt.Add(1)
+				return errContention
+			}
+			return nil
+		},
+	}
+	device.DevicesMap["bind-lock-mock"] = customMock
+	s.podManager.AddPod(pod, "node1", device.PodDevices{})
+
+	done := make(chan *extenderv1.ExtenderBindingResult, 1)
+	go func() {
+		res, err := s.Bind(args)
+		require.NoError(t, err)
+		done <- res
+	}()
+
+	require.Eventually(t, func() bool { return lockAttempt.Load() >= 1 }, time.Second, 10*time.Millisecond)
+
+	s.allocLock.Lock()
+	s.podManager.DelPod(pod)
+	s.markReservationReleased(pod.UID, reservationKey(pod))
+	s.allocLock.Unlock()
+
+	res := <-done
+	require.Contains(t, res.Error, "already released")
+	require.GreaterOrEqual(t, customMock.releaseCalls.Load(), int32(1))
+}
+
+func Test_Bind_RejectsClearedReservationAfterNodeLockWait(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-cleared", Namespace: "default", UID: types.UID("uid-cleared"),
+			Labels: map[string]string{util.PodGroupLabel: "my-training-job"},
+			Annotations: map[string]string{
+				util.AssignedNodeAnnotations: "node1",
+				util.AssignedTimeAnnotations: "100",
+				util.AllocationIDAnnotation:  "alloc-1",
+			},
+		},
+	}
+	var lockAttempt atomic.Int32
+	mock := &bindLockMockDevice{}
+	s, args, cleanup := setupBindLockRetryTest(t, 3*time.Second, pod, mock)
+	defer cleanup()
+
+	customMock := &transactionMockDevice{
+		name: "bind-lock-mock",
+		lockErrFunc: func(attempt int64) error {
+			if attempt == 1 {
+				lockAttempt.Add(1)
+				return errContention
+			}
+			return nil
+		},
+	}
+	device.DevicesMap["bind-lock-mock"] = customMock
+	s.podManager.AddPod(pod, "node1", device.PodDevices{})
+
+	bindBound := atomic.Bool{}
+	s.kubeClient.(*fake.Clientset).PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "binding" {
+			bindBound.Store(true)
+		}
+		return false, nil, nil
+	})
+
+	done := make(chan *extenderv1.ExtenderBindingResult, 1)
+	go func() {
+		res, err := s.Bind(args)
+		require.NoError(t, err)
+		done <- res
+	}()
+
+	require.Eventually(t, func() bool { return lockAttempt.Load() >= 1 }, time.Second, 10*time.Millisecond)
+
+	// Simulate releaseOnSchedulingFailureLocked + clearReleasedAllocation having
+	// removed the pod from podManager and stripped its annotations from the API server.
+	s.allocLock.Lock()
+	s.podManager.DelPod(pod)
+	s.allocLock.Unlock()
+	_, err := s.kubeClient.CoreV1().Pods(pod.Namespace).Patch(
+		context.Background(), pod.Name, types.MergePatchType,
+		[]byte(`{"metadata":{"annotations":{"`+util.AssignedNodeAnnotations+`":null,"`+util.AssignedTimeAnnotations+`":null,"`+util.AllocationIDAnnotation+`":null}}}`),
+		metav1.PatchOptions{},
+	)
+	require.NoError(t, err)
+
+	res := <-done
+	require.Contains(t, res.Error, "already released")
+	require.False(t, bindBound.Load(), "stale Bind must not bind pod after reservation annotations were cleared")
+	require.GreaterOrEqual(t, customMock.releaseCalls.Load(), int32(1))
 }
 
 type transactionMockDevice struct {

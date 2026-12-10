@@ -131,7 +131,7 @@ func Bind(s *scheduler.Scheduler) httprouter.Handle {
 				Error: err.Error(),
 			}
 		} else {
-			extenderBindingResult, err = s.Bind(extenderBindingArgs)
+			extenderBindingResult, err = s.BindWithContext(r.Context(), extenderBindingArgs)
 			if err != nil {
 				klog.ErrorS(err, "Bind error for pod", "pod", extenderBindingArgs.PodName)
 				extenderBindingResult = &extenderv1.ExtenderBindingResult{

@@ -1677,12 +1677,25 @@ func (s *Scheduler) releaseAllDevices(node *corev1.Node, pod *corev1.Pod) {
 }
 
 func (s *Scheduler) acquireNodeLocks(node *corev1.Node, pod *corev1.Pod) error {
+	return s.acquireNodeLocksWithContext(context.Background(), node, pod)
+}
+
+func (s *Scheduler) acquireNodeLocksWithContext(ctx context.Context, node *corev1.Node, pod *corev1.Pod) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !util.IsPodGroupMember(pod) || config.NodeLockRetryTimeout <= 0 {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("bind request canceled before acquiring node %s lock: %w", node.Name, err)
+		}
 		return s.lockAllDevices(node, pod)
 	}
 
 	deadline := time.Now().Add(config.NodeLockRetryTimeout)
 	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("bind request canceled while waiting for node %s lock: %w", node.Name, err)
+		}
 		err := s.lockAllDevices(node, pod)
 		if err == nil {
 			return nil
@@ -1694,10 +1707,15 @@ func (s *Scheduler) acquireNodeLocks(node *corev1.Node, pod *corev1.Pod) error {
 			return fmt.Errorf("timed out after %v waiting for node %s to be unlocked: %w",
 				config.NodeLockRetryTimeout, node.Name, nodelockutil.ErrNodeLockContention)
 		}
+		timer := time.NewTimer(100 * time.Millisecond)
 		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("bind request canceled while waiting for node %s lock: %w", node.Name, ctx.Err())
 		case <-s.stopCh:
+			timer.Stop()
 			return fmt.Errorf("scheduler shutting down while waiting for node lock: %w", nodelockutil.ErrNodeLockContention)
-		case <-time.After(100 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }
@@ -1739,8 +1757,62 @@ func (s *Scheduler) verifyBindTarget(args extenderv1.ExtenderBindingArgs, curren
 	return nil
 }
 
+type bindReservationSnapshot struct {
+	reserved     bool
+	assignedNode string
+	allocationID string
+}
+
+// reverifyBindTargetLocked checks under allocLock that the live pod is still
+// eligible to bind to args.Node after waiting for node locks.
+func (s *Scheduler) reverifyBindTargetLocked(args extenderv1.ExtenderBindingArgs, live *corev1.Pod, initial bindReservationSnapshot) error {
+	s.allocLock.Lock()
+	defer s.allocLock.Unlock()
+
+	if err := s.verifyBindTarget(args, live); err != nil {
+		return err
+	}
+	if initial.reserved {
+		pi, reserved := s.podManager.GetPod(live)
+		if !reserved {
+			return fmt.Errorf("pod %s/%s reservation for node %s was already released",
+				args.PodNamespace, args.PodName, args.Node)
+		}
+		if pi.NodeID != "" && pi.NodeID != args.Node {
+			return fmt.Errorf("pod %s/%s was scheduled to node %s, bind request names node %s",
+				args.PodNamespace, args.PodName, pi.NodeID, args.Node)
+		}
+	}
+	if assigned := live.Annotations[util.AssignedNodeAnnotations]; assigned != "" && assigned != args.Node {
+		return fmt.Errorf("pod %s/%s was scheduled to node %s, bind request names node %s",
+			args.PodNamespace, args.PodName, assigned, args.Node)
+	}
+	if initial.assignedNode != "" && live.Annotations[util.AssignedNodeAnnotations] != args.Node {
+		return fmt.Errorf("pod %s/%s reservation for node %s was already cleared",
+			args.PodNamespace, args.PodName, args.Node)
+	}
+	if initial.allocationID != "" && live.Annotations[util.AllocationIDAnnotation] != initial.allocationID {
+		return fmt.Errorf("pod %s/%s allocation %s was superseded by %q",
+			args.PodNamespace, args.PodName, initial.allocationID, live.Annotations[util.AllocationIDAnnotation])
+	}
+	if s.reservationReleased(live) {
+		return fmt.Errorf("pod %s/%s reservation for node %s was already released",
+			args.PodNamespace, args.PodName, args.Node)
+	}
+	return nil
+}
+
 // Bind validates and commits a reserved device allocation to the target node.
 func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.ExtenderBindingResult, error) {
+	return s.BindWithContext(context.Background(), args)
+}
+
+// BindWithContext validates and commits a reserved device allocation to the
+// target node, aborting node-lock retries and API calls when ctx is canceled.
+func (s *Scheduler) BindWithContext(ctx context.Context, args extenderv1.ExtenderBindingArgs) (*extenderv1.ExtenderBindingResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	klog.InfoS("Attempting to bind pod to node", "pod", args.PodName, "namespace", args.PodNamespace, "node", args.Node)
 	var res *extenderv1.ExtenderBindingResult
 
@@ -1750,7 +1822,8 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 
 	current, err := s.podLister.Pods(args.PodNamespace).Get(args.PodName)
-	ctx, span := tracing.Tracer().Start(s.bindParentContext(args.PodUID, current), "bind",
+	spanCtx := trace.ContextWithSpanContext(ctx, trace.SpanContextFromContext(s.bindParentContext(args.PodUID, current)))
+	spanCtx, span := tracing.Tracer().Start(spanCtx, "bind",
 		trace.WithAttributes(
 			tracing.PodUIDKey.String(string(args.PodUID)),
 			tracing.PodNameKey.String(args.PodName),
@@ -1804,11 +1877,15 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
 	}
 
+	superseded := false
+
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
-		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
-			remote.ReleaseReservation(current)
+		if !superseded {
+			if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+				remote.ReleaseReservation(current)
+			}
 		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind
@@ -1832,7 +1909,13 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	// this Pod's short-lived pool booking just like every other bind failure.
 	remote, hasRemote := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
 	remoteReserved, bound := false, false
-	if pi, reserved := s.podManager.GetPod(current); reserved && hasRemote {
+	pi, initialReserved := s.podManager.GetPod(current)
+	initialSnapshot := bindReservationSnapshot{
+		reserved:     initialReserved,
+		assignedNode: current.Annotations[util.AssignedNodeAnnotations],
+		allocationID: current.Annotations[util.AllocationIDAnnotation],
+	}
+	if initialReserved && hasRemote {
 		if err := remote.ValidateReservedServer(current, pi.Devices); err != nil {
 			klog.ErrorS(err, "Reserved RemoteGPU server no longer matches pod selector", "pod", klog.KObj(current))
 			return fail(err)
@@ -1842,8 +1925,8 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		remoteReserved = len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0
 	}
 
-	_, lockSpan := tracing.Tracer().Start(ctx, "lock node")
-	if err = s.acquireNodeLocks(node, current); err != nil {
+	_, lockSpan := tracing.Tracer().Start(spanCtx, "lock node")
+	if err = s.acquireNodeLocksWithContext(spanCtx, node, current); err != nil {
 		tracing.SetError(lockSpan, err.Error())
 		lockSpan.End()
 		klog.ErrorS(err, "Failed to lock node", "node", args.Node, "pod", klog.KObj(current))
@@ -1851,7 +1934,28 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	}
 	lockSpan.End()
 
-	_, patchSpan := tracing.Tracer().Start(ctx, "patch pod")
+	// Re-verify against the live pod and scheduler cache after acquiring the
+	// node lock: if kube-scheduler timed out or rescheduled the pod while
+	// acquireNodeLocks waited, we must not overwrite a newer Filter or bind to
+	// a stale target node.
+	var live *corev1.Pod
+	if s.kubeClient != nil {
+		live, err = s.kubeClient.CoreV1().Pods(args.PodNamespace).Get(spanCtx, args.PodName, metav1.GetOptions{})
+	} else {
+		live, err = s.podLister.Pods(args.PodNamespace).Get(args.PodName)
+	}
+	if err != nil {
+		klog.ErrorS(err, "Failed to re-fetch pod after acquiring node lock", "pod", klog.KObj(current), "node", args.Node)
+		return fail(err)
+	}
+	if err := s.reverifyBindTargetLocked(args, live, initialSnapshot); err != nil {
+		superseded = true
+		klog.ErrorS(err, "Rejecting bind request after node lock wait", "pod", klog.KObj(live), "node", args.Node)
+		return fail(err)
+	}
+	current = live
+
+	_, patchSpan := tracing.Tracer().Start(spanCtx, "patch pod")
 	if err = util.PatchPodAnnotations(current, tmppatch); err != nil {
 		tracing.SetError(patchSpan, err.Error())
 		patchSpan.End()
@@ -1862,14 +1966,14 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 
 	// The pod's Lupine server starts while the pod does.
 	if remoteReserved {
-		if err = remote.StartServer(context.Background(), current); err != nil {
+		if err = remote.StartServer(spanCtx, current); err != nil {
 			klog.ErrorS(err, "Failed to start the Lupine server", "pod", klog.KObj(current))
 			return fail(err)
 		}
 	}
 
-	_, bindSpan := tracing.Tracer().Start(ctx, "bind pod")
-	if err = s.kubeClient.CoreV1().Pods(args.PodNamespace).Bind(context.Background(), binding, metav1.CreateOptions{}); err != nil {
+	_, bindSpan := tracing.Tracer().Start(spanCtx, "bind pod")
+	if err = s.kubeClient.CoreV1().Pods(args.PodNamespace).Bind(spanCtx, binding, metav1.CreateOptions{}); err != nil {
 		tracing.SetError(bindSpan, err.Error())
 		bindSpan.End()
 		klog.ErrorS(err, "Failed to bind pod", "pod", args.PodName, "namespace", args.PodNamespace, "node", args.Node)
