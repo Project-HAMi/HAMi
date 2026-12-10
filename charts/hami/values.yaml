@@ -744,15 +744,9 @@ devices:
     # -- In the `mig` operating mode, let the device plugin adopt, when it starts, MIG instances HAMi has no record of creating, so it can reuse or destroy them.
     # When false, they are left untouched. Enable it only when HAMi alone manages the MIG layout of the node.
     adoptExistingMIGInstances: false
-    # -- MIG profiles HAMi may create on nodes whose device plugin runs in the `mig` operating mode.
-    # Each entry has `models`, a list of GPU model names matched as substrings of the name NVML reports,
-    # and `profiles`, a list of MIG profile names such as `1g.10gb`, for example `{models: ["A30"], profiles: ["1g.6gb", "2g.12gb"]}`.
-    # The first entry that matches a GPU's model decides the profiles for that GPU; a GPU that no entry matches is not registered.
-    # The `nvidia.com/mig-profile-preference` Pod annotation accepts only listed profiles or their slice prefix, such as `4g`.
-    # The scheduler and device plugin fail to start if an entry has empty `models` or `profiles`, or if a profile name has no `.`
-    # or its part before the first `.` is not at least two characters ending in `g`. The part after the `.` is not checked.
-    # A profile that passes this check but names a slice count the GPU does not support, such as `5g.20gb`, is skipped on the node.
-    # Setting this value replaces the whole default list.
+    # -- MIG profiles allowed per GPU model in the `mig` operating mode. A model matches any part of the NVML GPU name,
+    # and the first matching entry wins, so put `H200` before `H20`. Unmatched GPUs are not registered.
+    # Setting this replaces the whole list.
     # @default -- Profiles for A30, A100, H100, GH200, H200, H20, GB200, B200, and RTX PRO 6000 Blackwell Server Edition
     migProfileAllowlist:
       - models: [ "A30" ]
