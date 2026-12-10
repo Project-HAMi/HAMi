@@ -517,3 +517,30 @@ func TestClientDeliveryReadmissionWithAPIDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestSameClientDeliverySemanticEquality(t *testing.T) {
+	expected := clientDeliveryContainer()
+	expected.Resources.Limits = corev1.ResourceList{"example.com/gpu": resource.MustParse("1")}
+	actual := *expected.DeepCopy()
+	actual.Resources.Limits["example.com/gpu"] = resource.MustParse("1000m")
+	actual.Args = []string{}
+	if !sameClientDelivery(actual, expected) {
+		t.Fatal("equivalent resource quantities and empty arguments should compare equal")
+	}
+	actual.Resources.Limits["example.com/gpu"] = resource.MustParse("2")
+	if sameClientDelivery(actual, expected) {
+		t.Fatal("different extended resource limits must not compare equal")
+	}
+}
+
+func TestClientDeliveryReadmissionWithEmptyArguments(t *testing.T) {
+	d := clientTestDevice(t)
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{remoteClientContainer("app")}}}
+	if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Spec.InitContainers[0].Args = []string{}
+	if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+		t.Fatalf("readmission with empty arguments failed: %v", err)
+	}
+}

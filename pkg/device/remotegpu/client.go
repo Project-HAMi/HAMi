@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 )
 
 const (
@@ -154,7 +155,7 @@ func sameClientDelivery(actual, expected corev1.Container) bool {
 		mounts = append(mounts, mount)
 	}
 	actual.VolumeMounts = mounts
-	return reflect.DeepEqual(actual, expected)
+	return apiequality.Semantic.DeepEqual(actual, expected)
 }
 
 // Validate collisions before modifying the container. Never silently use a
