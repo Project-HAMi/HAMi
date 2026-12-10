@@ -42,7 +42,9 @@ type usableDevices struct {
 	nvmllib nvml.Interface
 }
 
-func newUsableDevices(nvmllib nvml.Interface, devicelib device.Interface) device.Interface {
+// NewUsableDevices wraps devicelib so its walks skip a GPU that is lost or
+// needs a reset. It returns devicelib when nvmllib is nil.
+func NewUsableDevices(nvmllib nvml.Interface, devicelib device.Interface) device.Interface {
 	if nvmllib == nil {
 		return devicelib
 	}

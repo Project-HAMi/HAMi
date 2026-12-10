@@ -491,7 +491,9 @@ func startPlugins(
 	nvmllib := nvml.New(
 		nvml.WithLibraryPath(driverRoot.tryResolveLibrary("libnvidia-ml.so.1")),
 	)
-	devicelib := device.New(nvmllib)
+	// The CDI spec and the resource map walk the GPUs through devicelib, so a
+	// GPU that is lost or needs a reset is skipped there as well.
+	devicelib := rm.NewUsableDevices(nvmllib, device.New(nvmllib))
 	infolib := nvinfo.New(
 		nvinfo.WithNvmlLib(nvmllib),
 		nvinfo.WithDeviceLib(devicelib),

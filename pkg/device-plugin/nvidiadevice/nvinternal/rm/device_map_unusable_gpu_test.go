@@ -72,7 +72,7 @@ func buildUnusableGPUDeviceMap(t *testing.T, lib nvml.Interface, migStrategy str
 	require.NoError(t, resources.AddGPUResource("*", "gpu"))
 	require.NoError(t, resources.AddMIGResource("*", "gpu"))
 	b := deviceMapBuilder{
-		Interface:           newUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))),
+		Interface:           NewUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))),
 		migStrategy:         &migStrategy,
 		resources:           &resources,
 		replicatedResources: &spec.ReplicatedResources{},
@@ -122,7 +122,7 @@ func TestDeviceMapFailsWithoutUsableGPU(t *testing.T) {
 
 func TestUsableDevicesVisitMigProfilesSkipsUnusableGPU(t *testing.T) {
 	lib := unusableGPULib(nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS, 1)
-	err := newUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))).
+	err := NewUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))).
 		VisitMigProfiles(func(device.MigProfile) error { return nil })
 	require.NoError(t, err)
 

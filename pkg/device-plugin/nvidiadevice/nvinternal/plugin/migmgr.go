@@ -324,7 +324,10 @@ func (m *MigInstanceManager) ensureMigModeEnabled(gpuIndex int) error {
 		return nil
 	}
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("gpu %d get mig mode: %s", gpuIndex, nvml.ErrorString(ret))
+		return &gpuQueryError{
+			msg: fmt.Sprintf("gpu %d get mig mode: %s", gpuIndex, nvml.ErrorString(ret)),
+			ret: ret,
+		}
 	}
 	if curMode == nvml.DEVICE_MIG_ENABLE {
 		if pendingMode == nvml.DEVICE_MIG_ENABLE {

@@ -155,3 +155,28 @@ func TestDisableIdleGPUsSkipsUnusableGPU(t *testing.T) {
 	_, err = unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).DisableIdleGPUs(4, nil)
 	require.ErrorContains(t, err, "gpu 1 get mig mode")
 }
+
+func TestRestoreAllocationsSkipsUnusableGPU(t *testing.T) {
+	// GPU 1 is idle, so recovery would try to enable MIG on it.
+	inUse := map[int]struct{}{0: {}, 2: {}, 3: {}}
+	for name, fault := range map[string]unusableGPUFault{
+		"handle lost":             {handle: nvml.ERROR_GPU_IS_LOST},
+		"mig mode reset required": {migMode: nvml.ERROR_RESET_REQUIRED},
+		"mig mode unknown":        {migMode: nvml.ERROR_UNKNOWN},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, unusableGPUManager(t, fault).RestoreAllocations(4, inUse, nil, false))
+		})
+	}
+}
+
+func TestRestoreAllocationsFailsOnOtherErrors(t *testing.T) {
+	inUse := map[int]struct{}{0: {}, 2: {}, 3: {}}
+	err := unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).RestoreAllocations(4, inUse, nil, false)
+	require.ErrorContains(t, err, "gpu 1 get mig mode")
+}
+
+func TestRestoreAllocationsFailsWithoutUsableGPU(t *testing.T) {
+	err := unusableGPUManager(t, unusableGPUFault{handle: nvml.ERROR_GPU_IS_LOST}, 0, 1, 2, 3).RestoreAllocations(4, nil, nil, false)
+	require.ErrorContains(t, err, "no usable GPU")
+}

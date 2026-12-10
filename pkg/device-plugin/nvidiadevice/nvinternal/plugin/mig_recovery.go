@@ -22,7 +22,8 @@ var orderedMIGProfiles = []string{"1g", "2g", "3g", "4g", "6g", "7g", "8g"}
 // RestoreAllocations rebuilds manager state from the actual NVML GI/CI layout.
 // Active Pod allocations must be adopted before this call. Unknown instances
 // are preserved unless adoptExisting is explicitly enabled for a HAMi-exclusive
-// MIG layout.
+// MIG layout. A GPU that is lost or needs a reset is skipped, unless no GPU
+// can be read. A failed MIG mode change still fails.
 func (m *MigInstanceManager) RestoreAllocations(deviceCount int, inUse map[int]struct{}, owned map[string]migOwnershipRecord, adoptExisting bool) error {
 	done, err := m.beginOperation()
 	if err != nil {
@@ -30,41 +31,56 @@ func (m *MigInstanceManager) RestoreAllocations(deviceCount int, inUse map[int]s
 	}
 	defer done()
 
+	inspected := 0
+	var skipErr error
 	for gpuIndex := 0; gpuIndex < deviceCount; gpuIndex++ {
-		lk := m.gpuLock(gpuIndex)
-		lk.Lock()
-		_, busy := inUse[gpuIndex]
-		if !busy {
-			if err := m.ensureMigModeEnabled(gpuIndex); err != nil {
-				lk.Unlock()
-				return err
-			}
+		err := m.restoreGPU(gpuIndex, inUse, owned, adoptExisting)
+		if isUnusableGPUError(err) {
+			klog.Warningf("Skipping GPU %d during MIG recovery: %v", gpuIndex, err)
+			skipErr = err
+			continue
 		}
-		dev, err := m.deviceHandleByIndex(gpuIndex)
 		if err != nil {
-			lk.Unlock()
 			return err
 		}
-		current, _, ret := dev.GetMigMode()
-		if ret == nvml.ERROR_NOT_SUPPORTED {
-			lk.Unlock()
-			continue
-		}
-		if ret != nvml.SUCCESS {
-			lk.Unlock()
-			return fmt.Errorf("gpu %d get MIG mode during recovery: %s", gpuIndex, nvml.ErrorString(ret))
-		}
-		if current != nvml.DEVICE_MIG_ENABLE {
-			lk.Unlock()
-			continue
-		}
-		if err := m.restoreGPUAllocationsLocked(gpuIndex, dev, owned, adoptExisting, !busy); err != nil {
-			lk.Unlock()
-			return err
-		}
-		lk.Unlock()
+		inspected++
+	}
+	if inspected == 0 && skipErr != nil {
+		return fmt.Errorf("no usable GPU: %w", skipErr)
 	}
 	return nil
+}
+
+// restoreGPU restores one GPU under its lock. It returns a gpuQueryError for
+// a GPU that cannot be read.
+func (m *MigInstanceManager) restoreGPU(gpuIndex int, inUse map[int]struct{}, owned map[string]migOwnershipRecord, adoptExisting bool) error {
+	lk := m.gpuLock(gpuIndex)
+	lk.Lock()
+	defer lk.Unlock()
+	_, busy := inUse[gpuIndex]
+	if !busy {
+		if err := m.ensureMigModeEnabled(gpuIndex); err != nil {
+			return err
+		}
+	}
+	dev, err := m.deviceHandleByIndex(gpuIndex)
+	if err != nil {
+		return err
+	}
+	current, _, ret := dev.GetMigMode()
+	if ret == nvml.ERROR_NOT_SUPPORTED {
+		return nil
+	}
+	if ret != nvml.SUCCESS {
+		return &gpuQueryError{
+			msg: fmt.Sprintf("gpu %d get MIG mode during recovery: %s", gpuIndex, nvml.ErrorString(ret)),
+			ret: ret,
+		}
+	}
+	if current != nvml.DEVICE_MIG_ENABLE {
+		return nil
+	}
+	return m.restoreGPUAllocationsLocked(gpuIndex, dev, owned, adoptExisting, !busy)
 }
 
 func (m *MigInstanceManager) restoreGPUAllocationsLocked(gpuIndex int, dev nvml.Device, owned map[string]migOwnershipRecord, adoptExisting, allowOrphanCleanup bool) error {
