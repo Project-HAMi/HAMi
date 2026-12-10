@@ -425,6 +425,17 @@ func TestValidateMigAllocation(t *testing.T) {
 			wantErr:     "does not offer",
 		},
 		{
+			name:        "profile named by an older allowlist",
+			limits:      gpu("8000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.12gb", Placement: placement}},
+		},
+		{
+			name:        "older profile name too small for the request",
+			limits:      gpu("20000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.40gb", Placement: placement}},
+			wantErr:     "requests 20000 MB",
+		},
+		{
 			name:        "profile too small for the request",
 			limits:      gpu("20000"),
 			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.10gb", Placement: placement}},
