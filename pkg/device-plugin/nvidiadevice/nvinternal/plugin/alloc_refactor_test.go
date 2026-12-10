@@ -1061,3 +1061,87 @@ func TestAllocate_PrepareMigAllocationsFailureCallsPodAllocationFailed(t *testin
 	require.Equal(t, "test-node", failedNodeCalled)
 	require.Equal(t, pendingPod, failedPodCalled)
 }
+
+func TestAllocate_MIG_ErasesAnnotationAndReleasesLock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pod  *corev1.Pod
+	}{
+		{
+			name: "single container",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "mig-pod", Namespace: "default", UID: "mig-uid",
+					Annotations: map[string]string{
+						util.DeviceBindPhase:               util.DeviceBindAllocating,
+						"hami.io/vgpu-devices-to-allocate": "MIG-aaa,NVIDIA,3000,50:;",
+					},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c0"}}},
+			},
+		},
+		{
+			name: "init container without gpu plus regular mig container",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "mig-init-pod", Namespace: "default", UID: "mig-init-uid",
+					Annotations: map[string]string{
+						util.DeviceBindPhase:               util.DeviceBindAllocating,
+						"hami.io/vgpu-devices-to-allocate": ";MIG-aaa,NVIDIA,3000,50:;",
+					},
+				},
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{{Name: "init"}},
+					Containers:     []corev1.Container{{Name: "c0"}},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupInRequestDevices(t)
+
+			migDevice := &rm.Device{}
+			migDevice.ID = "MIG-aaa-0"
+			plugin := newTestPluginWithRM(t, map[string]*rm.Device{"MIG-aaa-0": migDevice})
+
+			pod := tc.pod.DeepCopy()
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "mig-node",
+					Annotations: map[string]string{
+						NodeLockNvidia: "2026-12-10T00:00:00Z," + pod.Namespace + "," + pod.Name,
+					},
+				},
+			}
+			previousClient := client.KubeClient
+			fakeClient := fake.NewSimpleClientset(pod, node)
+			client.KubeClient = fakeClient
+			t.Cleanup(func() { client.KubeClient = previousClient })
+
+			origGetPendingPod := getPendingPod
+			getPendingPod = func(context.Context, string) (*corev1.Pod, error) { return pod, nil }
+			t.Cleanup(func() { getPendingPod = origGetPendingPod })
+
+			t.Setenv(util.NodeNameEnvName, "mig-node")
+
+			request := &kubeletdevicepluginv1beta1.AllocateRequest{
+				ContainerRequests: []*kubeletdevicepluginv1beta1.ContainerAllocateRequest{
+					{DevicesIds: []string{"MIG-aaa-0"}},
+				},
+			}
+
+			response, err := plugin.Allocate(t.Context(), request)
+			require.NoError(t, err)
+			require.Len(t, response.ContainerResponses, 1)
+
+			updatedPod, err := fakeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NotContains(t, updatedPod.Annotations["hami.io/vgpu-devices-to-allocate"], "NVIDIA")
+			require.Equal(t, util.DeviceBindSuccess, updatedPod.Annotations[util.DeviceBindPhase])
+
+			updatedNode, err := fakeClient.CoreV1().Nodes().Get(t.Context(), "mig-node", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NotContains(t, updatedNode.Annotations, NodeLockNvidia)
+		})
+	}
+}
