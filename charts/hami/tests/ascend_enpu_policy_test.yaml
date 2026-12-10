@@ -1,0 +1,127 @@
+suite: Ascend ENPU policy validation
+templates:
+  - validate-values.yaml
+tests:
+  - it: rejects a misspelled Ascend ENPU policy
+    set:
+      devices.ascend.enpuPolicy: elatsic
+    asserts:
+      - failedTemplate:
+          errorMessage: 'devices.ascend.enpuPolicy: invalid ENPU scheduling policy "elatsic" (expected fixed-share, elastic, best-effort, or a supported alias)'
+  - it: rejects an invalid Ascend ENPU policy with a custom device config
+    set:
+      devices.ascend.enpuPolicy: elatsic
+      device-config.content: |
+        vnpus:
+          enpuPolicy: elastic
+    asserts:
+      - failedTemplate:
+          errorMessage: 'devices.ascend.enpuPolicy: invalid ENPU scheduling policy "elatsic" (expected fixed-share, elastic, best-effort, or a supported alias)'
+  - it: rejects zero as an Ascend ENPU policy
+    set:
+      devices.ascend.enpuPolicy: 0
+    asserts:
+      - failedTemplate:
+          errorMessage: 'devices.ascend.enpuPolicy: invalid ENPU scheduling policy "0" (expected fixed-share, elastic, best-effort, or a supported alias)'
+  - it: rejects false as an Ascend ENPU policy
+    set:
+      devices.ascend.enpuPolicy: false
+    asserts:
+      - failedTemplate:
+          errorMessage: 'devices.ascend.enpuPolicy: invalid ENPU scheduling policy "false" (expected fixed-share, elastic, best-effort, or a supported alias)'
+---
+suite: Ascend ENPU policy rendering
+templates:
+  - scheduler/device-configmap.yaml
+tests:
+  - it: accepts fixed-share
+    set:
+      devices.ascend.enpuPolicy: fixed-share
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "fixed-share"'
+  - it: accepts fixed
+    set:
+      devices.ascend.enpuPolicy: fixed
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "fixed"'
+  - it: accepts fixed_share with mixed case and surrounding whitespace
+    set:
+      devices.ascend.enpuPolicy: ' FiXeD_ShArE '
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: " FiXeD_ShArE "'
+  - it: accepts the quoted alias 1
+    set:
+      devices.ascend.enpuPolicy: '1'
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "1"'
+  - it: accepts elastic
+    set:
+      devices.ascend.enpuPolicy: elastic
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "elastic"'
+  - it: accepts the numeric alias 2
+    set:
+      devices.ascend.enpuPolicy: 2
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "2"'
+  - it: renders best-effort
+    set:
+      devices.ascend.enpuPolicy: best-effort
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "best-effort"'
+  - it: accepts best_effort
+    set:
+      devices.ascend.enpuPolicy: best_effort
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "best_effort"'
+  - it: accepts besteffort
+    set:
+      devices.ascend.enpuPolicy: besteffort
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "besteffort"'
+  - it: renders the numeric alias 3 as a string
+    set:
+      devices.ascend.enpuPolicy: 3
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "3"'
+  - it: uses elastic for an empty policy
+    set:
+      devices.ascend.enpuPolicy: ''
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "elastic"'
+  - it: uses elastic for a whitespace-only policy
+    set:
+      devices.ascend.enpuPolicy: ' '
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "elastic"'
+  - it: uses elastic for a null policy
+    set:
+      devices.ascend.enpuPolicy: null
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'enpuPolicy: "elastic"'
