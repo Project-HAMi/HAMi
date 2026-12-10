@@ -536,7 +536,7 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 		if inventoryUnavailableLogged.CompareAndSwap(false, true) {
 			klog.Infof("Not checking HAMi-core slots for exited processes: %v", err)
 		} else {
-			klog.V(4).Infof("Not checking HAMi-core slots for exited processes: %v", err)
+			klog.V(5).Infof("Not checking HAMi-core slots for exited processes: %v", err)
 		}
 	} else {
 		defer inventory.Close()

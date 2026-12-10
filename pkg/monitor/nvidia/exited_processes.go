@@ -160,7 +160,7 @@ func (inv *ProcessInventory) LiveUsage(c *ContainerUsage, pod *corev1.Pod) (Usag
 	if len(exited) == 0 {
 		return c.Info, nil
 	}
-	klog.V(4).InfoS("Leaving out HAMi-core slots of exited processes", "podUID", c.PodUID, "container", c.ContainerName, "pids", exited)
+	klog.V(5).InfoS("Leaving out HAMi-core slots of exited processes", "podUID", c.PodUID, "container", c.ContainerName, "pids", exited)
 	switch s := snapshot.(type) {
 	case v1.Spec:
 		return s.WithoutProcesses(exited), nil
