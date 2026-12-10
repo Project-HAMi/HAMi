@@ -200,3 +200,55 @@ func TestReleaseNodeLockReleasesOwnLock(t *testing.T) {
 		t.Errorf("lock %q still present after its holder released it", got)
 	}
 }
+
+// A patch can be applied while its response is lost. The retry then reads the
+// lock back and reports the node as locked, so the pod never binds. Bind's
+// failure path must still be able to remove the lock this pod wrote, instead
+// of leaving the node locked until the lock expires.
+func TestReleaseNodeLockAfterLostPatchResponse(t *testing.T) {
+	cs, cached := newLockTestClient(t, nil)
+	responseLost := false
+	cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		patch, ok := action.(k8stesting.PatchAction)
+		if !ok || responseLost {
+			return false, nil, nil
+		}
+		responseLost = true
+		var body struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(patch.GetPatch(), &body); err != nil {
+			return true, nil, err
+		}
+		stored, err := trackedNode(cs, patch.GetName())
+		if err != nil {
+			return true, nil, err
+		}
+		stored.Annotations = body.Metadata.Annotations
+		stored.ResourceVersion = "2"
+		if err := cs.Tracker().Update(nodesResource, stored, ""); err != nil {
+			return true, nil, err
+		}
+		// The lock was written, but the caller only sees the failure.
+		return true, nil, fmt.Errorf("connection reset by peer")
+	})
+
+	dev := &CambriconDevices{}
+	a := mluPodNamed("a")
+	if err := dev.LockNode(cached, a); err == nil {
+		t.Fatal("LockNode() succeeded although its patch returned an error")
+	}
+	written, ok := liveLock(t, cs)
+	if !ok {
+		t.Fatal("the lost patch stored no lock, nothing to release")
+	}
+
+	if err := dev.ReleaseNodeLock(cached, a); err != nil {
+		t.Fatalf("ReleaseNodeLock(a) error = %v", err)
+	}
+	if got, ok := liveLock(t, cs); ok {
+		t.Errorf("lock %q still present after the pod that wrote %q released it", got, written)
+	}
+}
