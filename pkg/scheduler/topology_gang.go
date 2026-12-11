@@ -17,6 +17,8 @@ limitations under the License.
 package scheduler
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -48,6 +50,25 @@ const (
 	// explores alternative placements after a heterogeneous conflict.
 	maxTopologyGangSearchStates = 65536
 )
+
+// errTopologyGangMembershipInvalid means a visible member cannot be scored,
+// for example because its device request or scoring weights cannot be read.
+// That is a real rejection, unlike a sibling that has not reached the cache yet.
+var errTopologyGangMembershipInvalid = errors.New("topology gang membership is invalid")
+
+// topologyGangWaitingError means other Pending members of the gang are not in
+// the cache yet. Callers put it on the extender Error field and leave
+// FailedNodes empty, so kube-scheduler retries the Pod. Recording the nodes as
+// GangTopologyNotFit would mark the Pod Unschedulable and let a later sibling
+// bind alone.
+type topologyGangWaitingError struct {
+	have int
+	need int
+}
+
+func (e *topologyGangWaitingError) Error() string {
+	return fmt.Sprintf("topology gang waiting for members have=%d need=%d", e.have, e.need)
+}
 
 func topologyGangNeedsDistinctNodes(task *corev1.Pod) bool {
 	if task == nil || task.Spec.Affinity == nil || task.Spec.Affinity.PodAntiAffinity == nil {
@@ -107,8 +128,10 @@ type topologyGangMember struct {
 // own Pod and device.Resourcereqs result instead of the request of the Pod that
 // happens to be scheduled first. Hard mode waits until every remaining member is
 // visible: using the current Pod's request as a stand-in for an unknown sibling
-// can prove a fit that the real sibling later fails.
-func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.PodDeviceRequests, pending []*corev1.Pod, remaining int) ([]topologyGangMember, bool) {
+// can prove a fit that the real sibling later fails. A short membership is
+// topologyGangWaitingError. An unreadable request or illegal scoring weight is
+// errTopologyGangMembershipInvalid.
+func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.PodDeviceRequests, pending []*corev1.Pod, remaining int) ([]topologyGangMember, error) {
 	members := make([]topologyGangMember, 0, remaining)
 	add := func(pod *corev1.Pod, reqs device.PodDeviceRequests) bool {
 		weights, err := util.GetDeviceScoringWeightsByPod(pod)
@@ -127,7 +150,7 @@ func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.Po
 		return true
 	}
 	if remaining <= 0 || !add(task, resourceReqs) {
-		return nil, false
+		return nil, errTopologyGangMembershipInvalid
 	}
 	for _, pod := range pending {
 		if len(members) >= remaining {
@@ -139,18 +162,19 @@ func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.Po
 		reqs, err := device.Resourcereqs(pod)
 		if err != nil {
 			klog.ErrorS(err, "topology gang check skipped: cannot read a gang member's device request", "pod", klog.KObj(pod))
-			return nil, false
+			return nil, errTopologyGangMembershipInvalid
 		}
 		if !add(pod, reqs) {
-			return nil, false
+			return nil, errTopologyGangMembershipInvalid
 		}
 	}
 	if len(members) < remaining {
-		klog.V(4).InfoS("topology gang waiting for all members",
-			"pod", klog.KObj(task), "have", len(members), "need", remaining)
-		return nil, false
+		waiting := &topologyGangWaitingError{have: len(members), need: remaining}
+		klog.V(4).InfoS("topology gang waiting for members",
+			"pod", klog.KObj(task), "have", waiting.have, "need", waiting.need)
+		return nil, waiting
 	}
-	return members, true
+	return members, nil
 }
 
 // topologyGangNodeFit describes two different properties of one node:
@@ -421,28 +445,35 @@ func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, mem
 // what stops the first Pod from landing in a domain that looks locally free but
 // cannot hold the gang, for example a lone node in another rack when only one
 // rack has room for both members.
-func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod, resourceReqs device.PodDeviceRequests, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool, claimLease bool) {
+//
+// A gang whose other members are not cached yet returns topologyGangWaitingError
+// and leaves the candidate set untouched. Callers must pass that error through
+// instead of turning an empty node list into FailedNodes.
+func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod, resourceReqs device.PodDeviceRequests, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool, claimLease bool) error {
 	if plan == nil || plan.mode != util.TopologyModeHard || plan.gangSize <= 1 || nodes == nil || len(*nodes) == 0 {
-		return
+		return nil
 	}
 	remaining := plan.gangSize - plan.placedMembers
 	if remaining <= 1 {
 		// The incremental filter already checks the last member against the
 		// placed ones; a single member has no group-wide choice left to make.
-		return
+		return nil
 	}
 	tree := plan.view.tree
 	if tree == nil {
-		return
+		return nil
 	}
 	highest := plan.highest
 	if highest == unlimitedTier {
 		highest = tree.MaxTier()
 	}
-	members, ok := s.topologyGangMembers(task, resourceReqs, plan.pending, remaining)
-	if !ok {
-		// Incomplete membership or an invalid sibling must fail closed: leaving
-		// candidates open would let the current Pod bind without a proven gang.
+	members, err := s.topologyGangMembers(task, resourceReqs, plan.pending, remaining)
+	if err != nil {
+		if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
+			return waiting
+		}
+		// An unreadable member must fail closed: leaving candidates open would
+		// let the current Pod bind without a proven gang.
 		rejected := make([]string, 0, len(*nodes))
 		for nodeID := range *nodes {
 			delete(*nodes, nodeID)
@@ -452,7 +483,7 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 		if recordEvents {
 			s.recordFilteringFailures(task, map[string][]string{common.GangTopologyNotFit: rejected})
 		}
-		return
+		return nil
 	}
 
 	anchors := make(map[string]struct{}, len(*nodes))
@@ -539,7 +570,7 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 		}
 	}
 	if len(rejected) == 0 {
-		return
+		return nil
 	}
 	klog.InfoS("topology gang constraint rejected nodes", "pod", klog.KObj(task), "group", plan.group,
 		"highestTierAllowed", plan.highest, "gangSize", plan.gangSize, "remaining", remaining,
@@ -550,6 +581,7 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 	if recordEvents && len(*nodes) == 0 {
 		s.recordFilteringFailures(task, map[string][]string{common.GangTopologyNotFit: rejected})
 	}
+	return nil
 }
 
 // topologyGangSearchNodes expands the extender candidate set with other nodes

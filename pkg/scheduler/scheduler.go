@@ -2254,6 +2254,13 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	}
 	nodeScores, err := s.calcScore(nodeUsage, resourceReqs, pod, failedNodes)
 	if err != nil {
+		if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
+			// Leave FailedNodes empty. kube-scheduler retries an extender Error
+			// and would otherwise park this Pod as Unschedulable until a
+			// sibling that can already see the whole gang binds alone.
+			klog.InfoS("topology gang waiting for members", "pod", klog.KObj(pod), "have", waiting.have, "need", waiting.need)
+			return &extenderv1.ExtenderFilterResult{Error: waiting.Error()}, nil
+		}
 		err := fmt.Errorf("calcScore failed %v for pod %v", err, pod.Name)
 		s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonInternal)
 		s.recordFilterFailure(start, pod, resourceReqs, len(*args.NodeNames), failedNodes, metrics.FailureReasonInternal, err.Error())
@@ -2363,6 +2370,9 @@ func (s *Scheduler) filterSimulation(args extenderv1.ExtenderArgs, resourceReqs 
 		"failedNodes", len(failedNodes))
 	nodeScores, err := s.calcScoreWithOptions(nodeUsage, resourceReqs, args.Pod, failedNodes, false, true)
 	if err != nil {
+		if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
+			return &extenderv1.ExtenderFilterResult{Error: waiting.Error()}, nil
+		}
 		return nil, fmt.Errorf("calcScore failed %v for pod %v", err, args.Pod.Name)
 	}
 	if len(nodeScores.NodeList) == 0 {

@@ -565,7 +565,11 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	// claimLease is separate from recordEvents inside the gang filter. Live
 	// Filter is currently the only caller with recordEvents=true; simulation
 	// and preemption keep both false so they never write Domain Lease claims.
-	s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents)
+	if err := s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents); err != nil {
+		// Waiting for gang members is retryable. Returning it here keeps the
+		// candidate nodes out of FailedNodes.
+		return nil, err
+	}
 
 	wg := sync.WaitGroup{}
 	fitNodesMutex := sync.Mutex{}

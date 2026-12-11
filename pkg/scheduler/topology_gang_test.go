@@ -529,8 +529,11 @@ func TestTopologyGangMembersWaitsForAllMembers(t *testing.T) {
 	resourceReqs, err := device.Resourcereqs(task)
 	require.NoError(t, err)
 
-	members, ok := scheduler.topologyGangMembers(task, resourceReqs, nil, 2)
-	assert.False(t, ok)
+	members, err := scheduler.topologyGangMembers(task, resourceReqs, nil, 2)
+	var waiting *topologyGangWaitingError
+	require.ErrorAs(t, err, &waiting)
+	assert.Equal(t, 1, waiting.have)
+	assert.Equal(t, 2, waiting.need)
 	assert.Nil(t, members)
 }
 
@@ -547,8 +550,8 @@ func TestTopologyGangMembersUseEachPodsRequest(t *testing.T) {
 	require.NoError(t, err)
 
 	scheduler := NewScheduler()
-	members, ok := scheduler.topologyGangMembers(task, resourceReqs, []*corev1.Pod{sibling}, 2)
-	require.True(t, ok)
+	members, err := scheduler.topologyGangMembers(task, resourceReqs, []*corev1.Pod{sibling}, 2)
+	require.NoError(t, err)
 	require.Len(t, members, 2)
 	assert.Equal(t, int64(40), members[0].resourceReqs[0][gangTestDeviceType].Coresreq)
 	assert.Equal(t, int64(80), members[1].resourceReqs[0][gangTestDeviceType].Coresreq)
@@ -595,8 +598,69 @@ func TestTopologyGangFilterRejectsDuplicateAssignments(t *testing.T) {
 		pending:  []*corev1.Pod{gangTestPod("train-1", 120)},
 	}
 
-	scheduler.applyTopologyGangFilter(plan, task, resourceReqs, &nodes, failedNodes, false, false)
+	err = scheduler.applyTopologyGangFilter(plan, task, resourceReqs, &nodes, failedNodes, false, false)
+	require.NoError(t, err)
 
+	assert.Empty(t, nodes)
+	assert.Len(t, failedNodes, 2)
+	for _, nodeName := range []string{"node0", "node1"} {
+		assert.Equal(t, 1, common.ParseReason(failedNodes[nodeName])[common.GangTopologyNotFit])
+	}
+}
+
+// TestTopologyGangFilterWaitsWhenMembersAreMissing verifies that a hard gang
+// whose siblings are not cached yet stays retryable: candidates and failedNodes
+// are left untouched, and the error tells kube-scheduler to back off.
+func TestTopologyGangFilterWaitsWhenMembersAreMissing(t *testing.T) {
+	scheduler := topologyTestScheduler(t, cceTopologyNodes())
+	task := topologyPod(nil, map[string]string{"job-name": "train"})
+	plan := &topologyPlan{
+		view:     scheduler.topologySnapshot(),
+		group:    "default/job-name/train",
+		mode:     util.TopologyModeHard,
+		highest:  1,
+		gangSize: 2,
+	}
+	nodes := candidateNodes("node0", "node1")
+	failedNodes := map[string]string{}
+
+	err := scheduler.applyTopologyGangFilter(plan, task, nil, &nodes, failedNodes, true, true)
+
+	var waiting *topologyGangWaitingError
+	require.ErrorAs(t, err, &waiting)
+	assert.Equal(t, 1, waiting.have)
+	assert.Equal(t, 2, waiting.need)
+	assert.Empty(t, failedNodes)
+	assert.Len(t, nodes, 2)
+	assert.Contains(t, nodes, "node0")
+	assert.Contains(t, nodes, "node1")
+}
+
+// TestTopologyGangFilterRejectsInvalidSibling verifies that a sibling whose
+// scoring weights cannot be read is still a hard rejection. Only a short
+// member list is retryable.
+func TestTopologyGangFilterRejectsInvalidSibling(t *testing.T) {
+	scheduler := topologyTestScheduler(t, cceTopologyNodes())
+	task := topologyPod(nil, map[string]string{"job-name": "train"})
+	sibling := topologyPod(map[string]string{
+		util.DeviceScoringWeightsAnnotationKey: "slot=1,core=-1,memory=3",
+	}, map[string]string{"job-name": "train"})
+	sibling.Name = "topology-sibling"
+	sibling.UID = "topology-sibling-uid"
+	plan := &topologyPlan{
+		view:     scheduler.topologySnapshot(),
+		group:    "default/job-name/train",
+		mode:     util.TopologyModeHard,
+		highest:  1,
+		gangSize: 2,
+		pending:  []*corev1.Pod{sibling},
+	}
+	nodes := candidateNodes("node0", "node1")
+	failedNodes := map[string]string{}
+
+	err := scheduler.applyTopologyGangFilter(plan, task, nil, &nodes, failedNodes, false, false)
+
+	require.NoError(t, err)
 	assert.Empty(t, nodes)
 	assert.Len(t, failedNodes, 2)
 	for _, nodeName := range []string{"node0", "node1"} {
