@@ -248,3 +248,48 @@ func TestGenerateDeviceConfigFromNvidiaReturnsLoadError(t *testing.T) {
 		t.Errorf("error = %q, want it to name %s and not mention ascend", err, missing)
 	}
 }
+
+func TestDeprecatedFlagsHelpShowsNoDefault(t *testing.T) {
+	var out strings.Builder
+	app := &cli.App{Name: "test", Flags: addFlags(), Writer: &out}
+	if err := app.Run([]string{"test", "--help"}); err != nil {
+		t.Fatalf("render help: %v", err)
+	}
+	for _, name := range deprecatedFlags {
+		var line string
+		for l := range strings.SplitSeq(out.String(), "\n") {
+			if strings.Contains(l, "--"+name+" ") {
+				line = l
+				break
+			}
+		}
+		if line == "" {
+			t.Errorf("--%s is missing from the help output", name)
+			continue
+		}
+		if !strings.Contains(line, "Deprecated and ignored") {
+			t.Errorf("--%s help does not say it is deprecated: %q", name, line)
+		}
+		if strings.Contains(line, "(default:") {
+			t.Errorf("--%s help shows a default: %q", name, line)
+		}
+	}
+}
+
+func TestDeprecatedNumericFlagsAcceptAnyValue(t *testing.T) {
+	var got []string
+	app := &cli.App{
+		Flags: addFlags(),
+		Action: func(c *cli.Context) error {
+			got = deprecatedFlagsSet(c)
+			return nil
+		},
+	}
+	if err := app.Run([]string{"test", "--device-split-count=abc", "--device-memory-scaling=", "--device-cores-scaling=x"}); err != nil {
+		t.Fatalf("an ignored flag must not fail parsing: %v", err)
+	}
+	want := []string{"device-split-count", "device-memory-scaling", "device-cores-scaling"}
+	if !slices.Equal(got, want) {
+		t.Errorf("deprecatedFlagsSet() = %v, want %v", got, want)
+	}
+}

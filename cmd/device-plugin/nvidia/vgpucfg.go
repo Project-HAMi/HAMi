@@ -31,6 +31,8 @@ import (
 
 // deprecatedFlags are accepted so that existing command lines keep working,
 // but nothing reads them. Their settings come from the device config file.
+// They are string flags so that the help shows no default and a value that
+// no longer parses as a number does not stop the plugin from starting.
 var deprecatedFlags = []string{
 	"node-name",
 	"device-split-count",
@@ -58,17 +60,17 @@ func addFlags() []cli.Flag {
 			Usage:   "Deprecated and ignored: the node name is read from the NODE_NAME environment variable",
 			EnvVars: []string{"NodeName"},
 		},
-		&cli.UintFlag{
+		&cli.StringFlag{
 			Name:    "device-split-count",
 			Usage:   "Deprecated and ignored: set deviceSplitCount in the device config file (devices.nvidia.deviceSplitCount)",
 			EnvVars: []string{"DEVICE_SPLIT_COUNT"},
 		},
-		&cli.Float64Flag{
+		&cli.StringFlag{
 			Name:    "device-memory-scaling",
 			Usage:   "Deprecated and ignored: set deviceMemoryScaling in the device config file (devices.nvidia.deviceMemoryScaling)",
 			EnvVars: []string{"DEVICE_MEMORY_SCALING"},
 		},
-		&cli.Float64Flag{
+		&cli.StringFlag{
 			Name:    "device-cores-scaling",
 			Usage:   "Deprecated and ignored: set deviceCoreScaling in the device config file (devices.nvidia.deviceCoreScaling)",
 			EnvVars: []string{"DEVICE_CORES_SCALING"},
