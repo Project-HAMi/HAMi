@@ -18,43 +18,59 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/plugin"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
-	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
 	cli "github.com/urfave/cli/v2"
 	"k8s.io/klog/v2"
 )
 
+// deprecatedFlags are accepted so that existing command lines keep working,
+// but nothing reads them. Their settings come from the device config file.
+var deprecatedFlags = []string{
+	"node-name",
+	"device-split-count",
+	"device-memory-scaling",
+	"device-cores-scaling",
+	"resource-name",
+}
+
+// deprecatedFlagsSet returns the deprecated flags that were set on the
+// command line or through their environment variables.
+func deprecatedFlagsSet(c *cli.Context) []string {
+	var set []string
+	for _, name := range deprecatedFlags {
+		if c.IsSet(name) {
+			set = append(set, name)
+		}
+	}
+	return set
+}
+
 func addFlags() []cli.Flag {
 	addition := []cli.Flag{
 		&cli.StringFlag{
 			Name:    "node-name",
-			Value:   os.Getenv(util.NodeNameEnvName),
-			Usage:   "node name",
+			Usage:   "Deprecated and ignored: the node name is read from the NODE_NAME environment variable",
 			EnvVars: []string{"NodeName"},
 		},
 		&cli.UintFlag{
 			Name:    "device-split-count",
-			Value:   2,
-			Usage:   "the number for NVIDIA device split",
+			Usage:   "Deprecated and ignored: set deviceSplitCount in the device config file (devices.nvidia.deviceSplitCount)",
 			EnvVars: []string{"DEVICE_SPLIT_COUNT"},
 		},
 		&cli.Float64Flag{
 			Name:    "device-memory-scaling",
-			Value:   1.0,
-			Usage:   "the ratio for NVIDIA device memory scaling",
+			Usage:   "Deprecated and ignored: set deviceMemoryScaling in the device config file (devices.nvidia.deviceMemoryScaling)",
 			EnvVars: []string{"DEVICE_MEMORY_SCALING"},
 		},
 		&cli.Float64Flag{
 			Name:    "device-cores-scaling",
-			Value:   1.0,
-			Usage:   "the ratio for NVIDIA device cores scaling",
+			Usage:   "Deprecated and ignored: set deviceCoreScaling in the device config file (devices.nvidia.deviceCoreScaling)",
 			EnvVars: []string{"DEVICE_CORES_SCALING"},
 		},
 		&cli.BoolFlag{
@@ -65,8 +81,7 @@ func addFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:  "resource-name",
-			Value: "nvidia.com/gpu",
-			Usage: "the name of field for number GPU visible in container",
+			Usage: "Deprecated and ignored: set resourceCountName in the device config file (devices.nvidia.resourceCountName)",
 		},
 		&cli.BoolFlag{
 			Name:    "report-node-capacity",
@@ -114,9 +129,13 @@ func generateDeviceConfigFromNvidia(cfg *spec.Config, c *cli.Context, flags []cl
 		}
 	}
 
+	for _, name := range deprecatedFlagsSet(c) {
+		klog.Warningf("--%s is deprecated and has no effect; see its --help text for the replacement", name)
+	}
+
 	config, err := config.LoadConfig(*plugin.ConfigFile)
 	if err != nil {
-		klog.Fatalf("failed to load ascend vnpu config file %s: %v", *plugin.ConfigFile, err)
+		return devcfg, fmt.Errorf("failed to load device config file %s: %w", *plugin.ConfigFile, err)
 	}
 	if c.IsSet("report-node-capacity") || c.Bool("report-node-capacity") {
 		reportCap := c.Bool("report-node-capacity")
