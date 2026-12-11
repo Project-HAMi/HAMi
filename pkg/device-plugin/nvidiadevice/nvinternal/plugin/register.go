@@ -314,7 +314,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
 		}
 		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
-		if patchErr := util.PatchNodeStatusCapacity(node, resList); patchErr != nil {
+		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
 			klog.Errorf("failed to patch node status capacity: %v", patchErr)
 		}
 	}

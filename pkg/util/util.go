@@ -185,6 +185,11 @@ func PatchNodeAnnotationsWithContext(ctx context.Context, node *corev1.Node, ann
 }
 
 func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) error {
+	return PatchNodeStatusCapacityWithContext(context.Background(), node, resources)
+}
+
+// PatchNodeStatusCapacityWithContext rejects stale Node snapshots when the Node has changed.
+func PatchNodeStatusCapacityWithContext(ctx context.Context, node *corev1.Node, resources corev1.ResourceList) error {
 	if len(resources) == 0 {
 		return nil
 	}
@@ -197,11 +202,16 @@ func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) e
 		Capacity    corev1.ResourceList `json:"capacity,omitempty"`
 		Allocatable corev1.ResourceList `json:"allocatable,omitempty"`
 	}
+	type patchMetadata struct {
+		ResourceVersion string `json:"resourceVersion,omitempty"`
+	}
 	type patchStatusNode struct {
-		Status patchStatusDetails `json:"status"`
+		Metadata patchMetadata      `json:"metadata"`
+		Status   patchStatusDetails `json:"status"`
 	}
 
 	p := patchStatusNode{
+		Metadata: patchMetadata{ResourceVersion: node.ResourceVersion},
 		Status: patchStatusDetails{
 			Capacity:    resources,
 			Allocatable: resources,
@@ -213,7 +223,7 @@ func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) e
 		return err
 	}
 	_, err = c.CoreV1().Nodes().
-		Patch(context.Background(), node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{}, "status")
+		Patch(ctx, node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{}, "status")
 	if err != nil {
 		klog.Infoln("resources=", resources)
 		klog.Infof("patch node status capacity %v failed, %v", node.Name, err)
