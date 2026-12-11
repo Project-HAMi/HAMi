@@ -161,6 +161,11 @@ func TestSchedulerStartupRejectsInvalidOptions(t *testing.T) {
 			if got := strings.Contains(string(output), "Usage:"); got != tt.usage {
 				t.Fatalf("usage printed = %v, want %v:\n%s", got, tt.usage, output)
 			}
+			// main prints the error with klog.Fatal. A bad command line fails
+			// before RunE, so only then does cobra print it as well.
+			if n := strings.Count(string(output), tt.want); !tt.usage && n != 1 {
+				t.Fatalf("error printed %d times, want once:\n%s", n, output)
+			}
 		})
 	}
 }
