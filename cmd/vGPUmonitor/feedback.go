@@ -23,9 +23,11 @@ import (
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/monitor/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
 var errTemporaryClosed = errors.New("temporary closed")
@@ -81,6 +83,18 @@ func CheckPriority(utSwitchOn map[string]UtilizationPerDevice, p int, c *nvidia.
 // Observe reads utilization and writes feedback while holding the lister lock to keep mmap
 // pointers valid.
 func Observe(lister *nvidia.ContainerLister) {
+	terminalPods := make(map[string]struct{})
+	if pods := lister.PodLister(); pods != nil {
+		if listed, err := pods.List(labels.Everything()); err != nil {
+			klog.Warningf("Failed to list pods for GPU priority feedback: %v", err)
+		} else {
+			for _, pod := range listed {
+				if util.IsPodInTerminatedState(pod) {
+					terminalPods[string(pod.UID)] = struct{}{}
+				}
+			}
+		}
+	}
 	// Info points into mmap memory. Hold the same lock as Update, Close and
 	// metrics collection through both the reads and the feedback writes.
 	lister.Lock()
@@ -89,6 +103,12 @@ func Observe(lister *nvidia.ContainerLister) {
 	containers := lister.ListContainers()
 
 	for _, c := range containers {
+		if _, terminal := terminalPods[c.PodUID]; terminal {
+			// Clear stale feedback before the Pod disappears from the informer.
+			c.Info.SetRecentKernel(0)
+			c.Info.SetUtilizationSwitch(0)
+			continue
+		}
 		recentKernel := c.Info.GetRecentKernel()
 		if recentKernel > 0 {
 			recentKernel--
@@ -114,6 +134,9 @@ func Observe(lister *nvidia.ContainerLister) {
 		}
 	}
 	for idx, c := range containers {
+		if _, terminal := terminalPods[c.PodUID]; terminal {
+			continue
+		}
 		priority := c.Info.GetPriority()
 		recentKernel := c.Info.GetRecentKernel()
 		utilizationSwitch := c.Info.GetUtilizationSwitch()
