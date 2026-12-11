@@ -400,6 +400,7 @@ func TestRegisterInAnnotationUpdatesCacheOnSuccessfulPatch(t *testing.T) {
 }
 
 func TestRegisterInAnnotationReconcilesInventory(t *testing.T) {
+	t.Setenv("ENABLE_TOPOLOGY_SCORE", "false")
 	originalInit, originalShutdown, originalGetHandle := nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID
 	nvml.DeviceGetHandleByUUID = func(string) (nvml.Device, nvml.Return) {
 		return &nvmlmock.Device{
