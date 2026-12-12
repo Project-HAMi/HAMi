@@ -243,6 +243,12 @@ func AllNonSidecarInitContainersSucceeded(pod *corev1.Pod) bool {
 }
 
 func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
+	return PatchPodAnnotationsWithContext(context.Background(), pod, annotations)
+}
+
+// PatchPodAnnotationsWithContext is PatchPodAnnotations with a caller-supplied
+// context, so a caller that holds a lock can bound how long the patch may take.
+func PatchPodAnnotationsWithContext(ctx context.Context, pod *corev1.Pod, annotations map[string]string) error {
 	if pod == nil {
 		return fmt.Errorf("pod is nil")
 	}
@@ -275,7 +281,7 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 	}
 	klog.V(5).Infof("patch pod %s/%s annotation content is %s", pod.Namespace, pod.Name, string(bytes))
 	_, err = client.GetClient().CoreV1().Pods(pod.Namespace).
-		Patch(context.Background(), pod.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
+		Patch(ctx, pod.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
 	if err != nil {
 		klog.Infof("patch pod %v failed, %v", pod.Name, err)
 	}

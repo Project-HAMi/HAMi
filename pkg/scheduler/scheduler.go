@@ -1943,6 +1943,10 @@ func (s *Scheduler) ensureSuperpodInformersForPod(pod *corev1.Pod) error {
 	return nil
 }
 
+// filterPatchTimeout bounds the annotation patch Filter issues while holding
+// allocLock. It is a variable so tests can shorten it.
+var filterPatchTimeout = 10 * time.Second
+
 // Filter selects a node and reserves devices for a scheduler extender request.
 func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFilterResult, error) {
 	start := time.Now()
@@ -2089,7 +2093,11 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			s.quotaManager.AddUsage(pod, effectiveDevices) // use collapsed
 		}
 		s.podManager.SetTraceparent(pod, annotations[tracing.TraceparentAnnotation])
-		err = util.PatchPodAnnotations(pod, annotations)
+		// allocLock is held, so an unreachable API server must not be able to
+		// stall every Filter, refit, preemption and pod informer handler.
+		patchCtx, cancelPatch := context.WithTimeout(context.Background(), filterPatchTimeout)
+		err = util.PatchPodAnnotationsWithContext(patchCtx, pod, annotations)
+		cancelPatch()
 		if err != nil {
 			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonAnnotationPatch)
 			tracing.SetFailure(span, string(metrics.FailureReasonAnnotationPatch), err.Error())
