@@ -123,13 +123,22 @@ func (plugin *NvidiaDevicePlugin) rememberMigCard(uuid string, memoryMB int64, p
 }
 
 // registeredMigProfile looks up a profile among those registered for a card.
-// known is false when nothing was registered for the card yet.
+// known is false when nothing was registered for the card yet. A name that is
+// not registered falls back to a registered profile with the same slice count,
+// such as 1g.12gb to 1g.18gb, because the slice count alone picks the NVML
+// profile and the memory comes from NVML. That keeps a slice reserved under an
+// older allowlist that named the profile differently.
 func (plugin *NvidiaDevicePlugin) registeredMigProfile(uuid, name string) (profile device.MigProfile, found, known bool) {
 	plugin.registeredMigMu.RLock()
 	defer plugin.registeredMigMu.RUnlock()
 	card, known := plugin.registeredMig[uuid]
 	for _, p := range card.profiles {
 		if p.Name == name {
+			return p, true, true
+		}
+	}
+	for _, p := range card.profiles {
+		if profileSliceKey(p.Name) == profileSliceKey(name) {
 			return p, true, true
 		}
 	}
