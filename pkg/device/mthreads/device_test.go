@@ -1814,13 +1814,23 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 		return &corev1.Container{Resources: corev1.ResourceRequirements{Limits: rl}}
 	}
 
+	// A zero whole-card limit requests no whole card and can accompany a slice.
+	zeroWhole := newContainer(map[string]string{
+		"mthreads.com/gpu":         "0",
+		"mthreads.com/vgpu":        "1",
+		"mthreads.com/sgpu-memory": "32",
+	})
+	found, err := dev.MutateAdmission(zeroWhole, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, true, found)
+
 	// Whole card + slice request must be rejected.
 	ctr := newContainer(map[string]string{
 		"mthreads.com/gpu":         "1",
 		"mthreads.com/vgpu":        "1",
 		"mthreads.com/sgpu-memory": "32",
 	})
-	_, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	_, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	if err == nil {
 		t.Fatalf("expected mixed whole-card/slice request to be rejected")
 	}
@@ -1836,7 +1846,7 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 
 	// Whole card alone must pass through untouched.
 	ctr = newContainer(map[string]string{"mthreads.com/gpu": "1"})
-	found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	assert.Equal(t, false, found)
 	assert.NilError(t, err)
 }

@@ -170,7 +170,7 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 			return false
 		}
 		for _, n := range names {
-			if _, ok := rl[corev1.ResourceName(n)]; ok {
+			if quantity, ok := rl[corev1.ResourceName(n)]; ok && quantity.Sign() > 0 {
 				return true
 			}
 		}
