@@ -1820,9 +1820,14 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 		"mthreads.com/vgpu":        "1",
 		"mthreads.com/sgpu-memory": "32",
 	})
+	zeroWhole.Resources.Requests = zeroWhole.Resources.Limits.DeepCopy()
 	found, err := dev.MutateAdmission(zeroWhole, &corev1.Pod{})
 	assert.NilError(t, err)
 	assert.Equal(t, true, found)
+	_, limitPresent := zeroWhole.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	_, requestPresent := zeroWhole.Resources.Requests[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, false, limitPresent)
+	assert.Equal(t, false, requestPresent)
 
 	// Whole card + slice request must be rejected.
 	ctr := newContainer(map[string]string{
@@ -1844,11 +1849,34 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 		t.Fatalf("expected mixed whole-card/core request to be rejected")
 	}
 
+	// A zero slice-core quantity does not make a whole-card request mixed.
+	ctr = newContainer(map[string]string{
+		"mthreads.com/gpu":       "1",
+		"mthreads.com/sgpu-core": "0",
+	})
+	original := ctr.Resources.Limits.DeepCopy()
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, false, found)
+	assert.DeepEqual(t, original, ctr.Resources.Limits)
+
 	// Whole card alone must pass through untouched.
 	ctr = newContainer(map[string]string{"mthreads.com/gpu": "1"})
 	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	assert.Equal(t, false, found)
 	assert.NilError(t, err)
+	whole := ctr.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, "1", whole.String())
+
+	ctr = newContainer(map[string]string{"mthreads.com/gpu": "0"})
+	ctr.Resources.Requests = ctr.Resources.Limits.DeepCopy()
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, false, found)
+	_, limitPresent = ctr.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	_, requestPresent = ctr.Resources.Requests[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, true, limitPresent)
+	assert.Equal(t, true, requestPresent)
 }
 
 func TestBuildLegalMemorySlicesBoundaries(t *testing.T) {

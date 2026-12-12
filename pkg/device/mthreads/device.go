@@ -191,6 +191,12 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", MthreadsResourceCount)
 		}
+		// Kubelet checks device health even for a zero-valued limit.
+		for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+			if quantity, exists := list[corev1.ResourceName(MthreadsWholeGPUResource)]; exists && quantity.Sign() == 0 {
+				delete(list, corev1.ResourceName(MthreadsWholeGPUResource))
+			}
+		}
 		if ctr.Resources.Limits == nil {
 			ctr.Resources.Limits = corev1.ResourceList{}
 		}
