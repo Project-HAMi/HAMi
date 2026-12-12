@@ -314,7 +314,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
 		}
 		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
-		if patchErr := util.PatchNodeStatusCapacity(node, resList); patchErr != nil {
+		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
 			klog.Errorf("failed to patch node status capacity: %v", patchErr)
 		}
 	}
@@ -342,7 +342,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			return false, err
 		}
 		if hasAsymmetry {
-			util.EmitNodeWarningEvent(node, "AsymmetricGPUP2PLink",
+			util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "AsymmetricGPUP2PLink",
 				"One or more GPU pairs on this node have asymmetric P2P link data; "+
 					"affected pairs scored 0 (possible NVLink hardware or driver issue)",
 				time.Hour)
@@ -363,7 +363,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	err = util.PatchNodeAnnotationsWithContext(plugin.operationContext(), node, annos)
 	if err != nil {
 		klog.Errorln("patch node error", err.Error())
-		util.EmitNodeWarningEvent(node, "RegistrationFailed",
+		util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "RegistrationFailed",
 			fmt.Sprintf("Failed to patch node annotation: %v", err),
 			10*time.Minute)
 		return true, err
