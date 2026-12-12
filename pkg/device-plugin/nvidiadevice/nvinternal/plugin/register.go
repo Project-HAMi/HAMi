@@ -329,7 +329,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	} else {
 		encodeddevices = device.MarshalNodeDevices(*devices)
 	}
-	if encodeddevices == plugin.deviceCache {
+	if encodeddevices == plugin.deviceCache && node.Annotations[nvidia.RegisterAnnos] == encodeddevices {
 		klog.V(3).Info("Device info unchanged, skipping annotation update")
 		return false, nil
 	}
