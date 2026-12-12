@@ -188,7 +188,7 @@ func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) e
 	return PatchNodeStatusCapacityWithContext(context.Background(), node, resources)
 }
 
-// PatchNodeStatusCapacityWithContext rejects stale Node snapshots when the Node has changed.
+// PatchNodeStatusCapacityWithContext patches capacity and allocatable resources using ctx.
 func PatchNodeStatusCapacityWithContext(ctx context.Context, node *corev1.Node, resources corev1.ResourceList) error {
 	if len(resources) == 0 {
 		return nil
@@ -202,16 +202,11 @@ func PatchNodeStatusCapacityWithContext(ctx context.Context, node *corev1.Node, 
 		Capacity    corev1.ResourceList `json:"capacity,omitempty"`
 		Allocatable corev1.ResourceList `json:"allocatable,omitempty"`
 	}
-	type patchMetadata struct {
-		ResourceVersion string `json:"resourceVersion,omitempty"`
-	}
 	type patchStatusNode struct {
-		Metadata patchMetadata      `json:"metadata"`
-		Status   patchStatusDetails `json:"status"`
+		Status patchStatusDetails `json:"status"`
 	}
 
 	p := patchStatusNode{
-		Metadata: patchMetadata{ResourceVersion: node.ResourceVersion},
 		Status: patchStatusDetails{
 			Capacity:    resources,
 			Allocatable: resources,

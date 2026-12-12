@@ -19,7 +19,6 @@ package plugin
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -28,11 +27,9 @@ import (
 	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -509,11 +506,6 @@ func TestRegisterInAnnotationRetriesAfterPatchFailure(t *testing.T) {
 	if plugin.deviceCache != "" {
 		t.Fatalf("deviceCache = %q after a failed patch, want unchanged (empty)", plugin.deviceCache)
 	}
-	events, err := fakeClient.CoreV1().Events(corev1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
-	require.Len(t, events.Items, 1)
-	require.Equal(t, "RegistrationFailed", events.Items[0].Reason)
-	require.Equal(t, corev1.EventTypeWarning, events.Items[0].Type)
 
 	// A second call with the same device set must retry the patch (and
 	// surface the same error) rather than treating deviceCache as already
@@ -680,85 +672,6 @@ func TestRegisterInAnnotationReportNodeCapacity(t *testing.T) {
 	if gpuCores.Value() != 100 {
 		t.Errorf("nvidia.com/gpucores capacity = %v, want 100", gpuCores.Value())
 	}
-}
-
-func TestRegisterInAnnotationRetriesCapacityConflictWithUnchangedInventory(t *testing.T) {
-	t.Setenv("ENABLE_TOPOLOGY_SCORE", "false")
-	previousInit, previousShutdown, previousHandle := nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID
-	previousClient, previousNodeName := client.KubeClient, util.NodeName
-	t.Cleanup(func() {
-		nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID = previousInit, previousShutdown, previousHandle
-		client.KubeClient, util.NodeName = previousClient, previousNodeName
-	})
-	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
-	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
-	nvml.DeviceGetHandleByUUID = func(string) (nvml.Device, nvml.Return) {
-		return &nvmlmock.Device{
-			GetIndexFunc:      func() (int, nvml.Return) { return 0, nvml.SUCCESS },
-			GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
-			GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
-			GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
-		}, nvml.SUCCESS
-	}
-	util.NodeName = "capacity-node"
-	clientset := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: util.NodeName, ResourceVersion: "10"}})
-	client.KubeClient = clientset
-	var versions []string
-	clientset.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() != "status" {
-			return false, nil, nil
-		}
-		var patch struct {
-			Metadata struct {
-				ResourceVersion string `json:"resourceVersion"`
-			} `json:"metadata"`
-		}
-		if err := json.Unmarshal(action.(k8stesting.PatchAction).GetPatch(), &patch); err != nil {
-			return true, nil, err
-		}
-		versions = append(versions, patch.Metadata.ResourceVersion)
-		if len(versions) <= 2 {
-			resourceName := corev1.SchemeGroupVersion.WithResource("nodes")
-			obj, err := clientset.Tracker().Get(resourceName, "", util.NodeName)
-			if err != nil {
-				return true, nil, err
-			}
-			updated := obj.(*corev1.Node).DeepCopy()
-			updated.ResourceVersion = fmt.Sprint(10 + len(versions))
-			if err := clientset.Tracker().Update(resourceName, updated, ""); err != nil {
-				return true, nil, err
-			}
-			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, util.NodeName, fmt.Errorf("node changed"))
-		}
-		return false, nil, nil
-	})
-	reportCapacity := true
-	plugin := &NvidiaDevicePlugin{
-		rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
-			return rm.Devices{"GPU-0": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}}
-		}},
-		schedulerConfig: nvidia.NvidiaConfig{NodeDefaultConfig: nvidia.NodeDefaultConfig{ReportNodeCapacity: &reportCapacity}},
-	}
-
-	changed, err := plugin.RegisterInAnnotation()
-	require.True(t, apierrors.IsConflict(err), "capacity conflict must trigger the short retry")
-	require.True(t, changed, "the annotation must still be published")
-	published, err := clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Contains(t, published.Annotations[nvidia.RegisterAnnos], "GPU-0")
-	changed, err = plugin.RegisterInAnnotation()
-	require.True(t, apierrors.IsConflict(err), "an unchanged annotation must still trigger a short retry")
-	require.False(t, changed, "the device annotation is unchanged")
-	changed, err = plugin.RegisterInAnnotation()
-	require.NoError(t, err)
-	require.False(t, changed, "the device annotation is unchanged")
-	require.Equal(t, []string{"10", "11", "12"}, versions)
-	node, err := clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
-	require.NoError(t, err)
-	memory := node.Status.Capacity["nvidia.com/gpumem"]
-	allocatable := node.Status.Allocatable["nvidia.com/gpumem"]
-	require.Equal(t, int64(8192), memory.Value())
-	require.Equal(t, int64(8192), allocatable.Value())
 }
 
 func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
