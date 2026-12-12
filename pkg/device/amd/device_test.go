@@ -36,10 +36,11 @@ import (
 
 func Test_MutateAdmission(t *testing.T) {
 	tests := []struct {
-		name    string
-		ctr     *corev1.Container
-		want    bool
-		wantErr string
+		name             string
+		ctr              *corev1.Container
+		want             bool
+		wantErr          string
+		wantDefaultCount bool
 	}{
 		{
 			name: "gpu count in limits",
@@ -64,7 +65,7 @@ func Test_MutateAdmission(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "core percentage in limits",
+			name: "valid core percentage without GPU count in limits",
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
@@ -72,7 +73,30 @@ func Test_MutateAdmission(t *testing.T) {
 					},
 				},
 			},
-			want: true,
+			want:             true,
+			wantDefaultCount: true,
+		},
+		{
+			name: "invalid core percentage without GPU count in limits",
+			ctr: &corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"amd.com/gpu-core-pct": resource.MustParse("101")},
+			}},
+			wantErr: "must be an integer percentage between 1 and 100",
+		},
+		{
+			name: "valid core percentage in requests only",
+			ctr: &corev1.Container{Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"amd.com/gpu-core-pct": resource.MustParse("50")},
+			}},
+			want:             true,
+			wantDefaultCount: true,
+		},
+		{
+			name: "invalid core percentage in requests only",
+			ctr: &corev1.Container{Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"amd.com/gpu-core-pct": resource.MustParse("101")},
+			}},
+			wantErr: "must be an integer percentage between 1 and 100",
 		},
 		{
 			name: "requests only (limits empty) -> false",
@@ -146,6 +170,11 @@ func Test_MutateAdmission(t *testing.T) {
 			}
 			assert.NilError(t, err)
 			assert.Equal(t, tt.want, got)
+			if tt.wantDefaultCount {
+				count, ok := tt.ctr.Resources.Limits["amd.com/gpu"]
+				assert.Assert(t, ok, "default GPU count must be added")
+				assert.Equal(t, "1", count.String())
+			}
 		})
 	}
 }
