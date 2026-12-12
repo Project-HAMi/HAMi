@@ -41,6 +41,8 @@ import (
 	"k8s.io/klog/v2"
 
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
+
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
 type deviceMapBuilder struct {
@@ -56,9 +58,10 @@ type deviceMapBuilder struct {
 type DeviceMap map[spec.ResourceName]Devices
 
 // NewDeviceMap creates a device map for the specified NVML library and config.
-func NewDeviceMap(infolib info.Interface, devicelib device.Interface, config *spec.Config) (DeviceMap, error) {
+// A GPU that NVML reports as lost or needing a reset is left out of the map.
+func NewDeviceMap(infolib info.Interface, nvmllib nvml.Interface, devicelib device.Interface, config *spec.Config) (DeviceMap, error) {
 	b := deviceMapBuilder{
-		Interface:           devicelib,
+		Interface:           nvidia.NewUsableDevices(nvmllib, devicelib),
 		migStrategy:         config.Flags.MigStrategy,
 		resources:           &config.Resources,
 		replicatedResources: config.Sharing.ReplicatedResources(),
