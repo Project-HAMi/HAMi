@@ -153,3 +153,23 @@ func TestGenerateDeviceConfigFromNvidiaDisableCoreLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestAddFlagsDoesNotRegisterUnreadFlags(t *testing.T) {
+	for _, arg := range []string{
+		"--node-name=n1",
+		"--device-split-count=4",
+		"--device-memory-scaling=2",
+		"--device-cores-scaling=2",
+		"--resource-name=nvidia.com/vgpu",
+	} {
+		t.Run(arg, func(t *testing.T) {
+			app := &cli.App{
+				Flags:  addFlags(),
+				Action: func(*cli.Context) error { return nil },
+			}
+			if err := app.Run([]string{"test", arg}); err == nil {
+				t.Errorf("%s was accepted, want it rejected as an undefined flag", arg)
+			}
+		})
+	}
+}
