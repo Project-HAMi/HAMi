@@ -509,6 +509,11 @@ func TestRegisterInAnnotationRetriesAfterPatchFailure(t *testing.T) {
 	if plugin.deviceCache != "" {
 		t.Fatalf("deviceCache = %q after a failed patch, want unchanged (empty)", plugin.deviceCache)
 	}
+	events, err := fakeClient.CoreV1().Events(corev1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, events.Items, 1)
+	require.Equal(t, "RegistrationFailed", events.Items[0].Reason)
+	require.Equal(t, corev1.EventTypeWarning, events.Items[0].Type)
 
 	// A second call with the same device set must retry the patch (and
 	// surface the same error) rather than treating deviceCache as already

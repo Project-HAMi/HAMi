@@ -63,9 +63,10 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 	rv := 1
 	count := 0
 	oldConflict := false
+	failAnnotations := false
 	entered, canceled, release, oldDone, newDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var once, eventOnce, enteredOnce sync.Once
-	eventEntered, eventRelease := make(chan struct{}), make(chan struct{})
+	eventEntered, eventCanceled, eventRelease := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	releaseOld := func() { once.Do(func() { close(release) }) }
 	releaseEvent := func() { eventOnce.Do(func() { close(eventRelease) }) }
 
@@ -76,6 +77,7 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 			select {
 			case <-eventRelease:
 			case <-r.Context().Done():
+				close(eventCanceled)
 			}
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -143,6 +145,10 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 		if r.Method == http.MethodPatch {
 			mu.Lock()
 			defer mu.Unlock()
+			if failAnnotations {
+				http.Error(w, "annotation patch failed", http.StatusInternalServerError)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(node)
 			return
 		}
@@ -210,13 +216,6 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 	oldStopped := make(chan error, 1)
 	go func() { oldStopped <- old.Stop() }()
 	wait(canceled, "old HTTP request canceled before server released")
-	wait(eventEntered, "old worker entered event reporting")
-	select {
-	case <-oldStopped:
-		t.Fatal("Stop returned while the old worker was still running")
-	default:
-	}
-	releaseEvent()
 	select {
 	case err := <-oldStopped:
 		if err != nil {
@@ -247,5 +246,65 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 	}
 	if finalAllocatable.Value() != 16384 || !rejected {
 		t.Fatalf("allocatable = %d, stale write rejected = %t; want 16384 and true", finalAllocatable.Value(), rejected)
+	}
+
+	mu.Lock()
+	failAnnotations = true
+	mu.Unlock()
+	warningPlugin := makePlugin(2)
+	wait(eventEntered, "registration warning event request entered")
+	stop(warningPlugin)
+	wait(eventCanceled, "warning event request canceled during shutdown")
+}
+
+func TestRemoteStopWaitsForRegistrationWorker(t *testing.T) {
+	originalInit := nvmlInit
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	nvmlInit = func() nvml.Return {
+		close(entered)
+		<-release
+		return nvml.ERROR_UNKNOWN
+	}
+	p := &NvidiaDevicePlugin{
+		ctx:           context.Background(),
+		operatingMode: nvidia.RemoteMode,
+		rm:            &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return rm.Devices{} }},
+	}
+	t.Cleanup(func() {
+		releaseWorker()
+		_ = p.Stop()
+		nvmlInit = originalInit
+	})
+	if err := p.Start(""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("registration worker did not enter NVML")
+	}
+	ctx := p.operationContext()
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.Stop() }()
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not cancel registration")
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned while registration was blocked: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	releaseWorker()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not return after registration exited")
 	}
 }

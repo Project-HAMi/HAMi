@@ -562,13 +562,18 @@ func IsSidecarContainer(c *corev1.Container) bool {
 
 // EmitNodeWarningEvent emits a Warning event on the given Node with deduplication.
 func EmitNodeWarningEvent(node *corev1.Node, reason, message string, dedupWindow time.Duration) {
+	EmitNodeWarningEventWithContext(context.Background(), node, reason, message, dedupWindow)
+}
+
+// EmitNodeWarningEventWithContext emits a deduplicated warning until ctx is canceled.
+func EmitNodeWarningEventWithContext(ctx context.Context, node *corev1.Node, reason, message string, dedupWindow time.Duration) {
 	c := client.GetClient()
 	if c == nil {
 		klog.Warningf("cannot emit node event for %s: Kubernetes client not initialized", node.Name)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	fieldSel := fmt.Sprintf(
 		"involvedObject.kind=Node,involvedObject.name=%s,involvedObject.uid=%s,reason=%s",
@@ -578,6 +583,9 @@ func EmitNodeWarningEvent(node *corev1.Node, reason, message string, dedupWindow
 		FieldSelector: fieldSel,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		klog.Warningf("failed to list events for node %s: %v; will attempt create", node.Name, err)
 	}
 

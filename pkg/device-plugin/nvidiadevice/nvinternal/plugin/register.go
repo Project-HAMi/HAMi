@@ -347,7 +347,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			return false, err
 		}
 		if hasAsymmetry {
-			util.EmitNodeWarningEvent(node, "AsymmetricGPUP2PLink",
+			util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "AsymmetricGPUP2PLink",
 				"One or more GPU pairs on this node have asymmetric P2P link data; "+
 					"affected pairs scored 0 (possible NVLink hardware or driver issue)",
 				time.Hour)
@@ -368,7 +368,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	err = util.PatchNodeAnnotationsWithContext(plugin.operationContext(), node, annos)
 	if err != nil {
 		klog.Errorln("patch node error", err.Error())
-		util.EmitNodeWarningEvent(node, "RegistrationFailed",
+		util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "RegistrationFailed",
 			fmt.Sprintf("Failed to patch node annotation: %v", err),
 			10*time.Minute)
 		return true, err
