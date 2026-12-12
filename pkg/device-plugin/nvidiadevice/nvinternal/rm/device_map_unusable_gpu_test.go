@@ -26,6 +26,8 @@ import (
 	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
 type fakeGPUInfo struct{ index int }
@@ -72,7 +74,7 @@ func buildUnusableGPUDeviceMap(t *testing.T, lib nvml.Interface, migStrategy str
 	require.NoError(t, resources.AddGPUResource("*", "gpu"))
 	require.NoError(t, resources.AddMIGResource("*", "gpu"))
 	b := deviceMapBuilder{
-		Interface:           NewUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))),
+		Interface:           nvidia.NewUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))),
 		migStrategy:         &migStrategy,
 		resources:           &resources,
 		replicatedResources: &spec.ReplicatedResources{},
@@ -122,7 +124,7 @@ func TestDeviceMapFailsWithoutUsableGPU(t *testing.T) {
 
 func TestUsableDevicesVisitMigProfilesSkipsUnusableGPU(t *testing.T) {
 	lib := unusableGPULib(nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS, 1)
-	err := NewUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))).
+	err := nvidia.NewUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))).
 		VisitMigProfiles(func(device.MigProfile) error { return nil })
 	require.NoError(t, err)
 

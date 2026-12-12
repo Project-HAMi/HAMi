@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package rm
+package nvidia
 
 import (
 	"fmt"
@@ -22,8 +22,6 @@ import (
 	"github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"k8s.io/klog/v2"
-
-	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
 // skippedModels are the models go-nvlib's device.New skips by default.
@@ -59,10 +57,10 @@ func (u *usableDevices) VisitDevices(visit func(int, device.Device) error) error
 	}
 	usable := 0
 	var skipErr error
-	for i := 0; i < count; i++ {
+	for i := range count {
 		handle, name, ret, err := probeGPU(u.nvmllib, i)
 		if err != nil {
-			if !nvidia.IsUnusableGPU(ret) {
+			if !IsUnusableGPU(ret) {
 				return err
 			}
 			klog.Warningf("Skipping GPU %d: %v", i, err)
@@ -87,6 +85,16 @@ func (u *usableDevices) VisitDevices(visit func(int, device.Device) error) error
 	return nil
 }
 
+// GetDevices returns the usable top-level GPUs.
+func (u *usableDevices) GetDevices() ([]device.Device, error) {
+	var devices []device.Device
+	err := u.VisitDevices(func(_ int, dev device.Device) error {
+		devices = append(devices, dev)
+		return nil
+	})
+	return devices, err
+}
+
 // probeGPU reads the calls that fail on a lost GPU: the handle, the name, and
 // the MIG mode. A MIG mode error other than an unusable GPU is left to the
 // caller, as go-nvlib does.
@@ -99,7 +107,7 @@ func probeGPU(lib nvml.Interface, i int) (nvml.Device, string, nvml.Return, erro
 	if ret != nvml.SUCCESS {
 		return nil, "", ret, fmt.Errorf("error getting device name for index '%v': %v", i, ret)
 	}
-	if _, _, ret := handle.GetMigMode(); nvidia.IsUnusableGPU(ret) {
+	if _, _, ret := handle.GetMigMode(); IsUnusableGPU(ret) {
 		return nil, "", ret, fmt.Errorf("error getting MIG mode for index '%v': %v", i, ret)
 	}
 	return handle, name, nvml.SUCCESS, nil
