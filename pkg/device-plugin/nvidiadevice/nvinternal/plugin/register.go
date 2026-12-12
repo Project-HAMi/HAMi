@@ -46,6 +46,7 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 
@@ -292,6 +293,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 		klog.Errorln("get node error", err.Error())
 		return false, err
 	}
+	var capacityConflict error
 	if plugin.schedulerConfig.ReportNodeCapacity != nil && *plugin.schedulerConfig.ReportNodeCapacity {
 		var totalMemory int64
 		var totalCores int64
@@ -316,6 +318,9 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
 		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
 			klog.Errorf("failed to patch node status capacity: %v", patchErr)
+			if apierrors.IsConflict(patchErr) {
+				capacityConflict = patchErr
+			}
 		}
 	}
 
@@ -331,7 +336,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	}
 	if encodeddevices == plugin.deviceCache {
 		klog.V(3).Info("Device info unchanged, skipping annotation update")
-		return false, nil
+		return false, capacityConflict
 	}
 
 	var data []byte
@@ -369,7 +374,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 		return true, err
 	}
 	plugin.deviceCache = encodeddevices
-	return true, nil
+	return true, capacityConflict
 }
 
 func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackDisableWatchAndRegister chan<- bool) {

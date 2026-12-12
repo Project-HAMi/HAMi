@@ -63,12 +63,23 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 	rv := 1
 	count := 0
 	oldConflict := false
-	entered, release, oldDone, newDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var once sync.Once
+	entered, canceled, release, oldDone, newDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once, eventOnce, enteredOnce sync.Once
+	eventEntered, eventRelease := make(chan struct{}), make(chan struct{})
 	releaseOld := func() { once.Do(func() { close(release) }) }
+	releaseEvent := func() { eventOnce.Do(func() { close(eventRelease) }) }
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/default/events" {
+			enteredOnce.Do(func() { close(eventEntered) })
+			select {
+			case <-eventRelease:
+			case <-r.Context().Done():
+			}
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
 		if r.Method == http.MethodGet {
 			mu.Lock()
 			defer mu.Unlock()
@@ -92,6 +103,10 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 			mu.Unlock()
 			if n == 1 {
 				close(entered)
+				go func() {
+					<-r.Context().Done()
+					close(canceled)
+				}()
 				select {
 				case <-release:
 				case <-time.After(5 * time.Second):
@@ -134,13 +149,15 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 		http.Error(w, "unexpected", 404)
 	}))
 	var plugins []*NvidiaDevicePlugin
-	var exits []<-chan struct{}
 	defer func() {
 		releaseOld()
+		releaseEvent()
 		for _, p := range plugins {
 			p.cancelRun()
 		}
-		for _, done := range exits {
+		for _, p := range plugins {
+			done := make(chan struct{})
+			go func() { p.workers.Wait(); close(done) }()
 			select {
 			case <-done:
 			case <-time.After(3 * time.Second):
@@ -156,19 +173,16 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 	}
 	client.KubeClient = cs
 	util.NodeName = "node"
-	makePlugin := func(scale float64) (*NvidiaDevicePlugin, <-chan struct{}) {
+	makePlugin := func(scale float64) *NvidiaDevicePlugin {
 		enabled := true
 		p := &NvidiaDevicePlugin{ctx: context.Background(), operatingMode: nvidia.RemoteMode, schedulerConfig: nvidia.NvidiaConfig{NodeDefaultConfig: nvidia.NodeDefaultConfig{ReportNodeCapacity: &enabled, DeviceMemoryScaling: &scale}}, rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
 			return rm.Devices{"GPU-0": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}}
 		}}}
-		// Mirror remote Start but own the goroutine so every failure path can join it.
-		p.initialize()
-		disable, ack := p.disableWatchAndRegister, p.ackDisableWatchAndRegister
-		done := make(chan struct{})
 		plugins = append(plugins, p)
-		exits = append(exits, done)
-		go func() { defer close(done); p.WatchAndRegister(disable, ack) }()
-		return p, done
+		if err := p.Start(""); err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
 	wait := func(ch <-chan struct{}, name string) {
 		t.Helper()
@@ -191,10 +205,27 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 			t.Fatal("Stop blocked on registration")
 		}
 	}
-	old, oldExit := makePlugin(1)
+	old := makePlugin(1)
 	wait(entered, "old patch entered")
-	stop(old)
-	newer, newExit := makePlugin(2)
+	oldStopped := make(chan error, 1)
+	go func() { oldStopped <- old.Stop() }()
+	wait(canceled, "old HTTP request canceled before server released")
+	wait(eventEntered, "old worker entered event reporting")
+	select {
+	case <-oldStopped:
+		t.Fatal("Stop returned while the old worker was still running")
+	default:
+	}
+	releaseEvent()
+	select {
+	case err := <-oldStopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("old worker did not exit before server released")
+	}
+	newer := makePlugin(2)
 	wait(newDone, "new capacity patched")
 	mu.Lock()
 	newVal := node.Status.Capacity["nvidia.com/gpumem"]
@@ -204,7 +235,6 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 	}
 	releaseOld()
 	wait(oldDone, "old patch returned")
-	wait(oldExit, "old worker exited")
 	mu.Lock()
 	finalVal := node.Status.Capacity["nvidia.com/gpumem"]
 	finalAllocatable := node.Status.Allocatable["nvidia.com/gpumem"]
@@ -212,7 +242,6 @@ func TestRemoteRegistrationDoesNotOverwriteNewerCapacity(t *testing.T) {
 	mu.Unlock()
 
 	stop(newer)
-	wait(newExit, "new worker exited")
 	if finalVal.Value() != 16384 {
 		t.Fatalf("old registration overwrote newer capacity: got %d, want 16384", finalVal.Value())
 	}

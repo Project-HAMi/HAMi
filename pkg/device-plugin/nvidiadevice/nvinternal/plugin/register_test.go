@@ -712,14 +712,14 @@ func TestRegisterInAnnotationRetriesCapacityConflictWithUnchangedInventory(t *te
 			return true, nil, err
 		}
 		versions = append(versions, patch.Metadata.ResourceVersion)
-		if len(versions) == 1 {
+		if len(versions) <= 2 {
 			resourceName := corev1.SchemeGroupVersion.WithResource("nodes")
 			obj, err := clientset.Tracker().Get(resourceName, "", util.NodeName)
 			if err != nil {
 				return true, nil, err
 			}
 			updated := obj.(*corev1.Node).DeepCopy()
-			updated.ResourceVersion = "11"
+			updated.ResourceVersion = fmt.Sprint(10 + len(versions))
 			if err := clientset.Tracker().Update(resourceName, updated, ""); err != nil {
 				return true, nil, err
 			}
@@ -736,12 +736,18 @@ func TestRegisterInAnnotationRetriesCapacityConflictWithUnchangedInventory(t *te
 	}
 
 	changed, err := plugin.RegisterInAnnotation()
+	require.True(t, apierrors.IsConflict(err), "capacity conflict must trigger the short retry")
+	require.True(t, changed, "the annotation must still be published")
+	published, err := clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Contains(t, published.Annotations[nvidia.RegisterAnnos], "GPU-0")
+	changed, err = plugin.RegisterInAnnotation()
+	require.True(t, apierrors.IsConflict(err), "an unchanged annotation must still trigger a short retry")
+	require.False(t, changed, "the device annotation is unchanged")
 	changed, err = plugin.RegisterInAnnotation()
 	require.NoError(t, err)
 	require.False(t, changed, "the device annotation is unchanged")
-	require.Equal(t, []string{"10", "11"}, versions)
+	require.Equal(t, []string{"10", "11", "12"}, versions)
 	node, err := clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
 	require.NoError(t, err)
 	memory := node.Status.Capacity["nvidia.com/gpumem"]
