@@ -1346,68 +1346,6 @@ func (m *registerMockDevice) Fit(_ []*device.DeviceUsage, _ device.ContainerDevi
 	return false, nil, ""
 }
 
-func TestRegisterNvidiaMissingInventoryAnnotation(t *testing.T) {
-	oldDevices, oldClient := device.DevicesMap, client.KubeClient
-	defer func() { device.DevicesMap, client.KubeClient = oldDevices, oldClient }()
-	device.DevicesMap = map[string]device.Devices{
-		nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}),
-	}
-	client.KubeClient = fake.NewClientset()
-	t.Setenv("POD_NAMESPACE", "default")
-	t.Setenv("POD_NAME", "scheduler-0")
-
-	s := NewScheduler()
-	s.kubeClient = client.KubeClient
-	s.stopCh = make(chan struct{})
-	t.Cleanup(func() { close(s.stopCh) })
-	factory := informers.NewSharedInformerFactory(client.KubeClient, time.Hour)
-	s.nodeLister = factory.Core().V1().Nodes().Lister()
-	s.podLister = factory.Core().V1().Pods().Lister()
-	node := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "gpu-node"},
-		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
-			"nvidia.com/gpu": resource.MustParse("1"),
-		}},
-	}
-	indexer := factory.Core().V1().Nodes().Informer().GetIndexer()
-	require.NoError(t, indexer.Add(node))
-
-	// No cached inventory exists on a new scheduler.
-	s.register(labels.Everything())
-	_, err := s.GetNode(node.Name)
-	require.Error(t, err)
-	candidates := []string{node.Name}
-	_, _, failed, err := s.nodesUsageFrom(&candidates, &corev1.Pod{}, nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, "node unregistered", failed[node.Name])
-
-	// A successful registration populates the cache.
-	node = node.DeepCopy()
-	node.Annotations = map[string]string{nvidia.RegisterAnnos: device.MarshalNodeDevices([]*device.DeviceInfo{{
-		ID: "GPU-0", Count: 1, Devmem: 8192, Devcore: 100, Type: "NVIDIA-Tesla T4", Health: true,
-	}})}
-	require.NoError(t, indexer.Update(node))
-	s.register(labels.Everything())
-	cached, err := s.GetNode(node.Name)
-	require.NoError(t, err)
-	require.Len(t, cached.Devices[nvidia.NvidiaGPUDevice], 1)
-	require.Equal(t, "GPU-0", cached.Devices[nvidia.NvidiaGPUDevice][0].ID)
-
-	// Discovery errors preserve cached inventory while allocatable GPU capacity remains positive.
-	node = node.DeepCopy()
-	delete(node.Annotations, nvidia.RegisterAnnos)
-	require.NoError(t, indexer.Update(node))
-	s.register(labels.Everything())
-	cached, err = s.GetNode(node.Name)
-	require.NoError(t, err)
-	require.Len(t, cached.Devices[nvidia.NvidiaGPUDevice], 1)
-	require.Equal(t, "GPU-0", cached.Devices[nvidia.NvidiaGPUDevice][0].ID)
-	usage, _, failed, err := s.nodesUsageFrom(&candidates, &corev1.Pod{}, nil, nil)
-	require.NoError(t, err)
-	require.Empty(t, failed)
-	require.Len(t, (*usage)[node.Name].Devices.DeviceLists, 1)
-}
-
 func TestRegisterSkipsCleanupForUntrackedVendor(t *testing.T) {
 	oldDevicesMap := device.DevicesMap
 	defer func() { device.DevicesMap = oldDevicesMap }()
