@@ -1814,13 +1814,28 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 		return &corev1.Container{Resources: corev1.ResourceRequirements{Limits: rl}}
 	}
 
+	// A zero whole-card limit requests no whole card and can accompany a slice.
+	zeroWhole := newContainer(map[string]string{
+		"mthreads.com/gpu":         "0",
+		"mthreads.com/vgpu":        "1",
+		"mthreads.com/sgpu-memory": "32",
+	})
+	zeroWhole.Resources.Requests = zeroWhole.Resources.Limits.DeepCopy()
+	found, err := dev.MutateAdmission(zeroWhole, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, true, found)
+	_, limitPresent := zeroWhole.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	_, requestPresent := zeroWhole.Resources.Requests[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, false, limitPresent)
+	assert.Equal(t, false, requestPresent)
+
 	// Whole card + slice request must be rejected.
 	ctr := newContainer(map[string]string{
 		"mthreads.com/gpu":         "1",
 		"mthreads.com/vgpu":        "1",
 		"mthreads.com/sgpu-memory": "32",
 	})
-	_, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	_, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	if err == nil {
 		t.Fatalf("expected mixed whole-card/slice request to be rejected")
 	}
@@ -1834,11 +1849,43 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 		t.Fatalf("expected mixed whole-card/core request to be rejected")
 	}
 
+	// A zero slice-core quantity does not make a whole-card request mixed.
+	ctr = newContainer(map[string]string{
+		"mthreads.com/gpu":         "1",
+		"mthreads.com/vgpu":        "0",
+		"mthreads.com/sgpu-memory": "0",
+		"mthreads.com/sgpu-core":   "0",
+	})
+	ctr.Resources.Requests = ctr.Resources.Limits.DeepCopy()
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, false, found)
+	for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+		for _, name := range []string{MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores} {
+			_, present := list[corev1.ResourceName(name)]
+			assert.Equal(t, false, present)
+		}
+		whole := list[corev1.ResourceName(MthreadsWholeGPUResource)]
+		assert.Equal(t, "1", whole.String())
+	}
+
 	// Whole card alone must pass through untouched.
 	ctr = newContainer(map[string]string{"mthreads.com/gpu": "1"})
-	found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	assert.Equal(t, false, found)
 	assert.NilError(t, err)
+	whole := ctr.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, "1", whole.String())
+
+	ctr = newContainer(map[string]string{"mthreads.com/gpu": "0"})
+	ctr.Resources.Requests = ctr.Resources.Limits.DeepCopy()
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, false, found)
+	_, limitPresent = ctr.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	_, requestPresent = ctr.Resources.Requests[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, true, limitPresent)
+	assert.Equal(t, true, requestPresent)
 }
 
 func TestBuildLegalMemorySlicesBoundaries(t *testing.T) {
