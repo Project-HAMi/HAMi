@@ -139,7 +139,7 @@ type fakeMigDevice struct {
 }
 
 func (f fakeMigDevice) VisitMigDevices(visit func(int, device.MigDevice) error) error {
-	for j := 0; j < f.migs; j++ {
+	for j := range f.migs {
 		if err := visit(j, nil); err != nil {
 			return err
 		}
