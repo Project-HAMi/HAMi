@@ -20,6 +20,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
@@ -151,5 +152,46 @@ func TestGenerateDeviceConfigFromNvidiaDisableCoreLimit(t *testing.T) {
 				t.Fatal("CLI action was not called")
 			}
 		})
+	}
+}
+
+func TestAddFlagsDoesNotRegisterUnreadFlags(t *testing.T) {
+	for _, arg := range []string{
+		"--node-name=n1",
+		"--device-split-count=4",
+		"--device-memory-scaling=2",
+		"--device-cores-scaling=2",
+		"--resource-name=nvidia.com/vgpu",
+	} {
+		t.Run(arg, func(t *testing.T) {
+			app := &cli.App{
+				Flags:  addFlags(),
+				Action: func(*cli.Context) error { return nil },
+			}
+			if err := app.Run([]string{"test", arg}); err == nil {
+				t.Errorf("%s was accepted, want it rejected as an undefined flag", arg)
+			}
+		})
+	}
+}
+
+func TestGenerateDeviceConfigFromNvidiaReturnsLoadError(t *testing.T) {
+	previous := plugin.ConfigFile
+	t.Cleanup(func() { plugin.ConfigFile = previous })
+	missing := filepath.Join(t.TempDir(), "missing.yaml")
+	plugin.ConfigFile = &missing
+	app := &cli.App{
+		Flags: addFlags(),
+		Action: func(c *cli.Context) error {
+			_, err := generateDeviceConfigFromNvidia(&spec.Config{}, c, nil)
+			return err
+		},
+	}
+	err := app.Run([]string{"test"})
+	if err == nil {
+		t.Fatal("expected an error for a missing config file")
+	}
+	if !strings.Contains(err.Error(), missing) || strings.Contains(err.Error(), "ascend") {
+		t.Errorf("error = %q, want it to name %s and not mention ascend", err, missing)
 	}
 }
