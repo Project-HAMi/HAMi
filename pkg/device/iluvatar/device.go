@@ -93,7 +93,15 @@ func (dev *IluvatarDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]
 	if ok {
 		if count.Value() > 1 {
-			ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCoreName)] = *resource.NewQuantity(count.Value()*int64(100), resource.DecimalSI)
+			coreName := corev1.ResourceName(dev.config.ResourceCoreName)
+			cores := *resource.NewQuantity(count.Value()*int64(100), resource.DecimalSI)
+			ctr.Resources.Limits[coreName] = cores
+			// An extended resource needs equal requests and limits, and the
+			// API server's defaulting does not overwrite a request that the
+			// pod already carries, so keep an existing request in sync.
+			if _, exists := ctr.Resources.Requests[coreName]; exists {
+				ctr.Resources.Requests[coreName] = cores
+			}
 		}
 		hasEnv := false
 		for _, env := range ctr.Env {

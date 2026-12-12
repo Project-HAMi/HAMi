@@ -1,0 +1,35 @@
+suite: Scheduler RBAC
+tests:
+  - it: does not grant configmaps access cluster wide
+    template: scheduler/clusterrole.yaml
+    asserts:
+      - notContains:
+          path: rules[0].resources
+          content: configmaps
+
+  - it: lets kube-scheduler read the authentication ConfigMap in kube-system
+    template: scheduler/rolebinding.yaml
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-hami-scheduler-authentication-reader
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: extension-apiserver-authentication-reader
+      - equal:
+          path: subjects[0].name
+          value: RELEASE-NAME-hami-scheduler
+
+  - it: omits the authentication reader binding without kube-scheduler
+    template: scheduler/rolebinding.yaml
+    set:
+      scheduler.kubeScheduler.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 1
