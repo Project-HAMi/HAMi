@@ -1851,14 +1851,23 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 
 	// A zero slice-core quantity does not make a whole-card request mixed.
 	ctr = newContainer(map[string]string{
-		"mthreads.com/gpu":       "1",
-		"mthreads.com/sgpu-core": "0",
+		"mthreads.com/gpu":         "1",
+		"mthreads.com/vgpu":        "0",
+		"mthreads.com/sgpu-memory": "0",
+		"mthreads.com/sgpu-core":   "0",
 	})
-	original := ctr.Resources.Limits.DeepCopy()
+	ctr.Resources.Requests = ctr.Resources.Limits.DeepCopy()
 	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	assert.NilError(t, err)
 	assert.Equal(t, false, found)
-	assert.DeepEqual(t, original, ctr.Resources.Limits)
+	for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+		for _, name := range []string{MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores} {
+			_, present := list[corev1.ResourceName(name)]
+			assert.Equal(t, false, present)
+		}
+		whole := list[corev1.ResourceName(MthreadsWholeGPUResource)]
+		assert.Equal(t, "1", whole.String())
+	}
 
 	// Whole card alone must pass through untouched.
 	ctr = newContainer(map[string]string{"mthreads.com/gpu": "1"})

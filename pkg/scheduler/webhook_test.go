@@ -2338,3 +2338,39 @@ func TestMthreadsAdmissionReturnsZeroWholeCardRemoval(t *testing.T) {
 		t.Errorf("webhook patch changed slice count: %v", q.String())
 	}
 }
+
+func TestMthreadsAdmissionReturnsZeroSliceRemoval(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = oldCount, oldMemory, oldCores
+	})
+	mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = "mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"
+	device.DevicesMap = map[string]device.Devices{mthreads.MthreadsGPUDevice: &mthreads.MthreadsDevices{}}
+	limits := corev1.ResourceList{
+		"mthreads.com/gpu":         resource.MustParse("1"),
+		"mthreads.com/vgpu":        resource.MustParse("0"),
+		"mthreads.com/sgpu-memory": resource.MustParse("0"),
+		"mthreads.com/sgpu-core":   resource.MustParse("0"),
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mthreads-whole", Namespace: "mthreads-webhook-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits.DeepCopy()}}}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("whole-card request was denied: %v", resp.Result)
+	}
+	resources := admitted(t, pod, resp).Spec.Containers[0].Resources
+	for _, list := range []corev1.ResourceList{resources.Limits, resources.Requests} {
+		for _, name := range []corev1.ResourceName{"mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"} {
+			if _, ok := list[name]; ok {
+				t.Errorf("webhook patch retained zero slice resource %s", name)
+			}
+		}
+		if q := list["mthreads.com/gpu"]; q.Value() != 1 {
+			t.Errorf("webhook patch changed whole-card count: %v", q.String())
+		}
+	}
+}
