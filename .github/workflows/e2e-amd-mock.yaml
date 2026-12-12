@@ -1,4 +1,4 @@
-name: AMD e2e (no GPU)
+name: AMD and NVIDIA e2e (no GPU)
 
 env:
   KIND_VERSION: v0.33.0
@@ -7,11 +7,15 @@ on:
   pull_request:
     paths:
       - "pkg/device/amd/**"
+      - "pkg/device/nvidia/**"
+      - "pkg/device/common/**"
       - "pkg/scheduler/**"
       - "pkg/device/*.go"
       - "charts/**"
       - "test/e2e/amd/**"
+      - "test/e2e/cordon/**"
       - "hack/e2e-amd-mock.sh"
+      - "hack/e2e-nvidia-mock.sh"
       - ".github/workflows/e2e-amd-mock.yaml"
 
 concurrency:
@@ -63,6 +67,10 @@ jobs:
       - name: run the AMD specs against fake GPUs
         run: |
           hack/e2e-amd-mock.sh "${HOME}/.kube/config"
+
+      - name: run the device cordon specs against fake NVIDIA and AMD GPUs
+        run: |
+          hack/e2e-nvidia-mock.sh "${HOME}/.kube/config"
 
       - name: collect logs
         if: failure()
