@@ -42,6 +42,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	listerscorev1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -303,6 +305,13 @@ func (dev *RemoteGPUDevices) FleetRevision() uint64 {
 	return dev.pool.revision()
 }
 
+// SetPodLister reuses the scheduler's shared Pod informer for reservation
+// reconciliation. The pool retains existing reservations until the informer
+// has completed its initial synchronization.
+func (dev *RemoteGPUDevices) SetPodLister(lister listerscorev1.PodLister, synced cache.InformerSynced) {
+	dev.pool.setPodLister(lister, synced)
+}
+
 func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]string, pd device.PodDevices) map[string]string {
 	devList, ok := pd[RemoteGPUCommonWord]
 	if !ok || len(devList) == 0 {
@@ -390,7 +399,7 @@ func (dev *RemoteGPUDevices) ReleaseNodeLock(_ *corev1.Node, _ *corev1.Pod) erro
 }
 
 // ReleaseReservation gives back a Pod's GPU and endpoint booking after a
-// terminal scheduling failure.
+// terminal scheduling failure or Pod deletion.
 func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
 }
