@@ -20,6 +20,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
@@ -171,5 +172,26 @@ func TestAddFlagsDoesNotRegisterUnreadFlags(t *testing.T) {
 				t.Errorf("%s was accepted, want it rejected as an undefined flag", arg)
 			}
 		})
+	}
+}
+
+func TestGenerateDeviceConfigFromNvidiaReturnsLoadError(t *testing.T) {
+	previous := plugin.ConfigFile
+	t.Cleanup(func() { plugin.ConfigFile = previous })
+	missing := filepath.Join(t.TempDir(), "missing.yaml")
+	plugin.ConfigFile = &missing
+	app := &cli.App{
+		Flags: addFlags(),
+		Action: func(c *cli.Context) error {
+			_, err := generateDeviceConfigFromNvidia(&spec.Config{}, c, nil)
+			return err
+		},
+	}
+	err := app.Run([]string{"test"})
+	if err == nil {
+		t.Fatal("expected an error for a missing config file")
+	}
+	if !strings.Contains(err.Error(), missing) || strings.Contains(err.Error(), "ascend") {
+		t.Errorf("error = %q, want it to name %s and not mention ascend", err, missing)
 	}
 }

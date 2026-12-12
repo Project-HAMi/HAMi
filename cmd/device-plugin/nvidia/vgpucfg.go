@@ -85,7 +85,7 @@ func generateDeviceConfigFromNvidia(cfg *spec.Config, c *cli.Context, flags []cl
 
 	config, err := config.LoadConfig(*plugin.ConfigFile)
 	if err != nil {
-		klog.Fatalf("failed to load ascend vnpu config file %s: %v", *plugin.ConfigFile, err)
+		return devcfg, fmt.Errorf("failed to load device config file %s: %w", *plugin.ConfigFile, err)
 	}
 	if c.IsSet("report-node-capacity") || c.Bool("report-node-capacity") {
 		reportCap := c.Bool("report-node-capacity")
