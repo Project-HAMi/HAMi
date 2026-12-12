@@ -128,11 +128,15 @@ func TestValidateSchedulerConfig(t *testing.T) {
 }
 
 func TestSchedulerStartupRejectsInvalidOptions(t *testing.T) {
-	for _, tt := range []struct{ name, weight, namespace, serviceAccount, want string }{
-		{"weight", "-1", "kube-system", "hami-device-plugin", "--node-affinity-score-weight must be a finite number >= 0"},
-		{"identity", "0", "", "", "--device-plugin-namespace and --device-plugin-service-account must both be set"},
-		{"namespace", "0", "", "hami-device-plugin", `Got namespace="" service-account="hami-device-plugin"`},
-		{"service account", "0", "kube-system", "", `Got namespace="kube-system" service-account=""`},
+	for _, tt := range []struct {
+		name, weight, namespace, serviceAccount, want string
+		usage                                         bool
+	}{
+		{"weight", "-1", "kube-system", "hami-device-plugin", "--node-affinity-score-weight must be a finite number >= 0", false},
+		{"identity", "0", "", "", "--device-plugin-namespace and --device-plugin-service-account must both be set", false},
+		{"namespace", "0", "", "hami-device-plugin", `Got namespace="" service-account="hami-device-plugin"`, false},
+		{"service account", "0", "kube-system", "", `Got namespace="kube-system" service-account=""`, false},
+		{"unparsable weight", "invalid", "kube-system", "hami-device-plugin", `invalid argument "invalid"`, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// Static option errors must be returned before loading either file.
@@ -152,6 +156,15 @@ func TestSchedulerStartupRejectsInvalidOptions(t *testing.T) {
 			}
 			if _, ok := errors.AsType[*exec.ExitError](err); !ok || !strings.Contains(string(output), tt.want) {
 				t.Fatalf("want existing startup error %q, got %v:\n%s", tt.want, err, output)
+			}
+			// Only a bad command line needs the usage text.
+			if got := strings.Contains(string(output), "Usage:"); got != tt.usage {
+				t.Fatalf("usage printed = %v, want %v:\n%s", got, tt.usage, output)
+			}
+			// main prints the error with klog.Fatal. A bad command line fails
+			// before RunE, so only then does cobra print it as well.
+			if n := strings.Count(string(output), tt.want); !tt.usage && n != 1 {
+				t.Fatalf("error printed %d times, want once:\n%s", n, output)
 			}
 		})
 	}

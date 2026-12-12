@@ -62,6 +62,12 @@ var (
 		Use:   "scheduler",
 		Short: "kubernetes vgpu scheduler",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// The command line parsed, so a startup error is not about the
+			// flags. Print it without the usage text.
+			cmd.SilenceUsage = true
+			// main prints the error with klog.Fatal, so cobra does not
+			// print it too.
+			cmd.SilenceErrors = true
 			flag.PrintPFlags(cmd.Flags())
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
