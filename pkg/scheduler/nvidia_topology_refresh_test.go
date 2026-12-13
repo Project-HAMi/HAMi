@@ -69,6 +69,19 @@ func TestRegisterRefreshesNvidiaTopologyScores(t *testing.T) {
 	node.Annotations[nvidia.RegisterGPUPairScore] = ""
 	require.NoError(t, indexer.Update(node))
 	s.register(labels.Everything())
+	cached, err = s.GetNode(node.Name)
+	require.NoError(t, err)
+	require.Empty(t, cached.Devices[nvidia.NvidiaGPUDevice][0].DevicePairScore.Scores)
+
+	// Restore scores before deleting the annotation to test deletion separately.
+	node = node.DeepCopy()
+	node.Annotations[nvidia.RegisterGPUPairScore] = `[{"uuid":"GPU-0","score":{"GPU-1":10}},{"uuid":"GPU-1","score":{"GPU-0":10}}]`
+	require.NoError(t, indexer.Update(node))
+	s.register(labels.Everything())
+	cached, err = s.GetNode(node.Name)
+	require.NoError(t, err)
+	require.Equal(t, 10, cached.Devices[nvidia.NvidiaGPUDevice][0].DevicePairScore.Scores["GPU-1"])
+
 	node = node.DeepCopy()
 	delete(node.Annotations, nvidia.RegisterGPUPairScore)
 	require.NoError(t, indexer.Update(node))
