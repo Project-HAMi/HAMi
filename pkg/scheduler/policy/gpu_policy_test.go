@@ -999,3 +999,29 @@ func TestLessTrimsThePolicy(t *testing.T) {
 		assert.Equal(t, l.Less(0, 1), false, "policy %q", policy)
 	}
 }
+
+// Less runs for every comparison of every device sort in Filter, so a chained
+// policy must not allocate while it is read.
+func TestLessByChainDoesNotAllocate(t *testing.T) {
+	for _, policy := range []string{"binpack,numa", "spread, numa", "numa", "mutex,topology-aware"} {
+		for _, numaBind := range []bool{false, true} {
+			l := DeviceUsageList{
+				Policy:   policy,
+				NumaBind: numaBind,
+				DeviceLists: []*DeviceListsScore{
+					{Device: &device.DeviceUsage{Index: 0, Numa: 0}, Score: 1},
+					{Device: &device.DeviceUsage{Index: 1, Numa: 1}, Score: 9},
+					{Device: &device.DeviceUsage{Index: 2, Numa: 1}, Score: 9},
+				},
+			}
+			allocs := testing.AllocsPerRun(100, func() {
+				for i := range l.Len() {
+					for j := range l.Len() {
+						l.Less(i, j)
+					}
+				}
+			})
+			assert.Equal(t, allocs, float64(0), "policy %q, numaBind %v", policy, numaBind)
+		}
+	}
+}

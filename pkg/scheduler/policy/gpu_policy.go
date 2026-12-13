@@ -47,33 +47,6 @@ func (l DeviceUsageList) Swap(i, j int) {
 	l.DeviceLists[i], l.DeviceLists[j] = l.DeviceLists[j], l.DeviceLists[i]
 }
 
-// gpuSortKeyOrder lists the recognized sort-key policies, in the priority
-// used when a caller-supplied chain doesn't disambiguate them further.
-var gpuSortKeyOrder = []util.SchedulerPolicyName{
-	util.GPUSchedulerPolicyBinpack,
-	util.GPUSchedulerPolicySpread,
-	util.GPUSchedulerPolicyNuma,
-}
-
-// gpuSortKeyChain parses policy as a comma-separated ordered list and returns
-// the sort-key policies (binpack/spread/numa) it names, in the order written,
-// deduplicated. mutex and topology-aware are filters consumed via
-// util.PolicyContains in Fit(), not sort keys, so they're dropped here.
-func gpuSortKeyChain(policy string) []util.SchedulerPolicyName {
-	seen := make(map[util.SchedulerPolicyName]bool, len(gpuSortKeyOrder))
-	var chain []util.SchedulerPolicyName
-	for p := range strings.SplitSeq(policy, ",") {
-		name := util.SchedulerPolicyName(strings.TrimSpace(p))
-		for _, key := range gpuSortKeyOrder {
-			if name == key && !seen[key] {
-				chain = append(chain, key)
-				seen[key] = true
-			}
-		}
-	}
-	return chain
-}
-
 func (l DeviceUsageList) Less(i, j int) bool {
 	// The annotation validator accepts padded values and Policy is also set
 	// straight from --gpu-scheduler-policy, so compare against a trimmed copy.
@@ -132,41 +105,47 @@ func (l DeviceUsageList) Less(i, j int) bool {
 	return ni < nj
 }
 
-// lessByChain compares devices i and j by the ordered sort-key chain parsed
-// from l.Policy, falling back to spread (today's default policy) when the
-// comma list names no recognized sort key (e.g. "mutex,topology-aware").
+// lessByChain compares devices i and j by the ordered sort-key chain in
+// l.Policy, falling back to spread (today's default policy) when the comma list
+// names no recognized sort key (e.g. "mutex,topology-aware"). mutex and
+// topology-aware are filters consumed via util.PolicyContains in Fit(), not
+// sort keys, so they are skipped. The policy is walked in place because this
+// runs for every comparison of every device sort in Filter.
 func (l DeviceUsageList) lessByChain(i, j int) bool {
-	chain := gpuSortKeyChain(l.Policy)
-	if len(chain) == 0 {
-		chain = []util.SchedulerPolicyName{util.GPUSchedulerPolicySpread}
-	}
-	// numa-bind requires NUMA groups to stay contiguous for Fit's same-NUMA
-	// accumulation, so force numa as the primary key if the chain omits it.
-	if l.NumaBind && chain[0] != util.GPUSchedulerPolicyNuma {
-		withNuma := []util.SchedulerPolicyName{util.GPUSchedulerPolicyNuma}
-		for _, key := range chain {
-			if key != util.GPUSchedulerPolicyNuma {
-				withNuma = append(withNuma, key)
-			}
-		}
-		chain = withNuma
-	}
 	a, b := l.DeviceLists[i], l.DeviceLists[j]
-	for _, key := range chain {
-		switch key {
+	// numa-bind requires NUMA groups to stay contiguous for Fit's same-NUMA
+	// accumulation, so numa is the primary key even if the chain omits it.
+	if l.NumaBind && a.Device.Numa != b.Device.Numa {
+		return a.Device.Numa < b.Device.Numa
+	}
+	hasKey := false
+	for policy := l.Policy; len(policy) > 0; {
+		part := policy
+		if comma := strings.IndexByte(policy, ','); comma >= 0 {
+			part, policy = policy[:comma], policy[comma+1:]
+		} else {
+			policy = ""
+		}
+		switch util.SchedulerPolicyName(strings.TrimSpace(part)) {
 		case util.GPUSchedulerPolicyBinpack:
+			hasKey = true
 			if a.Score != b.Score {
 				return a.Score < b.Score
 			}
 		case util.GPUSchedulerPolicySpread:
+			hasKey = true
 			if a.Score != b.Score {
 				return a.Score > b.Score
 			}
 		case util.GPUSchedulerPolicyNuma:
+			hasKey = true
 			if a.Device.Numa != b.Device.Numa {
 				return a.Device.Numa < b.Device.Numa
 			}
 		}
+	}
+	if !hasKey && a.Score != b.Score {
+		return a.Score > b.Score
 	}
 	// Deterministic tiebreak when every chained key is equal.
 	return a.Device.Index < b.Device.Index
