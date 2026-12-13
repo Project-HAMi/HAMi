@@ -110,3 +110,40 @@ func Test_Filter_PatchIsConditionalOnResourceVersion(t *testing.T) {
 	_, cached := s.podManager.GetPod(pod)
 	assert.Assert(t, !cached, "a rejected patch must not leave the reservation cached")
 }
+
+// Two Filter calls for one pod can read the same version before either takes
+// allocLock, for example when kube-scheduler retries a call that timed out.
+// The first one's patch lands and the second one's conflicts. The pod then
+// still carries the first allocation, so its reservation must stay cached:
+// otherwise its GPU looks free until the next resync.
+func Test_Filter_ConflictKeepsTheEarlierReservation(t *testing.T) {
+	pod := asking("retried", 10, 8000)
+	pod.ResourceVersion = "42"
+	other := asking("other", 10, 1000)
+	s := nominationScheduler(t, pod, other)
+
+	assert.Assert(t, filterOn(t, s, pod, moveNodeX), "the first call must reserve the GPU")
+	first, ok := s.podManager.GetPod(pod)
+	assert.Assert(t, ok)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409}`))
+	}))
+	t.Cleanup(server.Close)
+	conflicting, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	assert.NilError(t, err)
+	fakeClient := client.KubeClient
+	client.KubeClient = conflicting
+
+	_, err = s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{moveNodeX}})
+	assert.Assert(t, apierrors.IsConflict(err), "got %v", err)
+
+	kept, ok := s.podManager.GetPod(pod)
+	assert.Assert(t, ok, "the earlier reservation must stay cached")
+	assert.DeepEqual(t, kept.Devices, first.Devices)
+
+	client.KubeClient = fakeClient
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "the GPU the pod still holds must not be handed out again")
+}

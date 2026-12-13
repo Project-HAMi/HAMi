@@ -306,7 +306,8 @@ func TestOnUpdatePodFollowsOtherWriteOnSameNodeAfterSettle(t *testing.T) {
 }
 
 // TestFilterPatchFailureRecordsNoWrite checks that a Filter whose patch
-// fails leaves no write to wait for.
+// fails leaves no write to wait for, and keeps the reservation the pod still
+// carries from the Filter before it.
 func TestFilterPatchFailureRecordsNoWrite(t *testing.T) {
 	pod := movePod()
 	s, kubeClient := filterLeader(t, pod, 1)
@@ -318,8 +319,9 @@ func TestFilterPatchFailureRecordsNoWrite(t *testing.T) {
 	})
 	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: onX, NodeNames: &[]string{moveNodeY}})
 	assert.ErrorContains(t, err, "injected patch error")
-	assert.Equal(t, len(s.filterWrites), 0)
-	assert.Equal(t, trackedNode(s, pod), "")
+	assert.Equal(t, len(s.filterWrites), 1)
+	assert.Equal(t, s.filterWrites[pod.UID].annotations[util.AssignedNodeAnnotations], moveNodeX)
+	assert.Equal(t, trackedNode(s, pod), moveNodeX)
 }
 
 // TestRemovePodAllocationDropsPendingFilterWrite checks that removing a pod

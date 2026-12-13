@@ -2015,8 +2015,11 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
 
-	if pi, ok := s.podManager.TakeAndDeletePod(pod); ok {
-		s.quotaManager.RmUsage(pod, pi.Devices)
+	previous, hadPrevious := s.podManager.TakeAndDeletePod(pod)
+	previousRefit, hadPreviousRefit := s.refitWrites[pod.UID]
+	previousFilter, hadPreviousFilter := s.filterWrites[pod.UID]
+	if hadPrevious {
+		s.quotaManager.RmUsage(pod, previous.Devices)
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
 	}
@@ -2115,6 +2118,19 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			s.podManager.DelPod(pod)
 			if hasRGPU {
 				rgpu.ReleaseReservation(pod)
+			}
+			// The pod still carries the allocation it had before this call.
+			// On a conflict that is often a concurrent Filter's, which already
+			// reached the informer, so nothing else would add it back.
+			if hadPrevious {
+				s.podManager.RestorePod(previous)
+				s.quotaManager.AddUsage(pod, previous.Devices)
+				if hadPreviousRefit {
+					s.refitWrites[pod.UID] = previousRefit
+				}
+				if hadPreviousFilter {
+					s.filterWrites[pod.UID] = previousFilter
+				}
 			}
 			return nil, err
 		}

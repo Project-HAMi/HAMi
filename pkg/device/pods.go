@@ -199,6 +199,22 @@ func (m *PodManager) TakeAndDeletePod(pod *corev1.Pod) (*PodInfo, bool) {
 	return pi, true
 }
 
+// RestorePod puts back an entry TakeAndDeletePod returned, unchanged, unless
+// the pod has been added again since. Re-adding it with AddPod instead would
+// reset InitContainerResourceReleased.
+func (m *PodManager) RestorePod(pi *PodInfo) {
+	if pi == nil || pi.Pod == nil {
+		return
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if _, exists := m.pods[pi.UID]; exists {
+		return
+	}
+	m.pods[pi.UID] = pi
+	klog.InfoS("Pod restored", "pod", klog.KRef(pi.Namespace, pi.Name), "nodeID", pi.NodeID)
+}
+
 // ReplacePodDevices swaps the tracked devices for pod and returns the
 // previous set. Unlike UpdatePodDevice it leaves
 // InitContainerResourceReleased untouched, so a device swap (for example the

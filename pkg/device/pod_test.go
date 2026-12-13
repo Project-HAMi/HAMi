@@ -755,3 +755,33 @@ func TestTakeAndDeletePodRejectsMismatchedIdentity(t *testing.T) {
 	_, stillCached := pm.GetPod(victim)
 	assert.True(t, stillCached, "the victim's reservation was dropped by a request naming another pod")
 }
+
+func TestRestorePod(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "uid-1", Namespace: "ns", Name: "p"}}
+	devices := PodDevices{"NVIDIA": PodSingleDevice{{{UUID: "GPU-0", Usedmem: 1000}}}}
+
+	m := NewPodManager()
+	m.AddPod(pod, "node-1", devices)
+	_, ok := m.UpdatePodDevice(pod, devices)
+	require.True(t, ok)
+	taken, ok := m.TakeAndDeletePod(pod)
+	require.True(t, ok)
+	require.True(t, taken.InitContainerResourceReleased)
+
+	m.RestorePod(taken)
+	restored, ok := m.GetPod(pod)
+	require.True(t, ok)
+	assert.Equal(t, "node-1", restored.NodeID)
+	assert.Equal(t, devices, restored.Devices)
+	assert.True(t, restored.InitContainerResourceReleased, "a restore must not reset the init-container release")
+
+	// A pod added again since it was taken keeps the newer entry.
+	newer := PodDevices{"NVIDIA": PodSingleDevice{{{UUID: "GPU-1", Usedmem: 2000}}}}
+	m.TakeAndDeletePod(pod)
+	m.AddPod(pod, "node-2", newer)
+	m.RestorePod(taken)
+	current, ok := m.GetPod(pod)
+	require.True(t, ok)
+	assert.Equal(t, "node-2", current.NodeID)
+	assert.Equal(t, newer, current.Devices)
+}
