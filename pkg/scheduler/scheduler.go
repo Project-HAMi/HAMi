@@ -2123,14 +2123,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			// On a conflict that is often a concurrent Filter's, which already
 			// reached the informer, so nothing else would add it back.
 			if hadPrevious {
-				s.podManager.RestorePod(previous)
-				s.quotaManager.AddUsage(pod, previous.Devices)
-				if hadPreviousRefit {
-					s.refitWrites[pod.UID] = previousRefit
-				}
-				if hadPreviousFilter {
-					s.filterWrites[pod.UID] = previousFilter
-				}
+				s.restoreReservation(pod, previous, previousRefit, hadPreviousRefit, previousFilter, hadPreviousFilter)
 			}
 			return nil, err
 		}
@@ -2145,6 +2138,43 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	s.recordScheduleFilterResultEvent(pod, EventReasonFilteringSucceed, successMsg, nil)
 	res := extenderv1.ExtenderFilterResult{NodeNames: &[]string{m.NodeID}}
 	return &res, nil
+}
+
+// restoreReservation puts back the reservation Filter took for pod, unless the
+// pod is gone. A delete that ran while Filter held the entry found nothing to
+// remove, so restoring it then would leave the devices counted for good.
+// The entry goes back before the informer is checked: the informer drops a pod
+// from its cache before it runs the delete handler, so a delete either finds
+// the restored entry and removes it, or happened before the check below.
+// Callers hold allocLock.
+func (s *Scheduler) restoreReservation(pod *corev1.Pod, previous *device.PodInfo,
+	refit refitWrite, hadRefit bool, filter filterWrite, hadFilter bool) {
+	s.podManager.RestorePod(previous)
+	if !s.podStillInInformer(pod) {
+		s.podManager.TakeAndDeletePod(pod)
+		klog.InfoS("Not restoring the reservation of a deleted pod", "pod", klog.KObj(pod))
+		return
+	}
+	s.quotaManager.AddUsage(pod, previous.Devices)
+	if hadRefit {
+		s.refitWrites[pod.UID] = refit
+	}
+	if hadFilter {
+		s.filterWrites[pod.UID] = filter
+	}
+}
+
+// podStillInInformer reports whether the informer still holds pod, by UID, and
+// it has not terminated.
+func (s *Scheduler) podStillInInformer(pod *corev1.Pod) bool {
+	if s.podLister == nil {
+		return true
+	}
+	live, err := s.podLister.Pods(pod.Namespace).Get(pod.Name)
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	return live.UID == pod.UID && !util.IsPodInTerminatedState(live)
 }
 
 func (s *Scheduler) filterSimulation(args extenderv1.ExtenderArgs, resourceReqs device.PodDeviceRequests) (*extenderv1.ExtenderFilterResult, error) {
