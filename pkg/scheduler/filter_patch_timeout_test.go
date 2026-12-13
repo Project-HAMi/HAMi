@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -64,7 +65,7 @@ func Test_Filter_PatchTimeoutReleasesAllocLock(t *testing.T) {
 
 	select {
 	case err := <-done:
-		assert.Assert(t, err != nil, "a patch that times out must fail the filter")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	case <-time.After(5 * time.Second):
 		t.Fatal("Filter is still blocked on the annotation patch")
 	}
