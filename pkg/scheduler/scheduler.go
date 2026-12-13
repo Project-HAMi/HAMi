@@ -2094,13 +2094,20 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		}
 		s.podManager.SetTraceparent(pod, annotations[tracing.TraceparentAnnotation])
 		// allocLock is held, so an unreachable API server must not be able to
-		// stall every Filter, refit, preemption and pod informer handler.
+		// stall every Filter, refit, preemption and pod informer handler. The
+		// patch is conditional on the pod's resourceVersion because the server
+		// can still apply a timed-out request after a retry has written its own
+		// allocation.
 		patchCtx, cancelPatch := context.WithTimeout(context.Background(), filterPatchTimeout)
-		err = util.PatchPodAnnotationsWithContext(patchCtx, pod, annotations)
+		err = util.PatchPodAnnotationsWithContext(patchCtx, pod, annotations, true)
 		cancelPatch()
 		if err != nil {
-			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonAnnotationPatch)
-			tracing.SetFailure(span, string(metrics.FailureReasonAnnotationPatch), err.Error())
+			patchReason := metrics.FailureReasonAnnotationPatch
+			if apierrors.IsConflict(err) {
+				patchReason = metrics.FailureReasonConflict
+			}
+			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), patchReason)
+			tracing.SetFailure(span, string(patchReason), err.Error())
 			s.recordScheduleFilterResultEvent(pod, EventReasonFilteringFailed, "", err)
 			if added {
 				s.quotaManager.RmUsage(pod, effectiveDevices)

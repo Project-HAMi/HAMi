@@ -243,12 +243,15 @@ func AllNonSidecarInitContainersSucceeded(pod *corev1.Pod) bool {
 }
 
 func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
-	return PatchPodAnnotationsWithContext(context.Background(), pod, annotations)
+	return PatchPodAnnotationsWithContext(context.Background(), pod, annotations, false)
 }
 
 // PatchPodAnnotationsWithContext is PatchPodAnnotations with a caller-supplied
 // context, so a caller that holds a lock can bound how long the patch may take.
-func PatchPodAnnotationsWithContext(ctx context.Context, pod *corev1.Pod, annotations map[string]string) error {
+// With ifUnchanged the patch only applies while the pod still has the
+// resourceVersion it was read with, so a request that outlives its context
+// cannot overwrite what a later request wrote.
+func PatchPodAnnotationsWithContext(ctx context.Context, pod *corev1.Pod, annotations map[string]string, ifUnchanged bool) error {
 	if pod == nil {
 		return fmt.Errorf("pod is nil")
 	}
@@ -258,9 +261,10 @@ func PatchPodAnnotationsWithContext(ctx context.Context, pod *corev1.Pod, annota
 		// pod can land on a different pod that later took the same name.
 		// Kubernetes rejects an update that changes the UID, so a mismatch
 		// fails the request instead of writing to the wrong object.
-		UID         k8stypes.UID      `json:"uid,omitempty"`
-		Annotations map[string]string `json:"annotations,omitempty"`
-		Labels      map[string]string `json:"labels,omitempty"`
+		UID             k8stypes.UID      `json:"uid,omitempty"`
+		ResourceVersion string            `json:"resourceVersion,omitempty"`
+		Annotations     map[string]string `json:"annotations,omitempty"`
+		Labels          map[string]string `json:"labels,omitempty"`
 	}
 	type patchPod struct {
 		Metadata patchMetadata `json:"metadata"`
@@ -268,6 +272,9 @@ func PatchPodAnnotationsWithContext(ctx context.Context, pod *corev1.Pod, annota
 
 	p := patchPod{}
 	p.Metadata.UID = pod.UID
+	if ifUnchanged {
+		p.Metadata.ResourceVersion = pod.ResourceVersion
+	}
 	p.Metadata.Annotations = annotations
 	label := make(map[string]string)
 	if v, ok := annotations[AssignedNodeAnnotations]; ok && v != "" {

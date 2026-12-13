@@ -18,12 +18,15 @@ package scheduler
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"gotest.tools/v3/assert"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
@@ -75,4 +78,35 @@ func Test_Filter_PatchTimeoutReleasesAllocLock(t *testing.T) {
 
 	_, cached := s.podManager.GetPod(pod)
 	assert.Assert(t, !cached, "a failed patch must not leave the reservation cached")
+}
+
+// The server can still apply a patch after Filter stopped waiting for it. The
+// patch must carry the resourceVersion Filter read, so a late one is rejected
+// instead of overwriting what a retry wrote.
+func Test_Filter_PatchIsConditionalOnResourceVersion(t *testing.T) {
+	pod := asking("late", 10, 1000)
+	pod.ResourceVersion = "42"
+	s := nominationScheduler(t, pod)
+
+	bodies := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies <- string(body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409}`))
+	}))
+	t.Cleanup(server.Close)
+	conflicting, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	assert.NilError(t, err)
+	oldClient := client.KubeClient
+	client.KubeClient = conflicting
+	t.Cleanup(func() { client.KubeClient = oldClient })
+
+	_, err = s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{moveNodeX}})
+	assert.Assert(t, apierrors.IsConflict(err), "got %v", err)
+	assert.Assert(t, strings.Contains(<-bodies, `"resourceVersion":"42"`))
+
+	_, cached := s.podManager.GetPod(pod)
+	assert.Assert(t, !cached, "a rejected patch must not leave the reservation cached")
 }
