@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	"gotest.tools/v3/assert"
@@ -997,5 +998,27 @@ func TestLessTrimsThePolicy(t *testing.T) {
 		l.DeviceLists[0].Device.Used = 0
 		l.DeviceLists[1].Device.Used = 3
 		assert.Equal(t, l.Less(0, 1), false, "policy %q", policy)
+	}
+}
+
+func TestComputeScoreAMDCoreRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		memory, percent, cores int64
+		want                   float32
+	}{
+		{name: "percentage memory is partial", percent: 50, want: 0},
+		{name: "percentage memory is full", percent: 100, want: 10},
+		{name: "omitted memory reserves all cores", want: 10},
+		{name: "explicit memory takes precedence", memory: 100, percent: 100, want: 0},
+		{name: "core percentage resolves to CUs", memory: 100, cores: 50, want: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &device.DeviceUsage{DeviceVendor: amd.AMDDevice, Count: 10, Totalcore: 80, Totalmem: 1000}
+			score := &DeviceListsScore{Device: card}
+			request := device.ContainerDeviceRequest{Type: amd.AMDDevice, Memreq: tc.memory, MemPercentagereq: tc.percent, Coresreq: tc.cores}
+			score.ComputeScore(device.ContainerDeviceRequests{amd.AMDDevice: request}, util.DeviceScoringWeights{Core: 1})
+			assert.Equal(t, score.Score, tc.want)
+		})
 	}
 }

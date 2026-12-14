@@ -1482,3 +1482,17 @@ func TestFitSkipsCordonedDevices(t *testing.T) {
 		assert.Equal(t, true, ok, reason)
 	}
 }
+
+func TestFitRejectsCoreRequestWhenDeviceReportsNoCores(t *testing.T) {
+	dev := InitAMDGPUDevice(AMDConfig{})
+	devices := []*device.DeviceUsage{{ID: "gpu-0", Type: AMDDevice, Health: true, Count: 1, Totalmem: 1000}}
+	request := device.ContainerDeviceRequest{Type: AMDDevice, Nums: 1, Memreq: 100, Coresreq: 10}
+	ok, _, reason := dev.Fit(devices, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Equal(t, ok, false)
+	assert.Assert(t, strings.Contains(reason, common.CardInsufficientCore), "reason: %s", reason)
+}
+
+func TestRequestedCoresForPartialMemoryWithoutCoreLimit(t *testing.T) {
+	dev := &device.DeviceUsage{Totalmem: 1000, Totalcore: 80}
+	assert.Equal(t, RequestedCores(dev, 500, 0), int64(0))
+}
