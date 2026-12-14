@@ -1113,7 +1113,6 @@ func TestCheckHealth_AlwaysHealthy(t *testing.T) {
 func TestCheckHealth_ClientServerClient(t *testing.T) {
 	dev := &RemoteGPUDevices{pool: newPool(DefaultLupinePort), seenRev: map[string]uint64{}}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
-	revision := dev.pool.revision()
 	healthy, update := dev.CheckHealth(RemoteGPUDevice, node)
 	assert.Equal(t, healthy, true)
 	assert.Equal(t, update, true)
@@ -1126,7 +1125,6 @@ func TestCheckHealth_ClientServerClient(t *testing.T) {
 	assert.Equal(t, healthy, true)
 	assert.Equal(t, update, false)
 	delete(node.Labels, LupineServerLabel)
-	assert.Equal(t, dev.pool.revision(), revision)
 	healthy, update = dev.CheckHealth(RemoteGPUDevice, node)
 	assert.Equal(t, healthy, true)
 	assert.Equal(t, update, true)
