@@ -60,19 +60,22 @@ func (l NodeScoreList) Less(i, j int) bool {
 	return l.NodeList[i].Score < l.NodeList[j].Score
 }
 
+// nextPolicyToken splits the first entry off a comma-separated policy and
+// returns it trimmed, with the rest of the list. It does not allocate, so the
+// sort comparisons that walk a policy can call it for every pair.
+func nextPolicyToken(policy string) (token, rest string) {
+	token, rest, _ = strings.Cut(policy, ",")
+	return strings.TrimSpace(token), rest
+}
+
 // primaryNodeSortKey returns the first recognized node sort key without
 // allocating. Filtering policies such as superpod are skipped.
 func primaryNodeSortKey(policy string) util.SchedulerPolicyName {
 	for len(policy) > 0 {
-		part := policy
-		if comma := strings.IndexByte(policy, ','); comma >= 0 {
-			part = policy[:comma]
-			policy = policy[comma+1:]
-		} else {
-			policy = ""
-		}
+		var part string
+		part, policy = nextPolicyToken(policy)
 
-		switch strings.TrimSpace(part) {
+		switch part {
 		case util.NodeSchedulerPolicyBinpack.String():
 			return util.NodeSchedulerPolicyBinpack
 		case util.NodeSchedulerPolicySpread.String():

@@ -700,3 +700,27 @@ func TestSnapshotDevice(t *testing.T) {
 		})
 	}
 }
+
+func TestNextPolicyToken(t *testing.T) {
+	tests := []struct {
+		policy string
+		tokens []string
+	}{
+		{policy: "", tokens: nil},
+		{policy: "binpack", tokens: []string{"binpack"}},
+		{policy: "binpack,numa", tokens: []string{"binpack", "numa"}},
+		{policy: " spread , numa ", tokens: []string{"spread", "numa"}},
+		{policy: "binpack,", tokens: []string{"binpack"}},
+		{policy: ",numa", tokens: []string{"", "numa"}},
+		{policy: "binpack,,numa", tokens: []string{"binpack", "", "numa"}},
+	}
+	for _, tt := range tests {
+		var got []string
+		for policy := tt.policy; len(policy) > 0; {
+			var token string
+			token, policy = nextPolicyToken(policy)
+			got = append(got, token)
+		}
+		assert.DeepEqual(t, got, tt.tokens)
+	}
+}

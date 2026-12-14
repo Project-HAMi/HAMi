@@ -109,8 +109,9 @@ func (l DeviceUsageList) Less(i, j int) bool {
 // l.Policy, falling back to spread (today's default policy) when the comma list
 // names no recognized sort key (e.g. "mutex,topology-aware"). mutex and
 // topology-aware are filters consumed via util.PolicyContains in Fit(), not
-// sort keys, so they are skipped. The policy is walked in place because this
-// runs for every comparison of every device sort in Filter.
+// sort keys, so they are skipped. The policy is walked in place with
+// nextPolicyToken because this runs for every comparison of every device sort
+// in Filter.
 func (l DeviceUsageList) lessByChain(i, j int) bool {
 	a, b := l.DeviceLists[i], l.DeviceLists[j]
 	// numa-bind requires NUMA groups to stay contiguous for Fit's same-NUMA
@@ -120,13 +121,9 @@ func (l DeviceUsageList) lessByChain(i, j int) bool {
 	}
 	hasKey := false
 	for policy := l.Policy; len(policy) > 0; {
-		part := policy
-		if comma := strings.IndexByte(policy, ','); comma >= 0 {
-			part, policy = policy[:comma], policy[comma+1:]
-		} else {
-			policy = ""
-		}
-		switch util.SchedulerPolicyName(strings.TrimSpace(part)) {
+		var part string
+		part, policy = nextPolicyToken(policy)
+		switch util.SchedulerPolicyName(part) {
 		case util.GPUSchedulerPolicyBinpack:
 			hasKey = true
 			if a.Score != b.Score {
