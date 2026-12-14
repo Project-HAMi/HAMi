@@ -1,4 +1,4 @@
-name: AMD and NVIDIA e2e (no GPU)
+name: AMD e2e (no GPU)
 
 env:
   KIND_VERSION: v0.33.0
@@ -7,15 +7,11 @@ on:
   pull_request:
     paths:
       - "pkg/device/amd/**"
-      - "pkg/device/nvidia/**"
-      - "pkg/device/common/**"
       - "pkg/scheduler/**"
       - "pkg/device/*.go"
       - "charts/**"
       - "test/e2e/amd/**"
-      - "test/e2e/cordon/**"
       - "hack/e2e-amd-mock.sh"
-      - "hack/e2e-nvidia-mock.sh"
       - ".github/workflows/e2e-amd-mock.yaml"
 
 concurrency:
@@ -41,16 +37,14 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: create a kind cluster with two workers
+      - name: create a kind cluster with a worker
         run: |
           go install sigs.k8s.io/kind@${KIND_VERSION}
-          # the AMD mock takes the first worker, the NVIDIA one the second
           cat <<YAML | "$(go env GOPATH)/bin/kind" create cluster --name hami-amd --config -
           kind: Cluster
           apiVersion: kind.x-k8s.io/v1alpha4
           nodes:
             - role: control-plane
-            - role: worker
             - role: worker
           YAML
 
@@ -69,10 +63,6 @@ jobs:
       - name: run the AMD specs against fake GPUs
         run: |
           hack/e2e-amd-mock.sh "${HOME}/.kube/config"
-
-      - name: run the device cordon specs against fake NVIDIA and AMD GPUs
-        run: |
-          hack/e2e-nvidia-mock.sh "${HOME}/.kube/config"
 
       - name: collect logs
         if: failure()

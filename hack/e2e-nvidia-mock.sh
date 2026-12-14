@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Fakes four NVIDIA GPUs on one worker node and runs the cordon specs, no GPU
-# needed. Covers AMD too if hack/e2e-amd-mock.sh ran before.
+# needed. Covers AMD too if hack/e2e-amd-mock.sh registered fake AMD GPUs before.
 # Needs HAMi installed. Usage: hack/e2e-nvidia-mock.sh [kubeconfig]
 #
 # Uses a kind worker without fake AMD GPUs. The AMD backend reloads its node on
