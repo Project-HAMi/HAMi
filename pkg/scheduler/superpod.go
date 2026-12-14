@@ -382,11 +382,13 @@ func (s *Scheduler) countFittingPods(
 			coresPerSlot := ceilDiv(demand.cores, demand.slots)
 			if coresPerSlot > 0 {
 				usedCores := usage.Usedcores
+				totalCores := usage.Totalcore
 				if accounting, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
 					usedCores = accounting.CountAllocatedCores(usedCores)
+					totalCores = accounting.CountAllocatedCores(totalCores)
 				}
 				deviceCapacity = min(deviceCapacity,
-					max(usage.Totalcore-usedCores, 0)/coresPerSlot)
+					max(totalCores-usedCores, 0)/coresPerSlot)
 			}
 			if deviceCapacity > 0 {
 				deviceCapacities = append(deviceCapacities, deviceCapacity)
