@@ -835,6 +835,9 @@ func (s *Scheduler) onDelNode(obj any) {
 		if nd, ok := devInstance.(*nvidia.NvidiaGPUDevices); ok {
 			nd.NodeDeleted(nodeName)
 		}
+		if rd, ok := devInstance.(*remotegpu.RemoteGPUDevices); ok {
+			_ = rd.NodeCleanUp(nodeName)
+		}
 	}
 }
 
