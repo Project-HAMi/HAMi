@@ -172,6 +172,16 @@ func Test_GetNodeDevices(t *testing.T) {
 
 	_, err = dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}})
 	assert.ErrorContains(t, err, "annos not found")
+
+	for _, encoded := range []string{"[]", "[null]"} {
+		node.Annotations[RegisterAnnos] = encoded
+		got, err = dev.GetNodeDevices(node)
+		assert.NilError(t, err)
+		assert.Equal(t, len(got), 0)
+	}
+	node.Annotations[RegisterAnnos] = "invalid"
+	_, err = dev.GetNodeDevices(node)
+	assert.Assert(t, err != nil)
 }
 
 // The scheduler matches a request to a node's devices by a substring of the

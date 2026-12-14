@@ -793,43 +793,6 @@ func Test_PatchAnnotations(t *testing.T) {
 	}
 }
 
-func Test_setNodeLock(t *testing.T) {
-	client.KubeClient = fake.NewClientset()
-	k8sClient := client.GetClient()
-	if k8sClient == nil {
-		t.Skip("no k8s client available")
-	}
-
-	node := corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "node-set-lock",
-			Annotations: map[string]string{},
-		},
-	}
-
-	ctx := context.Background()
-	_, err := k8sClient.CoreV1().Nodes().Create(ctx, &node, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatalf("failed to create node: %v", err)
-	}
-	defer k8sClient.CoreV1().Nodes().Delete(ctx, node.Name, metav1.DeleteOptions{})
-
-	dev := CambriconDevices{}
-	err = dev.setNodeLock(&node)
-	if err != nil {
-		t.Errorf("did not expect error but got %v", err)
-	}
-
-	// Verify the annotation was set on the apiserver.
-	fetchedNode, err := k8sClient.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("failed to fetch node: %v", err)
-	}
-	if _, ok := fetchedNode.Annotations[DsmluLockTime]; !ok {
-		t.Error("Expected node to be locked but it wasn't")
-	}
-}
-
 // Setup function to initialize resources for each test case.
 func setupTest(t *testing.T) (*corev1.Node, *corev1.Pod, func(), *fake.Clientset) {
 	ctx := context.Background()
@@ -925,8 +888,12 @@ func Test_LockNode(t *testing.T) {
 			client.KubeClient = clientset
 			defer teardown()
 
-			// Set up the node with the specified annotations.
+			// LockNode reads the lock from the API server, so put the
+			// annotations on the stored node.
 			node.Annotations = tt.annotations
+			if _, err := clientset.CoreV1().Nodes().Update(context.TODO(), node, metav1.UpdateOptions{}); err != nil {
+				t.Fatalf("failed to update node: %v", err)
+			}
 
 			dev := InitMLUDevice(CambriconConfig{
 				ResourceCountName:  MLUResourceCount,
@@ -1014,78 +981,71 @@ func Test_ReleaseNodeLock(t *testing.T) {
 		}
 	})
 
+	// createNode stores a node without a lock and returns the node a caller
+	// would pass in. When lockedByPod is set, mluPod takes the lock first,
+	// as Bind does before it can fail and release it.
+	createNode := func(t *testing.T, cs *fake.Clientset, name string, annotations map[string]string, lockedByPod bool) *corev1.Node {
+		t.Helper()
+		client.KubeClient = cs
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: annotations}}
+		if _, err := cs.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("failed to create node %s: %v", name, err)
+		}
+		t.Cleanup(func() { cs.CoreV1().Nodes().Delete(ctx, name, metav1.DeleteOptions{}) })
+		if lockedByPod {
+			dev := CambriconDevices{}
+			if err := dev.LockNode(node, mluPod); err != nil {
+				t.Fatalf("LockNode() error = %v", err)
+			}
+		}
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+
 	tests := []struct {
-		name              string
-		nodeName          string
-		annotations       map[string]string
-		callerAnnotations map[string]string
-		skipCreate        bool
-		wantErr           bool
+		name        string
+		nodeName    string
+		annotations map[string]string
+		lockedByPod bool
+		deleteNode  bool
+		wantErr     bool
+		wantLocked  bool
 	}{
 		{
-			name:        "no annotation — lock not present",
-			nodeName:    "node-rel-01",
-			annotations: nil,
-			wantErr:     false,
+			name:     "no annotation — lock not present",
+			nodeName: "node-rel-01",
 		},
 		{
-			name:     "annotation without lock key",
-			nodeName: "node-rel-02",
-			annotations: map[string]string{
-				"test": "test123",
-			},
-			wantErr: false,
+			name:        "annotation without lock key",
+			nodeName:    "node-rel-02",
+			annotations: map[string]string{"test": "test123"},
 		},
 		{
-			name:     "lock present — successfully released",
-			nodeName: "node-rel-03",
-			annotations: map[string]string{
-				DsmluLockTime: time.Now().Format(time.RFC3339),
-			},
-			wantErr: false,
+			name:        "lock taken by this pod — released",
+			nodeName:    "node-rel-03",
+			lockedByPod: true,
 		},
 		{
-			name:     "stale caller — lock on server but not on caller node",
-			nodeName: "node-rel-04",
-			annotations: map[string]string{
-				DsmluLockTime: time.Now().Format(time.RFC3339),
-			},
-			callerAnnotations: map[string]string{},
-			wantErr:           false,
+			name:        "lock not taken by this pod — kept",
+			nodeName:    "node-rel-04",
+			annotations: map[string]string{DsmluLockTime: time.Now().Format(time.RFC3339)},
+			wantLocked:  true,
 		},
 		{
-			name:       "node not found",
-			nodeName:   "node-rel-nonexistent",
-			skipCreate: true,
-			wantErr:    true,
+			name:        "lock taken by this pod, node not found",
+			nodeName:    "node-rel-05",
+			lockedByPod: true,
+			deleteNode:  true,
+			wantErr:     true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if !tt.skipCreate {
-				node := &corev1.Node{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:        tt.nodeName,
-						Annotations: tt.annotations,
-					},
+			callerNode := createNode(t, clientset, tt.nodeName, tt.annotations, tt.lockedByPod)
+			if tt.deleteNode {
+				if err := clientset.CoreV1().Nodes().Delete(ctx, tt.nodeName, metav1.DeleteOptions{}); err != nil {
+					t.Fatalf("failed to delete node: %v", err)
 				}
-				_, err := clientset.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
-				if err != nil {
-					t.Fatalf("failed to create node %s: %v", tt.nodeName, err)
-				}
-				defer clientset.CoreV1().Nodes().Delete(ctx, tt.nodeName, metav1.DeleteOptions{})
-			}
-
-			callerNode := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: tt.nodeName,
-				},
-			}
-			if tt.callerAnnotations != nil {
-				callerNode.Annotations = tt.callerAnnotations
-			} else if tt.annotations != nil {
-				callerNode.Annotations = tt.annotations
 			}
 
 			dev := CambriconDevices{}
@@ -1093,39 +1053,23 @@ func Test_ReleaseNodeLock(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Errorf("ReleaseNodeLock() error = %v, wantErr %v", err, tt.wantErr)
 			}
-
-			if !tt.wantErr && !tt.skipCreate && tt.annotations != nil {
-				if _, ok := tt.annotations[DsmluLockTime]; ok {
-					fetched, ferr := clientset.CoreV1().Nodes().Get(ctx, tt.nodeName, metav1.GetOptions{})
-					if ferr != nil {
-						t.Fatalf("failed to fetch node: %v", ferr)
-					}
-					if _, ok := fetched.Annotations[DsmluLockTime]; ok {
-						t.Error("Expected lock annotation to be removed but it's still present")
-					}
-				}
+			if tt.deleteNode {
+				return
+			}
+			fetched, err := clientset.CoreV1().Nodes().Get(ctx, tt.nodeName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("failed to fetch node: %v", err)
+			}
+			if _, locked := fetched.Annotations[DsmluLockTime]; locked != tt.wantLocked {
+				t.Errorf("lock present = %v, want %v", locked, tt.wantLocked)
 			}
 		})
 	}
 
-	// Retry/conflict tests using PrependReactor.
+	// Retry tests using PrependReactor.
 	t.Run("patch error — retry succeeds", func(t *testing.T) {
 		cs := fake.NewClientset()
-		client.KubeClient = cs
-
-		node := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "node-retry-01",
-				Annotations: map[string]string{
-					DsmluLockTime: time.Now().Format(time.RFC3339),
-				},
-			},
-		}
-		_, err := cs.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
-		if err != nil {
-			t.Fatalf("failed to create node: %v", err)
-		}
-		defer cs.CoreV1().Nodes().Delete(ctx, "node-retry-01", metav1.DeleteOptions{})
+		node := createNode(t, cs, "node-retry-01", nil, true)
 
 		patchFailCount := 0
 		cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -1137,8 +1081,7 @@ func Test_ReleaseNodeLock(t *testing.T) {
 		})
 
 		dev := CambriconDevices{}
-		err = dev.ReleaseNodeLock(node, mluPod)
-		if err != nil {
+		if err := dev.ReleaseNodeLock(node, mluPod); err != nil {
 			t.Errorf("ReleaseNodeLock() unexpected error: %v", err)
 		}
 		if patchFailCount < 2 {
@@ -1153,26 +1096,11 @@ func Test_ReleaseNodeLock(t *testing.T) {
 
 	t.Run("lock already removed during retry", func(t *testing.T) {
 		cs := fake.NewClientset()
-		client.KubeClient = cs
-
-		node := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "node-retry-02",
-				Annotations: map[string]string{
-					DsmluLockTime: time.Now().Format(time.RFC3339),
-				},
-			},
-		}
-		_, err := cs.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
-		if err != nil {
-			t.Fatalf("failed to create node: %v", err)
-		}
-		defer cs.CoreV1().Nodes().Delete(ctx, "node-retry-02", metav1.DeleteOptions{})
+		node := createNode(t, cs, "node-retry-02", nil, true)
 
 		cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewInternalError(fmt.Errorf("patch error"))
 		})
-
 		getCount := 0
 		cs.PrependReactor("get", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			getCount++
@@ -1188,45 +1116,24 @@ func Test_ReleaseNodeLock(t *testing.T) {
 		})
 
 		dev := CambriconDevices{}
-		err = dev.ReleaseNodeLock(node, mluPod)
-		if err != nil {
+		if err := dev.ReleaseNodeLock(node, mluPod); err != nil {
 			t.Errorf("ReleaseNodeLock() unexpected error: %v", err)
 		}
 	})
 
-	t.Run("re-get fails during retry", func(t *testing.T) {
+	t.Run("get keeps failing during retry", func(t *testing.T) {
 		cs := fake.NewClientset()
-		client.KubeClient = cs
-
-		node := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "node-retry-03",
-				Annotations: map[string]string{
-					DsmluLockTime: time.Now().Format(time.RFC3339),
-				},
-			},
-		}
-		_, err := cs.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
-		if err != nil {
-			t.Fatalf("failed to create node: %v", err)
-		}
-		defer cs.CoreV1().Nodes().Delete(ctx, "node-retry-03", metav1.DeleteOptions{})
+		node := createNode(t, cs, "node-retry-03", nil, true)
 
 		cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewInternalError(fmt.Errorf("patch error"))
 		})
-		getCount := 0
 		cs.PrependReactor("get", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
-			getCount++
-			if getCount == 2 {
-				return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, "node-retry-03")
-			}
-			return false, nil, nil
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, "node-retry-03")
 		})
 
 		dev := CambriconDevices{}
-		err = dev.ReleaseNodeLock(node, mluPod)
-		if err == nil {
+		if err := dev.ReleaseNodeLock(node, mluPod); err == nil {
 			t.Error("ReleaseNodeLock() expected error but got nil")
 		}
 	})

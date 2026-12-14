@@ -399,6 +399,79 @@ func TestRegisterInAnnotationUpdatesCacheOnSuccessfulPatch(t *testing.T) {
 	}
 }
 
+func TestRegisterInAnnotationReconcilesInventory(t *testing.T) {
+	t.Setenv("ENABLE_TOPOLOGY_SCORE", "false")
+	originalInit, originalShutdown, originalGetHandle := nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID
+	nvml.DeviceGetHandleByUUID = func(string) (nvml.Device, nvml.Return) {
+		return &nvmlmock.Device{
+			GetIndexFunc:      func() (int, nvml.Return) { return 0, nvml.SUCCESS },
+			GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
+			GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
+			GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
+		}, nvml.SUCCESS
+	}
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	defer func() {
+		nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID = originalInit, originalShutdown, originalGetHandle
+	}()
+
+	previousClient, previousNodeName := client.KubeClient, util.NodeName
+	defer func() { client.KubeClient, util.NodeName = previousClient, previousNodeName }()
+	util.NodeName = "test-node"
+
+	for _, tc := range []struct {
+		name      string
+		modify    func(*corev1.Node)
+		wantPatch bool
+	}{
+		{name: "deleted", modify: func(n *corev1.Node) { delete(n.Annotations, nvidia.RegisterAnnos) }, wantPatch: true},
+		{name: "overwritten", modify: func(n *corev1.Node) { n.Annotations[nvidia.RegisterAnnos] = "stale inventory" }, wantPatch: true},
+		{name: "unchanged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientset := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: util.NodeName}})
+			client.KubeClient = clientset
+			plugin := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+				return rm.Devices{"GPU-0": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}}
+			}}}
+
+			changed, err := plugin.RegisterInAnnotation()
+			require.NoError(t, err)
+			require.True(t, changed)
+			originalInventory := plugin.deviceCache
+			require.Contains(t, originalInventory, "GPU-0")
+			node, err := clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, originalInventory, node.Annotations[nvidia.RegisterAnnos])
+			if tc.modify != nil {
+				tc.modify(node)
+				_, err = clientset.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			clientset.ClearActions()
+
+			changed, err = plugin.RegisterInAnnotation()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPatch, changed)
+			patches := 0
+			for _, action := range clientset.Actions() {
+				if action.GetVerb() == "patch" && action.GetResource().Resource == "nodes" {
+					patches++
+				}
+			}
+			if tc.wantPatch {
+				require.Equal(t, 1, patches)
+			} else {
+				require.Zero(t, patches)
+			}
+			node, err = clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, originalInventory, node.Annotations[nvidia.RegisterAnnos])
+		})
+	}
+}
+
 // TestRegisterInAnnotationSkipsUnchangedMultiGPUNode verifies that an
 // unchanged set of several GPUs is patched once. rm.Devices is a map, so the
 // registered devices must come out in a stable order for deviceCache to match

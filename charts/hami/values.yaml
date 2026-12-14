@@ -880,7 +880,7 @@ devices:
     # Delivery then waits until nvidia-smi reaches the Pod's lupine server.
     # Match the server version and workload ABI; an empty string disables delivery.
     # `global.imageSource=cn` prefixes the upstream Lupine client reference with `m.daocloud.io/`; other repositories are unchanged.
-    clientImage: "ghcr.io/lupinemachines/lupine-client:cuda-13.3.1-ubuntu24.04@sha256:fe0e8c283fe29b0c8bfb4bbe2a81fac4fabd3a477fe694f31b5a97a996fb028e"
+    clientImage: "ghcr.io/lupinemachines/lupine-client:v2.3.1-cuda-13.3.1-ubuntu24.04@sha256:46359c52892f3c82bcf1795fbd652279ccbec01559b1a6734910aadff99f355d"
     # -- Image for a relay Pod on each lupine server node, so users can port-forward to the relay.
     # The relay forwards to the node's own port, where a server managed outside the chart must
     # listen. Requires `sh` and `socat`; global image overrides do not apply. Empty disables
@@ -912,7 +912,7 @@ devices:
         # -- Repository of the lupine server container image.
         repository: "lupinemachines/lupine-server"
         # -- Tag and digest of the lupine server container image; does not inherit `global.imageTag`.
-        tag: "cuda-13.3.1-ubuntu24.04@sha256:79f023523ed0ea8704b6e3634c5831ed2d4210a0a8c7ed700a3bcdbbf7c9e1a3"
+        tag: "v2.3.1-cuda-13.3.1-ubuntu24.04@sha256:ae875ad9b435c8fa9cf29e7c5f1cbc2013f88fab0a9f5822d8e76e6ffb1d0c3e"
         # -- Pull policy of the lupine server container image: `Always`, `IfNotPresent`, or `Never`.
         pullPolicy: IfNotPresent
         # -- Names of existing image pull Secrets for the lupine server Pods, added after

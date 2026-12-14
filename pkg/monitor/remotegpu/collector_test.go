@@ -274,9 +274,9 @@ lupine_client_device_utilization_percent{client_id="7",device_uuid="GPU-a"} 30`,
 	}{
 		{hostMemoryTotal, "GPU-a", 4000},
 		{hostMemoryTotal, "GPU-idle", 4000},
-		{clients, "GPU-a", 4},
-		{clients, "GPU-other", 1},
-		{clients, "GPU-idle", 0},
+		{servers, "GPU-a", 1},
+		{servers, "GPU-other", 1},
+		{servers, "GPU-idle", 0},
 		// The anonymous client and the Pod UID that no longer exists.
 		{unattributedMemory, "GPU-a", 2 * 9999},
 		// A known workload on a card it was not given.
@@ -306,7 +306,7 @@ lupine_host_gpu_memory_total_bytes{device_index="0",device_uuid="GPU-a"} 4000
 	for range 30 {
 		ms, _ := adapt("gpu-node", families, []*corev1.Pod{allocatedPod()})
 		for _, m := range ms {
-			if m.Desc() != clients {
+			if m.Desc() != servers {
 				continue
 			}
 			d := &dto.Metric{}
@@ -531,8 +531,8 @@ func TestScrapesEveryServerOnTheNode(t *testing.T) {
 		t.Fatalf("no %s for GPU-a", name)
 		return 0
 	}
-	if got := onCard("hami_remote_gpu_clients"); got != 8 {
-		t.Fatalf("clients = %v, want 8", got)
+	if got := onCard("hami_remote_gpu_servers"); got != 2 {
+		t.Fatalf("servers = %v, want 2", got)
 	}
 	if got := onCard("hami_remote_gpu_unattributed_memory_used_bytes"); got != 4*9999 {
 		t.Fatalf("unattributed memory = %v, want %v", got, 4*9999)
