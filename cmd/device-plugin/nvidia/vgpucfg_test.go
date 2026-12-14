@@ -178,8 +178,11 @@ func TestAddFlagsDoesNotRegisterUnreadFlags(t *testing.T) {
 func TestGenerateDeviceConfigFromNvidiaReturnsLoadError(t *testing.T) {
 	previous := plugin.ConfigFile
 	t.Cleanup(func() { plugin.ConfigFile = previous })
-	missing := filepath.Join(t.TempDir(), "missing.yaml")
-	plugin.ConfigFile = &missing
+	path := filepath.Join(t.TempDir(), "device-config.yaml")
+	if err := os.WriteFile(path, []byte("unknownKey: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plugin.ConfigFile = &path
 	app := &cli.App{
 		Flags: addFlags(),
 		Action: func(c *cli.Context) error {
@@ -189,9 +192,9 @@ func TestGenerateDeviceConfigFromNvidiaReturnsLoadError(t *testing.T) {
 	}
 	err := app.Run([]string{"test"})
 	if err == nil {
-		t.Fatal("expected an error for a missing config file")
+		t.Fatal("expected an error for a config file with an unknown key")
 	}
-	if !strings.Contains(err.Error(), missing) || strings.Contains(err.Error(), "ascend") {
-		t.Errorf("error = %q, want it to name %s and not mention ascend", err, missing)
+	if !strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "ascend") {
+		t.Errorf("error = %q, want it to name %s and not mention ascend", err, path)
 	}
 }
