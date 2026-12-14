@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -60,11 +61,10 @@ type gpuProcess struct {
 type ProcessInventory struct {
 	// devicePIDs lists the PIDs of the processes NVML reports on a GPU.
 	devicePIDs func(uuid string) (map[uint32]struct{}, error)
-	// readProcess reads the procfs entry of a PID that devicePIDs returned.
-	// It is read for every lookup: a cached entry could describe an earlier
-	// process with the same PID.
-	readProcess func(pid uint32) (gpuProcess, error)
-	shutdown    func()
+	// procRoot is where procfs is mounted. It is read for every lookup: a
+	// cached entry could describe an earlier process with the same PID.
+	procRoot string
+	shutdown func()
 }
 
 // NewProcessInventory needs the initial PID namespace, as with hostPID: NVML
@@ -89,26 +89,13 @@ func NewProcessInventory() (*ProcessInventory, error) {
 		}
 		return gpuProcessIDs(dev)
 	}
-	readProcess := func(pid uint32) (gpuProcess, error) {
-		return readGPUProcess("/proc", pid)
-	}
-	return newProcessInventory(devicePIDs, readProcess, func() { lib.Shutdown() }), nil
+	return &ProcessInventory{devicePIDs: devicePIDs, procRoot: "/proc", shutdown: func() { lib.Shutdown() }}, nil
 }
 
 // NewProcessInventoryForTest returns an inventory that takes GPU process PIDs
-// from devicePIDs and reads their procfs entries under procRoot.
+// from devicePIDs and reads procfs under procRoot.
 func NewProcessInventoryForTest(devicePIDs func(uuid string) (map[uint32]struct{}, error), procRoot string) *ProcessInventory {
-	return newProcessInventory(devicePIDs, func(pid uint32) (gpuProcess, error) {
-		return readGPUProcess(procRoot, pid)
-	}, nil)
-}
-
-func newProcessInventory(devicePIDs func(string) (map[uint32]struct{}, error), readProcess func(uint32) (gpuProcess, error), shutdown func()) *ProcessInventory {
-	return &ProcessInventory{
-		devicePIDs:  devicePIDs,
-		readProcess: readProcess,
-		shutdown:    shutdown,
-	}
+	return &ProcessInventory{devicePIDs: devicePIDs, procRoot: procRoot}
 }
 
 // Close releases NVML.
@@ -119,13 +106,13 @@ func (inv *ProcessInventory) Close() {
 }
 
 // LiveUsage returns the container's usage without the slots of processes that
-// held a CUDA context and no longer run on the container's GPUs. pod is the
-// container's Pod; its status tells the other containers of the Pod apart. When
-// that cannot be decided it returns an error and the caller keeps c.Info.
+// no longer run in the container. pod is the container's Pod; its status tells
+// the containers of the Pod apart. When that cannot be decided it returns an
+// error and the caller keeps c.Info.
 func (inv *ProcessInventory) LiveUsage(c *ContainerUsage, pod *corev1.Pod) (UsageInfo, error) {
-	// The slots are copied before NVML is asked, and the totals come from that
-	// copy: a process NVML does not list had no context left when the copy was
-	// taken, while one that creates a context again later is counted live.
+	// The slots are copied before the processes are looked up, and the totals
+	// come from that copy: a PID found exited cannot hide the usage of a
+	// process that registers with the same PID afterwards.
 	var snapshot UsageInfo
 	var busy []int32
 	switch s := c.Info.(type) {
@@ -151,9 +138,26 @@ func (inv *ProcessInventory) LiveUsage(c *ContainerUsage, pod *corev1.Pod) (Usag
 	if err != nil {
 		return c.Info, err
 	}
-	var exited []int32
+	var unlisted []int32
 	for _, pid := range busy {
 		if _, ok := running[pid]; !ok {
+			unlisted = append(unlisted, pid)
+		}
+	}
+	if len(unlisted) == 0 {
+		return c.Info, nil
+	}
+	// NVML stops listing a process when its last CUDA context is destroyed,
+	// but memory it got from cuMemCreate stays allocated until cuMemRelease.
+	// Only a slot whose PID no process of the container has any more is left
+	// out, as HAMi-core decides inside the container.
+	alive, err := inv.containerProcesses(c.PodUID, containerStatus(pod, c.ContainerName))
+	if err != nil {
+		return c.Info, err
+	}
+	var exited []int32
+	for _, pid := range unlisted {
+		if _, ok := alive[pid]; !ok {
 			exited = append(exited, pid)
 		}
 	}
@@ -187,7 +191,7 @@ func (inv *ProcessInventory) runningProcesses(c *ContainerUsage, siblings map[st
 			return nil, err
 		}
 		for pid := range pids {
-			p, err := inv.readProcess(pid)
+			p, err := readGPUProcess(inv.procRoot, pid)
 			if processExited(err) {
 				// procfs mounted with hidepid hides other users' processes.
 				// Only a PID NVML no longer lists has exited.
@@ -210,6 +214,66 @@ func (inv *ProcessInventory) runningProcesses(c *ContainerUsage, siblings map[st
 		}
 	}
 	return running, nil
+}
+
+// containerProcesses returns the innermost-namespace PIDs of the live
+// processes whose cgroup names the container. It reads all of procfs, so it
+// only runs for slots NVML does not list.
+func (inv *ProcessInventory) containerProcesses(podUID string, status *corev1.ContainerStatus) (map[int32]struct{}, error) {
+	if status == nil {
+		return nil, errors.New("the Pod status does not show the container")
+	}
+	pids := map[int32]struct{}{}
+	if status.State.Running == nil {
+		// None of its processes is left.
+		return pids, nil
+	}
+	_, id, ok := strings.Cut(status.ContainerID, "://")
+	if !ok || !runtimeContainerID.MatchString(id) {
+		return nil, fmt.Errorf("unknown runtime ID %q", status.ContainerID)
+	}
+	entries, err := os.ReadDir(inv.procRoot)
+	if err != nil {
+		return nil, fmt.Errorf("list processes: %w", err)
+	}
+	owner, idBytes := cgroupOwner{pod: podUID, container: id}, []byte(id)
+	for _, e := range entries {
+		if _, err := strconv.ParseUint(e.Name(), 10, 32); err != nil {
+			continue
+		}
+		dir := filepath.Join(inv.procRoot, e.Name())
+		cgroup, err := os.ReadFile(filepath.Join(dir, "cgroup"))
+		if processExited(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("PID %s: %w", e.Name(), err)
+		}
+		if !bytes.Contains(cgroup, idBytes) || !slices.Contains(cgroupOwners(cgroup), owner) {
+			continue
+		}
+		procStatus, err := os.ReadFile(filepath.Join(dir, "status"))
+		if processExited(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("PID %s: %w", e.Name(), err)
+		}
+		if taskExited(procStatus) {
+			continue
+		}
+		nsPID, err := innermostPID(procStatus)
+		if err != nil {
+			return nil, fmt.Errorf("PID %s: %w", e.Name(), err)
+		}
+		pids[nsPID] = struct{}{}
+	}
+	if len(pids) == 0 {
+		// The container runs, so procfs hides its processes or their cgroup
+		// paths have a layout the parser does not know.
+		return nil, fmt.Errorf("no process of container %s found in procfs", id)
+	}
+	return pids, nil
 }
 
 // belongsElsewhere reports whether the process's cgroup shows that it runs in
@@ -253,6 +317,21 @@ func siblingContainerIDs(pod *corev1.Pod, name string) map[string]struct{} {
 	return ids
 }
 
+// containerStatus returns the status of the Pod's container with the name.
+func containerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
+	if pod == nil {
+		return nil
+	}
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for i := range statuses {
+			if statuses[i].Name == name {
+				return &statuses[i]
+			}
+		}
+	}
+	return nil
+}
+
 // containerDeviceUUIDs returns the GPUs recorded in a shared region.
 func containerDeviceUUIDs(info UsageInfo) []string {
 	var uuids []string
@@ -283,7 +362,12 @@ func readGPUProcess(root string, pid uint32) (gpuProcess, error) {
 	if err != nil {
 		return gpuProcess{}, err
 	}
-	p := gpuProcess{nsPID: nsPID}
+	return gpuProcess{owners: cgroupOwners(cgroup), nsPID: nsPID}, nil
+}
+
+// cgroupOwners returns the owners found in the paths of /proc/<pid>/cgroup.
+func cgroupOwners(cgroup []byte) []cgroupOwner {
+	var owners []cgroupOwner
 	for line := range strings.SplitSeq(string(cgroup), "\n") {
 		var o cgroupOwner
 		if m := podCgroupUID.FindStringSubmatch(line); len(m) == 2 {
@@ -293,10 +377,28 @@ func readGPUProcess(root string, pid uint32) (gpuProcess, error) {
 			o.container = m[1]
 		}
 		if o != (cgroupOwner{}) {
-			p.owners = append(p.owners, o)
+			owners = append(owners, o)
 		}
 	}
-	return p, nil
+	return owners
+}
+
+// taskExited reports whether /proc/<pid>/status shows a zombie without
+// threads, which has released its GPU memory. A zombie whose other threads
+// still run is alive, as HAMi-core's proc_alive decides.
+func taskExited(status []byte) bool {
+	zombie, threads := false, int64(-1)
+	for line := range bytes.SplitSeq(status, []byte{'\n'}) {
+		if v, ok := bytes.CutPrefix(line, []byte("State:")); ok {
+			v = bytes.TrimSpace(v)
+			zombie = len(v) > 0 && (v[0] == 'Z' || v[0] == 'X')
+		} else if v, ok := bytes.CutPrefix(line, []byte("Threads:")); ok {
+			if n, err := strconv.ParseInt(string(bytes.TrimSpace(v)), 10, 64); err == nil {
+				threads = n
+			}
+		}
+	}
+	return zombie && threads >= 0 && threads <= 1
 }
 
 // innermostPID returns the last PID of the NSpid line of /proc/<pid>/status.

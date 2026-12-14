@@ -89,7 +89,8 @@ func regionBytes(l regionLayout, uuids []string, slots []testSlot) []byte {
 // status for each sibling container ID.
 func testPod(siblings ...string) *corev1.Pod {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: testPodUID}}
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", ContainerID: "containerd://" + testCID}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", ContainerID: "containerd://" + testCID,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
 	for i, id := range siblings {
 		pod.Status.InitContainerStatuses = append(pod.Status.InitContainerStatuses,
 			corev1.ContainerStatus{Name: fmt.Sprintf("side-%d", i), ContainerID: "containerd://" + id})
@@ -108,14 +109,22 @@ func fakeProcess(t *testing.T, root string, hostPID uint32, nsPIDs, cgroup strin
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	status := "Name:\tpython3\nState:\tS (sleeping)\n"
+	writeStatus(t, root, hostPID, nsPIDs, "S (sleeping)", 1)
+	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte(cgroup), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeStatus writes the /proc/<pid>/status lines the inventory reads.
+func writeStatus(t *testing.T, root string, hostPID uint32, nsPIDs, state string, threads int) {
+	t.Helper()
+	status := fmt.Sprintf("Name:\tpython3\nState:\t%s\n", state)
 	if nsPIDs != "" {
 		status += "NSpid:\t" + nsPIDs + "\n"
 	}
-	if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte(cgroup), 0o644); err != nil {
+	status += fmt.Sprintf("Threads:\t%d\n", threads)
+	path := filepath.Join(root, strconv.FormatUint(uint64(hostPID), 10), "status")
+	if err := os.WriteFile(path, []byte(status), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -500,7 +509,7 @@ func TestLiveUsageCountsTheSlotsReadBeforeNVML(t *testing.T) {
 	slot := func(i int) []byte { return region[v1Layout.procs+i*v1Layout.slot:] }
 	total := func(i int) []byte { return slot(i)[v1Layout.used+v1Layout.totalOff:] }
 	inv := NewProcessInventoryForTest(func(string) (map[uint32]struct{}, error) {
-		// While NVML answers, PID 20 creates a context again and PID 10
+		// While NVML answers, PID 20's slot is used again and PID 10
 		// allocates more.
 		binary.LittleEndian.PutUint64(total(1), 3000)
 		binary.LittleEndian.PutUint64(total(0), 500)
@@ -539,5 +548,154 @@ func TestLiveUsageRereadsProcfsForEveryContainer(t *testing.T) {
 	}
 	if got := live.DeviceMemoryTotal(0); got != 100 {
 		t.Errorf("DeviceMemoryTotal = %d, want 100", got)
+	}
+}
+
+// NVML stops listing a process once its last CUDA context is destroyed, while
+// memory it got from cuMemCreate stays allocated until cuMemRelease. Only a
+// process of the container with the slot's PID keeps the slot.
+func TestLiveUsageKeepsProcessesNVMLDoesNotList(t *testing.T) {
+	mine := fmt.Sprintf(podCgroupFmt, testPodUID, testCID)
+	sandboxCID := strings.Repeat("e", 64)
+	slots := []testSlot{{pid: 10, status: 1, total: []uint64{100}}, {pid: 20, status: 1, total: []uint64{1000}}}
+	tests := []struct {
+		name      string
+		processes func(t *testing.T, root string)
+		pod       func() *corev1.Pod
+		want      uint64
+	}{
+		{
+			name:      "process without a context keeps its slot",
+			processes: func(t *testing.T, root string) { fakeProcess(t, root, 2020, "2020\t20", mine) },
+			want:      1100,
+		},
+		{
+			name: "zombie does not keep the slot",
+			processes: func(t *testing.T, root string) {
+				fakeProcess(t, root, 2020, "2020\t20", mine)
+				writeStatus(t, root, 2020, "2020\t20", "Z (zombie)", 1)
+			},
+			want: 100,
+		},
+		{
+			name: "zombie leader with running threads keeps the slot",
+			processes: func(t *testing.T, root string) {
+				fakeProcess(t, root, 2020, "2020\t20", mine)
+				writeStatus(t, root, 2020, "2020\t20", "Z (zombie)", 3)
+			},
+			want: 1100,
+		},
+		{
+			name: "same PID in another container of the Pod does not keep the slot",
+			processes: func(t *testing.T, root string) {
+				fakeProcess(t, root, 2020, "2020\t20", fmt.Sprintf(podCgroupFmt, testPodUID, otherCID))
+			},
+			pod:  func() *corev1.Pod { return testPod(otherCID) },
+			want: 100,
+		},
+		{
+			name: "same PID in the Pod sandbox does not keep the slot",
+			processes: func(t *testing.T, root string) {
+				fakeProcess(t, root, 2020, "2020\t20", fmt.Sprintf(podCgroupFmt, testPodUID, sandboxCID))
+			},
+			want: 100,
+		},
+		{
+			name: "same PID in another Pod does not keep the slot",
+			processes: func(t *testing.T, root string) {
+				fakeProcess(t, root, 2020, "2020\t20", fmt.Sprintf(podCgroupFmt, otherPodUID, testCID))
+			},
+			want: 100,
+		},
+		{
+			name: "container that does not run keeps no slot",
+			pod: func() *corev1.Pod {
+				pod := testPod()
+				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
+				return pod
+			},
+			want: 100,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			fakeProcess(t, root, 1010, "1010\t10", mine)
+			if tt.processes != nil {
+				tt.processes(t, root)
+			}
+			pod := testPod()
+			if tt.pod != nil {
+				pod = tt.pod()
+			}
+			calls := 0
+			inv := NewProcessInventoryForTest(gpus(&calls, map[string][]uint32{testGPU: {1010}}), root)
+			live, err := inv.LiveUsage(v1Usage([]string{testGPU}, slots...), pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := live.DeviceMemoryTotal(0); got != tt.want {
+				t.Errorf("DeviceMemoryTotal = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// When procfs cannot show whether the container still runs a process with the
+// slot's PID, every slot stays counted.
+func TestLiveUsageKeepsSlotsWithoutContainerProcesses(t *testing.T) {
+	slots := []testSlot{{pid: 10, status: 1, total: []uint64{100}}, {pid: 20, status: 1, total: []uint64{1000}}}
+	tests := []struct {
+		name string
+		pod  func() *corev1.Pod
+	}{
+		{name: "no process of the running container in procfs", pod: func() *corev1.Pod { return testPod() }},
+		{name: "container missing from the Pod status", pod: func() *corev1.Pod {
+			pod := testPod()
+			pod.Status.ContainerStatuses = nil
+			return pod
+		}},
+		{name: "no Pod", pod: func() *corev1.Pod { return nil }},
+		{name: "unknown runtime ID", pod: func() *corev1.Pod {
+			pod := testPod()
+			pod.Status.ContainerStatuses[0].ContainerID = "containerd://not-an-id"
+			return pod
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			// A process outside Kubernetes and the sandbox share the PIDs.
+			fakeProcess(t, root, 10, "10", "0::/system.slice/cron.service\n")
+			fakeProcess(t, root, 3030, "3030\t20", fmt.Sprintf(podCgroupFmt, testPodUID, strings.Repeat("e", 64)))
+			calls := 0
+			inv := NewProcessInventoryForTest(gpus(&calls, map[string][]uint32{testGPU: nil}), root)
+			live, err := inv.LiveUsage(v1Usage([]string{testGPU}, slots...), tt.pod())
+			if err == nil {
+				t.Fatal("LiveUsage returned no error")
+			}
+			if got := live.DeviceMemoryTotal(0); got != 1100 {
+				t.Errorf("DeviceMemoryTotal = %d, want 1100", got)
+			}
+		})
+	}
+}
+
+func TestTaskExited(t *testing.T) {
+	tests := []struct {
+		status string
+		want   bool
+	}{
+		{status: "State:\tS (sleeping)\nThreads:\t1\n", want: false},
+		{status: "State:\tZ (zombie)\nThreads:\t1\n", want: true},
+		{status: "State:\tX (dead)\nThreads:\t0\n", want: true},
+		{status: "State:\tZ (zombie)\nThreads:\t4\n", want: false},
+		{status: "State:\tZ (zombie)\n", want: false},
+		{status: "Threads:\t1\n", want: false},
+	}
+	for _, tt := range tests {
+		if got := taskExited([]byte(tt.status)); got != tt.want {
+			t.Errorf("taskExited(%q) = %v, want %v", tt.status, got, tt.want)
+		}
 	}
 }

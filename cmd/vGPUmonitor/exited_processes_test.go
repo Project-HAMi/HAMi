@@ -35,6 +35,9 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
+// testContainerID is the runtime ID of the "main" container.
+const testContainerID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 // v1Region returns a v1 shared region on one GPU whose slots hold the given
 // device memory, keyed by container PID.
 func v1Region(uuid string, used map[int32]uint64) []byte {
@@ -68,6 +71,11 @@ func collectMemoryUsed(t *testing.T, info nvidia.UsageInfo) float64 {
 			Labels:    map[string]string{util.AssignedNodeAnnotations: nodeName},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:        "main",
+			ContainerID: "containerd://" + testContainerID,
+			State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}},
 	}
 	podInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(pod), 0).Core().V1().Pods()
 	if err := podInformer.Informer().GetIndexer().Add(pod); err != nil {
@@ -108,7 +116,7 @@ func TestCollectPodAndContainerInfoLeavesOutExitedProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	cgroup := "0::/kubepods.slice/kubepods-pod11111111_2222_3333_4444_555555555555.slice/cri-containerd-" +
-		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope\n"
+		testContainerID + ".scope\n"
 	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte(cgroup), 0o644); err != nil {
 		t.Fatal(err)
 	}

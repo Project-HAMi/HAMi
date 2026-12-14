@@ -111,8 +111,7 @@ func (s Spec) counted(status, pid int32) bool {
 }
 
 // BusyProcesses returns the container PIDs of the slots in use that report
-// device memory or SM utilization. A process only has either while it holds a
-// CUDA context, so NVML lists every one of them that is still running.
+// device memory or SM utilization, the only slots that add to the totals.
 func (s Spec) BusyProcesses() []int32 {
 	var pids []int32
 	for _, p := range s.activeProcs() {
