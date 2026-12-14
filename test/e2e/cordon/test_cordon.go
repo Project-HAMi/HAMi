@@ -149,7 +149,10 @@ var _ = ginkgo.Describe("device cordon", func() {
 				selector := fmt.Sprintf("involvedObject.name=%s,involvedObject.uid=%s", name, created.UID)
 				ginkgo.DeferCleanup(func() { remove(name) })
 
-				var allocated string
+				// every GPU on the node must be turned away for the cordon, not just
+				// some, e.g. "4/4 CardCordoned"
+				allCordoned := fmt.Sprintf("%d/%d CardCordoned", len(ids), len(ids))
+				var allocated, last string
 				gomega.Eventually(func() bool {
 					p, err := clientSet.CoreV1().Pods(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -159,12 +162,15 @@ var _ = ginkgo.Describe("device cordon", func() {
 					events, err := clientSet.CoreV1().Events(namespace).List(context.TODO(), metav1.ListOptions{FieldSelector: selector})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					for _, e := range events.Items {
-						if strings.Contains(e.Message, "CardCordoned") {
+						last = e.Message
+						if strings.Contains(e.Message, allCordoned) {
 							return true
 						}
 					}
 					return false
-				}, 2*time.Minute, 2*time.Second).Should(gomega.BeTrue(), "the scheduler neither allocated nor rejected %s", name)
+				}, 2*time.Minute, 2*time.Second).Should(gomega.BeTrue(), func() string {
+					return fmt.Sprintf("the scheduler neither allocated %s nor rejected it with %s, last event: %q", name, allCordoned, last)
+				})
 				if allocated == "" {
 					// a rejected pod keeps retrying, drop it before it grabs the GPU we free next
 					remove(name)
@@ -189,7 +195,8 @@ var _ = ginkgo.Describe("device cordon", func() {
 			accepted := func(allocated string) bool { return allocated != "" }
 
 			ginkgo.It("keeps pods off cordoned GPUs and back on uncordoned ones", func() {
-				// stray spaces, empty entries and an unknown id, like a hand-written value
+				// stray spaces, empty entries and an unknown id, like a hand-written value.
+				// place only counts a rejection that names every GPU as cordoned.
 				cordon(clientSet, nodeName, " "+strings.Join(ids, " , ,")+" ,not-a-gpu,")
 				until("all-cordoned", rejected)
 
