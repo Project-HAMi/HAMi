@@ -46,6 +46,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
 func resetSuperpodTestDevices(t *testing.T) {
@@ -483,6 +484,19 @@ func TestCountFittingPods(t *testing.T) {
 
 		assert.Equal(t, int64(3), count(t, node, pod))
 		assert.Equal(t, int64(0), node.Devices.DeviceLists[0].Device.Used)
+	})
+
+	t.Run("unhealthy devices do not contribute superpod capacity", func(t *testing.T) {
+		node := makeNodeUsageWithPhysicalCount("n1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 2, 10, 0)
+		node.Devices.DeviceLists[1].Device.Health = false
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		capacity := count(t, node, pod)
+		nodes := map[string]*NodeUsage{"n1": node}
+		failed := map[string]string{}
+		ctx := &superpodContext{totalPods: 4, superpodCapacities: map[string]int64{"sp-1": capacity}}
+		(&Scheduler{}).rejectNodesBySuperpod(ctx, pod, &nodes, failed)
+		assert.Equal(t, capacity, int64(3))
+		assert.Equal(t, failed["n1"], common.SuperpodInsufficientCapacity)
 	})
 
 	t.Run("rejects aggregate shares that cannot satisfy one complete pod", func(t *testing.T) {
@@ -1976,4 +1990,52 @@ func TestApplySuperpodFilter_AnchoredRejectsOtherSuperpods(t *testing.T) {
 	assert.Assert(t, nodes["n-sp1"] != nil)
 	assert.Equal(t, common.SuperpodMismatch, failed["n-sp2"])
 	assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+}
+
+// Inventory values are produced by NVIDIA getAPIDevices with mocked NVML and
+// device-plugin health states, then encoded by device.MarshalNodeDevices.
+func TestFilterSuperpodRejectsUnhealthyCapacity(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "superpod-health", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	pods := []*corev1.Pod{pod}
+	for i := 1; i < 4; i++ {
+		replica := pod.DeepCopy()
+		replica.Name = fmt.Sprintf("worker-%d", i)
+		replica.UID = types.UID(fmt.Sprintf("worker-%d-uid", i))
+		pods = append(pods, replica)
+	}
+	s := schedulerWithPods(t, pods...)
+	t.Cleanup(s.Stop)
+	previousClient := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+	s.superpodInformersSynced = true
+	bad := makeNodeWithLabels("bad", map[string]string{util.SuperPodIDLabel: "bad-sp"})
+	good := makeNodeWithLabels("good", map[string]string{util.SuperPodIDLabel: "good-sp"})
+	bad.Annotations = map[string]string{nvidia.RegisterAnnos: `[{"id":"GPU-bad-0","count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-bad-1","index":1,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4"}]`}
+	good.Annotations = map[string]string{nvidia.RegisterAnnos: `[{"id":"GPU-good-0","count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-good-1","index":1,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-good-2","index":2,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true}]`}
+	bad.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("10")}
+	good.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("30")}
+	s.nodeLister = newTestNodeLister(t, bad, good)
+	backend := device.GetDevices()[nvidia.NvidiaGPUDevice]
+	for _, node := range []*corev1.Node{bad, good} {
+		infos, err := backend.GetNodeDevices(*node)
+		assert.NilError(t, err)
+		values := make([]device.DeviceInfo, 0, len(infos))
+		for _, info := range infos {
+			values = append(values, *info)
+		}
+		s.addNode(node.Name, &device.NodeInfo{ID: node.Name, Node: node, Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: values}})
+	}
+	names := []string{bad.Name, good.Name}
+	for _, replica := range pods {
+		result, err := s.Filter(extenderv1.ExtenderArgs{Pod: replica, NodeNames: &names})
+		assert.NilError(t, err)
+		assert.Assert(t, result.NodeNames != nil, "replica %s was not scheduled: %v", replica.Name, result.FailedNodes)
+		assert.DeepEqual(t, *result.NodeNames, []string{good.Name})
+		replica.Spec.NodeName = good.Name
+	}
 }
