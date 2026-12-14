@@ -205,7 +205,8 @@ func containerIndex(pod *corev1.Pod, name string) int {
 
 // registeredMemoryMB returns the memory this plugin published for a card, which
 // is what the scheduler sized a percentage request against, oversubscription
-// included.
+// included. A card whose memory NVML cannot report, such as GB10, registered
+// preConfiguredDeviceMemory instead, so that is the total here too.
 func (plugin *NvidiaDevicePlugin) registeredMemoryMB(uuid string) (int64, bool) {
 	if plugin.rm == nil {
 		return 0, false
@@ -215,6 +216,9 @@ func (plugin *NvidiaDevicePlugin) registeredMemoryMB(uuid string) (int64, bool) 
 		return 0, false
 	}
 	total := int64(card.TotalMemory / 1024 / 1024)
+	if card.TotalMemory == 0 && plugin.schedulerConfig.PreConfiguredDeviceMemory != nil && *plugin.schedulerConfig.PreConfiguredDeviceMemory > 0 {
+		total = *plugin.schedulerConfig.PreConfiguredDeviceMemory
+	}
 	if plugin.schedulerConfig.DeviceMemoryScaling != nil && *plugin.schedulerConfig.DeviceMemoryScaling != 1 {
 		total = int64(float64(total) * *plugin.schedulerConfig.DeviceMemoryScaling)
 	}
