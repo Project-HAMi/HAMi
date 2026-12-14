@@ -1992,8 +1992,8 @@ func TestApplySuperpodFilter_AnchoredRejectsOtherSuperpods(t *testing.T) {
 	assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
 }
 
-// Inventory values are produced by NVIDIA getAPIDevices with mocked NVML and
-// device-plugin health states, then encoded by device.MarshalNodeDevices.
+// The hand-written inventory fixtures use the NVIDIA registration format and
+// include both healthy and unhealthy devices.
 func TestFilterSuperpodRejectsUnhealthyCapacity(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	pod := makeGPUPod("worker", "superpod-health", "task", 1)
