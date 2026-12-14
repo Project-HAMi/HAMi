@@ -41,14 +41,16 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: create a kind cluster with a worker
+      - name: create a kind cluster with two workers
         run: |
           go install sigs.k8s.io/kind@${KIND_VERSION}
+          # the AMD mock takes the first worker, the NVIDIA one the second
           cat <<YAML | "$(go env GOPATH)/bin/kind" create cluster --name hami-amd --config -
           kind: Cluster
           apiVersion: kind.x-k8s.io/v1alpha4
           nodes:
             - role: control-plane
+            - role: worker
             - role: worker
           YAML
 

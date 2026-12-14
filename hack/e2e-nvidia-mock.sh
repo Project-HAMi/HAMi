@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Registers fake NVIDIA GPUs on one worker node and runs the device cordon specs,
-# which read the scheduler decision from the pod and need no hardware. They also
-# cover AMD when hack/e2e-amd-mock.sh registered fake AMD GPUs before.
-# Needs a cluster with HAMi installed. Usage: hack/e2e-nvidia-mock.sh [kubeconfig]
+# Fakes four NVIDIA GPUs on one worker node and runs the cordon specs, no GPU
+# needed. Covers AMD too if hack/e2e-amd-mock.sh ran before.
+# Needs HAMi installed. Usage: hack/e2e-nvidia-mock.sh [kubeconfig]
+#
+# Uses a worker without fake AMD GPUs. The AMD backend reloads its node on every
+# sync, which would also refresh the NVIDIA cordon and hide a stale cache.
 
 set -o errexit
 set -o nounset
@@ -26,10 +28,15 @@ KUBE_CONF=${1:-"${HOME}/.kube/config"}
 REPO_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
 cd "${REPO_ROOT}"
 
-NODE=$(kubectl --kubeconfig "${KUBE_CONF}" get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[0].metadata.name}')
+NODE=$(kubectl --kubeconfig "${KUBE_CONF}" get nodes -l '!node-role.kubernetes.io/control-plane' -o json |
+  jq -r '[.items[] | select(.metadata.annotations["hami.io/node-amd-register"] == null)][0].metadata.name // empty')
+if [ -z "${NODE}" ]; then
+  echo "Error: every worker has fake AMD GPUs, add a worker for the NVIDIA ones" >&2
+  exit 1
+fi
 echo "Registering four fake NVIDIA GPUs on ${NODE}"
 
-# 24 GiB each, split ten ways, like the default deviceSplitCount.
+# 24 GiB each, split 10 ways like the default deviceSplitCount
 DEVICES=$(jq -nc '[range(4) | {
   id: "GPU-nvmock-\(.)", index: ., count: 10, devmem: 24576, devcore: 100,
   type: "NVIDIA-NVIDIA GeForce RTX 3090", numa: 0, mode: "hami-core", health: true}]')

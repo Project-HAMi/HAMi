@@ -36,16 +36,19 @@ import (
 	"github.com/Project-HAMi/HAMi/test/utils"
 )
 
-const cordonAnnotation = "hami.io/device-cordon"
+const (
+	cordonAnnotation   = "hami.io/device-cordon"
+	nodeLockAnnotation = "hami.io/mutex.lock"
+)
 
-// vendor names the annotations and resource prefix of one backend that honors the cordon.
+// vendor is one GPU backend that honors the cordon.
 type vendor struct {
 	name, register, allocated, prefix string
 }
 
-// The specs run for every vendor some node registered GPUs for, real or mocked
-// (hack/e2e-nvidia-mock.sh, hack/e2e-amd-mock.sh), and skip the others. They read
-// the scheduler's decision from the pod, so no container has to start.
+// Specs run for each vendor with GPUs on some node, real or mocked, and skip
+// the rest. They read the scheduler decision off the pod, only the running pod
+// spec starts a container.
 var vendors = []vendor{
 	{"nvidia", "hami.io/node-nvidia-register", "hami.io/vgpu-devices-allocated", "nvidia.com"},
 	{"amd", "hami.io/node-amd-register", "hami.io/amd-devices-allocated", "amd.com"},
@@ -59,7 +62,7 @@ var _ = ginkgo.Describe("device cordon", func() {
 				clientSet *kubernetes.Clientset
 				nodeName  string
 				ids       []string
-				// the cordon an operator had set on the node before the run
+				// cordon value from before the run, put back at the end
 				previous string
 			)
 
@@ -96,7 +99,7 @@ var _ = ginkgo.Describe("device cordon", func() {
 				})
 			})
 
-			// remove deletes a pod the spec placed, if it still exists.
+			// remove deletes a pod if it still exists.
 			remove := func(name string) {
 				err := clientSet.CoreV1().Pods(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
 				if !apierrors.IsNotFound(err) {
@@ -104,11 +107,9 @@ var _ = ginkgo.Describe("device cordon", func() {
 				}
 			}
 
-			// place creates a pod with a small share of one GPU, so pods other specs
-			// left behind cannot crowd it out, and waits until the scheduler allocates
-			// it or rejects it for CardCordoned. It returns the allocation, or "".
-			// Node affinity keeps the pod on the cordoned node; spec.nodeName would
-			// skip the scheduler.
+			// place creates a pod asking for a small slice of one GPU and waits for an
+			// allocation or a CardCordoned event. Returns the allocation, or "".
+			// Affinity pins it to our node, nodeName would skip the scheduler.
 			place := func(name string) string {
 				pod := &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
@@ -158,52 +159,119 @@ var _ = ginkgo.Describe("device cordon", func() {
 					return false
 				}, 2*time.Minute, 2*time.Second).Should(gomega.BeTrue(), "the scheduler neither allocated nor rejected %s", name)
 				if allocated == "" {
-					// A rejected pod stays pending and the scheduler retries it, so once
-					// the next step lifts part of the cordon it would take a share of the
-					// free GPU and could crowd out the pod that step places.
+					// a rejected pod keeps retrying, drop it before it grabs the GPU we free next
 					remove(name)
 				}
 				return allocated
 			}
-			// until places new pods until want accepts the allocation. The scheduler
-			// learns of a cordon from a node watch, so a pod created right after the
-			// patch may still see the old state; a few attempts absorb that delay.
-			until := func(prefix string, want func(allocated string) bool) string {
+			// until places pods until want is happy. The scheduler sees the cordon
+			// through a node watch, so the first pod after a patch may still miss it.
+			// Returns the name of the pod that made it and its allocation.
+			until := func(prefix string, want func(allocated string) bool) (string, string) {
 				for i := 1; ; i++ {
-					allocated := place(fmt.Sprintf("%s-%d", prefix, i))
+					name := fmt.Sprintf("%s-%d", prefix, i)
+					allocated := place(name)
 					if want(allocated) {
-						return allocated
+						return name, allocated
 					}
 					gomega.Expect(i).To(gomega.BeNumerically("<", 5), "the scheduler still ignores the cordon after %d pods", i)
-					remove(fmt.Sprintf("%s-%d", prefix, i))
+					remove(name)
 				}
 			}
+			rejected := func(allocated string) bool { return allocated == "" }
+			accepted := func(allocated string) bool { return allocated != "" }
 
 			ginkgo.It("keeps pods off cordoned GPUs and back on uncordoned ones", func() {
-				// stray spaces and empty entries, as an operator may write them by hand
-				cordon(clientSet, nodeName, " "+strings.Join(ids, " , ,")+" ,")
-				until("all-cordoned", func(allocated string) bool { return allocated == "" })
+				// stray spaces, empty entries and an unknown id, like a hand-written value
+				cordon(clientSet, nodeName, " "+strings.Join(ids, " , ,")+" ,not-a-gpu,")
+				until("all-cordoned", rejected)
 
 				free := ids[len(ids)-1]
 				cordon(clientSet, nodeName, strings.Join(ids[:len(ids)-1], ","))
-				got := until("one-free", func(allocated string) bool { return allocated != "" })
+				_, got := until("one-free", accepted)
+				gomega.Expect(got).To(gomega.HavePrefix(free + ","))
+			})
+
+			ginkgo.It("leaves a running pod alone when its GPU gets cordoned", func() {
+				cordon(clientSet, nodeName, "")
+				// no device plugin here to free HAMi's node lock after a bind, so
+				// a lock left by an earlier pod would hold this bind for minutes
+				setAnnotation(clientSet, nodeName, nodeLockAnnotation, "")
+				name, got := until("running", accepted)
+				var before *corev1.Pod
+				gomega.Eventually(func(g gomega.Gomega) {
+					p, err := clientSet.CoreV1().Pods(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					g.Expect(p.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+					before = p
+				}, 2*time.Minute, 2*time.Second).Should(gomega.Succeed())
+
+				cordon(clientSet, nodeName, strings.Join(ids, ","))
+				until("next-to-running", rejected)
+				gomega.Consistently(func(g gomega.Gomega) {
+					p, err := clientSet.CoreV1().Pods(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					g.Expect(p.UID).To(gomega.Equal(before.UID))
+					g.Expect(p.Status.Phase).To(gomega.Equal(corev1.PodRunning))
+					g.Expect(p.Status.ContainerStatuses[0].RestartCount).To(gomega.BeZero())
+					g.Expect(p.Annotations[v.allocated]).To(gomega.Equal(got))
+				}, 15*time.Second, 3*time.Second).Should(gomega.Succeed())
+			})
+
+			ginkgo.It("keeps the cordon after the scheduler restarts", func() {
+				cordon(clientSet, nodeName, strings.Join(ids, ","))
+				restartScheduler(clientSet)
+				until("restarted", rejected)
+
+				free := ids[0]
+				cordon(clientSet, nodeName, strings.Join(ids[1:], ","))
+				_, got := until("restarted-free", accepted)
 				gomega.Expect(got).To(gomega.HavePrefix(free + ","))
 			})
 		})
 	}
 })
 
-// cordon sets the node's cordon annotation, or removes it when value is empty.
+// cordon sets the cordon annotation, or removes it when value is empty.
 func cordon(clientSet *kubernetes.Clientset, node, value string) {
+	setAnnotation(clientSet, node, cordonAnnotation, value)
+}
+
+// setAnnotation sets a node annotation, or removes it when value is empty.
+func setAnnotation(clientSet *kubernetes.Clientset, node, key, value string) {
 	encoded := "null"
 	if value != "" {
 		raw, err := json.Marshal(value)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		encoded = string(raw)
 	}
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, cordonAnnotation, encoded)
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, key, encoded)
 	_, err := clientSet.CoreV1().Nodes().Patch(context.TODO(), node, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+// restartScheduler deletes the scheduler pods and waits for new ones to be ready.
+func restartScheduler(clientSet *kubernetes.Clientset) {
+	ns := envOr("HAMI_NAMESPACE", utils.GPUNameSpace)
+	opts := metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=hami-scheduler"}
+	pods, err := clientSet.CoreV1().Pods(ns).List(context.TODO(), opts)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(pods.Items).NotTo(gomega.BeEmpty(), "no scheduler pod in %s", ns)
+	old := map[types.UID]bool{}
+	for _, p := range pods.Items {
+		old[p.UID] = true
+		gomega.Expect(clientSet.CoreV1().Pods(ns).Delete(context.TODO(), p.Name, metav1.DeleteOptions{})).To(gomega.Succeed())
+	}
+	gomega.Eventually(func(g gomega.Gomega) {
+		pods, err := clientSet.CoreV1().Pods(ns).List(context.TODO(), opts)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(pods.Items).NotTo(gomega.BeEmpty())
+		for _, p := range pods.Items {
+			g.Expect(old).NotTo(gomega.HaveKey(p.UID), "old scheduler pod %s still there", p.Name)
+			g.Expect(p.Status.Conditions).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", corev1.PodReady), gomega.HaveField("Status", corev1.ConditionTrue))))
+		}
+	}, 3*time.Minute, 2*time.Second).Should(gomega.Succeed())
 }
 
 func envOr(key, fallback string) string {
