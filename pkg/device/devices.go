@@ -242,6 +242,11 @@ type ContainerDeviceRequest struct {
 	TotalCoresreq int64
 }
 
+// ScoringResourceRequests resolves a request into the memory and cores booked by Fit.
+type ScoringResourceRequests interface {
+	ScoringResources(dev *DeviceUsage, request ContainerDeviceRequest) (memory, cores int64)
+}
+
 // CoreMaskAccounting is implemented by backends whose Usedcores values are
 // bit masks rather than additive core counts.
 type CoreMaskAccounting interface {

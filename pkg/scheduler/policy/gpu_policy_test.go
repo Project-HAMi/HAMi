@@ -1002,6 +1002,7 @@ func TestLessTrimsThePolicy(t *testing.T) {
 }
 
 func TestComputeScoreAMDCoreRequest(t *testing.T) {
+	registerAMDScoring(t)
 	for _, tc := range []struct {
 		name                   string
 		memory, percent, cores int64

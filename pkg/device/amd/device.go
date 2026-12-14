@@ -526,13 +526,7 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
 		}
-		memReq := k.Memreq
-		if memReq <= 0 && k.MemPercentagereq > 0 && dev.Totalmem > 0 {
-			memReq = max(dev.Totalmem*k.MemPercentagereq/100, 1)
-		}
-		if memReq <= 0 && dev.Totalmem > 0 {
-			memReq = dev.Totalmem
-		}
+		memReq := requestedMemory(dev, k)
 		// topology mode collects more candidates than it allocates, so a candidate is
 		// checked alone here and combinations are checked as a whole below.
 		quotaDevs := tmpDevs
@@ -784,6 +778,23 @@ func bestInGroup(byID map[string]*device.DeviceUsage, group device.ContainerDevi
 	}
 	walk(0, 0, 0)
 	return best, bestScore
+}
+
+func requestedMemory(dev *device.DeviceUsage, request device.ContainerDeviceRequest) int64 {
+	mem := request.Memreq
+	if mem <= 0 && request.MemPercentagereq > 0 && dev.Totalmem > 0 {
+		mem = max(dev.Totalmem*request.MemPercentagereq/100, 1)
+	}
+	if mem <= 0 && dev.Totalmem > 0 {
+		mem = dev.Totalmem
+	}
+	return mem
+}
+
+// ScoringResources returns the memory and CUs AMD Fit would book.
+func (amddevice *AMDDevices) ScoringResources(dev *device.DeviceUsage, request device.ContainerDeviceRequest) (int64, int64) {
+	mem := requestedMemory(dev, request)
+	return mem, RequestedCores(dev, mem, request.Coresreq)
 }
 
 // RequestedCores resolves an AMD core percentage to the compute units booked by Fit.

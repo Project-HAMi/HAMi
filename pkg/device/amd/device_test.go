@@ -1496,3 +1496,11 @@ func TestRequestedCoresForPartialMemoryWithoutCoreLimit(t *testing.T) {
 	dev := &device.DeviceUsage{Totalmem: 1000, Totalcore: 80}
 	assert.Equal(t, RequestedCores(dev, 500, 0), int64(0))
 }
+
+func TestScoringResourcesResolvesMemoryAndCores(t *testing.T) {
+	backend := InitAMDGPUDevice(AMDConfig{})
+	card := &device.DeviceUsage{Totalmem: 1000, Totalcore: 80}
+	memory, cores := backend.ScoringResources(card, device.ContainerDeviceRequest{MemPercentagereq: 25, Coresreq: 50})
+	assert.Equal(t, memory, int64(250))
+	assert.Equal(t, cores, int64(40))
+}
