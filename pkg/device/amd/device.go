@@ -551,24 +551,11 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 			continue
 		}
 
-		coreReq := int64(0)
-		if k.Coresreq > 0 {
-			if dev.Totalcore <= 0 {
-				reason[common.CardInsufficientCore]++
-				continue
-			}
-			coreReq = dev.Totalcore * k.Coresreq / 100
-			coreReq = max(coreReq, 1)
-			// RDNA applies the CU mask per WGP, so the device plugin hands out
-			// whole WGPs; account for the same count.
-			if unit := cuPerWGP(dev.CustomInfo); unit > 1 {
-				coreReq = min((coreReq+unit-1)/unit*unit, dev.Totalcore)
-			}
-			coreReq = min(coreReq, dev.Totalcore)
-		} else if dev.Totalmem > 0 && memReq >= dev.Totalmem {
-			// Memreq omitted or zero means whole-card memory; treat core request as whole-card as well.
-			coreReq = dev.Totalcore
+		if k.Coresreq > 0 && dev.Totalcore <= 0 {
+			reason[common.CardInsufficientCore]++
+			continue
 		}
+		coreReq := RequestedCores(dev, memReq, k.Coresreq)
 		if dev.Totalcore-dev.Usedcores < coreReq {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coreReq)
@@ -799,8 +786,24 @@ func bestInGroup(byID map[string]*device.DeviceUsage, group device.ContainerDevi
 	return best, bestScore
 }
 
-// cuPerWGP returns how many CUs the device plugin allocates together, as
-// published in the registration custominfo; 1 when absent.
+// RequestedCores resolves an AMD core percentage to the compute units booked by Fit.
+// memReq is the resolved memory request in MB.
+func RequestedCores(dev *device.DeviceUsage, memReq, coresReq int64) int64 {
+	if coresReq > 0 {
+		cores := max(dev.Totalcore*coresReq/100, 1)
+		// RDNA reserves whole WGPs.
+		if unit := cuPerWGP(dev.CustomInfo); unit > 1 {
+			cores = min((cores+unit-1)/unit*unit, dev.Totalcore)
+		}
+		return min(cores, dev.Totalcore)
+	}
+	if dev.Totalmem > 0 && memReq >= dev.Totalmem {
+		return dev.Totalcore
+	}
+	return 0
+}
+
+// cuPerWGP returns the number of CUs allocated together, or 1 when absent.
 func cuPerWGP(info map[string]any) int64 {
 	if v, ok := info["cuPerWGP"].(float64); ok && v > 1 && v < math.MaxInt64 && v == math.Trunc(v) {
 		return int64(v)

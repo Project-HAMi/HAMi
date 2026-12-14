@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	"k8s.io/klog/v2"
@@ -214,7 +215,18 @@ func (ds *DeviceListsScore) ComputeScore(requests device.ContainerDeviceRequests
 		}
 
 		request += 1
-		core += container.Coresreq
+		if container.Type == amd.AMDDevice {
+			memReq := container.Memreq
+			if memReq <= 0 && container.MemPercentagereq > 0 && ds.Device.Totalmem > 0 {
+				memReq = max(ds.Device.Totalmem*container.MemPercentagereq/100, 1)
+			}
+			if memReq <= 0 && ds.Device.Totalmem > 0 {
+				memReq = ds.Device.Totalmem
+			}
+			core += amd.RequestedCores(ds.Device, memReq, container.Coresreq)
+		} else {
+			core += container.Coresreq
+		}
 		// Size the request from Memreq first and fall back to the percentage
 		// only when Memreq is unset, matching how the backends that carry a
 		// real memory percentage resolve it in Fit (nvidia, ascend, cambricon,
