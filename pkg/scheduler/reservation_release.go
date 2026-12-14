@@ -93,31 +93,77 @@ func schedulingFailureReported(oldPod, newPod *corev1.Pod) bool {
 		!oldCond.LastProbeTime.Equal(&newCond.LastProbeTime)
 }
 
+// bindCleanupRevealedFailure reports whether an update removed the in-flight
+// allocating marker from an unbound pod that already carries a
+// PodScheduled=False condition for the same Filter allocation (for example,
+// when kube-scheduler timed out /bind before Bind's cleanup patch landed).
+func bindCleanupRevealedFailure(oldPod, newPod *corev1.Pod) bool {
+	if oldPod == nil || newPod.Spec.NodeName != "" {
+		return false
+	}
+	if oldPod.Annotations[util.DeviceBindPhase] != util.DeviceBindAllocating ||
+		newPod.Annotations[util.DeviceBindPhase] != "" {
+		return false
+	}
+	if reservationKey(oldPod) != reservationKey(newPod) {
+		return false
+	}
+	newCond := podScheduledCondition(newPod)
+	return newCond != nil && newCond.Status == corev1.ConditionFalse
+}
+
 // releaseOnSchedulingFailureLocked releases pod's reservation when an update
 // reports that kube-scheduler gave up the cycle it was made for. It reports
 // whether it handled the update. Callers hold allocLock.
 func (s *Scheduler) releaseOnSchedulingFailureLocked(oldPod, newPod *corev1.Pod) bool {
-	if !schedulingFailureReported(oldPod, newPod) ||
+	if (!schedulingFailureReported(oldPod, newPod) && !bindCleanupRevealedFailure(oldPod, newPod)) ||
 		newPod.Annotations[util.DeviceBindPhase] == util.DeviceBindAllocating {
 		return false
 	}
-	if write, pending := s.filterWrites[newPod.UID]; pending && !write.shownBy(newPod) {
+	return s.releaseFailedAllocationLocked(newPod)
+}
+
+// releaseFailedAllocationLocked drops pod's cached device and quota
+// reservations, marks the allocation released, and schedules annotation
+// cleanup unless a newer Filter write is pending. Callers hold allocLock.
+func (s *Scheduler) releaseFailedAllocationLocked(pod *corev1.Pod) bool {
+	if write, pending := s.filterWrites[pod.UID]; pending && !write.shownBy(pod) {
 		// The update does not show this replica's newer Filter yet, so the
 		// failure it reports is from an earlier cycle.
 		return false
 	}
-	if pi, ok := s.podManager.TakeAndDeletePod(newPod); ok {
-		s.quotaManager.RmUsage(newPod, pi.Devices)
-		delete(s.refitWrites, newPod.UID)
-		delete(s.filterWrites, newPod.UID)
+	alreadyReleased := s.reservationReleased(pod)
+	if pi, ok := s.podManager.TakeAndDeletePod(pod); ok {
+		s.quotaManager.RmUsage(pod, pi.Devices)
+		delete(s.refitWrites, pod.UID)
+		delete(s.filterWrites, pod.UID)
 		klog.InfoS("Released device reservation of a pod that was not bound",
-			"pod", klog.KObj(newPod), "node", pi.NodeID, "reason", "SchedulingFailed")
+			"pod", klog.KObj(pod), "node", pi.NodeID, "reason", "SchedulingFailed")
+	} else if alreadyReleased {
+		return true
 	}
 	// Also when not cached, as on a replica that started after the Filter:
 	// the allocation is just as dead, so do not add it.
-	s.markReservationReleased(newPod.UID, reservationKey(newPod))
-	s.clearReleasedAllocation(newPod)
+	s.markReservationReleased(pod.UID, reservationKey(pod))
+	s.clearReleasedAllocation(pod)
 	return true
+}
+
+// releaseReservationAfterBindCleanup reconciles an unbound pod whose
+// PodScheduled=False condition was recorded while DeviceBindAllocating was
+// still present on the pod.
+func (s *Scheduler) releaseReservationAfterBindCleanup(pod *corev1.Pod) {
+	if pod == nil || pod.Spec.NodeName != "" ||
+		pod.Annotations[util.DeviceBindPhase] == util.DeviceBindAllocating {
+		return
+	}
+	cond := podScheduledCondition(pod)
+	if cond == nil || cond.Status != corev1.ConditionFalse {
+		return
+	}
+	s.allocLock.Lock()
+	defer s.allocLock.Unlock()
+	s.releaseFailedAllocationLocked(pod)
 }
 
 const (

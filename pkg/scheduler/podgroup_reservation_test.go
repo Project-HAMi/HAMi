@@ -910,26 +910,337 @@ func TestBindFailureAfterCommitPreservesBindPhaseAndReservation(t *testing.T) {
 }
 
 func TestFilterClearsStaleAllocatingBindPhase(t *testing.T) {
+	t.Run("removes stale allocating and bind-time keys with JSON Patch", func(t *testing.T) {
+		podA := gangPod("job-a", 1)
+		podA.Annotations = map[string]string{
+			util.DeviceBindPhase:     util.DeviceBindAllocating,
+			util.BindTimeAnnotations: "1716199327",
+		}
+		podB := gangPod("job-b", 1)
+		s, kubeClient, _ := setupGangBindScheduler(t, 1, podA, podB)
+
+		var sawJSONPatch atomic.Bool
+		kubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.(k8stesting.PatchAction).GetPatchType() == k8stypes.JSONPatchType {
+				sawJSONPatch.Store(true)
+			}
+			return false, nil, nil
+		})
+
+		require.True(t, gangFilter(t, s, podA))
+		require.True(t, sawJSONPatch.Load(), "Filter must use JSON Patch to remove stale bind markers")
+		requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 8192)
+
+		filteredPod := livePod(t, kubeClient, podA)
+		require.NotContains(t, filteredPod.Annotations, util.DeviceBindPhase)
+		require.NotContains(t, filteredPod.Annotations, util.BindTimeAnnotations)
+		require.Equal(t, gangNode, filteredPod.Labels[util.AssignedNodeAnnotations])
+
+		// A subsequent Permit timeout must now release podA's reservation and quota
+		// rather than being suppressed by the leftover allocating marker.
+		permitTimeout(t, s, kubeClient, podA)
+		_, stillHeld := s.podManager.GetPod(podA)
+		require.False(t, stillHeld)
+		requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 0)
+		require.True(t, gangFilter(t, s, podB))
+	})
+
+	t.Run("removes stale bind-time on pod with nil labels even if concurrently deleted", func(t *testing.T) {
+		podA := gangPod("job-a", 1)
+		podA.Labels = nil
+		podA.Annotations = map[string]string{
+			util.BindTimeAnnotations: "1716199327",
+		}
+		s, kubeClient, _ := setupGangBindScheduler(t, 1, podA)
+
+		// Remove bind-time on the live API object while the cached pod still has it
+		// to verify idempotent add+remove JSON Patch does not fail with missing path.
+		kubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.(k8stesting.PatchAction).GetPatchType() == k8stypes.JSONPatchType {
+				obj, err := kubeClient.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), podA.Namespace, podA.Name)
+				if err == nil {
+					cur := obj.(*corev1.Pod).DeepCopy()
+					delete(cur.Annotations, util.BindTimeAnnotations)
+					_ = kubeClient.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), cur, podA.Namespace)
+				}
+			}
+			return false, nil, nil
+		})
+
+		require.True(t, gangFilter(t, s, podA))
+		filteredPod := livePod(t, kubeClient, podA)
+		require.NotContains(t, filteredPod.Annotations, util.BindTimeAnnotations)
+		require.Equal(t, gangNode, filteredPod.Labels[util.AssignedNodeAnnotations])
+	})
+}
+
+func TestBindFailureReleasesReservationWhenPodScheduledFalseArrivesBeforeCleanup(t *testing.T) {
+	t.Run("Bind cleanup reconciles when PodScheduled=False arrived before cleanup finished", func(t *testing.T) {
+		podA := gangPod("job-a", 1)
+		podB := gangPod("job-b", 1)
+		s, kubeClient, factory := setupGangBindScheduler(t, 1, podA, podB)
+
+		// Simulate kube-scheduler timing out the /bind extender call (e.g. 30s)
+		// and writing PodScheduled=False while hami.io/bind-phase=allocating is
+		// still present, before Bind's failure cleanup runs.
+		kubeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "binding" {
+				return false, nil, nil
+			}
+			obj, err := kubeClient.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), podA.Namespace, podA.Name)
+			if err != nil {
+				return true, nil, err
+			}
+			allocatingPod := obj.(*corev1.Pod).DeepCopy()
+			failedPod := withSchedulingFailure(allocatingPod, "extender /bind timed out")
+			if err := kubeClient.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), failedPod, podA.Namespace); err != nil {
+				return true, nil, err
+			}
+			// Deliver the PodScheduled=False informer update while allocating is set;
+			// HAMi must ignore it until Bind's cleanup confirms the pod is unbound.
+			s.onUpdatePod(allocatingPod, failedPod)
+			_, heldWhileAllocating := s.podManager.GetPod(podA)
+			require.True(t, heldWhileAllocating, "reservation must stay held while allocating is still set")
+			requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 8192)
+			return true, nil, apierrors.NewTimeoutError("bind timed out", 1)
+		})
+
+		require.True(t, gangFilter(t, s, podA))
+		requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 8192)
+		require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Update(livePod(t, kubeClient, podA)))
+
+		res, err := s.Bind(extenderv1.ExtenderBindingArgs{
+			PodName:      podA.Name,
+			PodNamespace: podA.Namespace,
+			PodUID:       podA.UID,
+			Node:         gangNode,
+		})
+		require.NoError(t, err)
+		require.Contains(t, res.Error, "bind timed out")
+
+		afterBind := livePod(t, kubeClient, podA)
+		require.NotContains(t, afterBind.Annotations, util.DeviceBindPhase)
+		require.NotContains(t, afterBind.Annotations, util.BindTimeAnnotations)
+
+		// Even without any further PodScheduled=False status update or Filter retry,
+		// both podManager and quotaManager reservations must now be released.
+		_, stillHeld := s.podManager.GetPod(podA)
+		require.False(t, stillHeld, "podA device reservation must be released after cleanup when PodScheduled=False came first")
+		requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 0)
+		require.True(t, gangFilter(t, s, podB), "podB must fit once podA's reservation is released")
+	})
+
+	t.Run("standby informer releases on allocating-to-cleared transition for same allocation only", func(t *testing.T) {
+		podA := gangPod("job-a", 1)
+		s, kubeClient, _ := setupGangBindScheduler(t, 1, podA)
+		require.True(t, gangFilter(t, s, podA))
+		requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 8192)
+
+		filtered := livePod(t, kubeClient, podA)
+		allocatingFailed := withSchedulingFailure(filtered, "extender /bind timed out")
+		allocatingFailed.Annotations[util.DeviceBindPhase] = util.DeviceBindAllocating
+		allocatingFailed.Annotations[util.BindTimeAnnotations] = "100"
+
+		// Informer saw PodScheduled=False while allocating was still set -> ignored.
+		s.onUpdatePod(filtered, allocatingFailed)
+		_, stillHeld := s.podManager.GetPod(podA)
+		require.True(t, stillHeld)
+
+		// A newer Filter clearing allocating with a different AllocationID must NOT release.
+		refiltered := allocatingFailed.DeepCopy()
+		delete(refiltered.Annotations, util.DeviceBindPhase)
+		delete(refiltered.Annotations, util.BindTimeAnnotations)
+		refiltered.Annotations[util.AllocationIDAnnotation] = "newer-allocation-id"
+		require.False(t, bindCleanupRevealedFailure(allocatingFailed, refiltered))
+
+		// Bind cleanup removing allocating on the SAME allocation must release both reservations.
+		cleaned := allocatingFailed.DeepCopy()
+		delete(cleaned.Annotations, util.DeviceBindPhase)
+		delete(cleaned.Annotations, util.BindTimeAnnotations)
+		s.onUpdatePod(allocatingFailed, cleaned)
+
+		_, stillHeld = s.podManager.GetPod(podA)
+		require.False(t, stillHeld)
+		requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 0)
+	})
+}
+
+func TestBindFailureReleasesNodeLockBeforeCleanupRetries(t *testing.T) {
 	podA := gangPod("job-a", 1)
-	podA.Annotations = map[string]string{
-		util.DeviceBindPhase:     util.DeviceBindAllocating,
-		util.BindTimeAnnotations: "1716199327",
-	}
+	s, kubeClient, factory := setupGangBindScheduler(t, 1, podA)
+
+	var events []string
+	oldDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = oldDevices })
+	mockDev := &transactionMockDevice{name: "lock-order", events: &events}
+
+	require.True(t, gangFilter(t, s, podA))
+	require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Update(livePod(t, kubeClient, podA)))
+
+	// Install the lock-tracking mock after Filter so Bind exercises lock/release ordering.
+	device.DevicesMap = map[string]device.Devices{"lock-order": mockDev}
+
+	kubeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "binding" {
+			return true, nil, apierrors.NewInternalError(fmt.Errorf("bind rejected"))
+		}
+		return false, nil, nil
+	})
+	kubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.PatchAction).GetPatchType() == k8stypes.JSONPatchType {
+			mockDev.mu.Lock()
+			events = append(events, "cleanup-patch")
+			mockDev.mu.Unlock()
+		}
+		return false, nil, nil
+	})
+
+	res, err := s.Bind(extenderv1.ExtenderBindingArgs{
+		PodName:      podA.Name,
+		PodNamespace: podA.Namespace,
+		PodUID:       podA.UID,
+		Node:         gangNode,
+	})
+	require.NoError(t, err)
+	require.Contains(t, res.Error, "bind rejected")
+	require.Equal(t, []string{"lock:lock-order", "release:lock-order", "cleanup-patch"}, events)
+}
+
+func TestBindFailureAmbiguousAnnotationPatchCleansUpCommittedMarkers(t *testing.T) {
+	podA := gangPod("job-a", 1)
 	podB := gangPod("job-b", 1)
-	s, kubeClient, _ := setupGangBindScheduler(t, 1, podA, podB)
+	s, kubeClient, factory := setupGangBindScheduler(t, 1, podA, podB)
 
 	require.True(t, gangFilter(t, s, podA))
 	requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 8192)
+	require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Update(livePod(t, kubeClient, podA)))
 
-	filteredPod := livePod(t, kubeClient, podA)
-	require.Empty(t, filteredPod.Annotations[util.DeviceBindPhase])
-	require.Empty(t, filteredPod.Annotations[util.BindTimeAnnotations])
+	// Simulate an ambiguous MergePatch where the API server commits allocating +
+	// bind-time but returns a client timeout error to Bind.
+	var mergeFailedOnce atomic.Bool
+	kubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pa := action.(k8stesting.PatchAction)
+		if pa.GetPatchType() == k8stypes.MergePatchType && mergeFailedOnce.CompareAndSwap(false, true) {
+			obj, err := kubeClient.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), podA.Namespace, podA.Name)
+			if err != nil {
+				return true, nil, err
+			}
+			var body struct {
+				Metadata struct {
+					Annotations map[string]string `json:"annotations"`
+				} `json:"metadata"`
+			}
+			if err := json.Unmarshal(pa.GetPatch(), &body); err != nil {
+				return true, nil, err
+			}
+			updated := obj.(*corev1.Pod).DeepCopy()
+			if updated.Annotations == nil {
+				updated.Annotations = map[string]string{}
+			}
+			for k, v := range body.Metadata.Annotations {
+				updated.Annotations[k] = v
+			}
+			if err := kubeClient.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), updated, podA.Namespace); err != nil {
+				return true, nil, err
+			}
+			return true, nil, apierrors.NewTimeoutError("patch response lost after commit", 1)
+		}
+		return false, nil, nil
+	})
 
-	// A subsequent Permit timeout must now release podA's reservation and quota
-	// rather than being suppressed by the leftover allocating marker.
+	res, err := s.Bind(extenderv1.ExtenderBindingArgs{
+		PodName:      podA.Name,
+		PodNamespace: podA.Namespace,
+		PodUID:       podA.UID,
+		Node:         gangNode,
+	})
+	require.NoError(t, err)
+	require.Contains(t, res.Error, "patch response lost")
+
+	afterBind := livePod(t, kubeClient, podA)
+	require.NotContains(t, afterBind.Annotations, util.DeviceBindPhase)
+	require.NotContains(t, afterBind.Annotations, util.BindTimeAnnotations)
+
 	permitTimeout(t, s, kubeClient, podA)
 	_, stillHeld := s.podManager.GetPod(podA)
 	require.False(t, stillHeld)
 	requireQuotaMemoryUsed(t, s, podA.Namespace, moveMem, 0)
 	require.True(t, gangFilter(t, s, podB))
+}
+
+func TestBindFailureCleanupStopsOnNonTransientErrors(t *testing.T) {
+	t.Run("stops on Forbidden during cleanup Patch", func(t *testing.T) {
+		podA := gangPod("job-a", 1)
+		s, kubeClient, factory := setupGangBindScheduler(t, 1, podA)
+
+		kubeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() == "binding" {
+				return true, nil, apierrors.NewInternalError(fmt.Errorf("bind failed"))
+			}
+			return false, nil, nil
+		})
+		var jsonPatchAttempts atomic.Int32
+		kubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.(k8stesting.PatchAction).GetPatchType() == k8stypes.JSONPatchType {
+				jsonPatchAttempts.Add(1)
+				return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), podA.Name, fmt.Errorf("rbac denied"))
+			}
+			return false, nil, nil
+		})
+
+		require.True(t, gangFilter(t, s, podA))
+		require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Update(livePod(t, kubeClient, podA)))
+
+		res, err := s.Bind(extenderv1.ExtenderBindingArgs{
+			PodName:      podA.Name,
+			PodNamespace: podA.Namespace,
+			PodUID:       podA.UID,
+			Node:         gangNode,
+		})
+		require.NoError(t, err)
+		require.Contains(t, res.Error, "bind failed")
+		require.Equal(t, int32(1), jsonPatchAttempts.Load(), "Forbidden must not be retried")
+	})
+
+	t.Run("stops on Forbidden during cleanup Get", func(t *testing.T) {
+		podA := gangPod("job-a", 1)
+		s, kubeClient, factory := setupGangBindScheduler(t, 1, podA)
+
+		require.True(t, gangFilter(t, s, podA))
+		require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Update(livePod(t, kubeClient, podA)))
+
+		kubeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() == "binding" {
+				return true, nil, apierrors.NewInternalError(fmt.Errorf("bind failed"))
+			}
+			return false, nil, nil
+		})
+		var getAttempts atomic.Int32
+		kubeClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			getAttempts.Add(1)
+			return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), podA.Name, fmt.Errorf("rbac denied"))
+		})
+
+		res, err := s.Bind(extenderv1.ExtenderBindingArgs{
+			PodName:      podA.Name,
+			PodNamespace: podA.Namespace,
+			PodUID:       podA.UID,
+			Node:         gangNode,
+		})
+		require.NoError(t, err)
+		require.Contains(t, res.Error, "bind failed")
+		require.Equal(t, int32(1), getAttempts.Load(), "Forbidden on Get must not be retried")
+	})
+
+	t.Run("classifies retryable vs non-transient API errors", func(t *testing.T) {
+		require.False(t, isRetryableBindPhaseCleanupError(nil, false))
+		require.False(t, isRetryableBindPhaseCleanupError(context.Canceled, true))
+		require.False(t, isRetryableBindPhaseCleanupError(apierrors.NewNotFound(corev1.Resource("pods"), "p"), true))
+		require.False(t, isRetryableBindPhaseCleanupError(apierrors.NewForbidden(corev1.Resource("pods"), "p", fmt.Errorf("denied")), true))
+		require.False(t, isRetryableBindPhaseCleanupError(apierrors.NewBadRequest("bad"), true))
+		require.False(t, isRetryableBindPhaseCleanupError(apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "p", nil), false))
+		require.True(t, isRetryableBindPhaseCleanupError(apierrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "p", nil), true))
+		require.True(t, isRetryableBindPhaseCleanupError(apierrors.NewConflict(corev1.Resource("pods"), "p", fmt.Errorf("rv")), true))
+		require.True(t, isRetryableBindPhaseCleanupError(apierrors.NewServiceUnavailable("busy"), false))
+	})
 }

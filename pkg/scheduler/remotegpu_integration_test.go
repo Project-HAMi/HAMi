@@ -899,6 +899,18 @@ func TestRemoteGPU_BindStartServerFailureClearsBindPhaseAndReleasesReservation(t
 	assert.NilError(t, err)
 	s.onUpdatePod(pod, patched)
 
+	fakeClient := client.KubeClient.(*fake.Clientset)
+	var beforeCleanup *corev1.Pod
+	fakeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.PatchAction).GetPatchType() == k8stypes.JSONPatchType && beforeCleanup == nil {
+			obj, getErr := fakeClient.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), pod.Namespace, pod.Name)
+			if getErr == nil {
+				beforeCleanup = obj.(*corev1.Pod).DeepCopy()
+			}
+		}
+		return false, nil, nil
+	})
+
 	bound, err := s.Bind(extenderv1.ExtenderBindingArgs{
 		PodName:      pod.Name,
 		PodNamespace: pod.Namespace,
@@ -906,7 +918,13 @@ func TestRemoteGPU_BindStartServerFailureClearsBindPhaseAndReleasesReservation(t
 		Node:         clientNode.Name,
 	})
 	assert.NilError(t, err)
-	assert.Assert(t, bound.Error != "", "Bind should fail when remote.StartServer errors")
+	assert.Assert(t, strings.Contains(bound.Error, "POD_NAMESPACE is unset"),
+		"Bind should fail with StartServer's POD_NAMESPACE error, got %q", bound.Error)
+	assert.Assert(t, beforeCleanup != nil, "cleanup JSON patch must run after StartServer fails")
+	assert.Equal(t, beforeCleanup.Annotations[util.DeviceBindPhase], util.DeviceBindAllocating,
+		"DeviceBindPhase must have been written before StartServer failed")
+	assert.Assert(t, beforeCleanup.Annotations[util.BindTimeAnnotations] != "",
+		"BindTimeAnnotations must have been written before StartServer failed")
 
 	afterBind, err := client.KubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
 	assert.NilError(t, err)
