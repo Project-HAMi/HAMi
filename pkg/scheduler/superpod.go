@@ -356,7 +356,7 @@ func (s *Scheduler) countFittingPods(
 		for _, ds := range node.Devices.DeviceLists {
 			if ds == nil || ds.Device == nil ||
 				ds.Device.DeviceVendor != deviceType ||
-				!deviceTypeMatches(ds.Device.Type, deviceType) {
+				!deviceMatchesRequest(ds.Device, deviceType) {
 				continue
 			}
 			usage := ds.Device

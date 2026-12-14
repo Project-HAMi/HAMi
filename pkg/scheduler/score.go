@@ -27,6 +27,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
@@ -54,10 +55,17 @@ func deviceTypeMatches(availableType, requestedType string) bool {
 	return strings.Contains(strings.ToLower(availableType), strings.ToLower(requestedType))
 }
 
+func deviceMatchesRequest(d *device.DeviceUsage, requestType string) bool {
+	if requestType == amd.AMDDevice && d.DeviceVendor == amd.AMDCommonWord {
+		return true
+	}
+	return deviceTypeMatches(d.Type, requestType)
+}
+
 func getNodeResources(list NodeUsage, t string) []*device.DeviceUsage {
 	l := []*device.DeviceUsage{}
 	for _, val := range list.Devices.DeviceLists {
-		if deviceTypeMatches(val.Device.Type, t) {
+		if deviceMatchesRequest(val.Device, t) {
 			l = append(l, val.Device)
 		}
 	}
