@@ -168,6 +168,10 @@ func (dev *RemoteGPUDevices) CheckHealth(_ string, n *corev1.Node) (bool, bool) 
 	rev := dev.pool.revision()
 	dev.seenMu.Lock()
 	defer dev.seenMu.Unlock()
+	if isLupineNode(n) {
+		delete(dev.seenRev, n.Name)
+		return true, false
+	}
 	if last, seen := dev.seenRev[n.Name]; seen && last == rev {
 		return true, false
 	}

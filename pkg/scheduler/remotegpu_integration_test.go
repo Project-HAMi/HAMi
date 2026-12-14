@@ -875,3 +875,41 @@ func TestRemoteGPU_RecreatedClientNodeIsRegistered(t *testing.T) {
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUCommonWord]), 1)
 	assert.Equal(t, info.Node.UID, replacement.UID)
 }
+
+func TestRemoteGPU_RegisterNodeAfterLeavingServerMode(t *testing.T) {
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	// A node whose remote-mode plugin has not registered GPUs yet is excluded
+	// from the fleet, but is still ineligible to host remote GPU clients.
+	changing := gpulessNode("changing")
+	changing.Labels = map[string]string{remotegpu.LupineServerLabel: ""}
+	pod := remoteGPUPod("client", 1, 0)
+	stableClient := gpulessNode("stable-client")
+	setupRemoteGPUScheduler(t, server, changing, stableClient, pod)
+	s := NewScheduler()
+	s.kubeClient = client.KubeClient
+	factory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour)
+	s.nodeLister = factory.Core().V1().Nodes().Lister()
+	s.podLister = factory.Core().V1().Pods().Lister()
+	indexer := factory.Core().V1().Nodes().Informer().GetIndexer()
+	assert.NilError(t, indexer.Add(server))
+	assert.NilError(t, indexer.Add(changing))
+	assert.NilError(t, indexer.Add(stableClient))
+	// A second pass records the settled fleet revision for the server node.
+	s.register(labels.Everything())
+	s.register(labels.Everything())
+	_, err := s.GetNode(changing.Name)
+	assert.Assert(t, err != nil, "a server is not a client host")
+
+	// The device plugin removes the label on a switch away from remote mode.
+	// The available GPU fleet remains unchanged.
+	clientNode := changing.DeepCopy()
+	delete(clientNode.Labels, remotegpu.LupineServerLabel)
+	assert.NilError(t, indexer.Update(clientNode))
+	s.register(labels.Everything())
+	info, err := s.GetNode(clientNode.Name)
+	assert.NilError(t, err, "the node must become a remote GPU client host")
+	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, *result.NodeNames, []string{clientNode.Name})
+}
