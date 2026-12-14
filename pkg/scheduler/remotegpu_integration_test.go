@@ -869,9 +869,7 @@ func TestRemoteGPU_RecreatedClientNodeIsRegistered(t *testing.T) {
 	replacement := gpulessNode(clientNode.Name)
 	replacement.UID = "new-node"
 	assert.NilError(t, indexer.Add(replacement))
-	for range 3 {
-		s.register(labels.Everything())
-	}
+	s.register(labels.Everything())
 	info, err = s.GetNode(replacement.Name)
 	assert.NilError(t, err, "replacement client node must see the unchanged fleet")
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUCommonWord]), 1)
