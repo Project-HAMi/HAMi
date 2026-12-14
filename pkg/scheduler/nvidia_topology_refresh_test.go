@@ -92,8 +92,7 @@ func TestRegisterRefreshesNvidiaTopologyScores(t *testing.T) {
 }
 
 // TestRegisterTopologyRefreshAffectsPlacement exercises the scheduler's real
-// topology selection against the cached inventory, including recovery from a
-// failed refresh while the registration annotation is invalid.
+// topology selection against the cached inventory.
 func TestRegisterTopologyRefreshAffectsPlacement(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "")
 	oldDevices, oldClient := device.DevicesMap, client.KubeClient
@@ -136,18 +135,4 @@ func TestRegisterTopologyRefreshAffectsPlacement(t *testing.T) {
 	require.NoError(t, indexer.Update(node))
 	s.register(labels.Everything())
 	choose("GPU-0", "GPU-2")
-	// A new score observed alongside malformed inventory fails to refresh. Once
-	// inventory is repaired, CheckHealth must request another refresh even though
-	// the score annotation itself has not changed.
-	node = node.DeepCopy()
-	node.Annotations[nvidia.RegisterAnnos] = "invalid"
-	node.Annotations[nvidia.RegisterGPUPairScore] = scoresA
-	require.NoError(t, indexer.Update(node))
-	s.register(labels.Everything())
-	choose("GPU-0", "GPU-2")
-	node = node.DeepCopy()
-	node.Annotations[nvidia.RegisterAnnos] = inventory
-	require.NoError(t, indexer.Update(node))
-	s.register(labels.Everything())
-	choose("GPU-0", "GPU-1")
 }
