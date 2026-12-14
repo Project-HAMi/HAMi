@@ -349,6 +349,7 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 		if _, cached := s.podManager.GetPod(pod); cached {
 			klog.V(5).InfoS("Pod is terminating but holding locks, preserving cache", "pod", pod.Name)
 			s.podManager.UpdatePod(pod)
+			s.quotaManager.RefreshPodScopes(pod)
 			return
 		}
 	}
@@ -409,23 +410,23 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	if util.IsPodTerminating(newPod) {
-		// Same as onAddPod: a resync update for a terminating pod that is
-		// missing from the cache must be accounted, not dropped.
-		if _, cached := s.podManager.GetPod(newPod); !cached {
-			s.onAddPod(newPod)
-			return
-		}
-		s.podManager.UpdatePod(newPod)
-		return
-	}
-
 	// RefitNumaAllocation reads the release flag, devices, and quota as one
 	// accounting snapshot. Keep the normal update and the one-time init-usage
 	// transition in the same critical section so a refit cannot commit from a
 	// stale pre-release snapshot after this handler records steady-state usage.
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
+
+	if util.IsPodTerminating(newPod) {
+		// A deleting pod still holds its devices and may have changed scope.
+		if _, cached := s.podManager.GetPod(newPod); !cached {
+			s.onAddPodLocked(newPod, assignedNodeName)
+			return
+		}
+		s.podManager.UpdatePod(newPod)
+		s.quotaManager.RefreshPodScopes(newPod)
+		return
+	}
 
 	// kube-scheduler gave up this cycle after HAMi's Filter reserved
 	// devices, for example at a gang's Permit timeout. The extender API has
