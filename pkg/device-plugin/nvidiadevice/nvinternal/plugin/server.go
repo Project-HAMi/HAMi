@@ -480,7 +480,9 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		// serving its cards over the network has anything to do with.
 		klog.InfoS("remote mode: publishing GPUs for lupine, not advertising them to kubelet",
 			"node", util.NodeName)
+		plugin.workers.Add(1)
 		go func() {
+			defer plugin.workers.Done()
 			plugin.WatchAndRegister(plugin.disableWatchAndRegister, plugin.ackDisableWatchAndRegister)
 		}()
 		return nil

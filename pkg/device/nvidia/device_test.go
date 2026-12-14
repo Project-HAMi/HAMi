@@ -3617,6 +3617,8 @@ func TestNodeDeleted_ClearsBookkeepingForDeletedNode(t *testing.T) {
 	dev.ReportedGPUNum["node-b"] = 2
 	dev.ReportedRegisterAnnos["node-a"] = "anno-a"
 	dev.ReportedRegisterAnnos["node-b"] = "anno-b"
+	dev.reportedTopologyAnnos["node-a"] = topologyAnnotation{value: "score-a", present: true}
+	dev.reportedTopologyAnnos["node-b"] = topologyAnnotation{value: "score-b", present: true}
 	dev.mu.Unlock()
 
 	// Delete node-a.
@@ -3630,10 +3632,13 @@ func TestNodeDeleted_ClearsBookkeepingForDeletedNode(t *testing.T) {
 	assert.Assert(t, !gpuPresent, "expected ReportedGPUNum entry for node-a to be removed")
 	_, annoPresent := dev.ReportedRegisterAnnos["node-a"]
 	assert.Assert(t, !annoPresent, "expected ReportedRegisterAnnos entry for node-a to be removed")
+	_, topologyPresent := dev.reportedTopologyAnnos["node-a"]
+	assert.Assert(t, !topologyPresent, "expected topology annotation entry for node-a to be removed")
 
 	// node-b must be untouched.
 	assert.Equal(t, dev.ReportedGPUNum["node-b"], int64(2), "ReportedGPUNum for node-b must be unchanged")
 	assert.Equal(t, dev.ReportedRegisterAnnos["node-b"], "anno-b", "ReportedRegisterAnnos for node-b must be unchanged")
+	assert.Equal(t, dev.reportedTopologyAnnos["node-b"].value, "score-b")
 }
 
 // TestNodeDeleted_IdempotentOnUnknownNode verifies that calling NodeDeleted
