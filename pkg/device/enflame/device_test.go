@@ -829,9 +829,14 @@ func TestGetNodeDevices_DRSEmptyInventory(t *testing.T) {
 		assert.NilError(t, err, "annotation %q", encoded)
 		assert.Equal(t, len(got), 0)
 	}
-	_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
-		Name:        "node-invalid",
-		Annotations: map[string]string{GCUDrsCapacity: "invalid"},
-	}})
-	assert.Assert(t, err != nil)
+	for _, encoded := range []string{
+		"invalid",
+		`{"devices":[],"profiles":{"bogus":"0"}}`,
+	} {
+		_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-invalid",
+			Annotations: map[string]string{GCUDrsCapacity: encoded},
+		}})
+		assert.Assert(t, err != nil, "annotation %q", encoded)
+	}
 }

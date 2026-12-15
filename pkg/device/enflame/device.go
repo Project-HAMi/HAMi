@@ -185,11 +185,6 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 	if err := json.Unmarshal([]byte(capacityRaw), &spec); err != nil {
 		return []*device.DeviceInfo{}, fmt.Errorf("failed to parse %s: %w", GCUDrsCapacity, err)
 	}
-	// No cards is a valid report: it lets the scheduler drop the cached ones.
-	// Check it before the profiles, which a plugin with no cards may leave out.
-	if len(spec.Devices) == 0 {
-		return []*device.DeviceInfo{}, nil
-	}
 	maxSlice := int64(0)
 	maxMemGB := int64(0)
 	for profileName := range spec.Profiles {
@@ -200,6 +195,12 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 		if memGB > maxMemGB {
 			maxMemGB = memGB
 		}
+	}
+	// No cards is a valid report: it lets the scheduler drop the cached ones.
+	// A plugin with no cards may leave the profiles out, but profiles it does
+	// send must still be valid.
+	if len(spec.Devices) == 0 && (len(spec.Profiles) == 0 || maxSlice > 0) {
+		return []*device.DeviceInfo{}, nil
 	}
 	if maxSlice <= 0 {
 		return []*device.DeviceInfo{}, fmt.Errorf("no valid drs profiles found on node %s", n.Name)
