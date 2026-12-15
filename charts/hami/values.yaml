@@ -492,7 +492,9 @@ devicePlugin:
   # the plugin default unchanged (disabled). Requires the corresponding host drivers and runtime support.
   mofedEnabled: null
 
-  # -- Additional NVIDIA device plugin command-line arguments as a list of strings.
+  # -- Additional NVIDIA device plugin command-line arguments as a list of strings. The flags `--node-name`,
+  # `--device-split-count`, `--device-memory-scaling`, `--device-cores-scaling`, and `--resource-name` are no
+  # longer supported and make the plugin fail at startup; configure `devices.nvidia.*` instead.
   extraArgs:
     - -v=4
   # -- Extra Kubernetes env entries for the device plugin, as a list of objects with name and value or
