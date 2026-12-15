@@ -2426,4 +2426,24 @@ func TestZeroDeviceCountSkipsAllocationChecks(t *testing.T) {
 	if resp := admitPod(t, pod); resp.Allowed {
 		t.Error("pod with nodeName asking for a GPU was admitted")
 	}
+
+	// A privileged container can reach its neighbour's GPU, so the pod is denied
+	// whether that container is a regular or an init container.
+	zeroPrivileged := corev1.Container{
+		Name:            "sidecar",
+		SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("0")},
+		},
+	}
+	pod = newPod("1")
+	pod.Spec.Containers = append(pod.Spec.Containers, zeroPrivileged)
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU container was admitted")
+	}
+	pod = newPod("1")
+	pod.Spec.InitContainers = []corev1.Container{zeroPrivileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU init container was admitted")
+	}
 }
