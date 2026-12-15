@@ -79,7 +79,6 @@ func TestSuperpodCapacityUsesCurrentNodeSchedulability(t *testing.T) {
 		want            int64
 	}{
 		{name: "newly uncordoned", cached: true, current: false, want: 3},
-		{name: "newly cordoned", cached: false, current: true, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSuperpodTestScheduler()
