@@ -2036,6 +2036,8 @@ func TestFilterSuperpodRejectsUnhealthyCapacity(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Assert(t, result.NodeNames != nil, "replica %s was not scheduled: %v", replica.Name, result.FailedNodes)
 		assert.DeepEqual(t, *result.NodeNames, []string{good.Name})
-		replica.Spec.NodeName = good.Name
+		pi, ok := s.podManager.GetPod(replica)
+		assert.Assert(t, ok, "replica %s has no reservation", replica.Name)
+		assert.Equal(t, pi.NodeID, good.Name)
 	}
 }
