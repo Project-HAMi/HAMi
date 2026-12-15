@@ -2374,3 +2374,56 @@ func TestMthreadsAdmissionReturnsZeroSliceRemoval(t *testing.T) {
 		}
 	}
 }
+
+// A device resource listed with a zero count allocates nothing, so it must not
+// trip the checks that protect an allocation: a privileged container or a pod
+// already bound to a node is admitted as it would be without the key.
+func TestZeroDeviceCountSkipsAllocationChecks(t *testing.T) {
+	oldName, oldForce := config.SchedulerName, config.ForceOverwriteDefaultScheduler
+	t.Cleanup(func() { config.SchedulerName, config.ForceOverwriteDefaultScheduler = oldName, oldForce })
+	config.SchedulerName = "hami-scheduler"
+	config.ForceOverwriteDefaultScheduler = true
+	if err := config.InitDevicesWithConfig(&config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	privileged := true
+	newPod := func(count string) *corev1.Pod {
+		limits := corev1.ResourceList{"hami.io/gpu": resource.MustParse(count)}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "zero-gpu", Namespace: "zero-gpu-test"},
+			Spec: corev1.PodSpec{
+				SchedulerName: corev1.DefaultSchedulerName,
+				Containers:    []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits}}},
+			},
+		}
+	}
+
+	pod := newPod("0")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("privileged pod asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("0")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("pod with nodeName asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("1")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("privileged pod asking for a GPU was admitted")
+	}
+
+	pod = newPod("1")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with nodeName asking for a GPU was admitted")
+	}
+}
