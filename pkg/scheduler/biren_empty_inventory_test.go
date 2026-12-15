@@ -41,6 +41,7 @@ func TestRegisterBirenEmptyInventoryRemovesCachedDevices(t *testing.T) {
 	oldRequest, hadRequest := device.InRequestDevices[biren.BirenCommonWord]
 	oldSupport, hadSupport := device.SupportDevices[biren.BirenCommonWord]
 	t.Cleanup(func() {
+		device.ForgetRegisteredDevices(biren.BirenCommonWord, "biren-node")
 		device.DevicesMap, client.KubeClient = oldDevices, oldClient
 		if hadRequest {
 			device.InRequestDevices[biren.BirenCommonWord] = oldRequest
@@ -58,6 +59,7 @@ func TestRegisterBirenEmptyInventoryRemovesCachedDevices(t *testing.T) {
 		biren.BirenCommonWord: biren.InitBirenDevice(biren.BirenConfig{ResourceCountName: "birentech.com/gpu"}),
 	}
 	client.KubeClient = fake.NewClientset()
+	device.ForgetRegisteredDevices(biren.BirenCommonWord, "biren-node")
 	s := NewScheduler()
 	factory := informers.NewSharedInformerFactory(client.KubeClient, time.Hour)
 	s.nodeLister = factory.Core().V1().Nodes().Lister()
