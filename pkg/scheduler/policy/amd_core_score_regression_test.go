@@ -77,12 +77,18 @@ func registerAMDScoring(t *testing.T) {
 	t.Helper()
 	previous := device.DevicesMap
 	oldSupport, hadSupport := device.SupportDevices[amd.AMDDevice]
+	oldRequest, hadRequest := device.InRequestDevices[amd.AMDDevice]
 	t.Cleanup(func() {
 		device.DevicesMap = previous
 		if hadSupport {
 			device.SupportDevices[amd.AMDDevice] = oldSupport
 		} else {
 			delete(device.SupportDevices, amd.AMDDevice)
+		}
+		if hadRequest {
+			device.InRequestDevices[amd.AMDDevice] = oldRequest
+		} else {
+			delete(device.InRequestDevices, amd.AMDDevice)
 		}
 	})
 	device.DevicesMap = map[string]device.Devices{amd.AMDDevice: amd.InitAMDGPUDevice(amd.AMDConfig{})}
