@@ -817,10 +817,13 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	}
 	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(currentTask)
 	for nodeID, usage := range *overall {
-		if usage == nil || usage.Node == nil || usage.Node.Spec.Unschedulable {
+		if usage == nil || usage.Node == nil {
 			continue
 		}
 		node := s.currentNode(nodeID, usage.Node)
+		if node.Spec.Unschedulable {
+			continue
+		}
 		matches, err := requiredNodeAffinity.Match(node)
 		if err != nil {
 			return nil, fmt.Errorf("failed to match node affinity for node %q: %w", nodeID, err)
