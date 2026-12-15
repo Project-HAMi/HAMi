@@ -38,7 +38,7 @@ import (
 
 func TestFilterSuperpodRejectsCordonedCapacity(t *testing.T) {
 	resetSuperpodTestDevices(t)
-	pod := makeGPUPod("worker", "superpod-health", "task", 1)
+	pod := makeGPUPod("worker", "superpod-cordoned", "task", 1)
 	pod.Labels[util.TaskIDLabel] = "task"
 	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
 	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
