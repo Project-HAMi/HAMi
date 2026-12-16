@@ -569,8 +569,10 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	}
 
 	usedCPUByNode := make(map[string]int64)
+	usedPodsByNode := make(map[string]int64)
 	usedMemoryByNode := make(map[string]int64)
 	for _, assignment := range podsByKey {
+		usedPodsByNode[assignment.nodeName]++
 		used := resourcehelper.PodRequests(assignment.pod, resourcehelper.PodResourcesOptions{})
 		if quantity, ok := used[corev1.ResourceCPU]; ok {
 			usedCPUByNode[assignment.nodeName] = saturatingAdd(
@@ -589,6 +591,9 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			continue
 		}
 		allocatable := usage.Node.Status.Allocatable
+		if quantity, ok := allocatable[corev1.ResourcePods]; ok {
+			limit = max(quantity.Value()-usedPodsByNode[nodeID], 0)
+		}
 		if cpuRequest > 0 {
 			if quantity, ok := allocatable[corev1.ResourceCPU]; ok {
 				limit = min(limit, max(quantity.MilliValue()-usedCPUByNode[nodeID], 0)/cpuRequest)

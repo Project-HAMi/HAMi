@@ -589,6 +589,45 @@ func TestCountFittingPods(t *testing.T) {
 	})
 }
 
+func TestFilterSuperpodPodLimit(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	node.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("20")}
+	resident := makeGPUPod("resident", "default", "", 1)
+	node.Status.Allocatable[corev1.ResourcePods] = resource.MustParse("2")
+
+	s := schedulerWithPods(t, pod, resident)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	first, err := s.Filter(extenderv1.ExtenderArgs{Pod: resident, NodeNames: &names})
+	assert.NilError(t, err)
+	reservation, ok := s.podManager.GetPod(resident)
+	assert.Assert(t, ok, "resident was not reserved: %v", first.FailedNodes)
+	assert.Equal(t, reservation.NodeID, node.Name)
+
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Equal(t, result.FailedNodes[node.Name], common.SuperpodInsufficientCapacity)
+	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
+	_, reserved := s.podManager.GetPod(pod)
+	assert.Assert(t, !reserved, "rejected worker retained a reservation")
+}
+
 func TestHostResourceFitLimits(t *testing.T) {
 	current := makeGPUPod("current", "default", "task-1", 1)
 	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
@@ -633,16 +672,17 @@ func TestHostResourceFitLimitsPodLifecycle(t *testing.T) {
 		cacheOnly   bool
 		memoryOnly  bool
 		want        int64
+		wantSlots   int64
 	}{
-		{name: "bound running", phase: corev1.PodRunning, bound: true, want: 2},
-		{name: "bound terminating", phase: corev1.PodRunning, terminating: true, bound: true, want: 2},
-		{name: "bound terminating memory", phase: corev1.PodRunning, terminating: true, bound: true, memoryOnly: true, want: 2},
-		{name: "bound terminating in both caches", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, want: 2},
-		{name: "bound terminating cache only", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, cacheOnly: true, want: 2},
-		{name: "unbound active reservation", phase: corev1.PodPending, cached: true, want: 2},
-		{name: "unbound terminating reservation", phase: corev1.PodPending, terminating: true, cached: true, want: 4},
-		{name: "terminal pod", phase: corev1.PodSucceeded, bound: true, cached: true, want: 4},
-		{name: "failed pod", phase: corev1.PodFailed, bound: true, cached: true, want: 4},
+		{name: "bound running", phase: corev1.PodRunning, bound: true, want: 2, wantSlots: 1},
+		{name: "bound terminating", phase: corev1.PodRunning, terminating: true, bound: true, want: 2, wantSlots: 1},
+		{name: "bound terminating memory", phase: corev1.PodRunning, terminating: true, bound: true, memoryOnly: true, want: 2, wantSlots: 1},
+		{name: "bound terminating in both caches", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, want: 2, wantSlots: 1},
+		{name: "bound terminating cache only", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, cacheOnly: true, want: 2, wantSlots: 1},
+		{name: "unbound active reservation", phase: corev1.PodPending, cached: true, want: 2, wantSlots: 1},
+		{name: "unbound terminating reservation", phase: corev1.PodPending, terminating: true, cached: true, want: 4, wantSlots: 2},
+		{name: "terminal pod", phase: corev1.PodSucceeded, bound: true, cached: true, want: 4, wantSlots: 2},
+		{name: "failed pod", phase: corev1.PodFailed, bound: true, cached: true, want: 4, wantSlots: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: "default"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}}}}}}
@@ -668,6 +708,11 @@ func TestHostResourceFitLimitsPodLifecycle(t *testing.T) {
 			limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
 			assert.NilError(t, err)
 			assert.Equal(t, tc.want, limits["n1"])
+
+			node.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("2")}
+			limits, err = s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+			assert.NilError(t, err)
+			assert.Equal(t, tc.wantSlots, limits["n1"])
 		})
 	}
 }
