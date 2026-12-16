@@ -111,6 +111,11 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 	// vendor enforces inside the container. Only those pods may not be
 	// privileged. GKE needs privileged TPU pods before 1.28.
 	isolated := false
+	// usesDevice is set when a container asks a backend for at least one device.
+	// A resource listed with a zero count still routes the pod here, but it
+	// allocates nothing, so it must not trigger the checks below that protect
+	// an allocation.
+	usesDevice := false
 
 	// 1. Process InitContainers
 	for idx := range pod.Spec.InitContainers {
@@ -122,7 +127,9 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 				return admission.Denied(err.Error())
 			}
 			hasResource = hasResource || found
-			isolated = isolated || found && val.CommonWord() != googletpu.GoogleTPUCommonWord
+			used := found && containerUsesDevice(val, c)
+			usesDevice = usesDevice || used
+			isolated = isolated || used && val.CommonWord() != googletpu.GoogleTPUCommonWord
 		}
 	}
 
@@ -136,7 +143,9 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 				return admission.Denied(err.Error())
 			}
 			hasResource = hasResource || found
-			isolated = isolated || found && val.CommonWord() != googletpu.GoogleTPUCommonWord
+			used := found && containerUsesDevice(val, c)
+			usesDevice = usesDevice || used
+			isolated = isolated || used && val.CommonWord() != googletpu.GoogleTPUCommonWord
 		}
 	}
 	// Delivery must precede GPU-using init containers. Reorder only after all
@@ -176,7 +185,7 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 		//return admission.Allowed("no resource found")
 	} else if len(config.SchedulerName) > 0 {
 		pod.Spec.SchedulerName = config.SchedulerName
-		if pod.Spec.NodeName != "" {
+		if pod.Spec.NodeName != "" && usesDevice {
 			klog.Infof(template+" - Pod already has node assigned", pod.Namespace, pod.Name, pod.UID)
 			tracing.SetError(span, "pod has node assigned")
 			return admission.Denied("pod has node assigned")
@@ -471,4 +480,14 @@ func podDeviceRequestTotal(pod *corev1.Pod, dev device.Devices) (memory, cores i
 
 	return max(initPeakMemoryReq, sidecarMemoryReq+appMemoryReq),
 		max(initPeakCoresReq, sidecarCoresReq+appCoresReq), nil
+}
+
+// containerUsesDevice reports whether a container that a backend recognized
+// during admission asks that backend for at least one device. A count of zero,
+// such as nvidia.com/gpu: 0 left in a chart, names the resource without using
+// it, so the backend builds an empty request. A request the backend cannot build
+// counts as a use: the scheduler reports that error when it filters the pod.
+func containerUsesDevice(dev device.Devices, ctr *corev1.Container) bool {
+	request, err := dev.GenerateResourceRequests(ctr)
+	return err != nil || request.Nums > 0
 }
