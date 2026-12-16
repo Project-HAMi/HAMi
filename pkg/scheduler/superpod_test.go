@@ -589,6 +589,61 @@ func TestCountFittingPods(t *testing.T) {
 	})
 }
 
+func TestFilterSuperpodSidecarShares(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	node.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("20")}
+	always := corev1.ContainerRestartPolicyAlways
+	sidecar := *pod.Spec.Containers[0].DeepCopy()
+	sidecar.Name = "inference"
+	sidecar.RestartPolicy = &always
+	pod.Spec.InitContainers = []corev1.Container{sidecar}
+	replica := pod.DeepCopy()
+	replica.Name, replica.UID = "worker-2", "worker-2-uid"
+
+	s := schedulerWithPods(t, pod, replica)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	for _, worker := range []*corev1.Pod{pod, replica} {
+		result, err := s.Filter(extenderv1.ExtenderArgs{Pod: worker, NodeNames: &names})
+		assert.NilError(t, err)
+		assert.Assert(t, result.NodeNames != nil, "worker rejected: %v", result.FailedNodes)
+		assert.DeepEqual(t, *result.NodeNames, names)
+		reservation, ok := s.podManager.GetPod(worker)
+		assert.Assert(t, ok, "missing reservation for %s", worker.Name)
+		assert.Equal(t, reservation.NodeID, node.Name)
+	}
+}
+
+func TestSuperpodSidecarOverlapsLaterInit(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	always := corev1.ContainerRestartPolicyAlways
+	sidecar := *pod.Spec.Containers[0].DeepCopy()
+	sidecar.Name = "inference"
+	sidecar.RestartPolicy = &always
+	pod.Spec.InitContainers = []corev1.Container{sidecar}
+	init := makeGPUPod("setup", "default", "task", 2).Spec.Containers[0]
+	init.Name = "setup"
+	pod.Spec.InitContainers = append(pod.Spec.InitContainers, init)
+	assertSingleSuperpodPodRequest(t, pod, 3)
+}
+
 func TestHostResourceFitLimits(t *testing.T) {
 	current := makeGPUPod("current", "default", "task-1", 1)
 	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
