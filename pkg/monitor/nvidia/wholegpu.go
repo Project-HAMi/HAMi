@@ -639,9 +639,12 @@ func resolveDynamicMIGCandidate(c wholeGPUCandidate, registry map[string]*device
 			if a.GPUUUID != dev.UUID || !strings.HasPrefix(a.MigUUID, "MIG-") {
 				return nil, nil, false
 			}
+			// An allocation made under an older allowlist may name the profile
+			// differently; the slice count and memory still identify it.
+			slices, _, _ := strings.Cut(a.Profile, ".")
 			valid := false
 			for _, profile := range parent.MIGProfiles {
-				if profile.Name == a.Profile && profile.MemoryMB == dev.Usedmem {
+				if name, _, _ := strings.Cut(profile.Name, "."); name == slices && profile.MemoryMB == dev.Usedmem {
 					valid = true
 				}
 			}

@@ -759,6 +759,7 @@ func TestChartMigAllowlistMatchesNVMLNames(t *testing.T) {
 		"NVIDIA H800":             "7g.80gb",
 		"NVIDIA H800 NVL":         "7g.94gb",
 		"NVIDIA GH200 480GB":      "7g.96gb",
+		"NVIDIA H100 on GH200":    "7g.96gb",
 		"NVIDIA GH200 144G HBM3e": "7g.144gb",
 		"NVIDIA H200":             "7g.141gb",
 		"NVIDIA H200 NVL":         "7g.141gb",

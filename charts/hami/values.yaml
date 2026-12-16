@@ -761,7 +761,7 @@ devices:
         profiles: [ "1g.12gb", "2g.24gb", "3g.47gb", "4g.47gb", "7g.94gb" ]
       - models: [ "H100-PCIE-80GB", "H100-SXM5-80GB", "H100 80GB HBM3", "H100 PCIe", "H800"]
         profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb" ]
-      - models: [ "GH200 120GB", "GH200 480GB" ]
+      - models: [ "GH200 120GB", "GH200 480GB", "H100 on GH200" ]
         profiles: [ "1g.12gb", "2g.24gb", "3g.48gb", "4g.48gb", "7g.96gb" ]
       - models: [ "GH200 144G HBM3e" ]
         profiles: [ "1g.18gb", "2g.36gb", "3g.72gb", "4g.72gb", "7g.144gb" ]
