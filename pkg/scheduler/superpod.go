@@ -354,7 +354,7 @@ func (s *Scheduler) countFittingPods(
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
 		for _, ds := range node.Devices.DeviceLists {
-			if ds == nil || ds.Device == nil ||
+			if ds == nil || ds.Device == nil || !ds.Device.Health ||
 				ds.Device.DeviceVendor != deviceType ||
 				!deviceTypeMatches(ds.Device.Type, deviceType) {
 				continue
