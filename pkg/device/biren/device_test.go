@@ -983,3 +983,22 @@ func TestDevices_AddResourceUsage(t *testing.T) {
 		})
 	}
 }
+
+// An empty inventory is a valid answer: the scheduler then drops the node's
+// cached devices instead of keeping them as it does on a decode error.
+func TestGetNodeDevicesEmptyInventory(t *testing.T) {
+	dev := BirenDevices{}
+	for _, encoded := range []string{"[]", "[null]", "null"} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{RegisterAnnos: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-invalid",
+		Annotations: map[string]string{RegisterAnnos: "invalid"},
+	}})
+	assert.Assert(t, err != nil)
+}

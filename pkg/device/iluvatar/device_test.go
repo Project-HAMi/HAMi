@@ -1412,3 +1412,22 @@ func Test_MutateAdmissionKeepsCoreRequestInSync(t *testing.T) {
 		t.Error("admission added a core request although the pod set none")
 	}
 }
+
+// An empty inventory is a valid answer: the scheduler then drops the node's
+// cached devices instead of keeping them as it does on a decode error.
+func TestGetNodeDevicesEmptyInventory(t *testing.T) {
+	dev := IluvatarDevices{}
+	for _, encoded := range []string{":"} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{dev.nodeRegisterAnno: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-invalid",
+		Annotations: map[string]string{dev.nodeRegisterAnno: "invalid"},
+	}})
+	assert.Assert(t, err != nil)
+}

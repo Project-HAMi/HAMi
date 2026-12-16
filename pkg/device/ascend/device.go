@@ -319,7 +319,7 @@ func (dev *Devices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) 
 	}
 	if len(nodeDevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", anno)
-		return []*device.DeviceInfo{}, errors.New("no device found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodeDevices, nil
 }
