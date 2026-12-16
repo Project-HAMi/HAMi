@@ -55,6 +55,9 @@ func TestValidateSchedulerConfig(t *testing.T) {
 		{name: "negative taint penalty", args: []string{"--taint-toleration-score-weight=-1"}, wantError: "--taint-toleration-score-weight must be a finite number >= 0"},
 		{name: "NaN taint penalty", args: []string{"--taint-toleration-score-weight=NaN"}, wantError: "--taint-toleration-score-weight must be a finite number >= 0"},
 		{name: "invalid flag value", args: []string{"--node-lock-timeout=invalid"}, wantError: "invalid argument", wantUsage: true},
+		{name: "positive node lock timeout", args: []string{"--node-lock-timeout=30s"}},
+		{name: "zero node lock timeout", args: []string{"--node-lock-timeout=0"}, wantError: "--node-lock-timeout must be positive, got 0s"},
+		{name: "negative node lock timeout", args: []string{"--node-lock-timeout=-1m"}, wantError: "--node-lock-timeout must be positive, got -1m0s"},
 		{name: "unknown option", args: []string{"--unknown-option=true"}, wantError: "unknown flag", wantUsage: true},
 		{name: "unexpected path", args: []string{"config.yaml"}, wantError: "unknown command", wantUsage: true},
 		{name: "remote extender warning", args: []string{"--extender-bind=0.0.0.0:9444"}, wantOutput: "--extender-bind=0.0.0.0:9444 is not a loopback address"},
@@ -128,11 +131,13 @@ func TestValidateSchedulerConfig(t *testing.T) {
 }
 
 func TestSchedulerStartupRejectsInvalidOptions(t *testing.T) {
-	for _, tt := range []struct{ name, weight, namespace, serviceAccount, want string }{
-		{"weight", "-1", "kube-system", "hami-device-plugin", "--node-affinity-score-weight must be a finite number >= 0"},
-		{"identity", "0", "", "", "--device-plugin-namespace and --device-plugin-service-account must both be set"},
-		{"namespace", "0", "", "hami-device-plugin", `Got namespace="" service-account="hami-device-plugin"`},
-		{"service account", "0", "kube-system", "", `Got namespace="kube-system" service-account=""`},
+	for _, tt := range []struct{ name, weight, namespace, serviceAccount, lockTimeout, want string }{
+		{"weight", "-1", "kube-system", "hami-device-plugin", "5m", "--node-affinity-score-weight must be a finite number >= 0"},
+		{"identity", "0", "", "", "5m", "--device-plugin-namespace and --device-plugin-service-account must both be set"},
+		{"namespace", "0", "", "hami-device-plugin", "5m", `Got namespace="" service-account="hami-device-plugin"`},
+		{"service account", "0", "kube-system", "", "5m", `Got namespace="kube-system" service-account=""`},
+		{"zero node lock timeout", "0", "kube-system", "hami-device-plugin", "0", "--node-lock-timeout must be positive, got 0s"},
+		{"negative node lock timeout", "0", "kube-system", "hami-device-plugin", "-30s", "--node-lock-timeout must be positive, got -30s"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// Static option errors must be returned before loading either file.
@@ -143,7 +148,8 @@ func TestSchedulerStartupRejectsInvalidOptions(t *testing.T) {
 			defer cancel()
 			command := validateTestProcess(ctx, "TestValidateCommandProcess", "--",
 				"--device-config-file="+deviceConfig, "--node-affinity-score-weight="+tt.weight,
-				"--device-plugin-namespace="+tt.namespace, "--device-plugin-service-account="+tt.serviceAccount)
+				"--device-plugin-namespace="+tt.namespace, "--device-plugin-service-account="+tt.serviceAccount,
+				"--node-lock-timeout="+tt.lockTimeout)
 			command.Env = append(os.Environ(), "HAMI_TEST_VALIDATE_COMMAND=1", "KUBECONFIG="+kubeconfig,
 				"KUBERNETES_SERVICE_HOST=", "KUBERNETES_SERVICE_PORT=")
 			output, err := command.CombinedOutput()
