@@ -755,3 +755,32 @@ func TestTakeAndDeletePodRejectsMismatchedIdentity(t *testing.T) {
 	_, stillCached := pm.GetPod(victim)
 	assert.True(t, stillCached, "the victim's reservation was dropped by a request naming another pod")
 }
+
+func TestUpdatePodDevice(t *testing.T) {
+	pm := NewPodManager()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "update-uid", Name: "update-pod", Namespace: "default"},
+	}
+	initialDevs := PodDevices{
+		"NVIDIA": PodSingleDevice{{{UUID: "gpu-0", Usedmem: 4096, Usedcores: 50}}},
+	}
+	updatedDevs := PodDevices{
+		"NVIDIA": PodSingleDevice{{{UUID: "gpu-0", Usedmem: 2048, Usedcores: 25}}},
+	}
+
+	old, ok := pm.UpdatePodDevice(pod, updatedDevs)
+	assert.False(t, ok)
+	assert.Nil(t, old)
+
+	pm.AddPod(pod, "node1", initialDevs)
+
+	old, ok = pm.UpdatePodDevice(pod, updatedDevs)
+	assert.True(t, ok)
+	assert.Equal(t, int64(4096), old["NVIDIA"][0][0].Usedmem)
+
+	pi, exists := pm.GetPod(pod)
+	assert.True(t, exists)
+	assert.True(t, pi.InitContainerResourceReleased)
+	assert.Equal(t, int64(2048), pi.Devices["NVIDIA"][0][0].Usedmem)
+	assert.Equal(t, int64(25), pi.Devices["NVIDIA"][0][0].Usedcores)
+}
