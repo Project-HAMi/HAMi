@@ -192,3 +192,35 @@ func TestMaskCapacityContainerPhasesAndInputIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestMaskCapacityReplayCopiesOnlyDevices(t *testing.T) {
+	oldDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = oldDevices })
+	backend := awsneuron.InitAWSNeuronDevice(awsneuron.AWSNeuronConfig{ResourceCountName: "aws.amazon.com/neuron", ResourceCoreName: "aws.amazon.com/neuroncore"})
+	vendor := backend.CommonWord()
+	device.DevicesMap = map[string]device.Devices{vendor: backend}
+	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "trn", Labels: map[string]string{"node.kubernetes.io/instance-type": "trn1.32xlarge"}}, Status: corev1.NodeStatus{Capacity: corev1.ResourceList{"aws.amazon.com/neuron": resource.MustParse("16"), "aws.amazon.com/neuroncore": resource.MustParse("64")}}}
+	infos, err := backend.GetNodeDevices(*n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registered := make([]device.DeviceInfo, 0, len(infos))
+	for _, info := range infos {
+		registered = append(registered, *info)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"aws.amazon.com/neuroncore": resource.MustParse("1")}}}}}}
+	request, err := backend.GenerateResourceRequests(&pod.Spec.Containers[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := buildNodeUsage(&device.NodeInfo{ID: n.Name, Node: n, Devices: map[string][]device.DeviceInfo{vendor: registered}}, pod)
+	requests := device.PodDeviceRequests{{vendor: request}}
+	var got int64
+	allocs := testing.AllocsPerRun(5, func() {
+		got = (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64)
+	})
+	// Copying the whole node for each of the 64 replayed pods costs about 17k allocations.
+	if got != 64 || allocs > 12000 {
+		t.Fatalf("capacity = %d with %.0f allocations, want 64 with at most 12000", got, allocs)
+	}
+}

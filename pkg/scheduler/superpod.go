@@ -399,12 +399,12 @@ func (s *Scheduler) countFittingPods(
 	return min(fittingPods, max(hostFitLimit, 0))
 }
 
-// countMaskDevicePods replays backend placement on a private node copy. Core
+// countMaskDevicePods replays backend placement on private device copies. Core
 // masks cannot be divided per card: placement can span cards and depends on
-// the identities and topology of the free cores.
+// the identities and topology of the free cores. The first pod that does not
+// fit ends the count, so pods are placed on the copies without a rollback copy.
 func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
-	copyNode := node.DeepCopy()
-	copyNode.Devices.DeviceLists = nil
+	copyNode := &NodeUsage{Node: node.Node, NodeInfo: node.NodeInfo}
 	var limit int64
 	for _, entry := range node.Devices.DeviceLists {
 		if entry == nil || entry.Device == nil || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
@@ -427,9 +427,9 @@ func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDe
 	if err != nil {
 		return 0
 	}
-	nodeInfo := copyNode.NodeInfo
+	nodeInfo := node.NodeInfo
 	if nodeInfo == nil {
-		nodeInfo = &device.NodeInfo{ID: node.Node.Name, Node: copyNode.Node}
+		nodeInfo = &device.NodeInfo{ID: node.Node.Name, Node: node.Node}
 	}
 	types := map[string]struct{}{deviceType: {}}
 	initCount := len(pod.Spec.InitContainers)
@@ -437,17 +437,16 @@ func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDe
 	var count int64
 	for count < limit {
 		peak := snapshotPeakUsage(copyNode.Devices)
-		candidate := copyNode.DeepCopy()
-		allocs, fit, _ := allocateInitContainers(candidate, node.Node.Name, filtered, pod, nodeInfo, types, sidecars, initCount, peak, weights)
+		allocs, fit, _ := allocateInitContainers(copyNode, node.Node.Name, filtered, pod, nodeInfo, types, sidecars, initCount, peak, weights)
 		if !fit {
 			break
 		}
 		score := schedulerpolicy.NodeScore{Devices: allocs}
-		_, fit = allocateAppContainers(&score, candidate, filtered, pod, nodeInfo, types, initCount, node.Node.Name, weights)
+		_, fit = allocateAppContainers(&score, copyNode, filtered, pod, nodeInfo, types, initCount, node.Node.Name, weights)
 		if !fit {
 			break
 		}
-		applyPeakUsage(copyNode, candidate, peak)
+		applyPeakUsage(copyNode, copyNode, peak)
 		count++
 	}
 	return count
