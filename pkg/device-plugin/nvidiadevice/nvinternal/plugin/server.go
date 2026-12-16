@@ -285,7 +285,10 @@ func LoadNvidiaDevicePluginConfig() (*config.Config, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("load node configuration %s: %w", ConfigFilePath, err)
 	}
-	if os.Getenv("REPORT_NODE_CAPACITY") == "true" || os.Getenv("REPORT_NODE_CAPACITY") == "1" {
+	// The env is only a default: a reportnodecapacity read from the config
+	// files decides, as it does over the flag in resolveReportNodeCapacity.
+	if sConfig.NvidiaConfig.ReportNodeCapacity == nil &&
+		(os.Getenv("REPORT_NODE_CAPACITY") == "true" || os.Getenv("REPORT_NODE_CAPACITY") == "1") {
 		t := true
 		sConfig.NvidiaConfig.ReportNodeCapacity = &t
 	}
