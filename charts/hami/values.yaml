@@ -749,20 +749,22 @@ devices:
     # -- MIG profiles allowed per GPU model in the `mig` operating mode. A model matches any part of the NVML GPU name,
     # and the first matching entry wins, so put `H200` before `H20`. Unmatched GPUs are not registered.
     # Setting this replaces the whole list.
-    # @default -- Profiles for A30, A100, H100, GH200, H200, H20, GB200, B200, and RTX PRO 6000 Blackwell Server Edition
+    # @default -- Profiles for A30, A100, A800, H100, H800, GH200, H200, H20, GB200, B200, and RTX PRO 6000 Blackwell
     migProfileAllowlist:
       - models: [ "A30" ]
         profiles: [ "1g.6gb", "2g.12gb", "4g.24gb" ]
-      - models: [ "A100-SXM4-40GB", "A100-40GB-PCIe", "A100-PCIE-40GB"]
+      - models: [ "A100-SXM4-40GB", "A100-40GB-PCIe", "A100-PCIE-40GB", "A800 40GB Active"]
         profiles: [ "1g.5gb", "2g.10gb", "3g.20gb", "4g.20gb", "7g.40gb" ]
-      - models: [ "A100-SXM4-80GB", "A100-80GB-PCIe", "A100-PCIE-80GB", "A100 80GB PCIe"]
+      - models: [ "A100-SXM4-80GB", "A100-80GB-PCIe", "A100-PCIE-80GB", "A100 80GB PCIe", "A800-SXM4-80GB", "A800 80GB PCIe"]
         profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.79gb" ]
-      - models: [ "H100-PCIE-80GB", "H100-SXM5-80GB", "H100 80GB HBM3", "H100 PCIe"]
-        profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb" ]
-      - models: [ "H100-PCIE-94GB", "H100-SXM5-94GB", "H100 NVL"]
+      - models: [ "H100-PCIE-94GB", "H100-SXM5-94GB", "H100 NVL", "H800 NVL"]
         profiles: [ "1g.12gb", "2g.24gb", "3g.47gb", "4g.47gb", "7g.94gb" ]
+      - models: [ "H100-PCIE-80GB", "H100-SXM5-80GB", "H100 80GB HBM3", "H100 PCIe", "H800"]
+        profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb" ]
       - models: [ "GH200 120GB", "GH200 480GB" ]
         profiles: [ "1g.12gb", "2g.24gb", "3g.48gb", "4g.48gb", "7g.96gb" ]
+      - models: [ "GH200 144G HBM3e" ]
+        profiles: [ "1g.18gb", "2g.36gb", "3g.72gb", "4g.72gb", "7g.144gb" ]
       - models: [ "H200" ]
         profiles: [ "1g.18gb", "2g.35gb", "3g.71gb", "4g.71gb", "7g.141gb" ]
       - models: [ "H20" ]
@@ -771,7 +773,7 @@ devices:
         profiles: [ "1g.23gb", "2g.47gb", "3g.93gb", "4g.93gb", "7g.186gb" ]
       - models: [ "B200" ]
         profiles: [ "1g.23gb", "2g.45gb", "3g.90gb", "4g.90gb", "7g.180gb" ]
-      - models: [ "RTX PRO 6000 Blackwell Server Edition" ]
+      - models: [ "RTX PRO 6000 Blackwell" ]
         profiles: [ "1g.24gb", "2g.48gb", "4g.96gb" ]
     # -- GPU memory in MiB assigned to each requested GPU when a container sets neither the `resourceMemoryName` nor the `resourceMemoryPercentageName` resource, or sets them to `0`.
     # `0` assigns the whole memory of the GPU. `memoryFactor` does not apply to this value. Must not be negative.
