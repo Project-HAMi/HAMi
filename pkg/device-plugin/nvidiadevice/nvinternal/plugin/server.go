@@ -128,6 +128,7 @@ type NvidiaDevicePlugin struct {
 	pendingMIGOwnershipRemovals map[string]struct{}
 	migOwnership                dynamicMIGOwnershipStore
 	deviceCache                 string
+	topologyScoreCache          string // the hami.io/node-nvidia-score value last patched
 	listNodePods                func() ([]*corev1.Pod, error)
 	listLiveNodePods            func() ([]*corev1.Pod, error)
 	prepareCache                func(string, string) (string, error)
@@ -433,6 +434,7 @@ func (plugin *NvidiaDevicePlugin) initialize() {
 	}
 	plugin.runCtx, plugin.cancelRun = context.WithCancel(parent)
 	plugin.deviceCache = ""
+	plugin.topologyScoreCache = ""
 	plugin.health = make(chan *rm.Device)
 	plugin.stop = make(chan any)
 	plugin.disableHealthChecks = make(chan bool, 1)
