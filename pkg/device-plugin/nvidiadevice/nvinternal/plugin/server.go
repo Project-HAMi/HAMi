@@ -122,6 +122,9 @@ type NvidiaDevicePlugin struct {
 	cdiAnnotationPrefix string
 
 	operatingMode string
+	// cgroupCompute is time-slicing or mps-v3 when operatingMode is cgroup.
+	// Empty for every other mode.
+	cgroupCompute string
 	mpsV3         *mpsV3Manager
 	// Protected by applyMutex; only UUIDs of successfully destroyed instances.
 	pendingCDIRemovals          map[string]struct{}
@@ -186,6 +189,12 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 			sConfig.MPSV3 = defaults.MPSV3
 			defaults.MPSV3 = nil
 		}
+		// Select the cgroup policy as a unit so a later entry cannot inherit
+		// a compute mode or fallback flag from an earlier one.
+		if defaults.Cgroup != nil {
+			sConfig.Cgroup = defaults.Cgroup
+			defaults.Cgroup = nil
+		}
 		if err := mergo.Merge(&sConfig.NodeDefaultConfig, defaults, mergo.WithOverride); err != nil {
 			return "", err
 		}
@@ -201,7 +210,20 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		}
 		klog.Infof("FilterDevice: %v", val.FilterDevice)
 	}
+	if !knownOperatingMode(mode) {
+		return "", fmt.Errorf("unknown operatingmode %q (want %s, %s, %s, or %s)",
+			mode, nvidia.HamiCoreMode, nvidia.MigMode, nvidia.RemoteMode, nvidia.CgroupMode)
+	}
 	return mode, nil
+}
+
+func knownOperatingMode(mode string) bool {
+	switch mode {
+	case nvidia.HamiCoreMode, nvidia.MigMode, nvidia.RemoteMode, nvidia.CgroupMode:
+		return true
+	default:
+		return false
+	}
 }
 
 // selectNodeConfigs returns the nodeconfig entries for this node: every entry
@@ -293,6 +315,7 @@ func LoadNvidiaDevicePluginConfig() (*config.Config, string, error) {
 	if err := syncLupineServerLabel(mode, node); err != nil {
 		return nil, "", fmt.Errorf("sync %s for mode %q: %w", remotegpu.LupineServerLabel, mode, err)
 	}
+	clearCgroupStatusLabels(mode, node)
 	return sConfig, mode, nil
 }
 
@@ -509,11 +532,17 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		return fmt.Errorf("remove MIG apply lock: %w", err)
 	}
 
+	if plugin.operatingMode == nvidia.CgroupMode {
+		if err := plugin.prepareCgroup(); err != nil {
+			return err
+		}
+	}
+
 	if err = plugin.applyStartupMigMode(deviceNumbers, deviceNames); err != nil {
 		return err
 	}
 
-	if plugin.operatingMode == nvidia.MpsV3Mode {
+	if plugin.cgroupUsesMPS() {
 		if err := plugin.startMPSV3(); err != nil {
 			return err
 		}
@@ -558,7 +587,7 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		}()
 	}
 
-	if plugin.operatingMode == nvidia.MpsV3Mode {
+	if plugin.cgroupUsesMPS() {
 		plugin.workers.Add(1)
 		go func() { defer plugin.workers.Done(); plugin.runMPSV3Reconciler() }()
 	}
@@ -979,8 +1008,8 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 	if !needsDisable {
 		return nil
 	}
-	if plugin.operatingMode == nvidia.MpsV3Mode {
-		return fmt.Errorf("mps-v3 requires MIG disabled with no pending MIG transition; drain and configure the node before enabling this backend")
+	if plugin.operatingMode == nvidia.CgroupMode {
+		return fmt.Errorf("cgroup requires MIG disabled with no pending MIG transition; drain and configure the node before enabling this backend")
 	}
 	pods, detectErr := plugin.listLiveNodePodSnapshot()
 	var inUse map[int]struct{}
@@ -1592,12 +1621,18 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 				return nil, fmt.Errorf("failed to get allocate response: %v", err)
 			}
 
-			if plugin.operatingMode == nvidia.MpsV3Mode {
+			if plugin.cgroupUsesMPS() {
 				key, created, err := plugin.allocateMPSV3(ctx, current, &currentCtr, devreq, response)
 				if created {
 					mpsRollback = append(mpsRollback, key)
 				}
 				if err != nil {
+					PodAllocationFailed(nodename, current, NodeLockNvidia)
+					return nil, err
+				}
+			} else if plugin.operatingMode == nvidia.CgroupMode {
+				// time-slicing: hard memory limit only. Do not start MPS and do not mount libvgpu.
+				if err := plugin.allocateCgroup(devreq, response); err != nil {
 					PodAllocationFailed(nodename, current, NodeLockNvidia)
 					return nil, err
 				}

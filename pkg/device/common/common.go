@@ -60,6 +60,7 @@ const (
 	CardNotFoundCustomFilterRule      = "CardNotFoundCustomFilterRule"
 	CardMigTopologyInfeasible         = "CardMigTopologyInfeasible"
 	CardMPSV3Incompatible             = "CardMPSV3Incompatible"
+	CardCgroupMemoryMismatch          = "CardCgroupMemoryMismatch"
 	NodeInsufficientDevice            = "NodeInsufficientDevice"
 	NodeRequiresAllDevices            = "NodeRequiresAllDevices"
 	AllocatedCardsInsufficientRequest = "AllocatedCardsInsufficientRequest"

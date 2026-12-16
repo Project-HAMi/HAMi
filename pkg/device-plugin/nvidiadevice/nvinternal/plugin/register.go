@@ -201,6 +201,12 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 			info.Health = info.Health && plugin.mpsV3.gpuHealthy(UUID)
 			info.CustomInfo = plugin.mpsV3.deviceInfo(UUID)
 		}
+		if plugin.operatingMode == nvidia.CgroupMode && plugin.cgroupCompute != "" {
+			if info.CustomInfo == nil {
+				info.CustomInfo = map[string]any{}
+			}
+			info.CustomInfo[nvidia.CgroupComputeModeKey] = plugin.cgroupCompute
+		}
 		if isMigMode {
 			info.MIGProfiles = plugin.discoverMigProfiles(ndev, Model)
 			if len(info.MIGProfiles) == 0 {
@@ -320,10 +326,10 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	}
 
 	var encodeddevices string
-	if plugin.operatingMode == nvidia.MpsV3Mode {
+	if plugin.operatingMode == nvidia.CgroupMode {
 		data, err := json.Marshal(*devices)
 		if err != nil {
-			return false, fmt.Errorf("marshal MPS v3 device registration: %w", err)
+			return false, fmt.Errorf("marshal cgroup device registration: %w", err)
 		}
 		encodeddevices = string(data)
 	} else {
