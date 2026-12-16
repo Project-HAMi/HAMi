@@ -1494,7 +1494,7 @@ func TestFitRejectsCoreRequestWhenDeviceReportsNoCores(t *testing.T) {
 
 func TestRequestedCoresForPartialMemoryWithoutCoreLimit(t *testing.T) {
 	dev := &device.DeviceUsage{Totalmem: 1000, Totalcore: 80}
-	assert.Equal(t, RequestedCores(dev, 500, 0), int64(0))
+	assert.Equal(t, requestedCores(dev, 500, 0), int64(0))
 }
 
 func TestScoringResourcesResolvesMemoryAndCores(t *testing.T) {

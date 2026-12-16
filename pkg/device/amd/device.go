@@ -549,7 +549,7 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 			reason[common.CardInsufficientCore]++
 			continue
 		}
-		coreReq := RequestedCores(dev, memReq, k.Coresreq)
+		coreReq := requestedCores(dev, memReq, k.Coresreq)
 		if dev.Totalcore-dev.Usedcores < coreReq {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coreReq)
@@ -794,12 +794,12 @@ func requestedMemory(dev *device.DeviceUsage, request device.ContainerDeviceRequ
 // ScoringResources returns the memory and CUs AMD Fit would book.
 func (amddevice *AMDDevices) ScoringResources(dev *device.DeviceUsage, request device.ContainerDeviceRequest) (int64, int64) {
 	mem := requestedMemory(dev, request)
-	return mem, RequestedCores(dev, mem, request.Coresreq)
+	return mem, requestedCores(dev, mem, request.Coresreq)
 }
 
-// RequestedCores resolves an AMD core percentage to the compute units booked by Fit.
+// requestedCores resolves an AMD core percentage to the compute units booked by Fit.
 // memReq is the resolved memory request in MB.
-func RequestedCores(dev *device.DeviceUsage, memReq, coresReq int64) int64 {
+func requestedCores(dev *device.DeviceUsage, memReq, coresReq int64) int64 {
 	if coresReq > 0 {
 		cores := max(dev.Totalcore*coresReq/100, 1)
 		// RDNA reserves whole WGPs.
