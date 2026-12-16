@@ -470,7 +470,9 @@ func (dev *NvidiaGPUDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		}
 	}
 
-	if hasResource {
+	// A count of 0 asks for no GPU, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if hasResource && dev.requestsGPU(ctr) {
 		// Set runtime class name if it is not set by user and the runtime class name is configured
 		if p.Spec.RuntimeClassName == nil && dev.config.RuntimeClassName != "" {
 			p.Spec.RuntimeClassName = &dev.config.RuntimeClassName
@@ -609,6 +611,12 @@ func resourceQuantity(ctr *corev1.Container, name corev1.ResourceName) (resource
 	}
 	qty, ok := ctr.Resources.Requests[name]
 	return qty, ok
+}
+
+// requestsGPU reports whether the container's GPU count is above zero.
+func (dev *NvidiaGPUDevices) requestsGPU(ctr *corev1.Container) bool {
+	count, present := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceCountName))
+	return present && count.Sign() > 0
 }
 
 func resourcePresent(ctr *corev1.Container, name corev1.ResourceName) bool {
