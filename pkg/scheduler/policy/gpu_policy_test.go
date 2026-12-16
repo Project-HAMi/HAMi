@@ -307,6 +307,15 @@ func TestDeviceUsageList_Less(t *testing.T) {
 			expectedLess: true,
 		},
 		{
+			name:   "Chain binpack,numa: lower score sorts first even against a lower NUMA node",
+			policy: "binpack,numa",
+			deviceLists: []*DeviceListsScore{
+				{Device: &device.DeviceUsage{Index: 1, Numa: 1}, Score: 5},
+				{Device: &device.DeviceUsage{Index: 0, Numa: 0}, Score: 15},
+			},
+			expectedLess: true,
+		},
+		{
 			name:   "Chain spread,numa: score primary, numa tiebreak when scores equal",
 			policy: "spread,numa",
 			deviceLists: []*DeviceListsScore{
@@ -343,11 +352,32 @@ func TestDeviceUsageList_Less(t *testing.T) {
 			expectedLess: false,
 		},
 		{
-			name:   "Chain with only filter tokens (mutex,topology-aware) falls back to spread",
+			// The Index order disagrees with spread in this case and the next,
+			// so they fail if the fallback is dropped and the Index tiebreak
+			// decides instead.
+			name:   "Chain with only filter tokens (mutex,topology-aware) falls back to spread: lower score sorts later",
 			policy: "mutex,topology-aware",
 			deviceLists: []*DeviceListsScore{
-				{Device: &device.DeviceUsage{Numa: 0}, Score: 10},
-				{Device: &device.DeviceUsage{Numa: 0}, Score: 20},
+				{Device: &device.DeviceUsage{Index: 0, Numa: 0}, Score: 10},
+				{Device: &device.DeviceUsage{Index: 1, Numa: 0}, Score: 20},
+			},
+			expectedLess: false,
+		},
+		{
+			name:   "Chain with only filter tokens (mutex,topology-aware) falls back to spread: higher score sorts first",
+			policy: "mutex,topology-aware",
+			deviceLists: []*DeviceListsScore{
+				{Device: &device.DeviceUsage{Index: 1, Numa: 0}, Score: 20},
+				{Device: &device.DeviceUsage{Index: 0, Numa: 0}, Score: 10},
+			},
+			expectedLess: true,
+		},
+		{
+			name:   "Chain with only filter tokens (mutex,topology-aware): equal scores fall to the Index tiebreak",
+			policy: "mutex,topology-aware",
+			deviceLists: []*DeviceListsScore{
+				{Device: &device.DeviceUsage{Index: 2, Numa: 0}, Score: 10},
+				{Device: &device.DeviceUsage{Index: 1, Numa: 0}, Score: 10},
 			},
 			expectedLess: false,
 		},
