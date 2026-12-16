@@ -929,6 +929,8 @@ func TestNormalizeMemoryRequestToGB(t *testing.T) {
 		{name: "non-positive maxProfile returns raw", rawMemory: 8, maxProfileMemoryGB: 0, want: 8},
 		{name: "overflow guard on maxProfile returns raw", rawMemory: 8, maxProfileMemoryGB: math.MaxInt64, want: 8},
 		{name: "request within 2x maxProfile stays GB", rawMemory: 24, maxProfileMemoryGB: 24, want: 24},
+		{name: "request at exact 2x maxProfile boundary stays GB", rawMemory: 48, maxProfileMemoryGB: 24, want: 48},
+		{name: "request just above 2x maxProfile converts MiB with ceil", rawMemory: 49, maxProfileMemoryGB: 24, want: 1},
 		{name: "request above 2x maxProfile converts MiB with ceil", rawMemory: 1500, maxProfileMemoryGB: 24, want: 2},
 	}
 
