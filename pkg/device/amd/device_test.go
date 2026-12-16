@@ -1560,6 +1560,39 @@ func TestAMDDevices_LockAndReleaseNodeLock(t *testing.T) {
 		_, locked = got.Annotations[NodeLockAMD]
 		assert.Equal(t, locked, false)
 	})
+
+	t.Run("another pod owns the lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		otherLock := time.Now().Format(time.RFC3339) + ",default,other-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "amd-node-other-owner",
+				Annotations: map[string]string{NodeLockAMD: otherLock},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		otherPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: node.Name},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		_, err = client.KubeClient.CoreV1().Pods("default").Create(context.Background(), otherPod, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		err = dev.LockNode(node, podWithDevice)
+		assert.Assert(t, err != nil)
+
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAMD], otherLock)
+
+		assert.NilError(t, dev.ReleaseNodeLock(got, podWithDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAMD], otherLock)
+	})
 }
 
 func TestAMDDevices_NodeCleanUp(t *testing.T) {
