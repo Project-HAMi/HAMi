@@ -202,6 +202,11 @@ func (dev *GoogleTPUDevices) podChips(pod *corev1.Pod) int64 {
 	return max(peak, apps)
 }
 
+// CordonedDevices returns devices excluded from placement on this node.
+func (dev *GoogleTPUDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
+}
+
 // Fit gives the chips of a node to one pod. GKE requires a container that asks
 // for TPU chips to take all the chips of its node. Ironwood is the exception:
 // there the containers of a pod can divide them, so the rule is checked for the
@@ -220,7 +225,7 @@ func (dev *GoogleTPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 	reason := make(map[string]int)
 	var cordoned map[string]struct{}
 	if nodeInfo != nil && nodeInfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
+		cordoned = dev.CordonedDevices(nodeInfo.Node.Annotations)
 	}
 	chips := make(device.ContainerDevices, 0, request.Nums)
 	for _, d := range devices {

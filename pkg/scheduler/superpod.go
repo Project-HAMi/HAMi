@@ -351,6 +351,10 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
+		var cordoned map[string]struct{}
+		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
+			cordoned = backend.CordonedDevices(node.Node.Annotations)
+		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
 		for _, ds := range node.Devices.DeviceLists {
@@ -360,6 +364,9 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			usage := ds.Device
+			if _, blocked := cordoned[usage.ID]; blocked {
+				continue
+			}
 			slots := max(usage.Count-usage.Used, 0)
 			if slots == 0 {
 				continue
