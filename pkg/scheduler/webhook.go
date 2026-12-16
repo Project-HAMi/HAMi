@@ -37,6 +37,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/tracing"
@@ -291,6 +292,9 @@ func schedulerOwnedAnnotationKeys() []string {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 	}
 	for _, perDevice := range []map[string]string{device.InRequestDevices, device.SupportDevices} {
 		for _, key := range perDevice {
