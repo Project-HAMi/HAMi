@@ -356,6 +356,10 @@ func (s *Scheduler) countFittingPods(
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
+		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok && demand.cores > 0 {
+			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
+			continue
+		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
 		for _, ds := range node.Devices.DeviceLists {
@@ -389,12 +393,8 @@ func (s *Scheduler) countFittingPods(
 			}
 			coresPerSlot := ceilDiv(demand.cores, demand.slots)
 			if coresPerSlot > 0 {
-				usedCores := usage.Usedcores
-				if accounting, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
-					usedCores = accounting.CountAllocatedCores(usedCores)
-				}
 				deviceCapacity = min(deviceCapacity,
-					max(usage.Totalcore-usedCores, 0)/coresPerSlot)
+					max(usage.Totalcore-usage.Usedcores, 0)/coresPerSlot)
 			}
 			if deviceCapacity > 0 {
 				deviceCapacities = append(deviceCapacities, deviceCapacity)
@@ -405,6 +405,66 @@ func (s *Scheduler) countFittingPods(
 			deviceCapacities, availableSlots, demand.slots, demand.minDevices))
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
+}
+
+// countMaskDevicePods replays backend placement on private device copies. Core
+// masks cannot be divided per card: placement can span cards and depends on
+// the identities and topology of the free cores. The first pod that does not
+// fit ends the count, so pods are placed on the copies without a rollback copy.
+func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
+	copyNode := &NodeUsage{
+		Node:     node.Node,
+		NodeInfo: node.NodeInfo,
+		Devices: schedulerpolicy.DeviceUsageList{
+			Policy:   node.Devices.Policy,
+			NumaBind: node.Devices.NumaBind,
+		},
+	}
+	var limit int64
+	for _, entry := range node.Devices.DeviceLists {
+		if entry == nil || entry.Device == nil || !entry.Device.Health || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
+			continue
+		}
+		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: entry.Device.DeepCopy()})
+		limit = saturatingAdd(limit, max(entry.Device.Count-entry.Device.Used, 0))
+	}
+	limit = min(limit, max(hostFitLimit, 0))
+	if limit == 0 {
+		return 0
+	}
+	filtered := make(device.PodDeviceRequests, len(requests))
+	for i, req := range requests {
+		if r, ok := req[deviceType]; ok && r.Nums > 0 {
+			filtered[i] = device.ContainerDeviceRequests{deviceType: r}
+		}
+	}
+	weights, err := util.GetDeviceScoringWeightsByPod(pod)
+	if err != nil {
+		return 0
+	}
+	nodeInfo := node.NodeInfo
+	if nodeInfo == nil {
+		nodeInfo = &device.NodeInfo{ID: node.Node.Name, Node: node.Node}
+	}
+	types := map[string]struct{}{deviceType: {}}
+	initCount := len(pod.Spec.InitContainers)
+	sidecars := sidecarInitIndexes(pod)
+	var count int64
+	for count < limit {
+		peak := snapshotPeakUsage(copyNode.Devices)
+		allocs, fit, _ := allocateInitContainers(copyNode, node.Node.Name, filtered, pod, nodeInfo, types, sidecars, initCount, peak, weights)
+		if !fit {
+			break
+		}
+		score := schedulerpolicy.NodeScore{Devices: allocs}
+		_, fit = allocateAppContainers(&score, copyNode, filtered, pod, nodeInfo, types, initCount, node.Node.Name, weights)
+		if !fit {
+			break
+		}
+		applyPeakUsage(copyNode, copyNode, peak)
+		count++
+	}
+	return count
 }
 
 func countPodsWithDistinctDevices(deviceCapacities []int64, totalSlots, slotsPerPod, minDevicesPerPod int64) int64 {
