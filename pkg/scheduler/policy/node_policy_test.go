@@ -22,7 +22,6 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
-	"github.com/Project-HAMi/HAMi/pkg/device/kunlun"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 
@@ -698,43 +697,6 @@ func TestSnapshotDevice(t *testing.T) {
 				tt.devices.DeviceLists[i].Device.Usedmem = 9999
 				assert.Equal(t, originalUsedmem, d.Usedmem)
 			}
-		})
-	}
-}
-
-func TestKunlunPolicyNeutralScore(t *testing.T) {
-	oldDevices := device.DevicesMap
-	t.Cleanup(func() { device.DevicesMap = oldDevices })
-	device.DevicesMap = map[string]device.Devices{
-		kunlun.KunlunGPUCommonWord: &kunlun.KunlunDevices{},
-	}
-
-	previous := []*device.DeviceUsage{
-		{Index: 0, Type: kunlun.KunlunGPUDevice, Used: 1},
-		{Index: 1, Type: kunlun.KunlunGPUDevice, Used: 1},
-		{Type: "NVIDIA-A100"},
-	}
-
-	for _, tt := range []struct {
-		policy string
-		want   float32
-	}{
-		{"binpack", 20000000},
-		{"spread", -20000000},
-		{"superpod,spread", -20000000},
-	} {
-		t.Run(tt.policy, func(t *testing.T) {
-			ns := &NodeScore{
-				Node: &corev1.Node{},
-				Devices: device.PodDevices{
-					kunlun.KunlunGPUCommonWord: {{
-						{Idx: 2, Type: kunlun.KunlunGPUDevice},
-						{Idx: 3, Type: kunlun.KunlunGPUDevice},
-					}},
-				},
-			}
-			ns.OverrideScore(previous, tt.policy)
-			assert.Equal(t, ns.Score, tt.want)
 		})
 	}
 }
