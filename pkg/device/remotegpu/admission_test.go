@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"context"
 	"maps"
+	"sort"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -114,4 +115,20 @@ func admissionScene(t *testing.T, webhook *admissionregistrationv1.MutatingWebho
 		assert.NilError(t, err)
 	}
 	return dev, c
+}
+
+// A client whose namespace cannot be read keeps its server, and the rest of
+// the pass still starts and removes the others.
+func TestReconcileServers_UnreadableNamespaceOnlyHoldsItsOwnClient(t *testing.T) {
+	unreadable := placedPod("unreadable")
+	unreadable.Namespace = "missing"
+	kept := mustServer(t, unreadable)
+	running := placedPod("running")
+	orphan := mustServer(t, placedPod("deleted"))
+	dev, c := serverScene(t, unreadable, kept, running, orphan)
+
+	dev.ReconcileServers(context.Background())
+	want := []string{kept.Name, mustServer(t, running).Name}
+	sort.Strings(want)
+	assert.DeepEqual(t, serverNames(t, c), want)
 }

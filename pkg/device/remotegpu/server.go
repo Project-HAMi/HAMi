@@ -303,6 +303,7 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 	}
 	wanted := map[string]*corev1.Pod{}
 	pending := map[types.UID]bool{}
+	unknown := map[types.UID]bool{}
 	for i := range clients.Items {
 		pod := &clients.Items[i]
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed || pod.Annotations[LupineServerAnno] == "" {
@@ -312,10 +313,12 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		// list. Bind refuses it too; see admissionScope.
 		admitted, err := scope.admits(ctx, pod)
 		if err != nil {
-			// Without the client's namespace its server can be neither kept
-			// nor removed safely, so leave every server as it is.
+			// Without the client's namespace its servers can be neither
+			// started nor removed safely, so leave them as they are and go
+			// on with the other clients.
 			klog.ErrorS(err, "remotegpu: cannot tell whether a client passed admission", "pod", klog.KObj(pod))
-			return
+			unknown[pod.UID] = true
+			continue
 		}
 		if !admitted {
 			klog.InfoS("remotegpu: not serving a client that skipped admission", "pod", klog.KObj(pod))
@@ -336,6 +339,9 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		server := &servers.Items[i]
 		if server.DeletionTimestamp != nil {
 			delete(wanted, server.Name)
+			continue
+		}
+		if unknown[types.UID(server.Labels[ServerClientLabel])] {
 			continue
 		}
 		if _, ok := wanted[server.Name]; ok && server.Status.Phase != corev1.PodFailed && server.Status.Phase != corev1.PodSucceeded {

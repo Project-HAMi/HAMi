@@ -1202,8 +1202,12 @@ func (s *Scheduler) register(labelSelector labels.Selector) {
 	s.overviewstatus = *overallnodeMap
 
 	if dev, ok := device.GetDevices()[remotegpu.RemoteGPUDevice].(*remotegpu.RemoteGPUDevices); ok {
+		// Each gets its own deadline, so slow server reads cannot leave the
+		// session relays without time to recover.
 		ctx, cancel := context.WithTimeout(context.Background(), sessionReconcileTimeout)
 		dev.ReconcileServers(ctx)
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), sessionReconcileTimeout)
 		dev.ReconcileSessionStubs(ctx)
 		cancel()
 	}
