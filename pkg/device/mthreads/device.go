@@ -17,7 +17,6 @@ limitations under the License.
 package mthreads
 
 import (
-	"flag"
 	"fmt"
 	"math"
 	"slices"
@@ -64,10 +63,11 @@ const (
 	MemoryFactor = 512
 )
 
+// The resource names come from the device configuration; InitMthreadsDevice sets them.
 var (
-	MthreadsResourceCount  string
-	MthreadsResourceMemory string
-	MthreadsResourceCores  string
+	MthreadsResourceCount  = "mthreads.com/vgpu"
+	MthreadsResourceMemory = "mthreads.com/sgpu-memory"
+	MthreadsResourceCores  = "mthreads.com/sgpu-core"
 	legalMemoryslices      = buildLegalMemorySlices(defaultMemoryPerMthreadsGPU)
 )
 
@@ -151,12 +151,6 @@ func InitMthreadsDevice(config MthreadsConfig) *MthreadsDevices {
 
 func (dev *MthreadsDevices) CommonWord() string {
 	return MthreadsGPUCommonWord
-}
-
-func ParseConfig(fs *flag.FlagSet) {
-	fs.StringVar(&MthreadsResourceCount, "mthreads-name", "mthreads.com/vgpu", "mthreads resource count")
-	fs.StringVar(&MthreadsResourceMemory, "mthreads-memory", "mthreads.com/sgpu-memory", "mthreads memory resource")
-	fs.StringVar(&MthreadsResourceCores, "mthreads-cores", "mthreads.com/sgpu-core", "mthreads core resource")
 }
 
 func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {

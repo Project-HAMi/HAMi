@@ -17,7 +17,6 @@ limitations under the License.
 package mthreads
 
 import (
-	"flag"
 	"fmt"
 	"math"
 	"strings"
@@ -416,8 +415,7 @@ func Test_GetNodeDevices(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			dev := MthreadsDevices{}
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 			result, err := dev.GetNodeDevices(test.args)
 			if test.wantErr {
 				if err == nil {
@@ -2107,4 +2105,12 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 			}
 		})
 	}
+}
+
+// resetResourceNames restores the default resource names another test may
+// have changed through InitMthreadsDevice.
+func resetResourceNames() {
+	MthreadsResourceCount = "mthreads.com/vgpu"
+	MthreadsResourceMemory = "mthreads.com/sgpu-memory"
+	MthreadsResourceCores = "mthreads.com/sgpu-core"
 }
