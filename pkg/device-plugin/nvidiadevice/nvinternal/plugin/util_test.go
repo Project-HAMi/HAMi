@@ -753,23 +753,33 @@ func TestChartMigAllowlistMatchesNVMLNames(t *testing.T) {
 	}
 	// want is the largest profile, which tells apart models whose smallest one is the same.
 	for name, want := range map[string]string{
-		"NVIDIA A800 40GB Active": "7g.40gb",
-		"NVIDIA A800 80GB PCIe":   "7g.79gb",
-		"NVIDIA H100 NVL":         "7g.94gb",
-		"NVIDIA H800":             "7g.80gb",
-		"NVIDIA H800 NVL":         "7g.94gb",
-		"NVIDIA GH200 480GB":      "7g.96gb",
-		"NVIDIA H100 on GH200":    "7g.96gb",
-		"NVIDIA GH200 144G HBM3e": "7g.144gb",
-		"NVIDIA H200":             "7g.141gb",
-		"NVIDIA H200 NVL":         "7g.141gb",
-		"NVIDIA H20":              "7g.96gb",
-		"NVIDIA GB200":            "7g.186gb",
-		"NVIDIA B200":             "7g.180gb",
+		"NVIDIA A30":                    "4g.24gb",
+		"NVIDIA A800 40GB Active":       "7g.40gb",
+		"NVIDIA A800-SXM4-40GB":         "7g.40gb",
+		"NVIDIA A800 80GB PCIe":         "7g.79gb",
+		"NVIDIA H100 NVL":               "7g.94gb",
+		"NVIDIA H100":                   "7g.94gb",
+		"NVIDIA H100 80GB HBM3":         "7g.80gb",
+		"NVIDIA H100 PCIe":              "7g.80gb",
+		"NVIDIA H800":                   "7g.80gb",
+		"NVIDIA H800 NVL":               "7g.94gb",
+		"NVIDIA GH200 480GB":            "7g.96gb",
+		"NVIDIA H100 on GH200":          "7g.96gb",
+		"NVIDIA GH200 144G HBM3e":       "7g.144gb",
+		"NVIDIA H200":                   "7g.141gb",
+		"NVIDIA H200 NVL":               "7g.141gb",
+		"NVIDIA H20":                    "7g.96gb",
+		"NVIDIA GB200":                  "7g.186gb",
+		"NVIDIA B200":                   "7g.180gb",
+		"NVIDIA GB300-252":              "7g.251gb",
+		"NVIDIA B300 SXM6 AC":           "7g.269gb",
+		"NVIDIA RTX PRO 5000 Blackwell": "2g.48gb",
+		"NVIDIA RTX PRO 4500 Blackwell": "2g.32gb",
 		"NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": "4g.96gb",
 	} {
 		profiles := plugin.discoverMigProfiles(dev, nvidia.NormalizeDeviceModel(name))
 		require.NotEmpty(t, profiles, name)
 		require.Equal(t, want, profiles[len(profiles)-1].Name, name)
 	}
+	require.Empty(t, plugin.discoverMigProfiles(dev, "NVIDIA RTX A3000 Laptop GPU"))
 }
