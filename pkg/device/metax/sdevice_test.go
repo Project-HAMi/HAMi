@@ -3794,3 +3794,29 @@ func TestMetaxSDevices_LockAndReleaseNodeLock(t *testing.T) {
 		assert.Equal(t, got.Annotations[MetaxNodeLock], otherLock)
 	})
 }
+
+func TestAppClassIgnoresZeroSGPUSidecar(t *testing.T) {
+	oldCount := MetaxResourceNameVCount
+	t.Cleanup(func() { MetaxResourceNameVCount = oldCount })
+	MetaxResourceNameVCount = "metax-tech.com/sgpu"
+	dev := &MetaxSDevices{}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MetaxSGPUAppClass: Online}}}
+	for name, count := range map[string]string{"worker": "1", "metrics": "0"} {
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+			Name: name, Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse(count)},
+			},
+		})
+	}
+	var total int64
+	for i := range pod.Spec.Containers {
+		ctr := &pod.Spec.Containers[i]
+		found, err := dev.MutateAdmission(ctr, pod)
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		req, err := dev.GenerateResourceRequests(ctr)
+		assert.NilError(t, err)
+		total += req.Nums
+	}
+	assert.Equal(t, total, int64(1))
+}
