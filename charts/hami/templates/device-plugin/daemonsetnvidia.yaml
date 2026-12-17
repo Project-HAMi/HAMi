@@ -13,6 +13,18 @@
 {{- fail "devicePlugin.hostPIDBroker requires devicePlugin.hostPID" }}
 {{- end }}
 {{- if .Values.devicePlugin.enabled }}
+{{- $numaRefitCASecret := "" }}
+{{- $numaRefitCAKey := "ca.crt" }}
+{{- if and .Values.devicePlugin.numaRefit .Values.devicePlugin.numaRefit.enabled (not .Values.devicePlugin.numaRefit.caFile) }}
+  {{- if .Values.devicePlugin.numaRefit.caSecret }}
+    {{- $numaRefitCASecret = .Values.devicePlugin.numaRefit.caSecret }}
+  {{- else if and (not .Values.devicePlugin.numaRefit.schedulerEndpoint) .Values.scheduler.admissionWebhook.enabled (or .Values.scheduler.patch.enabled .Values.scheduler.certManager.enabled) }}
+    {{- $numaRefitCASecret = include "hami-vgpu.scheduler.tls" . }}
+    {{- if and .Values.scheduler.patch.enabled (not .Values.scheduler.certManager.enabled) }}
+      {{- $numaRefitCAKey = "ca" }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -198,16 +210,12 @@ spec:
             {{- if .enabled }}
             - name: HAMI_SCHEDULER_ENDPOINT
               value: {{ .schedulerEndpoint | default (printf "https://%s.%s.svc:%v" (include "hami-vgpu.scheduler" $) (include "hami-vgpu.namespace" $) ($.Values.scheduler.service.httpPort | default 443)) | quote }}
-            {{- if .tlsInsecure }}
-            - name: HAMI_SCHEDULER_TLS_INSECURE
-              value: "true"
-            {{- end }}
             {{- if .caFile }}
             - name: HAMI_SCHEDULER_CA_FILE
               value: {{ .caFile | quote }}
-            {{- else if .caSecret }}
+            {{- else if $numaRefitCASecret }}
             - name: HAMI_SCHEDULER_CA_FILE
-              value: "/etc/hami/numa-refit-ca/ca.crt"
+              value: "/etc/hami/numa-refit-ca/{{ $numaRefitCAKey }}"
             {{- end }}
             {{- end }}
             {{- end }}
@@ -272,7 +280,7 @@ spec:
               mountPath: /host
               readOnly: true
             {{- end }}
-            {{- if and .Values.devicePlugin.numaRefit .Values.devicePlugin.numaRefit.enabled .Values.devicePlugin.numaRefit.caSecret }}
+            {{- if $numaRefitCASecret }}
             - name: numa-refit-ca
               mountPath: /etc/hami/numa-refit-ca
               readOnly: true
@@ -379,10 +387,13 @@ spec:
               mountPropagation: HostToContainer
             {{- end }}
       volumes:
-        {{- if and .Values.devicePlugin.numaRefit .Values.devicePlugin.numaRefit.enabled .Values.devicePlugin.numaRefit.caSecret }}
+        {{- if $numaRefitCASecret }}
         - name: numa-refit-ca
           secret:
-            secretName: {{ .Values.devicePlugin.numaRefit.caSecret }}
+            secretName: {{ $numaRefitCASecret }}
+            items:
+              - key: {{ $numaRefitCAKey }}
+                path: {{ $numaRefitCAKey }}
         {{- end }}
         - name: ctrs
           hostPath:
