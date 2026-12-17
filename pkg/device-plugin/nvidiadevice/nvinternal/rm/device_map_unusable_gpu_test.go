@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
+	"github.com/NVIDIA/go-nvlib/pkg/nvlib/info"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
@@ -53,11 +54,18 @@ func unusableGPULib(handleRet, migModeRet nvml.Return, faulty ...int) nvml.Inter
 			modeRet = migModeRet
 		}
 		devices[i] = &nvmlmock.Device{
-			GetNameFunc:    func() (string, nvml.Return) { return "NVIDIA A100-SXM4-80GB", nvml.SUCCESS },
-			GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, modeRet },
+			GetNameFunc:                  func() (string, nvml.Return) { return "NVIDIA A100-SXM4-80GB", nvml.SUCCESS },
+			GetMigModeFunc:               func() (int, int, nvml.Return) { return 0, 0, modeRet },
+			GetUUIDFunc:                  func() (string, nvml.Return) { return fmt.Sprintf("GPU-%d", i), nvml.SUCCESS },
+			GetMinorNumberFunc:           func() (int, nvml.Return) { return i, nvml.SUCCESS },
+			GetPciInfoFunc:               func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.SUCCESS },
+			GetMemoryInfoFunc:            func() (nvml.Memory, nvml.Return) { return nvml.Memory{}, nvml.SUCCESS },
+			GetCudaComputeCapabilityFunc: func() (int, int, nvml.Return) { return 8, 0, nvml.SUCCESS },
 		}
 	}
 	return &nvmlmock.Interface{
+		InitFunc:           func() nvml.Return { return nvml.SUCCESS },
+		ShutdownFunc:       func() nvml.Return { return nvml.SUCCESS },
 		DeviceGetCountFunc: func() (int, nvml.Return) { return len(devices), nvml.SUCCESS },
 		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
 			if isFaulty[i] && handleRet != nvml.SUCCESS {
@@ -132,4 +140,29 @@ func TestUsableDevicesVisitMigProfilesSkipsUnusableGPU(t *testing.T) {
 	err = device.New(lib, device.WithVerifySymbols(false)).
 		VisitMigProfiles(func(device.MigProfile) error { return nil })
 	require.Error(t, err)
+}
+
+type nvmlInfo struct{ info.Interface }
+
+func (nvmlInfo) ResolvePlatform() info.Platform { return info.PlatformNVML }
+func (nvmlInfo) HasNvml() (bool, string)        { return true, "" }
+
+func TestNewDeviceMapSkipsUnusableGPU(t *testing.T) {
+	lib := unusableGPULib(nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS, 1)
+	none := spec.MigStrategyNone
+	config := &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{MigStrategy: &none}}}
+	require.NoError(t, config.Resources.AddGPUResource("*", "gpu"))
+	m, err := NewDeviceMap(nvmlInfo{}, lib, device.New(lib, device.WithVerifySymbols(false)), config)
+	require.NoError(t, err)
+	require.Equal(t, []string{"0", "2", "3"}, deviceMapIndices(m))
+}
+
+func TestAddDefaultResourcesToConfigSkipsUnusableGPU(t *testing.T) {
+	lib := unusableGPULib(nvml.ERROR_GPU_IS_LOST, nvml.SUCCESS, 1)
+	mixed, failOnInitError, resourceName := spec.MigStrategyMixed, true, "nvidia.com/gpu"
+	config := &nvidia.DeviceConfig{
+		Config:       &spec.Config{Flags: spec.Flags{CommandLineFlags: spec.CommandLineFlags{MigStrategy: &mixed, FailOnInitError: &failOnInitError}}},
+		ResourceName: &resourceName,
+	}
+	require.NoError(t, AddDefaultResourcesToConfig(nvmlInfo{}, lib, device.New(lib, device.WithVerifySymbols(false)), config))
 }
