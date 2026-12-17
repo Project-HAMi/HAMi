@@ -74,9 +74,12 @@ func (dev *KunlunVDevices) CommonWord() string {
 }
 
 func (dev *KunlunVDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
-	_, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVCount)]
+	count, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVCount)]
 	if !ok {
 		return false, nil
+	}
+	if count.IsZero() {
+		return true, nil
 	}
 	memory, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
 	if ok {

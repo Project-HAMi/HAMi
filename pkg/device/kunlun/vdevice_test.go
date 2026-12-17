@@ -110,6 +110,23 @@ func Test_MutateAdmission(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "zero vcount preserves zero vmemory",
+			ctr: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceName(KunlunResourceVCount):  resource.MustParse("0"),
+						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse("0"),
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceName(KunlunResourceVCount):  resource.MustParse("0"),
+						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse("0"),
+					},
+				},
+			},
+			want:       true,
+			wantMemory: "0",
+		},
+		{
 			name: "vcount with vmemory gets trimmed",
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
