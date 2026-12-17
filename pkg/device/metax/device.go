@@ -41,8 +41,9 @@ const (
 	MetaxAnnotationScore = "metax-tech.com/gpu.topology.scores"
 )
 
+// The resource name comes from the device configuration; InitMetaxDevice sets it.
 var (
-	MetaxResourceCount string
+	MetaxResourceCount = "metax-tech.com/gpu"
 )
 
 func InitMetaxDevice(config MetaxConfig) *MetaxDevices {

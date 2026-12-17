@@ -17,7 +17,6 @@ limitations under the License.
 package metax
 
 import (
-	"flag"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -356,8 +355,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 			dev := MetaxDevices{}
 			result, _ := dev.GenerateResourceRequests(test.args)
 			assert.DeepEqual(t, result, test.want)
@@ -1113,4 +1111,14 @@ func TestMetaxDevices_PatchAnnotations(t *testing.T) {
 		assert.Equal(t, got[device.InRequestDevices[MetaxGPUDevice]], wantEncoded)
 		assert.Equal(t, got[device.SupportDevices[MetaxGPUDevice]], wantEncoded)
 	})
+}
+
+// resetResourceNames restores the default resource names and topology setting
+// another test may have changed through InitMetaxDevice or InitMetaxSDevice.
+func resetResourceNames() {
+	MetaxResourceCount = "metax-tech.com/gpu"
+	MetaxResourceNameVCount = "metax-tech.com/sgpu"
+	MetaxResourceNameVCore = "metax-tech.com/vcore"
+	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
+	MetaxTopologyAware = false
 }

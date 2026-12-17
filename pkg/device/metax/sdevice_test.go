@@ -19,7 +19,6 @@ package metax
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -292,8 +291,7 @@ func TestMutateAdmission(t *testing.T) {
 	} {
 		t.Run(ts.name, func(t *testing.T) {
 			metaxSDevice := &MetaxSDevices{}
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 
 			resFound, resErr := metaxSDevice.MutateAdmission(ts.container, ts.pod)
 
@@ -590,8 +588,7 @@ func TestGenerateResourceRequests(t *testing.T) {
 	} {
 		t.Run(ts.name, func(t *testing.T) {
 			metaxSDevice := &MetaxSDevices{}
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 
 			result, _ := metaxSDevice.GenerateResourceRequests(ts.container)
 

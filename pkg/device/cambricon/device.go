@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"math"
 	"slices"
@@ -65,10 +64,11 @@ const (
 	MemoryFactor = 256
 )
 
+// The resource names come from the device configuration; InitMLUDevice sets them.
 var (
-	MLUResourceCount  string
-	MLUResourceMemory string
-	MLUResourceCores  string
+	MLUResourceCount  = "cambricon.com/mlu"
+	MLUResourceMemory = "cambricon.com/mlu.smlu.vmemory"
+	MLUResourceCores  = "cambricon.com/mlu.smlu.vcore"
 )
 
 type CambriconConfig struct {
@@ -78,12 +78,6 @@ type CambriconConfig struct {
 }
 
 type CambriconDevices struct {
-}
-
-func ParseConfig(fs *flag.FlagSet) {
-	fs.StringVar(&MLUResourceCount, "cambricon-mlu-name", "cambricon.com/mlu", "cambricon mlu resource count")
-	fs.StringVar(&MLUResourceMemory, "cambricon-mlu-memory", "cambricon.com/mlu.smlu.vmemory", "cambricon mlu memory resource")
-	fs.StringVar(&MLUResourceCores, "cambricon-mlu-cores", "cambricon.com/mlu.smlu.vcore", "cambricon mlu core resource")
 }
 
 func InitMLUDevice(config CambriconConfig) *CambriconDevices {

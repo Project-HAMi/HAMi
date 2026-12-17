@@ -54,10 +54,11 @@ const (
 	CardAppClassMismatch  = "CardAppClassMismatch"
 )
 
+// These come from the device configuration; InitMetaxSDevice sets them.
 var (
-	MetaxResourceNameVCount  string
-	MetaxResourceNameVCore   string
-	MetaxResourceNameVMemory string
+	MetaxResourceNameVCount  = "metax-tech.com/sgpu"
+	MetaxResourceNameVCore   = "metax-tech.com/vcore"
+	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
 	MetaxTopologyAware       bool
 )
 
