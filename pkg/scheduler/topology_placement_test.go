@@ -519,6 +519,23 @@ func TestTopologyPlacedNodes(t *testing.T) {
 		"terminating siblings must not constrain the group")
 }
 
+func TestTopologyNativePodGroupHardTier(t *testing.T) {
+	s := topologyTestScheduler(t, cceTopologyNodes())
+	task := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+		util.TopologyHighestTierAnnotationKey: "1",
+	}, nil)
+	task.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: new("train")}
+	sibling := task.DeepCopy()
+	sibling.Name, sibling.UID, sibling.Spec.NodeName = "worker", "worker-uid", "node0"
+	s.podLister = newTestPodLister(t, sibling)
+
+	candidates := candidateNodes("node1", "node2")
+	s.applyTopologyFilter(s.topologyPlanFor(task), task, &candidates, map[string]string{}, false)
+	assert.Contains(t, candidates, "node1")
+	assert.NotContains(t, candidates, "node2")
+}
+
 // TestTopologyPlanGating covers the cases where the plan must stay nil, which is
 // what keeps the placement of every other workload byte for byte what it was.
 func TestTopologyPlanGating(t *testing.T) {

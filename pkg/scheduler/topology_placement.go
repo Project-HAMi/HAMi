@@ -122,6 +122,9 @@ func topologyGroupKey(pod *corev1.Pod) string {
 			return pod.Namespace + "/" + label + "/" + name
 		}
 	}
+	if group := pod.Spec.SchedulingGroup; group != nil && group.PodGroupName != nil && *group.PodGroupName != "" {
+		return pod.Namespace + "/schedulingGroup/" + *group.PodGroupName
+	}
 	for _, owner := range pod.OwnerReferences {
 		if owner.Controller != nil && *owner.Controller {
 			return pod.Namespace + "/" + owner.Kind + "/" + string(owner.UID)
