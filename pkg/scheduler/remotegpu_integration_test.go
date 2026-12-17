@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"gotest.tools/v3/assert"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -208,6 +209,10 @@ func setupRemoteGPUScheduler(t *testing.T, objects ...runtime.Object) *remotegpu
 		util.HandshakeAnnos = prevHandshake
 	})
 
+	// Clients are admitted the way the chart installs the webhook; Lupine
+	// servers are only started for those.
+	objects = append(objects, chartAdmissionWebhook(),
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", Labels: map[string]string{corev1.LabelMetadataName: "default"}}})
 	client.KubeClient = fake.NewClientset(objects...)
 	device.InRequestDevices = map[string]string{}
 	device.SupportDevices = map[string]string{}
@@ -918,4 +923,15 @@ func TestRemoteGPU_ClientServerClientWithUnchangedFleet(t *testing.T) {
 	assert.NilError(t, err, "the node must become a remote GPU client host again")
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
 	assert.Equal(t, info.Devices[remotegpu.RemoteGPUDevice][0].ID, "gpu-a/GPU-a")
+}
+
+// chartAdmissionWebhook is HAMi's admission webhook as the chart installs it.
+func chartAdmissionWebhook() *admissionregistrationv1.MutatingWebhookConfiguration {
+	skip := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+		{Key: "hami.io/webhook", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"ignore"}},
+	}}
+	return &admissionregistrationv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "hami-webhook"},
+		Webhooks:   []admissionregistrationv1.MutatingWebhook{{Name: "vgpu.hami.io", NamespaceSelector: skip, ObjectSelector: skip}},
+	}
 }

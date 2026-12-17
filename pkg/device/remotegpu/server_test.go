@@ -174,6 +174,17 @@ func TestServerPod_RefusesAnIncompletePlacement(t *testing.T) {
 			assert.Assert(t, err != nil)
 		})
 	}
+	// Each wrong card list is reported for what it is.
+	for list, want := range map[string]string{
+		"GPU-1,GPU-2,GPU-3": `card "GPU-3" in hami.io/lupine-server-devices is not allocated to the pod`,
+		"GPU-1,GPU-1":       `card "GPU-1" is listed twice in hami.io/lupine-server-devices`,
+		"GPU-2":             "hami.io/lupine-server-devices does not list every card allocated to the pod",
+	} {
+		pod := placedPod("uid-a")
+		pod.Annotations[ServerDevicesAnno] = list
+		_, err := serverPod("hami", pod, testServer)
+		assert.Error(t, err, want)
+	}
 	_, err := serverPod("hami", placedPod("uid-a"), ServerConfig{})
 	assert.ErrorContains(t, err, "image")
 }
@@ -283,6 +294,8 @@ func serverScene(t *testing.T, objs ...runtime.Object) (*RemoteGPUDevices, *fake
 	cfg := testConfig()
 	cfg.Server = testServer
 	dev := InitRemoteGPUDevice(cfg)
+	// Clients are admitted the way the chart installs the webhook.
+	objs = append(objs, chartWebhook(), testNamespace("team", nil))
 	c := fake.NewSimpleClientset(objs...)
 	prev := client.GetClient()
 	client.KubeClient = c

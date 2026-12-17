@@ -99,7 +99,10 @@ func serverPod(namespace string, clientPod *corev1.Pod, cfg ServerConfig) (*core
 	// rather than handed to the server.
 	listed := make(map[string]bool, len(cards))
 	for _, uuid := range cards {
-		if _, ok := shares[deviceID(node, uuid)]; !ok || listed[uuid] {
+		if listed[uuid] {
+			return nil, fmt.Errorf("card %q is listed twice in %s", uuid, ServerDevicesAnno)
+		}
+		if _, ok := shares[deviceID(node, uuid)]; !ok {
 			return nil, fmt.Errorf("card %q in %s is not allocated to the pod", uuid, ServerDevicesAnno)
 		}
 		listed[uuid] = true
@@ -229,7 +232,15 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 	if fresh.UID != clientPod.UID {
 		return fmt.Errorf("pod %s/%s was replaced", clientPod.Namespace, clientPod.Name)
 	}
-	if skippedAdmission(fresh) {
+	scope, err := loadAdmissionScope(ctx, c)
+	if err != nil {
+		return err
+	}
+	admitted, err := scope.admits(ctx, fresh)
+	if err != nil {
+		return err
+	}
+	if !admitted {
 		return fmt.Errorf("pod %s/%s skipped admission, so its allocation is not the scheduler's", fresh.Namespace, fresh.Name)
 	}
 	server, err := serverPod(namespace, fresh, dev.server)
@@ -285,6 +296,11 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		klog.ErrorS(err, "remotegpu: failed to list RemoteGPU pods")
 		return
 	}
+	scope, err := loadAdmissionScope(ctx, c)
+	if err != nil {
+		klog.ErrorS(err, "remotegpu: cannot tell which clients passed admission")
+		return
+	}
 	wanted := map[string]*corev1.Pod{}
 	pending := map[types.UID]bool{}
 	for i := range clients.Items {
@@ -293,8 +309,15 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 			continue
 		}
 		// A client that skipped admission set its own allocation and card
-		// list. Bind refuses it too; see skippedAdmission.
-		if skippedAdmission(pod) {
+		// list. Bind refuses it too; see admissionScope.
+		admitted, err := scope.admits(ctx, pod)
+		if err != nil {
+			// Without the client's namespace its server can be neither kept
+			// nor removed safely, so leave every server as it is.
+			klog.ErrorS(err, "remotegpu: cannot tell whether a client passed admission", "pod", klog.KObj(pod))
+			return
+		}
+		if !admitted {
 			klog.InfoS("remotegpu: not serving a client that skipped admission", "pod", klog.KObj(pod))
 			continue
 		}
@@ -342,13 +365,4 @@ func deleteServer(ctx context.Context, c kubernetes.Interface, server *corev1.Po
 		return
 	}
 	klog.InfoS("remotegpu: removed Lupine server", "server", server.Name, "client", server.Annotations[serverClientAnno])
-}
-
-// skippedAdmission reports a pod the admission webhook does not see. Admission
-// is what makes a pod a RemoteGPU client, so such a pod set its own allocation
-// and card list, and no server is started for it. The webhook refuses to drop
-// the label from a pod that carries scheduler-owned annotations, so it cannot
-// be removed to make them pass.
-func skippedAdmission(pod *corev1.Pod) bool {
-	return pod.Labels[webhookLabel] == webhookIgnore
 }
