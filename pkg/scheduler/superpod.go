@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
@@ -740,11 +741,27 @@ func (s *Scheduler) superpodOwnerReplicas(task *corev1.Pod) (int64, bool, error)
 				"ownerKind", owner.Kind, "ownerName", owner.Name)
 			return 0, false, fmt.Errorf("failed to get owner %s %s: %w", owner.Kind, owner.Name, err)
 		}
-		if err == nil && job != nil && job.Spec.Parallelism != nil && *job.Spec.Parallelism > 0 {
-			return int64(*job.Spec.Parallelism), true, nil
+		if err == nil && job != nil {
+			if active := jobActivePods(job); active > 0 {
+				return active, true, nil
+			}
 		}
 	}
 	return 0, false, nil
+}
+
+// jobActivePods returns how many pods a Job runs at once. Like the Job
+// controller, it caps parallelism at the completions still outstanding, so a
+// Job whose earlier pods succeeded is not sized for pods it will not start.
+func jobActivePods(job *batchv1.Job) int64 {
+	if job.Spec.Parallelism == nil || *job.Spec.Parallelism <= 0 {
+		return 0
+	}
+	active := int64(*job.Spec.Parallelism)
+	if job.Spec.Completions != nil {
+		active = min(active, int64(*job.Spec.Completions)-int64(job.Status.Succeeded))
+	}
+	return max(active, 0)
 }
 
 // resolveSuperpodTotalRequest derives the number of pods the whole task
