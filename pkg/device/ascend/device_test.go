@@ -993,6 +993,70 @@ func Test_MutateAdmission_RuntimeClassName(t *testing.T) {
 	}
 }
 
+func Test_MutateAdmission_ZeroCountLeavesPodAlone(t *testing.T) {
+	const (
+		count  = corev1.ResourceName("huawei.com/Ascend910A")
+		memory = corev1.ResourceName("huawei.com/Ascend910A-memory")
+		core   = corev1.ResourceName("huawei.com/Ascend910A-core")
+	)
+	tests := []struct {
+		name        string
+		limits      corev1.ResourceList
+		requests    corev1.ResourceList
+		annotations map[string]string
+	}{
+		{name: "count only", limits: corev1.ResourceList{count: resource.MustParse("0")}},
+		{name: "with core", limits: corev1.ResourceList{count: resource.MustParse("0"), core: resource.MustParse("20")}},
+		{
+			name:        "with template memory",
+			limits:      corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("99999")},
+			annotations: map[string]string{VNPUModeAnnotation: VNPUModeTemplate},
+		},
+		{
+			name:     "with memory in limits and requests",
+			limits:   corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("3000")},
+			requests: corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("3000")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := Devices{
+				config: VNPUConfig{
+					ChipName:           "Ascend910A",
+					CommonWord:         "Ascend910A",
+					ResourceName:       string(count),
+					ResourceMemoryName: string(memory),
+					ResourceCoreName:   string(core),
+					MemoryAllocatable:  32768,
+					MemoryCapacity:     32768,
+					Templates: []Template{
+						{Name: "vir02", Memory: 2184, AICore: 2},
+						{Name: "vir04", Memory: 4369, AICore: 4},
+					},
+				},
+				runtimeClassName: "ascend",
+			}
+			ctr := corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: tt.limits.DeepCopy(), Requests: tt.requests.DeepCopy(),
+			}}
+			pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: maps.Clone(tt.annotations)}}
+			found, err := dev.MutateAdmission(&ctr, &pod)
+			if err != nil {
+				t.Fatalf("MutateAdmission returned unexpected error: %v", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission = false, want a zero count to route the pod like other backends")
+			}
+			assert.DeepEqual(t, ctr.Resources.Limits, tt.limits)
+			assert.DeepEqual(t, ctr.Resources.Requests, tt.requests)
+			assert.DeepEqual(t, pod.Annotations, tt.annotations)
+			if pod.Spec.RuntimeClassName != nil {
+				t.Fatalf("runtimeClassName = %q, want it left unset", *pod.Spec.RuntimeClassName)
+			}
+		})
+	}
+}
+
 func ptrString(s *string) string {
 	if s == nil {
 		return "<nil>"

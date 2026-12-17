@@ -196,6 +196,14 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		return false, nil
 	}
 
+	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
+	// it too. Leave the container and pod as they are: no runtime class, memory,
+	// vNPU mode or template check, since the pod may land on a node without the
+	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
+	if count.IsZero() && !isENPU {
+		return true, nil
+	}
+
 	reqNum := count.Value()
 	if dev.config.CommonWord == Ascend910CType && dev.config.SuperPod && !isENPU {
 		if reqNum == 1 {
@@ -284,10 +292,8 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceMemoryName)] = resource.MustParse(fmt.Sprint(trimMem))
 	}
 
-	// Set runtime class name if it is not set by user and the runtime class name is configured.
-	// A count of 0 asks for no NPU, so the pod may land on a node without the
-	// Ascend runtime; leave its runtime class alone.
-	if reqNum > 0 && p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
+	// Set runtime class name if it is not set by user and the runtime class name is configured
+	if p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
 		p.Spec.RuntimeClassName = &dev.runtimeClassName
 	}
 	return true, nil
