@@ -2169,11 +2169,20 @@ func (s *Scheduler) filterSimulation(args extenderv1.ExtenderArgs, resourceReqs 
 }
 
 func genSuccessMsg(totalNodes int, target string, nodes []*policy.NodeScore) string {
-	successMsg := "find fit node(%s), %d nodes not fit, %d nodes fit(%s)"
-	var scores []string
-	for _, no := range nodes {
-		scores = append(scores, fmt.Sprintf("%s:%.2f", no.NodeID, no.Score))
+	var msg strings.Builder
+	// Estimate the header and one "gpu-node-0000:12.34," entry per node.
+	msg.Grow(80 + 20*len(nodes))
+	fmt.Fprintf(&msg, "find fit node(%s), %d nodes not fit, %d nodes fit(", target, totalNodes-len(nodes), len(nodes))
+
+	var score [48]byte // Enough for a signed float32 in fixed-point notation with two decimals.
+	for i, node := range nodes {
+		if i > 0 {
+			msg.WriteByte(',')
+		}
+		msg.WriteString(node.NodeID)
+		msg.WriteByte(':')
+		msg.Write(strconv.AppendFloat(score[:0], float64(node.Score), 'f', 2, 32))
 	}
-	score := strings.Join(scores, ",")
-	return fmt.Sprintf(successMsg, target, totalNodes-len(nodes), len(nodes), score)
+	msg.WriteByte(')')
+	return msg.String()
 }

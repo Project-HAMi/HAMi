@@ -53,11 +53,24 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/tecorigin"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 	"github.com/Project-HAMi/HAMi/pkg/util/leaderelection"
 	nodelockutil "github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 )
+
+func TestGenSuccessMsg(t *testing.T) {
+	require.Equal(t, "find fit node(), 2 nodes not fit, 0 nodes fit()", genSuccessMsg(2, "", nil))
+
+	nodes := []*policy.NodeScore{
+		{NodeID: "gpu-b", Score: -1.125},
+		{NodeID: "gpu-a", Score: 3.5},
+		{NodeID: "gpu-c", Score: 9.999},
+	}
+	require.Equal(t, "find fit node(gpu-c), 1 nodes not fit, 3 nodes fit(gpu-b:-1.12,gpu-a:3.50,gpu-c:10.00)",
+		genSuccessMsg(4, "gpu-c", nodes))
+}
 
 func Test_getNodesUsage(t *testing.T) {
 	nodeMage := newNodeManager()
