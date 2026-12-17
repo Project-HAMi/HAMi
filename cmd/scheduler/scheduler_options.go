@@ -38,6 +38,12 @@ func validateSchedulerOptions() error {
 	if err := validateTopologyConfig(); err != nil {
 		return err
 	}
+	// A lock older than the timeout counts as expired, so a timeout of zero or
+	// less lets another pod take a lock the moment it is set. HAMI_NODELOCK_EXPIRE
+	// already refuses such a value for the same reason.
+	if config.NodeLockTimeout <= 0 {
+		return fmt.Errorf("--node-lock-timeout must be positive, got %v", config.NodeLockTimeout)
+	}
 	return validateDevicePluginIdentity(config.DevicePluginNamespace, config.DevicePluginServiceAccount)
 }
 
