@@ -332,7 +332,7 @@ type devicePodDemand struct {
 }
 
 // countFittingPods estimates capacity arithmetically from device slots,
-// per-device memory/core headroom, and the node's remaining CPU/memory.
+// per-device memory/core headroom, and the node's remaining host resources.
 func (s *Scheduler) countFittingPods(
 	node *NodeUsage,
 	pod *corev1.Pod,
@@ -351,15 +351,22 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
+		var cordoned map[string]struct{}
+		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
+			cordoned = backend.CordonedDevices(node.Node.Annotations)
+		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
 		for _, ds := range node.Devices.DeviceLists {
-			if ds == nil || ds.Device == nil ||
+			if ds == nil || ds.Device == nil || !ds.Device.Health ||
 				ds.Device.DeviceVendor != deviceType ||
 				!deviceTypeMatches(ds.Device.Type, deviceType) {
 				continue
 			}
 			usage := ds.Device
+			if _, blocked := cordoned[usage.ID]; blocked {
+				continue
+			}
 			slots := max(usage.Count-usage.Used, 0)
 			if slots == 0 {
 				continue
@@ -523,6 +530,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 		return limits, nil
 	}
 	requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
+	storageRequest := requests.StorageEphemeral().Value()
 	var cpuRequest, memoryRequest int64
 	if quantity, ok := requests[corev1.ResourceCPU]; ok {
 		cpuRequest = quantity.MilliValue()
@@ -570,8 +578,13 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 
 	usedCPUByNode := make(map[string]int64)
 	usedMemoryByNode := make(map[string]int64)
+	usedStorageByNode := make(map[string]int64)
 	for _, assignment := range podsByKey {
 		used := resourcehelper.PodRequests(assignment.pod, resourcehelper.PodResourcesOptions{})
+		if storageRequest > 0 {
+			usedStorageByNode[assignment.nodeName] = saturatingAdd(
+				usedStorageByNode[assignment.nodeName], used.StorageEphemeral().Value())
+		}
 		if quantity, ok := used[corev1.ResourceCPU]; ok {
 			usedCPUByNode[assignment.nodeName] = saturatingAdd(
 				usedCPUByNode[assignment.nodeName], quantity.MilliValue())
@@ -589,6 +602,10 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			continue
 		}
 		allocatable := usage.Node.Status.Allocatable
+		if storageRequest > 0 {
+			remaining := max(allocatable.StorageEphemeral().Value()-usedStorageByNode[nodeID], 0)
+			limit = min(limit, remaining/storageRequest)
+		}
 		if cpuRequest > 0 {
 			if quantity, ok := allocatable[corev1.ResourceCPU]; ok {
 				limit = min(limit, max(quantity.MilliValue()-usedCPUByNode[nodeID], 0)/cpuRequest)
@@ -817,10 +834,13 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	}
 	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(currentTask)
 	for nodeID, usage := range *overall {
-		if usage == nil || usage.Node == nil || usage.Node.Spec.Unschedulable {
+		if usage == nil || usage.Node == nil {
 			continue
 		}
 		node := s.currentNode(nodeID, usage.Node)
+		if node.Spec.Unschedulable {
+			continue
+		}
 		matches, err := requiredNodeAffinity.Match(node)
 		if err != nil {
 			return nil, fmt.Errorf("failed to match node affinity for node %q: %w", nodeID, err)

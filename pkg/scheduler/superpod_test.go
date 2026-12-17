@@ -46,6 +46,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
 func resetSuperpodTestDevices(t *testing.T) {
@@ -485,6 +486,19 @@ func TestCountFittingPods(t *testing.T) {
 		assert.Equal(t, int64(0), node.Devices.DeviceLists[0].Device.Used)
 	})
 
+	t.Run("unhealthy devices do not contribute superpod capacity", func(t *testing.T) {
+		node := makeNodeUsageWithPhysicalCount("n1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 2, 10, 0)
+		node.Devices.DeviceLists[1].Device.Health = false
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		capacity := count(t, node, pod)
+		nodes := map[string]*NodeUsage{"n1": node}
+		failed := map[string]string{}
+		ctx := &superpodContext{totalPods: 4, superpodCapacities: map[string]int64{"sp-1": capacity}}
+		(&Scheduler{}).rejectNodesBySuperpod(ctx, pod, &nodes, failed)
+		assert.Equal(t, capacity, int64(3))
+		assert.Equal(t, failed["n1"], common.SuperpodInsufficientCapacity)
+	})
+
 	t.Run("rejects aggregate shares that cannot satisfy one complete pod", func(t *testing.T) {
 		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 0)
 		pod := makeGPUPod("pod", "default", "task-1", 2)
@@ -573,6 +587,57 @@ func TestCountFittingPods(t *testing.T) {
 
 		assert.Equal(t, int64(0), count(t, node, pod))
 	})
+}
+
+func TestFilterSuperpodEphemeralStorage(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	node.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("20")}
+	resident := makeGPUPod("resident", "default", "", 1)
+	// The resident leaves 7Gi. Each worker peaks at 1Gi sidecar + 2Gi setup + 1Gi overhead.
+	storage := func(q string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse(q)}
+	}
+	node.Status.Allocatable[corev1.ResourceEphemeralStorage] = resource.MustParse("10Gi")
+	resident.Spec.Containers[0].Resources.Requests = storage("3Gi")
+	pod.Spec.Containers[0].Resources.Requests = storage("1Gi")
+	pod.Spec.Overhead = storage("1Gi")
+	always := corev1.ContainerRestartPolicyAlways
+	pod.Spec.InitContainers = []corev1.Container{
+		{Name: "sidecar", Image: "busybox", RestartPolicy: &always, Resources: corev1.ResourceRequirements{Requests: storage("1Gi")}},
+		{Name: "setup", Image: "busybox", Resources: corev1.ResourceRequirements{Requests: storage("2Gi")}},
+	}
+
+	s := schedulerWithPods(t, pod, resident)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	first, err := s.Filter(extenderv1.ExtenderArgs{Pod: resident, NodeNames: &names})
+	assert.NilError(t, err)
+	reservation, ok := s.podManager.GetPod(resident)
+	assert.Assert(t, ok, "resident was not reserved: %v", first.FailedNodes)
+	assert.Equal(t, reservation.NodeID, node.Name)
+
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Equal(t, result.FailedNodes[node.Name], common.SuperpodInsufficientCapacity)
+	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
+	_, reserved := s.podManager.GetPod(pod)
+	assert.Assert(t, !reserved, "rejected worker retained a reservation")
 }
 
 func TestHostResourceFitLimits(t *testing.T) {
@@ -1976,4 +2041,54 @@ func TestApplySuperpodFilter_AnchoredRejectsOtherSuperpods(t *testing.T) {
 	assert.Assert(t, nodes["n-sp1"] != nil)
 	assert.Equal(t, common.SuperpodMismatch, failed["n-sp2"])
 	assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+}
+
+// The hand-written inventory fixtures use the NVIDIA registration format and
+// include both healthy and unhealthy devices.
+func TestFilterSuperpodRejectsUnhealthyCapacity(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "superpod-health", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	pods := []*corev1.Pod{pod}
+	for i := 1; i < 4; i++ {
+		replica := pod.DeepCopy()
+		replica.Name = fmt.Sprintf("worker-%d", i)
+		replica.UID = types.UID(fmt.Sprintf("worker-%d-uid", i))
+		pods = append(pods, replica)
+	}
+	s := schedulerWithPods(t, pods...)
+	t.Cleanup(s.Stop)
+	previousClient := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+	s.superpodInformersSynced = true
+	bad := makeNodeWithLabels("bad", map[string]string{util.SuperPodIDLabel: "bad-sp"})
+	good := makeNodeWithLabels("good", map[string]string{util.SuperPodIDLabel: "good-sp"})
+	bad.Annotations = map[string]string{nvidia.RegisterAnnos: `[{"id":"GPU-bad-0","count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-bad-1","index":1,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4"}]`}
+	good.Annotations = map[string]string{nvidia.RegisterAnnos: `[{"id":"GPU-good-0","count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-good-1","index":1,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-good-2","index":2,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true}]`}
+	bad.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("10")}
+	good.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("30")}
+	s.nodeLister = newTestNodeLister(t, bad, good)
+	backend := device.GetDevices()[nvidia.NvidiaGPUDevice]
+	for _, node := range []*corev1.Node{bad, good} {
+		infos, err := backend.GetNodeDevices(*node)
+		assert.NilError(t, err)
+		values := make([]device.DeviceInfo, 0, len(infos))
+		for _, info := range infos {
+			values = append(values, *info)
+		}
+		s.addNode(node.Name, &device.NodeInfo{ID: node.Name, Node: node, Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: values}})
+	}
+	names := []string{bad.Name, good.Name}
+	for _, replica := range pods {
+		result, err := s.Filter(extenderv1.ExtenderArgs{Pod: replica, NodeNames: &names})
+		assert.NilError(t, err)
+		assert.Assert(t, result.NodeNames != nil, "replica %s was not scheduled: %v", replica.Name, result.FailedNodes)
+		assert.DeepEqual(t, *result.NodeNames, []string{good.Name})
+		pi, ok := s.podManager.GetPod(replica)
+		assert.Assert(t, ok, "replica %s has no reservation", replica.Name)
+		assert.Equal(t, pi.NodeID, good.Name)
+	}
 }

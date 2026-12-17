@@ -438,6 +438,11 @@ func quotaMemory(pod *corev1.Pod, allocated *device.PodDevices, cur device.Conta
 	return mem
 }
 
+// CordonedDevices returns devices excluded from placement on this node.
+func (amddevice *AMDDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
+}
+
 func (amddevice *AMDDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeinfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	if !assertLinkBind(pod.GetAnnotations()) || request.Nums < 2 {
 		return amddevice.fit(devices, request, pod, nodeinfo, allocated, false)
@@ -478,7 +483,7 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 	topology := util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyTopology) && originReq > 1 && !linkBind
 	var cordoned map[string]struct{}
 	if nodeinfo != nil && nodeinfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeinfo.Node.Annotations)
+		cordoned = amddevice.CordonedDevices(nodeinfo.Node.Annotations)
 	}
 	for i, v := range slices.Backward(devices) {
 		dev := v

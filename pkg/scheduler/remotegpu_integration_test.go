@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -843,4 +844,78 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Equal(t, len(scores.NodeList) == 1, tc.fits, "request %d MiB next to 30000 MiB on a 40000 MiB card", tc.mem)
 	}
+}
+
+// A replacement client node can reuse its predecessor's name while the remote
+// GPU fleet stays unchanged. It must be registered after the delete event.
+func TestRemoteGPU_RecreatedClientNodeIsRegistered(t *testing.T) {
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	clientNode.UID = "old-node"
+	setupRemoteGPUScheduler(t, server, clientNode)
+	s := NewScheduler()
+	factory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour)
+	s.nodeLister = factory.Core().V1().Nodes().Lister()
+	s.podLister = factory.Core().V1().Pods().Lister()
+	indexer := factory.Core().V1().Nodes().Informer().GetIndexer()
+	assert.NilError(t, indexer.Add(server))
+	assert.NilError(t, indexer.Add(clientNode))
+	s.register(labels.Everything())
+	info, err := s.GetNode(clientNode.Name)
+	assert.NilError(t, err)
+	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUCommonWord]), 1)
+
+	assert.NilError(t, indexer.Delete(clientNode))
+	s.onDelNode(clientNode)
+	replacement := gpulessNode(clientNode.Name)
+	replacement.UID = "new-node"
+	assert.NilError(t, indexer.Add(replacement))
+	s.register(labels.Everything())
+	info, err = s.GetNode(replacement.Name)
+	assert.NilError(t, err, "replacement client node must see the unchanged fleet")
+	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUCommonWord]), 1)
+	assert.Equal(t, info.Node.UID, replacement.UID)
+}
+
+// A client can become a server without adding GPUs to the fleet, then become
+// a client again while the fleet revision stays unchanged.
+func TestRemoteGPU_ClientServerClientWithUnchangedFleet(t *testing.T) {
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	changing := gpulessNode("changing")
+	stableClient := gpulessNode("stable-client")
+	setupRemoteGPUScheduler(t, server, changing, stableClient)
+	s := NewScheduler()
+	s.kubeClient = client.KubeClient
+	factory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour)
+	s.nodeLister = factory.Core().V1().Nodes().Lister()
+	s.podLister = factory.Core().V1().Pods().Lister()
+	indexer := factory.Core().V1().Nodes().Informer().GetIndexer()
+	assert.NilError(t, indexer.Add(server))
+	assert.NilError(t, indexer.Add(changing))
+	assert.NilError(t, indexer.Add(stableClient))
+	s.register(labels.Everything())
+	s.register(labels.Everything())
+	info, err := s.GetNode(changing.Name)
+	assert.NilError(t, err)
+	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
+
+	serverNode := changing.DeepCopy()
+	serverNode.Labels = map[string]string{remotegpu.LupineServerLabel: ""}
+	_, err = client.KubeClient.CoreV1().Nodes().Update(context.Background(), serverNode, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	assert.NilError(t, indexer.Update(serverNode))
+	s.register(labels.Everything())
+	_, err = s.GetNode(changing.Name)
+	assert.Assert(t, err != nil, "a server must not be a client host")
+
+	clientNode := serverNode.DeepCopy()
+	delete(clientNode.Labels, remotegpu.LupineServerLabel)
+	_, err = client.KubeClient.CoreV1().Nodes().Update(context.Background(), clientNode, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	assert.NilError(t, indexer.Update(clientNode))
+	s.register(labels.Everything())
+	info, err = s.GetNode(changing.Name)
+	assert.NilError(t, err, "the node must become a remote GPU client host again")
+	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
+	assert.Equal(t, info.Devices[remotegpu.RemoteGPUDevice][0].ID, "gpu-a/GPU-a")
 }

@@ -196,6 +196,12 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 			maxMemGB = memGB
 		}
 	}
+	// No cards is a valid report: it lets the scheduler drop the cached ones.
+	// A plugin with no cards may leave the profiles out, but profiles it does
+	// send must still be valid.
+	if len(spec.Devices) == 0 && (len(spec.Profiles) == 0 || maxSlice > 0) {
+		return []*device.DeviceInfo{}, nil
+	}
 	if maxSlice <= 0 {
 		return []*device.DeviceInfo{}, fmt.Errorf("no valid drs profiles found on node %s", n.Name)
 	}
@@ -238,9 +244,6 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 				"maxSlice": maxSlice,
 			},
 		})
-	}
-	if len(nodedevices) == 0 {
-		return []*device.DeviceInfo{}, fmt.Errorf("no drs devices found on node %s", n.Name)
 	}
 	return nodedevices, nil
 }

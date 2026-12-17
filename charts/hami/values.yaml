@@ -75,8 +75,8 @@ scheduler:
     # -- Default node scoring policy: `binpack` fills busy nodes first, `spread` prefers idle ones.
     # The `hami.io/node-scheduler-policy` Pod annotation overrides it.
     nodeSchedulerPolicy: binpack
-    # -- Default device scoring policy within a node: `binpack`, `spread`, or `topology-aware`.
-    # `topology-aware` also makes the NVIDIA device plugin report GPU topology scores. The `hami.io/gpu-scheduler-policy` Pod annotation overrides it.
+    # -- Default device scoring policy within a node: `binpack`, `spread`, `numa`, `mutex`, `topology-aware`, or a comma-separated chain of them such as `binpack,numa`.
+    # A policy that includes `topology-aware`, alone or in a chain such as `mutex,topology-aware`, also makes the NVIDIA device plugin report GPU topology scores. The `hami.io/gpu-scheduler-policy` Pod annotation overrides it, but an annotation alone does not turn on topology scores: a Pod that asks for `topology-aware` needs this value to include it.
     gpuSchedulerPolicy: spread
     # -- (float) Bonus added to the node score for nodes matching a Pod's preferred `nodeAffinity`, scaled by the matched weight ratio (0..1).
     # `0` disables it. HAMi returns a single node from Filter, so other kube-scheduler score plugins are still ignored. Values above `30` let the preference outweigh GPU usage.
@@ -492,7 +492,9 @@ devicePlugin:
   # the plugin default unchanged (disabled). Requires the corresponding host drivers and runtime support.
   mofedEnabled: null
 
-  # -- Additional NVIDIA device plugin command-line arguments as a list of strings.
+  # -- Additional NVIDIA device plugin command-line arguments as a list of strings. The flags `--node-name`,
+  # `--device-split-count`, `--device-memory-scaling`, `--device-cores-scaling`, and `--resource-name` are no
+  # longer supported and make the plugin fail at startup; configure `devices.nvidia.*` instead.
   extraArgs:
     - -v=4
   # -- Extra Kubernetes env entries for the device plugin, as a list of objects with name and value or

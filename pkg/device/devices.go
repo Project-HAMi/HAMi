@@ -247,6 +247,11 @@ type ScoringResourceRequests interface {
 	ScoringResources(dev *DeviceUsage, request ContainerDeviceRequest) (memory, cores int64)
 }
 
+// CordonAware is implemented by backends that exclude cordoned devices.
+type CordonAware interface {
+	CordonedDevices(annotations map[string]string) map[string]struct{}
+}
+
 // CoreMaskAccounting is implemented by backends whose Usedcores values are
 // bit masks rather than additive core counts.
 type CoreMaskAccounting interface {
