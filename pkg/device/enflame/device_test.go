@@ -1184,8 +1184,9 @@ func TestSelectProfileByRequest_EdgeCases(t *testing.T) {
 
 	t.Run("unified mode returns false when core exceeds largest profile", func(t *testing.T) {
 		_, ok := dev.selectProfileByRequest(devices, device.ContainerDeviceRequest{
-			Memreq:   6,
-			Coresreq: 90,
+			Memreq:           6,
+			MemPercentagereq: enflameRequestModeBySpec,
+			Coresreq:         90,
 		})
 		assert.Equal(t, ok, false)
 	})
