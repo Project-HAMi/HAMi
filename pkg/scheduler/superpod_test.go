@@ -1926,6 +1926,31 @@ func TestSuperpodOwnerReplicas(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Equal(t, int64(1), total)
 	})
+
+	t.Run("controlling Job owner is preferred over an earlier non-controlling reference", func(t *testing.T) {
+		parallelism := int32(4)
+		controller := true
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+			Spec:       batchv1.JobSpec{Parallelism: &parallelism},
+		}
+		task := makeGPUPod("pod", "default", "", 1)
+		task.OwnerReferences = []metav1.OwnerReference{
+			{APIVersion: "v1", Kind: "ConfigMap", Name: "config"},
+			{APIVersion: "batch/v1", Kind: "Job", Name: "owner", Controller: &controller},
+		}
+		rsLister, stsLister, jobLister := newSuperpodTestListers(t, job)
+		s := &Scheduler{replicaSetLister: rsLister, statefulSetLister: stsLister, jobLister: jobLister}
+
+		total, found, err := s.superpodOwnerReplicas(task)
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		assert.Equal(t, int64(4), total)
+
+		total, err = s.resolveSuperpodTotalRequest(task, 1)
+		assert.NilError(t, err)
+		assert.Equal(t, int64(4), total)
+	})
 }
 
 // ---------------------------------------------------------------------------
