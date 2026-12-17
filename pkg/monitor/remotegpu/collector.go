@@ -186,10 +186,10 @@ func (c *Collector) collect() ([]prometheus.Metric, error) {
 				if !ok {
 					continue
 				}
-				for _, l := range m.Label {
-					if l.GetName() == "device_index" {
-						l.Value = new(card.Index)
-					}
+				if i := slices.IndexFunc(m.Label, func(l *dto.LabelPair) bool { return l.GetName() == "device_index" }); i >= 0 {
+					m.Label[i].Value = new(card.Index)
+				} else {
+					m.Label = append(m.Label, &dto.LabelPair{Name: new("device_index"), Value: new(card.Index)})
 				}
 				if name == "lupine_host_gpu_memory_total_bytes" && card.Memory > 0 && m.Gauge != nil {
 					m.Gauge.Value = new(float64(card.Memory) * 1024 * 1024)

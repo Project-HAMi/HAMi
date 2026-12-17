@@ -81,6 +81,26 @@ func metricsFor(t *testing.T, c *Collector) map[string]*dto.MetricFamily {
 	}
 	return out
 }
+
+func TestRegisteredIndexWithoutServerIndex(t *testing.T) {
+	body := strings.ReplaceAll(fixture, `device_index="0",`, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, body)
+	}))
+	defer server.Close()
+	pod := servedPod(t, server, "uid-1")
+	fs := metricsFor(t, &Collector{
+		Node: "gpu-node", Host: "127.0.0.1",
+		Pods:  func() ([]*corev1.Pod, error) { return []*corev1.Pod{pod}, nil },
+		Cards: func() (map[string]Card, error) { return map[string]Card{"GPU-a": {Index: "3"}}, nil },
+	})
+	for _, name := range []string{"hami_host_gpu_memory_used_bytes", "hami_host_gpu_utilization_ratio"} {
+		if got := labels(fs[name].Metric[0])["device_index"]; got != "3" {
+			t.Errorf("%s device_index = %q, want 3", name, got)
+		}
+	}
+}
+
 func TestAttributionAndAggregation(t *testing.T) {
 	checkAttribution(t, fixture)
 }
