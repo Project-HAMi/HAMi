@@ -947,6 +947,123 @@ func Test_MutateAdmission_EmptyResourceMemoryName(t *testing.T) {
 	}
 }
 
+func Test_MutateAdmission_RuntimeClassName(t *testing.T) {
+	userClass := "user-runtime"
+	tests := []struct {
+		name      string
+		chip      string
+		superPod  bool
+		count     string
+		userClass *string
+		want      *string
+	}{
+		{name: "set for one NPU", chip: "Ascend910A", count: "1", want: new("ascend")},
+		{name: "set for a 910C request rounded up to a module", chip: Ascend910CType, superPod: true, count: "1", want: new("ascend")},
+		{name: "kept when the user set one", chip: "Ascend910A", count: "1", userClass: &userClass, want: &userClass},
+		{name: "untouched for a zero NPU count", chip: "Ascend910A", count: "0"},
+		{name: "untouched for a zero 910C count", chip: Ascend910CType, superPod: true, count: "0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resourceName := corev1.ResourceName("huawei.com/" + tt.chip)
+			dev := Devices{
+				config: VNPUConfig{
+					ChipName:           tt.chip,
+					CommonWord:         tt.chip,
+					ResourceName:       string(resourceName),
+					ResourceMemoryName: string(resourceName) + "-memory",
+					MemoryAllocatable:  32768,
+					MemoryCapacity:     32768,
+					SuperPod:           tt.superPod,
+				},
+				runtimeClassName: "ascend",
+			}
+			ctr := corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{resourceName: resource.MustParse(tt.count)},
+			}}
+			pod := corev1.Pod{Spec: corev1.PodSpec{RuntimeClassName: tt.userClass}}
+			if _, err := dev.MutateAdmission(&ctr, &pod); err != nil {
+				t.Fatalf("MutateAdmission returned unexpected error: %v", err)
+			}
+			got := pod.Spec.RuntimeClassName
+			if (got == nil) != (tt.want == nil) || (got != nil && *got != *tt.want) {
+				t.Fatalf("runtimeClassName = %v, want %v", ptrString(got), ptrString(tt.want))
+			}
+		})
+	}
+}
+
+func Test_MutateAdmission_ZeroCountLeavesPodAlone(t *testing.T) {
+	const (
+		count  = corev1.ResourceName("huawei.com/Ascend910A")
+		memory = corev1.ResourceName("huawei.com/Ascend910A-memory")
+		core   = corev1.ResourceName("huawei.com/Ascend910A-core")
+	)
+	tests := []struct {
+		name        string
+		limits      corev1.ResourceList
+		requests    corev1.ResourceList
+		annotations map[string]string
+	}{
+		{name: "count only", limits: corev1.ResourceList{count: resource.MustParse("0")}},
+		{name: "with core", limits: corev1.ResourceList{count: resource.MustParse("0"), core: resource.MustParse("20")}},
+		{
+			name:        "with template memory",
+			limits:      corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("99999")},
+			annotations: map[string]string{VNPUModeAnnotation: VNPUModeTemplate},
+		},
+		{
+			name:     "with memory in limits and requests",
+			limits:   corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("3000")},
+			requests: corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("3000")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := Devices{
+				config: VNPUConfig{
+					ChipName:           "Ascend910A",
+					CommonWord:         "Ascend910A",
+					ResourceName:       string(count),
+					ResourceMemoryName: string(memory),
+					ResourceCoreName:   string(core),
+					MemoryAllocatable:  32768,
+					MemoryCapacity:     32768,
+					Templates: []Template{
+						{Name: "vir02", Memory: 2184, AICore: 2},
+						{Name: "vir04", Memory: 4369, AICore: 4},
+					},
+				},
+				runtimeClassName: "ascend",
+			}
+			ctr := corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: tt.limits.DeepCopy(), Requests: tt.requests.DeepCopy(),
+			}}
+			pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: maps.Clone(tt.annotations)}}
+			found, err := dev.MutateAdmission(&ctr, &pod)
+			if err != nil {
+				t.Fatalf("MutateAdmission returned unexpected error: %v", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission = false, want a zero count to route the pod like other backends")
+			}
+			assert.DeepEqual(t, ctr.Resources.Limits, tt.limits)
+			assert.DeepEqual(t, ctr.Resources.Requests, tt.requests)
+			assert.DeepEqual(t, pod.Annotations, tt.annotations)
+			if pod.Spec.RuntimeClassName != nil {
+				t.Fatalf("runtimeClassName = %q, want it left unset", *pod.Spec.RuntimeClassName)
+			}
+		})
+	}
+}
+
+func ptrString(s *string) string {
+	if s == nil {
+		return "<nil>"
+	}
+	return *s
+}
+
 func Test_MutateAdmission_OverwriteEnvDoesNotOverrideAscendContainer(t *testing.T) {
 	// Regression: a container that requests an Ascend resource (here Ascend910B4) must
 	// NOT get an empty ASCEND_VISIBLE_DEVICES injected by a sibling chip's
