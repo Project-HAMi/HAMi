@@ -197,6 +197,12 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		count, ok = ctr.Resources.Requests[corev1.ResourceName(MthreadsResourceCount)]
 	}
 	if ok {
+		// An explicit zero count with no slice memory or cores asks for no
+		// device, which is how GenerateResourceRequests reads it too. Denying
+		// it would reject every pod that templates its count down to 0.
+		if count.Sign() == 0 && !hasSlice {
+			return true, nil
+		}
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", MthreadsResourceCount)
 		}

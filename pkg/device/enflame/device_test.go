@@ -1048,19 +1048,17 @@ func TestMutateAdmission_DirectAndUnifiedMirroring(t *testing.T) {
 		assert.Equal(t, found, false)
 	})
 
-	t.Run("direct DRS count <= 0 returns error", func(t *testing.T) {
-		for _, qty := range []string{"0", "-1"} {
-			ctr := &corev1.Container{
-				Resources: corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{
-						"enflame.com/drs-gcu": resource.MustParse(qty),
-					},
+	t.Run("direct DRS count < 0 returns error", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/drs-gcu": resource.MustParse("-1"),
 				},
-			}
-			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
-			assert.Equal(t, found, false)
-			assert.ErrorContains(t, err, "must be greater than 0")
+			},
 		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.Equal(t, found, false)
+		assert.ErrorContains(t, err, "must be greater than 0")
 	})
 
 	t.Run("direct DRS in Requests only mirrors to Limits", func(t *testing.T) {
@@ -1190,4 +1188,61 @@ func TestSelectProfileByRequest_EdgeCases(t *testing.T) {
 		})
 		assert.Equal(t, ok, false)
 	})
+}
+
+func zeroCountContainer(limits, requests map[string]string) *corev1.Container {
+	toList := func(m map[string]string) corev1.ResourceList {
+		if m == nil {
+			return nil
+		}
+		rl := corev1.ResourceList{}
+		for k, v := range m {
+			rl[corev1.ResourceName(k)] = resource.MustParse(v)
+		}
+		return rl
+	}
+	return &corev1.Container{Name: "ctr", Resources: corev1.ResourceRequirements{Limits: toList(limits), Requests: toList(requests)}}
+}
+
+type zeroCountCase struct {
+	name             string
+	limits, requests map[string]string
+	wantErr          bool
+}
+
+func TestMutateAdmissionZeroCount(t *testing.T) {
+	dev := InitEnflameDevice(EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu",
+		ResourceNameMemory: "enflame.com/gcu-memory",
+		ResourceNameCore:   "enflame.com/gcu-core",
+	})
+	tests := []zeroCountCase{
+		{name: "zero DRS count in limits", limits: map[string]string{"enflame.com/drs-gcu": "0"}},
+		{name: "zero DRS count in requests", requests: map[string]string{"enflame.com/drs-gcu": "0"}},
+		{name: "zero DRS count with zero memory is still rejected", limits: map[string]string{"enflame.com/drs-gcu": "0", "enflame.com/gcu-memory": "0"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := zeroCountContainer(tt.limits, tt.requests)
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("MutateAdmission() admitted the container, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MutateAdmission() error = %v, want the container admitted", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission() = false, want a zero count to route the pod like other backends")
+			}
+			// Admission must agree with how the scheduler reads the request.
+			req, err := dev.GenerateResourceRequests(ctr)
+			if err != nil || req.Nums != 0 {
+				t.Fatalf("GenerateResourceRequests() = %+v, %v; want no device", req, err)
+			}
+		})
+	}
 }
