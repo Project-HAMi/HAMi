@@ -511,12 +511,12 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 
 // MemoryInMiB interprets vmemory the same way for pods and quotas.
 // DecimalSI values are GiB even when Kubernetes renders 1000 as 1k.
-// BinarySI quantities such as Gi and Mi are byte counts.
+// BinarySI and DecimalExponent quantities are byte counts.
 func (sdev *MetaxSDevices) MemoryInMiB(v int64, format resource.Format) (int64, bool) {
 	if v < 0 {
 		return 0, false
 	}
-	if format == resource.BinarySI {
+	if format == resource.BinarySI || format == resource.DecimalExponent {
 		return v / (1024 * 1024), true
 	}
 	if v > math.MaxInt64/MemoryFactor {

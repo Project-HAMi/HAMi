@@ -260,6 +260,10 @@ func IsManagedQuota(quotaName string) bool {
 	return false
 }
 
+type memoryConverter interface {
+	MemoryInMiB(int64, resource.Format) (int64, bool)
+}
+
 // scaledQuotaLimit converts a ResourceQuota limit into the unit Used is
 // recorded in. Backends that support explicit units need the quantity
 // format as well as its numeric value. Others use their memory factor.
@@ -270,9 +274,7 @@ func scaledQuotaLimit(resourceName string, limit int64, format resource.Format) 
 		if names.ResourceMemoryName != resourceName || names.MemoryFactor <= 1 {
 			continue
 		}
-		if converter, ok := val.(interface {
-			MemoryInMiB(int64, resource.Format) (int64, bool)
-		}); ok {
+		if converter, ok := val.(memoryConverter); ok {
 			return converter.MemoryInMiB(limit, format)
 		}
 		if limit > math.MaxInt64/names.MemoryFactor {

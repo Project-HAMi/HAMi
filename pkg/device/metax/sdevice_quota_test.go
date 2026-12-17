@@ -192,3 +192,31 @@ func TestSGPUInvalidMemory(t *testing.T) {
 		assert.Assert(t, err != nil, "accepted invalid memory %s", raw)
 	}
 }
+
+func TestSGPUExponentMemory(t *testing.T) {
+	dev := initSGPUQuotaTest(t)
+	q := resource.MustParse("1e9")
+	const want = int64(953) // 1,000,000,000 bytes in whole MiB.
+	t.Run("pod", func(t *testing.T) {
+		req, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"metax-tech.com/sgpu":    resource.MustParse("1"),
+			"metax-tech.com/vmemory": q,
+		}}})
+		assert.NilError(t, err)
+		assert.Equal(t, req.Memreq, want)
+	})
+	t.Run("quota", func(t *testing.T) {
+		quota := &corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "memory", Namespace: "sgpu-exponent"},
+			Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.metax-tech.com/vmemory": q}},
+		}
+		qm := device.NewQuotaManager()
+		qm.AddQuota(quota)
+		t.Cleanup(func() {
+			qm.DelQuota(quota)
+			delete(qm.Quotas, quota.Namespace)
+		})
+		got := (*qm.GetResourceQuota()[quota.Namespace])[MetaxResourceNameVMemory]
+		assert.Equal(t, got.Limit, want)
+	})
+}
