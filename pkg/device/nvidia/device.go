@@ -993,6 +993,11 @@ func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated
 	return true
 }
 
+// CordonedDevices returns devices excluded from placement on this node.
+func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
+}
+
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	fit, result, reason := nv.fit(devices, request, pod, nodeInfo, allocated)
 	if fit || request.Nums < 2 || util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyTopology) {
@@ -1060,7 +1065,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	isMutex := util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyMutex)
 	var cordoned map[string]struct{}
 	if nodeInfo != nil && nodeInfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
+		cordoned = nv.CordonedDevices(nodeInfo.Node.Annotations)
 	}
 	var idle map[string]bool
 	if needTopology && request.Nums > 1 {

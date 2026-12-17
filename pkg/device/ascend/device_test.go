@@ -4503,3 +4503,22 @@ func Test_InitDevices_GlobalOverwriteEnvPropagation(t *testing.T) {
 	assert.Equal(t, devs[0].overwriteEnv, true)
 	assert.Equal(t, devs[0].runtimeClassName, "ascend-rc")
 }
+
+// An empty inventory is a valid answer: the scheduler then drops the node's
+// cached devices instead of keeping them as it does on a decode error.
+func TestGetNodeDevicesEmptyInventory(t *testing.T) {
+	dev := Devices{}
+	for _, encoded := range []string{"[]", "[null]", "null"} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{dev.nodeRegisterAnno: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-invalid",
+		Annotations: map[string]string{dev.nodeRegisterAnno: "invalid"},
+	}})
+	assert.Assert(t, err != nil)
+}

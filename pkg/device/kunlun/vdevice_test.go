@@ -248,7 +248,6 @@ func Test_GetNodeDevices(t *testing.T) {
 				},
 			},
 			wantLen: 0,
-			wantErr: "no device found on node",
 		},
 		{
 			name: "valid devices get vendor tagged",

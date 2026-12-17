@@ -1110,6 +1110,26 @@ func TestCheckHealth_AlwaysHealthy(t *testing.T) {
 	assert.Equal(t, needUpdate, true)
 }
 
+func TestCheckHealth_ClientServerClient(t *testing.T) {
+	dev := &RemoteGPUDevices{pool: newPool(DefaultLupinePort), seenRev: map[string]uint64{}}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+	healthy, update := dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, true)
+	healthy, update = dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, false)
+
+	node.Labels = map[string]string{LupineServerLabel: ""}
+	healthy, update = dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, false)
+	delete(node.Labels, LupineServerLabel)
+	healthy, update = dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, true)
+}
+
 // CUDA_VISIBLE_DEVICES limits the pod to its own cards, so the rest of the
 // server stays free for other pods.
 func TestFit_TakesOnlyTheCardsAskedFor(t *testing.T) {

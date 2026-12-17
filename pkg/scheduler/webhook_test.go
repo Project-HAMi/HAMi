@@ -1794,6 +1794,9 @@ func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 	} {
@@ -1899,6 +1902,9 @@ func TestPatchedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 	} {
@@ -2372,5 +2378,78 @@ func TestMthreadsAdmissionReturnsZeroSliceRemoval(t *testing.T) {
 		if q := list["mthreads.com/gpu"]; q.Value() != 1 {
 			t.Errorf("webhook patch changed whole-card count: %v", q.String())
 		}
+	}
+}
+
+// A device resource listed with a zero count allocates nothing, so it must not
+// trip the checks that protect an allocation: a privileged container or a pod
+// already bound to a node is admitted as it would be without the key.
+func TestZeroDeviceCountSkipsAllocationChecks(t *testing.T) {
+	oldName, oldForce := config.SchedulerName, config.ForceOverwriteDefaultScheduler
+	t.Cleanup(func() { config.SchedulerName, config.ForceOverwriteDefaultScheduler = oldName, oldForce })
+	config.SchedulerName = "hami-scheduler"
+	config.ForceOverwriteDefaultScheduler = true
+	if err := config.InitDevicesWithConfig(&config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	privileged := true
+	newPod := func(count string) *corev1.Pod {
+		limits := corev1.ResourceList{"hami.io/gpu": resource.MustParse(count)}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "zero-gpu", Namespace: "zero-gpu-test"},
+			Spec: corev1.PodSpec{
+				SchedulerName: corev1.DefaultSchedulerName,
+				Containers:    []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits}}},
+			},
+		}
+	}
+
+	pod := newPod("0")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("privileged pod asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("0")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("pod with nodeName asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("1")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("privileged pod asking for a GPU was admitted")
+	}
+
+	pod = newPod("1")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with nodeName asking for a GPU was admitted")
+	}
+
+	// A privileged container can reach its neighbour's GPU, so the pod is denied
+	// whether that container is a regular or an init container.
+	zeroPrivileged := corev1.Container{
+		Name:            "sidecar",
+		SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("0")},
+		},
+	}
+	pod = newPod("1")
+	pod.Spec.Containers = append(pod.Spec.Containers, zeroPrivileged)
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU container was admitted")
+	}
+	pod = newPod("1")
+	pod.Spec.InitContainers = []corev1.Container{zeroPrivileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU init container was admitted")
 	}
 }
