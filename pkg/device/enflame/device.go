@@ -124,6 +124,12 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	}
 
 	// Direct DRS API: enflame.com/drs-gcu
+	// An explicit zero count asks for no DRS slice. GenerateResourceRequests
+	// then falls through to the memory/core path, so admission does the same
+	// instead of denying every pod that templates its count down to 0.
+	if ok && count.Sign() == 0 {
+		ok = false
+	}
 	if ok {
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", EnflameResourceNameDRSGCU)
