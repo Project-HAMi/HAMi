@@ -89,6 +89,19 @@ func serverPod(namespace string, clientPod *corev1.Pod, cfg ServerConfig) (*core
 	if node == "" || len(cards) == 0 || cards[0] == "" {
 		return nil, errors.New("pod has no RemoteGPU allocation")
 	}
+	// The server is given exactly the cards of the pod's allocation. The card
+	// list only orders them, so a list naming any other card is refused
+	// rather than handed to the server.
+	listed := make(map[string]bool, len(cards))
+	for _, uuid := range cards {
+		if _, ok := shares[deviceID(node, uuid)]; !ok || listed[uuid] {
+			return nil, fmt.Errorf("card %q in %s is not allocated to the pod", uuid, ServerDevicesAnno)
+		}
+		listed[uuid] = true
+	}
+	if len(listed) != len(shares) {
+		return nil, fmt.Errorf("%s does not list every card allocated to the pod", ServerDevicesAnno)
+	}
 	env := []corev1.EnvVar{
 		{Name: "NVIDIA_VISIBLE_DEVICES", Value: strings.Join(cards, ",")},
 		{Name: "NVIDIA_DRIVER_CAPABILITIES", Value: "compute,utility"},

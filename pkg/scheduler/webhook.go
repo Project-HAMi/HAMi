@@ -304,6 +304,10 @@ func schedulerOwnedAnnotationKeys() []string {
 		util.AssignedTimeAnnotations,
 		util.AllocationIDAnnotation,
 		nvidia.MigAllocationsAnnotation,
+		// A RemoteGPU pod's Lupine server is rebuilt from these, so a changed
+		// value would start it on another port or with other cards.
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
 	}
 	for _, perDevice := range []map[string]string{device.InRequestDevices, device.SupportDevices} {
 		for _, key := range perDevice {

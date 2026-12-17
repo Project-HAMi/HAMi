@@ -161,6 +161,11 @@ func TestServerPod_RefusesAnIncompletePlacement(t *testing.T) {
 		"bad port":    func(p *corev1.Pod) { p.Annotations[LupineServerAnno] = "10.0.0.5:0" },
 		"no cards":    func(p *corev1.Pod) { delete(p.Annotations, ServerDevicesAnno) },
 		"no alloc":    func(p *corev1.Pod) { delete(p.Annotations, AllocatedAnnos) },
+		// The card list must name the allocation's cards and nothing else:
+		// the server would otherwise expose a card no share limits.
+		"unallocated card": func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1,GPU-2,GPU-3" },
+		"missing card":     func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1" },
+		"repeated card":    func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1,GPU-1" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod := placedPod("uid-a")

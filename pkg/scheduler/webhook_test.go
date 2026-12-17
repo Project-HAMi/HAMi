@@ -1800,6 +1800,8 @@ func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
 	} {
 		t.Run(key, func(t *testing.T) {
 			resp := admitPod(t, gpuPodWithAnnotations(map[string]string{key: "forged"}))
@@ -1908,6 +1910,8 @@ func TestPatchedAllocationAnnotationsDenied(t *testing.T) {
 		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
 	} {
 		t.Run(key, func(t *testing.T) {
 			oldPod := scheduledGPUPod("hami-scheduler", nil)
