@@ -17,6 +17,7 @@ limitations under the License.
 package ascend
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,10 +31,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
 func Test_InitDevices(t *testing.T) {
@@ -2108,83 +2111,197 @@ func Test_GenerateResourceRequests_MemoryFactorOverflow(t *testing.T) {
 }
 
 func TestDevices_LockNode(t *testing.T) {
-	tests := []struct {
-		name        string
-		node        *corev1.Node
-		pod         *corev1.Pod
-		expectError bool
-	}{
-		{
-			name:        "Test with no containers",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{}},
-			expectError: false,
-		},
-		{
-			name:        "Test with non-zero resource requests",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{}}}}}},
-			expectError: false,
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	dev := &Devices{
+		config: VNPUConfig{
+			CommonWord:         "Ascend310P",
+			ResourceName:       "huawei.com/Ascend310P",
+			ResourceMemoryName: "huawei.com/Ascend310P-memory",
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dev := &Devices{
-				config: VNPUConfig{
-					CommonWord:         "Ascend310P",
-					ResourceName:       "huawei.com/Ascend310P",
-					ResourceMemoryName: "huawei.com/Ascend310P-memory",
+	podWithDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ascend-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"huawei.com/Ascend310P": resource.MustParse("1"),
+						},
+					},
 				},
-			}
-			err := dev.LockNode(tt.node, tt.pod)
-			if tt.expectError {
-				assert.Equal(t, err != nil, true)
-			} else {
-				assert.NilError(t, err)
-			}
-		})
+			},
+		},
 	}
+
+	t.Run("pod without device skips lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "ascend-node-skip", Annotations: map[string]string{}},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "default"}}))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAscend]
+		assert.Equal(t, locked, false)
+	})
+
+	t.Run("pod with device acquires lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "ascend-node-lock", Annotations: map[string]string{}},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAscend]
+		assert.Equal(t, locked, true)
+	})
+
+	t.Run("another pod owns the lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		otherLock := time.Now().Format(time.RFC3339) + ",default,other-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-other-owner",
+				Annotations: map[string]string{NodeLockAscend: otherLock},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		otherPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: node.Name},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		_, err = client.KubeClient.CoreV1().Pods("default").Create(context.Background(), otherPod, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		err = dev.LockNode(node, podWithDevice)
+		assert.Assert(t, err != nil)
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAscend], otherLock)
+	})
 }
 
 func TestDevices_ReleaseNodeLock(t *testing.T) {
-	tests := []struct {
-		name        string
-		node        *corev1.Node
-		pod         *corev1.Pod
-		expectError bool
-	}{
-		{
-			name:        "Test with no containers",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{}},
-			expectError: false,
-		},
-		{
-			name:        "Test with non-zero resource requests",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{}}}}}},
-			expectError: false,
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	dev := &Devices{
+		config: VNPUConfig{
+			CommonWord:         "Ascend310P",
+			ResourceName:       "huawei.com/Ascend310P",
+			ResourceMemoryName: "huawei.com/Ascend310P-memory",
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dev := &Devices{
-				config: VNPUConfig{
-					CommonWord:         "Ascend310P",
-					ResourceName:       "huawei.com/Ascend310P",
-					ResourceMemoryName: "huawei.com/Ascend310P-memory",
+	podWithDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ascend-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"huawei.com/Ascend310P": resource.MustParse("1"),
+						},
+					},
 				},
-			}
-			err := dev.ReleaseNodeLock(tt.node, tt.pod)
-			if tt.expectError {
-				assert.Equal(t, err != nil, true)
-			} else {
-				assert.NilError(t, err)
-			}
-		})
+			},
+		},
 	}
+
+	t.Run("pod without device skips release", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		lockVal := "ts,default,plain-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-skip-release",
+				Annotations: map[string]string{NodeLockAscend: lockVal},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(node, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "default"}}))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAscend], lockVal)
+	})
+
+	t.Run("pod with device releases its own lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-release",
+				Annotations: map[string]string{NodeLockAscend: time.Now().Format(time.RFC3339) + ",default,ascend-pod"},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAscend]
+		assert.Equal(t, locked, false)
+	})
+
+	t.Run("pod with device does not release another pod's lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		otherLock := time.Now().Format(time.RFC3339) + ",default,other-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-other-release",
+				Annotations: map[string]string{NodeLockAscend: otherLock},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAscend], otherLock)
+	})
+}
+
+func TestDevices_NodeCleanUp(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+	client.KubeClient = fake.NewClientset()
+
+	dev := &Devices{handshakeAnno: "hami.io/node-handshake-Ascend310P"}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ascend-node-cleanup",
+			Annotations: map[string]string{
+				dev.handshakeAnno: "Requesting_2026-01-01 00:00:00",
+				"keep":            "yes",
+			},
+		},
+	}
+	_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+	assert.NilError(t, err)
+
+	assert.NilError(t, dev.NodeCleanUp(node.Name))
+
+	got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasHandshake := got.Annotations[dev.handshakeAnno]
+	assert.Equal(t, hasHandshake, false)
+	assert.Equal(t, got.Annotations["keep"], "yes")
 }
 
 func TestDevices_Fit(t *testing.T) {
