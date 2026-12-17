@@ -93,7 +93,7 @@ func TestSuperpodCordonOnlyAppliesToSupportingBackends(t *testing.T) {
 		{"other-vendor", 1},
 	} {
 		t.Run(tc.vendor, func(t *testing.T) {
-			card := &device.DeviceUsage{ID: "device-0", Type: tc.vendor, DeviceVendor: tc.vendor, Count: 1}
+			card := &device.DeviceUsage{ID: "device-0", Type: tc.vendor, DeviceVendor: tc.vendor, Count: 1, Health: true}
 			node := &NodeUsage{Node: &corev1.Node{}, Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{{Device: card}}}}
 			node.Node.Annotations = map[string]string{common.DeviceCordonAnnotation: card.ID}
 			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{}}}}
