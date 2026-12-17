@@ -330,6 +330,17 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 	assert.Equal(t, len(serverNames(t, c)), 0)
 }
 
+// Bind and reconciliation agree: a client that skipped admission gets no
+// server, since it set its own allocation and card list.
+func TestStartServer_RefusesAClientThatSkippedAdmission(t *testing.T) {
+	live := placedPod("uid-a")
+	live.Spec.NodeName = ""
+	live.Labels["hami.io/webhook"] = "ignore"
+	dev, c := serverScene(t, live)
+	assert.ErrorContains(t, dev.StartServer(context.Background(), live), "skipped admission")
+	assert.Equal(t, len(serverNames(t, c)), 0)
+}
+
 func TestStartServer_NeedsANamespace(t *testing.T) {
 	dev, _ := serverScene(t, placedPod("uid-a"))
 	t.Setenv(podNamespaceEnv, "")

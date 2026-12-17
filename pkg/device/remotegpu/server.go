@@ -229,6 +229,9 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 	if fresh.UID != clientPod.UID {
 		return fmt.Errorf("pod %s/%s was replaced", clientPod.Namespace, clientPod.Name)
 	}
+	if skippedAdmission(fresh) {
+		return fmt.Errorf("pod %s/%s skipped admission, so its allocation is not the scheduler's", fresh.Namespace, fresh.Name)
+	}
 	server, err := serverPod(namespace, fresh, dev.server)
 	if err != nil {
 		return err
@@ -289,9 +292,9 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed || pod.Annotations[LupineServerAnno] == "" {
 			continue
 		}
-		// Admission makes a pod a RemoteGPU client, so a client that skipped
-		// it wrote its own allocation and card list: serve it nothing.
-		if pod.Labels[webhookLabel] == webhookIgnore {
+		// A client that skipped admission set its own allocation and card
+		// list. Bind refuses it too; see skippedAdmission.
+		if skippedAdmission(pod) {
 			klog.InfoS("remotegpu: not serving a client that skipped admission", "pod", klog.KObj(pod))
 			continue
 		}
@@ -339,4 +342,13 @@ func deleteServer(ctx context.Context, c kubernetes.Interface, server *corev1.Po
 		return
 	}
 	klog.InfoS("remotegpu: removed Lupine server", "server", server.Name, "client", server.Annotations[serverClientAnno])
+}
+
+// skippedAdmission reports a pod the admission webhook does not see. Admission
+// is what makes a pod a RemoteGPU client, so such a pod set its own allocation
+// and card list, and no server is started for it. The webhook refuses to drop
+// the label from a pod that carries scheduler-owned annotations, so it cannot
+// be removed to make them pass.
+func skippedAdmission(pod *corev1.Pod) bool {
+	return pod.Labels[webhookLabel] == webhookIgnore
 }
