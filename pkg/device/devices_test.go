@@ -2145,3 +2145,85 @@ func TestPodRequiresDevice(t *testing.T) {
 		})
 	}
 }
+
+func TestDeviceInfoDeepCopy(t *testing.T) {
+	t.Run("isolates nested slices and maps", func(t *testing.T) {
+		orig := DeviceInfo{
+			ID:      "gpu-0",
+			Index:   0,
+			Count:   10,
+			Devmem:  81920,
+			Devcore: 100,
+			Type:    "NVIDIA-H100",
+			Health:  true,
+			MIGProfiles: []MigProfile{
+				{
+					Name:       "1g.10gb",
+					MemoryMB:   10240,
+					Core:       14,
+					SliceCount: 1,
+					Placements: []MigPlacement{{Start: 0, Size: 1}},
+				},
+			},
+			MIGTemplate: []Geometry{
+				{{Name: "1g.10gb", Core: 14, Memory: 10240, Count: 7}},
+			},
+			CustomInfo: map[string]any{"vendor": "nvidia"},
+			DevicePairScore: DevicePairScore{
+				ID:     "gpu-0",
+				Scores: map[string]int{"gpu-1": 100},
+			},
+		}
+
+		cp := orig.DeepCopy()
+		assert.DeepEqual(t, cp, orig)
+
+		cp.MIGProfiles[0].Name = "2g.20gb"
+		cp.MIGProfiles[0].Placements[0].Start = 4
+		cp.MIGTemplate[0][0].Count = 99
+		cp.CustomInfo["vendor"] = "changed"
+		cp.DevicePairScore.Scores["gpu-1"] = 0
+
+		assert.Equal(t, orig.MIGProfiles[0].Name, "1g.10gb")
+		assert.Equal(t, orig.MIGProfiles[0].Placements[0].Start, uint32(0))
+		assert.Equal(t, orig.MIGTemplate[0][0].Count, int64(7))
+		assert.Equal(t, orig.CustomInfo["vendor"], "nvidia")
+		assert.Equal(t, orig.DevicePairScore.Scores["gpu-1"], 100)
+	})
+
+	t.Run("zero value preserves nil collections", func(t *testing.T) {
+		cp := (DeviceInfo{ID: "gpu-empty"}).DeepCopy()
+		assert.Equal(t, cp.ID, "gpu-empty")
+		assert.Assert(t, cp.MIGProfiles == nil)
+		assert.Assert(t, cp.MIGTemplate == nil)
+		assert.Assert(t, cp.CustomInfo == nil)
+		assert.Assert(t, cp.DevicePairScore.Scores == nil)
+	})
+}
+
+func TestDeepCopyDeviceInfos(t *testing.T) {
+	assert.Assert(t, DeepCopyDeviceInfos(nil) == nil)
+
+	orig := []DeviceInfo{
+		{
+			ID:         "gpu-0",
+			CustomInfo: map[string]any{"k": "v0"},
+		},
+		{
+			ID: "gpu-1",
+			DevicePairScore: DevicePairScore{
+				ID:     "gpu-1",
+				Scores: map[string]int{"gpu-0": 50},
+			},
+		},
+	}
+
+	cp := DeepCopyDeviceInfos(orig)
+	assert.DeepEqual(t, cp, orig)
+
+	cp[0].CustomInfo["k"] = "mutated"
+	cp[1].DevicePairScore.Scores["gpu-0"] = 0
+
+	assert.Equal(t, orig[0].CustomInfo["k"], "v0")
+	assert.Equal(t, orig[1].DevicePairScore.Scores["gpu-0"], 50)
+}

@@ -17,7 +17,6 @@ limitations under the License.
 package kunlun
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -115,7 +114,7 @@ func (dev *KunlunVDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 	}
 	if len(nodeDevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", anno)
-		return []*device.DeviceInfo{}, errors.New("no device found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodeDevices, nil
 }

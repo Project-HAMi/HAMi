@@ -16,6 +16,7 @@
 # Registers fake AMD GPUs on one worker node and runs the AMD e2e specs that need no
 # hardware: the scheduler and webhook decisions, read from the pod allocation annotation.
 # Needs a cluster with HAMi installed. Usage: hack/e2e-amd-mock.sh [kubeconfig]
+# AMD_MOCK_REGISTER_ONLY=true only registers the GPUs, for the cordon specs.
 
 set -o errexit
 set -o nounset
@@ -36,6 +37,10 @@ DEVICES=$(jq -nc '[range(4) | {
 kubectl --kubeconfig "${KUBE_CONF}" annotate node "${NODE}" "hami.io/node-amd-register=${DEVICES}" --overwrite
 kubectl --kubeconfig "${KUBE_CONF}" patch node "${NODE}" --subresource=status --type=merge \
   -p '{"status":{"capacity":{"amd.com/gpu":"8"},"allocatable":{"amd.com/gpu":"8"}}}'
+
+if [ "${AMD_MOCK_REGISTER_ONLY:-false}" == "true" ]; then
+  exit 0
+fi
 
 GINKGO_VERSION=$(go list -m -f '{{.Version}}' github.com/onsi/ginkgo/v2)
 AMD_E2E_MOCK=true go run "github.com/onsi/ginkgo/v2/ginkgo@${GINKGO_VERSION}" \
