@@ -1,5 +1,5 @@
 /*
-Copyright 2024 The HAMi Authors.
+Copyright 2026 The HAMi Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -35,8 +35,17 @@ import (
 )
 
 func TestFilterKunlunMixedScore(t *testing.T) {
-	for _, vendor := range []string{kunlun.KunlunGPUDevice, nvidia.NvidiaGPUDevice} {
-		t.Run(vendor, func(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		vendor string
+		policy string
+	}{
+		{"kunlun", kunlun.KunlunGPUDevice, "binpack"},
+		{"kunlun-spread", kunlun.KunlunGPUDevice, "spread"},
+		{"NVIDIA", nvidia.NvidiaGPUDevice, "binpack"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vendor := tt.vendor
 			oldName, oldDevices, oldTypes := config.SchedulerName, device.DevicesMap, device.DevicesToHandle
 			oldRequests, oldSupport, oldHandshake := maps.Clone(device.InRequestDevices), maps.Clone(device.SupportDevices), maps.Clone(util.HandshakeAnnos)
 			oldKunlunCount := kunlun.KunlunResourceCount
@@ -67,11 +76,12 @@ func TestFilterKunlunMixedScore(t *testing.T) {
 			}
 			node := makeNodeWithLabels("mixed", nil)
 			node.Annotations = map[string]string{}
-			pod.Annotations = map[string]string{"hami.io/node-scheduler-policy": "binpack"}
+			pod.Annotations = map[string]string{"hami.io/node-scheduler-policy": tt.policy}
 			node.Status.Allocatable = corev1.ResourceList{"kunlunxin.com/xpu": resource.MustParse("8"), "hami.io/gpu": resource.MustParse("10")}
 			node.Annotations[nvidia.RegisterAnnos] = `[{"id":"GPU-0","count":10,"devmem":40960,"devcore":100,"type":"NVIDIA-A100","health":true,"mode":"hami-core"}]`
 			plain := makeNodeWithLabels("plain", nil)
 			want := node.Name
+			residentNode := node.Name
 			held := device.ContainerDevices{{UUID: "mixed-kunlun-0", Type: vendor, Usedcores: 100, Usedmem: 98304}, {UUID: "mixed-kunlun-1", Type: vendor, Usedcores: 100, Usedmem: 98304}}
 			if vendor == kunlun.KunlunGPUDevice {
 				add("worker", corev1.ResourceList{"kunlunxin.com/xpu": resource.MustParse("2")})
@@ -79,6 +89,7 @@ func TestFilterKunlunMixedScore(t *testing.T) {
 			} else {
 				// Binpack should still prefer the partially occupied GPU on the NVIDIA-only node.
 				want = plain.Name
+				residentNode = plain.Name
 				held = device.ContainerDevices{{UUID: "GPU-1", Type: vendor, Usedcores: 20, Usedmem: 1024}}
 				add("worker", corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpucores": resource.MustParse("20"), "hami.io/gpumem": resource.MustParse("1024")})
 				plain.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("10")}
@@ -111,7 +122,10 @@ func TestFilterKunlunMixedScore(t *testing.T) {
 			assert.Equal(t, len(info.Devices[nvidia.NvidiaGPUDevice]), 1)
 			resident := makeGPUPod("resident", "default", "", 1)
 			resident.Spec.Containers[0].Resources = pod.Spec.Containers[0].Resources
-			s.podManager.AddPod(resident, want, device.PodDevices{vendor: {held}})
+			if tt.policy == "spread" {
+				want = plain.Name
+			}
+			s.podManager.AddPod(resident, residentNode, device.PodDevices{vendor: {held}})
 			result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
 			assert.NilError(t, err)
 			reservation, ok := s.podManager.GetPod(pod)
