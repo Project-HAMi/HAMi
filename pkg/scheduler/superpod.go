@@ -585,6 +585,30 @@ func saturatingMultiply(a, b int64) int64 {
 	return a * b
 }
 
+// existingPodRequests accounts for resources still allocated during an in-place resize.
+func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
+	// Pod-level status totals already include overhead, unlike container requests.
+	statusIncludesOverhead := len(pod.Spec.Overhead) > 0 && pod.Status.Resources != nil &&
+		len(pod.Status.AllocatedResources) > 0 && resourcehelper.IsPodLevelRequestsSet(pod)
+	used := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{
+		UseStatusResources: true,
+		InPlacePodLevelResourcesVerticalScalingEnabled: true,
+		ExcludeOverhead: statusIncludesOverhead,
+	})
+	if !statusIncludesOverhead || resourcehelper.IsPodResizeInfeasible(pod) {
+		return used
+	}
+
+	// Compare the full desired request (including overhead) with the status
+	// total for each resource. CPU and memory can resize in opposite directions.
+	for name, desired := range resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}) {
+		if desired.Cmp(used[name]) > 0 {
+			used[name] = desired
+		}
+	}
+	return used
+}
+
 func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage) (map[string]int64, error) {
 	limits := make(map[string]int64, len(nodes))
 	if pod == nil {
@@ -643,7 +667,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	usedStorageByNode := make(map[string]int64)
 	for _, assignment := range podsByKey {
 		usedPodsByNode[assignment.nodeName]++
-		used := resourcehelper.PodRequests(assignment.pod, resourcehelper.PodResourcesOptions{})
+		used := existingPodRequests(assignment.pod)
 		if storageRequest > 0 {
 			usedStorageByNode[assignment.nodeName] = saturatingAdd(
 				usedStorageByNode[assignment.nodeName], used.StorageEphemeral().Value())
