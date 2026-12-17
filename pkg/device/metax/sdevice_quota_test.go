@@ -18,6 +18,7 @@ package metax
 
 import (
 	"fmt"
+	"maps"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -48,10 +49,13 @@ func initSGPUQuotaTest(t *testing.T) *MetaxSDevices {
 	oldDevices := device.DevicesMap
 	oldCount, oldCore, oldMemory := MetaxResourceNameVCount, MetaxResourceNameVCore, MetaxResourceNameVMemory
 	oldTopology := MetaxTopologyAware
+	oldRequest, oldSupport := device.InRequestDevices, device.SupportDevices
+	device.InRequestDevices, device.SupportDevices = maps.Clone(oldRequest), maps.Clone(oldSupport)
 	t.Cleanup(func() {
 		device.DevicesMap = oldDevices
 		MetaxResourceNameVCount, MetaxResourceNameVCore, MetaxResourceNameVMemory = oldCount, oldCore, oldMemory
 		MetaxTopologyAware = oldTopology
+		device.InRequestDevices, device.SupportDevices = oldRequest, oldSupport
 	})
 	dev := InitMetaxSDevice(MetaxConfig{
 		ResourceVCountName:  "metax-tech.com/sgpu",
@@ -120,6 +124,36 @@ func TestMetaxSDevices_Fit_SelectedDevicesRespectMemoryQuota(t *testing.T) {
 				return
 			}
 			assert.Equal(t, len(got[MetaxSGPUDevice]), 2)
+		})
+	}
+}
+
+func TestSGPUWholeCardWithBinaryMemoryQuota(t *testing.T) {
+	dev := initSGPUQuotaTest(t)
+	for _, limit := range []string{"32Gi", "65535Mi", "64Gi"} {
+		t.Run(limit, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sgpu-binary-quota"}}
+			quota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "memory", Namespace: pod.Namespace},
+				Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+					corev1.ResourceName("requests." + MetaxResourceNameVMemory): resource.MustParse(limit),
+				}},
+			}
+			qm := device.NewQuotaManager()
+			qm.AddQuota(quota)
+			t.Cleanup(func() {
+				qm.DelQuota(quota)
+				delete(qm.Quotas, pod.Namespace)
+			})
+			req, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")},
+			}})
+			assert.NilError(t, err)
+			fit, _, reason := dev.Fit([]*device.DeviceUsage{sgpuQuotaCard("sgpu-0", 0)}, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+			assert.Equal(t, fit, limit == "64Gi", "64 GiB card under %s quota: %s", limit, reason)
+			if !fit {
+				assert.Equal(t, reason, "1/1 "+common.ResourceQuotaNotFit)
+			}
 		})
 	}
 }

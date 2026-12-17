@@ -260,13 +260,19 @@ func IsManagedQuota(quotaName string) bool {
 }
 
 // scaledQuotaLimit converts a ResourceQuota limit into the unit Used is
-// recorded in, using the memoryFactor of the backend that owns resourceName.
+// recorded in. Backends that support explicit units need the quantity
+// suffix as well as its numeric value. Others use their memory factor.
 // It reports false when the scaled limit overflows int64.
-func scaledQuotaLimit(resourceName string, limit int64) (int64, bool) {
+func scaledQuotaLimit(resourceName string, limit int64, quantity string) (int64, bool) {
 	for _, val := range GetDevices() {
 		names := val.GetResourceNames()
 		if names.ResourceMemoryName != resourceName || names.MemoryFactor <= 1 {
 			continue
+		}
+		if converter, ok := val.(interface {
+			MemoryInMiB(int64, string) (int64, bool)
+		}); ok {
+			return converter.MemoryInMiB(limit, quantity)
 		}
 		if limit > math.MaxInt64/names.MemoryFactor {
 			return 0, false
@@ -375,7 +381,7 @@ func managedLimits(quota *corev1.ResourceQuota, logOverflow bool) map[string]int
 			if !ok {
 				continue
 			}
-			scaled, ok := scaledQuotaLimit(dn, value)
+			scaled, ok := scaledQuotaLimit(dn, value, val.String())
 			if !ok {
 				if logOverflow {
 					klog.ErrorS(nil, "quota limit overflows int64 after applying memory factor",

@@ -254,21 +254,9 @@ func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	memQuantity, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVMemory)]
 	if ok {
 		if v, ok := memQuantity.AsInt64(); ok {
-			hasUnit := strings.IndexFunc(memQuantity.String(), func(c rune) bool {
-				return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-			}) >= 0
-
-			// if user not set unit, default unit is Gi
-			if hasUnit {
-				mem = v / 1024 / 1024
-			} else {
-				if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
-					klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
-					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
-				}
-				mem = v * int64(MemoryFactor)
-			}
-			if mem < 0 {
+			var valid bool
+			mem, valid = sdev.MemoryInMiB(v, memQuantity.String())
+			if !valid {
 				klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
 				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
 			}
@@ -518,6 +506,23 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 
 	klog.Infof("pod[%v] devices fit success, fit devices[%v]", klog.KObj(pod), containerDevices)
 	return true, map[string]device.ContainerDevices{request.Type: containerDevices}, ""
+}
+
+// MemoryInMiB interprets vmemory the same way for pods and quotas.
+// Bare numbers are GiB, while quantities with units are byte counts.
+func (sdev *MetaxSDevices) MemoryInMiB(v int64, quantity string) (int64, bool) {
+	if v < 0 {
+		return 0, false
+	}
+	if strings.IndexFunc(quantity, func(c rune) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}) >= 0 {
+		return v / (1024 * 1024), true
+	}
+	if v > math.MaxInt64/MemoryFactor {
+		return 0, false
+	}
+	return v * MemoryFactor, true
 }
 
 func (dev *MetaxSDevices) GetResourceNames() device.ResourceNames {
