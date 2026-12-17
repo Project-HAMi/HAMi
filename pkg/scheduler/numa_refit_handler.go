@@ -484,7 +484,7 @@ func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDev
 // helpers also preserves native-sidecar ordering.
 func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw device.PodDevices, deviceType string, containerIndex int, movedMemory, movedCores int64, allowed map[string]struct{}, initReleased bool) {
 	for _, containerDevices := range cached[deviceType] {
-		releaseContainerUsage(node, containerDevices)
+		releaseContainerUsage(node, deviceType, containerDevices)
 	}
 
 	withoutMoved := raw.DeepCopy()
@@ -521,10 +521,10 @@ func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw d
 // releaseContainerUsage subtracts reserved usage from the node usage snapshot
 // in place. Raw entries have Slots=0 and count as one; collapsed entries may
 // represent several concurrent containers.
-func releaseContainerUsage(node *NodeUsage, reserved device.ContainerDevices) {
+func releaseContainerUsage(node *NodeUsage, deviceType string, reserved device.ContainerDevices) {
 	for _, r := range reserved {
 		for _, deviceList := range node.Devices.DeviceLists {
-			if deviceList.Device.ID != r.UUID {
+			if !matchesDevice(deviceList.Device, deviceType, r.UUID) {
 				continue
 			}
 			deviceList.Device.Used = max(deviceList.Device.Used-max(r.Slots, 1), 0)

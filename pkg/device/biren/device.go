@@ -85,7 +85,7 @@ func (dev *BirenDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, er
 	}
 	if len(nodedevices) == 0 {
 		klog.InfoS("no biren device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodedevices, nil
 }

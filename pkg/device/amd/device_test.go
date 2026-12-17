@@ -17,6 +17,7 @@ limitations under the License.
 package amd
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"slices"
@@ -27,11 +28,13 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func Test_MutateAdmission(t *testing.T) {
@@ -1481,4 +1484,160 @@ func TestFitSkipsCordonedDevices(t *testing.T) {
 		ok, _, reason = dev.Fit(devices(), req, pod, n, &device.PodDevices{})
 		assert.Equal(t, true, ok, reason)
 	}
+}
+
+func TestAMDDevices_LockAndReleaseNodeLock(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	dev := InitAMDGPUDevice(AMDConfig{ResourceCountName: "amd.com/gpu"})
+	podWithoutDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "default"},
+	}
+	podWithDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "amd-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"amd.com/gpu": resource.MustParse("1"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("pod without device skips lock and release", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "amd-node-skip",
+				Annotations: map[string]string{},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, podWithoutDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAMD]
+		assert.Equal(t, locked, false)
+
+		got.Annotations = map[string]string{NodeLockAMD: "ts,default,plain-pod"}
+		_, err = client.KubeClient.CoreV1().Nodes().Update(context.Background(), got, metav1.UpdateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(got, podWithoutDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked = got.Annotations[NodeLockAMD]
+		assert.Equal(t, locked, true)
+	})
+
+	t.Run("pod with device acquires and releases node lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "amd-node-lock",
+				Annotations: map[string]string{},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAMD]
+		assert.Equal(t, locked, true)
+
+		assert.NilError(t, dev.ReleaseNodeLock(got, podWithDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked = got.Annotations[NodeLockAMD]
+		assert.Equal(t, locked, false)
+	})
+
+	t.Run("another pod owns the lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		otherLock := time.Now().Format(time.RFC3339) + ",default,other-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "amd-node-other-owner",
+				Annotations: map[string]string{NodeLockAMD: otherLock},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		otherPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: node.Name},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		_, err = client.KubeClient.CoreV1().Pods("default").Create(context.Background(), otherPod, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		err = dev.LockNode(node, podWithDevice)
+		assert.Assert(t, err != nil)
+
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAMD], otherLock)
+
+		assert.NilError(t, dev.ReleaseNodeLock(got, podWithDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAMD], otherLock)
+	})
+}
+
+func TestAMDDevices_NodeCleanUp(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+	client.KubeClient = fake.NewClientset()
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "amd-node-cleanup",
+			Annotations: map[string]string{
+				RegisterAnnos: "dev-0,2,16000,100,AMD,0,true:",
+				"keep":        "yes",
+			},
+		},
+	}
+	_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+	assert.NilError(t, err)
+
+	dev := &AMDDevices{}
+	assert.NilError(t, dev.NodeCleanUp(node.Name))
+
+	got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasReg := got.Annotations[RegisterAnnos]
+	assert.Equal(t, hasReg, false)
+	assert.Equal(t, got.Annotations["keep"], "yes")
+}
+
+func TestAMDDevices_AddResourceUsage(t *testing.T) {
+	dev := &AMDDevices{}
+	usage := &device.DeviceUsage{
+		ID:        "dev-0",
+		Used:      1,
+		Usedcores: 25,
+		Usedmem:   4096,
+	}
+	ctr := &device.ContainerDevice{
+		UUID:      "dev-0",
+		Usedcores: 50,
+		Usedmem:   2048,
+	}
+
+	assert.NilError(t, dev.AddResourceUsage(&corev1.Pod{}, usage, ctr))
+	assert.Equal(t, usage.Used, int64(2))
+	assert.Equal(t, usage.Usedcores, int64(75))
+	assert.Equal(t, usage.Usedmem, int64(6144))
 }
