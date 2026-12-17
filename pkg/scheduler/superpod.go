@@ -628,8 +628,8 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 }
 
 // singleSuperpodPodRequest counts the device shares one pod requests across
-// all HAMi backends. App container requests are summed, init container
-// requests take the running-max, and the larger of the two wins.
+// all HAMi backends. Restartable init containers overlap later init
+// containers and the app, so include them in each subsequent stage.
 func singleSuperpodPodRequest(pod *corev1.Pod) (int64, error) {
 	if pod == nil {
 		return 0, nil
@@ -639,26 +639,24 @@ func singleSuperpodPodRequest(pod *corev1.Pod) (int64, error) {
 		return 0, err
 	}
 	initCnt := len(pod.Spec.InitContainers)
-	var appTotal, initMax int64
+	var persistent, appTotal, initMax int64
 	for i, reqMap := range counts {
 		var containerReq int64
 		for _, r := range reqMap {
 			if r.Nums > 0 {
-				containerReq += r.Nums
+				containerReq = saturatingAdd(containerReq, r.Nums)
 			}
 		}
 		if i < initCnt {
-			if containerReq > initMax {
-				initMax = containerReq
+			initMax = max(initMax, saturatingAdd(persistent, containerReq))
+			if util.IsSidecarContainer(&pod.Spec.InitContainers[i]) {
+				persistent = saturatingAdd(persistent, containerReq)
 			}
 		} else {
-			appTotal += containerReq
+			appTotal = saturatingAdd(appTotal, containerReq)
 		}
 	}
-	if initMax > appTotal {
-		return initMax, nil
-	}
-	return appTotal, nil
+	return max(initMax, saturatingAdd(persistent, appTotal)), nil
 }
 
 // resolveTaskIDSuperpodTotal lists every ReplicaSet labeled with the given
