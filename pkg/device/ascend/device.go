@@ -284,8 +284,10 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceMemoryName)] = resource.MustParse(fmt.Sprint(trimMem))
 	}
 
-	// Set runtime class name if it is not set by user and the runtime class name is configured
-	if p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
+	// Set runtime class name if it is not set by user and the runtime class name is configured.
+	// A count of 0 asks for no NPU, so the pod may land on a node without the
+	// Ascend runtime; leave its runtime class alone.
+	if reqNum > 0 && p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
 		p.Spec.RuntimeClassName = &dev.runtimeClassName
 	}
 	return true, nil
