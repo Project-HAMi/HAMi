@@ -764,7 +764,18 @@ func (s *Scheduler) superpodOwnerReplicas(task *corev1.Pod) (int64, bool, error)
 	if request <= 0 {
 		return 0, false, nil
 	}
+	// Prefer the controlling owner reference: a pod can carry additional
+	// non-controlling references (e.g. a ConfigMap) ahead of its controller,
+	// and sizing must follow the controller regardless of reference order.
+	// Legacy references without the controller flag keep the previous
+	// first-reference behaviour.
 	owner := task.OwnerReferences[0]
+	for _, ref := range task.OwnerReferences {
+		if ref.Controller != nil && *ref.Controller {
+			owner = ref
+			break
+		}
+	}
 	klog.V(4).InfoS("Superpod total request: resolving from owner reference",
 		"ownerKind", owner.Kind, "ownerName", owner.Name)
 	switch owner.Kind {
