@@ -156,13 +156,10 @@ func (dev *AMDDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bo
 }
 
 // requestsCard reports whether the container's card count is above zero.
+// MutateAdmission has put the count in the limits by the time this is called.
 func (dev *AMDDevices) requestsCard(ctr *corev1.Container) bool {
-	name := corev1.ResourceName(dev.resourceCountName)
-	if count, found := ctr.Resources.Limits[name]; found {
-		return count.Sign() > 0
-	}
-	count, found := ctr.Resources.Requests[name]
-	return found && count.Sign() > 0
+	count := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
+	return count.Sign() > 0
 }
 
 func (dev *AMDDevices) hasResource(ctr *corev1.Container, name string) bool {
