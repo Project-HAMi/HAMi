@@ -91,6 +91,9 @@ func (sdev *MetaxSDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	if !ok {
 		return false, nil
 	}
+	if count.IsZero() {
+		return true, nil
+	}
 
 	appClass, ok := p.GetAnnotations()[MetaxSGPUAppClass]
 	if ok {
