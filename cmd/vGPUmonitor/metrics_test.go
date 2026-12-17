@@ -216,6 +216,33 @@ func TestCollectPodAndContainerMigInfoSkipsTerminatedPods(t *testing.T) {
 	}
 }
 
+func TestMigInfoReleasedInit(t *testing.T) {
+	t.Setenv(util.NodeNameEnvName, "test-node")
+	const allocation = `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-1","profile":"1g.10gb","placement":{"start":0,"size":1},"migUUID":"MIG-1","gpuInstanceID":1,"computeInstanceID":0}]`
+	factory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+	pods := factory.Core().V1().Pods()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "ns",
+			Labels:      map[string]string{util.AssignedNodeAnnotations: "test-node"},
+			Annotations: map[string]string{nv.MigAllocationsAnnotation: allocation}},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "setup"}}, Containers: []corev1.Container{{Name: "app"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, InitContainerStatuses: []corev1.ContainerStatus{{
+			Name: "setup", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
+		}}},
+	}
+	if err := pods.Informer().GetIndexer().Add(pod); err != nil {
+		t.Fatal(err)
+	}
+	cc := ClusterManagerCollector{ClusterManager: &ClusterManager{PodLister: pods.Lister()}}
+	ch := make(chan prometheus.Metric, 4)
+	if err := cc.collectPodAndContainerMigInfo(ch); err != nil {
+		t.Fatal(err)
+	}
+	if len(ch) != 0 {
+		t.Fatalf("released init container emitted %d MIG metrics", len(ch))
+	}
+}
+
 // descVariableLabels extracts the variable label names from a Prometheus
 // Desc's String() representation, e.g. the "node,device_index,..." part of
 // `variableLabels: {node,device_index,...}`. This lets callers check for an

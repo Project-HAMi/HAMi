@@ -707,6 +707,7 @@ func (cc ClusterManagerCollector) collectPodAndContainerMigInfo(ch chan<- promet
 			failed++
 			continue
 		}
+		releasedInit := util.AllNonSidecarInitContainersSucceeded(pod)
 		for _, allocation := range allocations {
 			if allocation.MigUUID == "" || allocation.GPUInstanceID == nil || allocation.ComputeInstanceID == nil {
 				continue
@@ -715,6 +716,9 @@ func (cc ClusterManagerCollector) collectPodAndContainerMigInfo(ch chan<- promet
 			if !ok {
 				klog.Errorf("MIG allocation container index %d out of range for Pod %s/%s", allocation.ContainerIndex, pod.Namespace, pod.Name)
 				failed++
+				continue
+			}
+			if i := allocation.ContainerIndex; releasedInit && i < len(pod.Spec.InitContainers) && !util.IsSidecarContainer(&pod.Spec.InitContainers[i]) {
 				continue
 			}
 			metricLabels := []string{
