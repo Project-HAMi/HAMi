@@ -87,7 +87,7 @@ func (dev *VastaiDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, e
 	}
 	if len(nodedevices) == 0 {
 		klog.InfoS("no vastai device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodedevices, nil
 }

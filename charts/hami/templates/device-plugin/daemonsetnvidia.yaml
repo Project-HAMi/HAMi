@@ -190,7 +190,7 @@ spec:
             - name: MOFED_ENABLED
               value: {{ .Values.devicePlugin.mofedEnabled | quote }}
             {{- end }}
-            {{- if eq (.Values.scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy | default "spread")  "topology-aware" }}
+            {{- if has "topology-aware" (splitList "," (nospace (.Values.scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy | default "spread"))) }}
             - name: ENABLE_TOPOLOGY_SCORE
               value: "true"
             {{- end }}

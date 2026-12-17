@@ -131,13 +131,17 @@ func TestValidateSchedulerConfig(t *testing.T) {
 }
 
 func TestSchedulerStartupRejectsInvalidOptions(t *testing.T) {
-	for _, tt := range []struct{ name, weight, namespace, serviceAccount, lockTimeout, want string }{
-		{"weight", "-1", "kube-system", "hami-device-plugin", "5m", "--node-affinity-score-weight must be a finite number >= 0"},
-		{"identity", "0", "", "", "5m", "--device-plugin-namespace and --device-plugin-service-account must both be set"},
-		{"namespace", "0", "", "hami-device-plugin", "5m", `Got namespace="" service-account="hami-device-plugin"`},
-		{"service account", "0", "kube-system", "", "5m", `Got namespace="kube-system" service-account=""`},
-		{"zero node lock timeout", "0", "kube-system", "hami-device-plugin", "0", "--node-lock-timeout must be positive, got 0s"},
-		{"negative node lock timeout", "0", "kube-system", "hami-device-plugin", "-30s", "--node-lock-timeout must be positive, got -30s"},
+	for _, tt := range []struct {
+		name, weight, namespace, serviceAccount, lockTimeout, want string
+		usage                                                      bool
+	}{
+		{"weight", "-1", "kube-system", "hami-device-plugin", "5m", "--node-affinity-score-weight must be a finite number >= 0", false},
+		{"identity", "0", "", "", "5m", "--device-plugin-namespace and --device-plugin-service-account must both be set", false},
+		{"namespace", "0", "", "hami-device-plugin", "5m", `Got namespace="" service-account="hami-device-plugin"`, false},
+		{"service account", "0", "kube-system", "", "5m", `Got namespace="kube-system" service-account=""`, false},
+		{"unparsable weight", "invalid", "kube-system", "hami-device-plugin", "5m", `invalid argument "invalid"`, true},
+		{"zero node lock timeout", "0", "kube-system", "hami-device-plugin", "0", "--node-lock-timeout must be positive, got 0s", false},
+		{"negative node lock timeout", "0", "kube-system", "hami-device-plugin", "-30s", "--node-lock-timeout must be positive, got -30s", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// Static option errors must be returned before loading either file.
@@ -158,6 +162,14 @@ func TestSchedulerStartupRejectsInvalidOptions(t *testing.T) {
 			}
 			if _, ok := errors.AsType[*exec.ExitError](err); !ok || !strings.Contains(string(output), tt.want) {
 				t.Fatalf("want existing startup error %q, got %v:\n%s", tt.want, err, output)
+			}
+			// Only a bad command line needs the usage text.
+			if got := strings.Contains(string(output), "Usage:"); got != tt.usage {
+				t.Fatalf("usage printed = %v, want %v:\n%s", got, tt.usage, output)
+			}
+			// main prints the error with klog.Fatal, and cobra does not.
+			if n := strings.Count(string(output), tt.want); n != 1 {
+				t.Fatalf("error printed %d times, want once:\n%s", n, output)
 			}
 		})
 	}

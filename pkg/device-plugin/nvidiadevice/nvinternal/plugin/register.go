@@ -329,13 +329,19 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	} else {
 		encodeddevices = device.MarshalNodeDevices(*devices)
 	}
-	if encodeddevices == plugin.deviceCache && node.Annotations[nvidia.RegisterAnnos] == encodeddevices {
+	topologyEnabled := os.Getenv("ENABLE_TOPOLOGY_SCORE") == "true"
+	// The score annotation is patched with the inventory, so it can be deleted
+	// or overwritten the same way. Compare it with the last score this plugin
+	// patched rather than recomputing it on every pass.
+	scoreCurrent := !topologyEnabled || plugin.topologyScoreCache == "" ||
+		node.Annotations[nvidia.RegisterGPUPairScore] == plugin.topologyScoreCache
+	if encodeddevices == plugin.deviceCache && node.Annotations[nvidia.RegisterAnnos] == encodeddevices && scoreCurrent {
 		klog.V(3).Info("Device info unchanged, skipping annotation update")
 		return false, nil
 	}
 
 	var data []byte
-	if os.Getenv("ENABLE_TOPOLOGY_SCORE") == "true" {
+	if topologyEnabled {
 		gpuScore, hasAsymmetry, err := plugin.topologyScore(device.GetDevicesUUIDList(*devices))
 		if err != nil {
 			klog.ErrorS(err, "calculate gpu topo score error")
@@ -369,6 +375,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 		return true, err
 	}
 	plugin.deviceCache = encodeddevices
+	plugin.topologyScoreCache = string(data)
 	return true, nil
 }
 

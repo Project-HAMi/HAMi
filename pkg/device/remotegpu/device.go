@@ -150,13 +150,16 @@ func (dev *RemoteGPUDevices) GetResourceNames() device.ResourceNames {
 	}
 }
 
-// CheckHealth always reports healthy and always asks for an update.
+// CheckHealth always reports healthy.
 //
 // The shared device.CheckHealth judges a node by the device resource in its
 // Allocatable. A client node runs no device plugin and so advertises none, and
 // the lupine fleet's own liveness is already covered by the pool refresh, so
 // using the shared check here would evict the whole pool.
-// CheckHealth reports an update only once the fleet has actually moved.
+//
+// It reports an update only once the fleet has moved since the node last took
+// a copy. A lupine server node forgets its copy, so it registers again when it
+// turns back into a client.
 //
 // Every client node is handed the same cluster-wide pool, so answering "yes"
 // unconditionally made register deep copy every card for every node in the
@@ -168,6 +171,10 @@ func (dev *RemoteGPUDevices) CheckHealth(_ string, n *corev1.Node) (bool, bool) 
 	rev := dev.pool.revision()
 	dev.seenMu.Lock()
 	defer dev.seenMu.Unlock()
+	if isLupineNode(n) {
+		delete(dev.seenRev, n.Name)
+		return true, false
+	}
 	if last, seen := dev.seenRev[n.Name]; seen && last == rev {
 		return true, false
 	}

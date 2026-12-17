@@ -811,3 +811,32 @@ func TestFit_CoresValidation(t *testing.T) {
 		assert.Equal(t, reason, "core limit out of range")
 	})
 }
+
+// An empty DRS inventory is a valid answer: the scheduler then drops the
+// node's cached cards instead of keeping them as it does on a decode error.
+func TestGetNodeDevices_DRSEmptyInventory(t *testing.T) {
+	dev := &EnflameDevices{}
+	for _, encoded := range []string{
+		`{"devices":[],"profiles":{"1g.6gb":"0"}}`,
+		`{"devices":[],"profiles":{}}`,
+		`{"devices":[]}`,
+		`{}`,
+	} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{GCUDrsCapacity: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	for _, encoded := range []string{
+		"invalid",
+		`{"devices":[],"profiles":{"bogus":"0"}}`,
+	} {
+		_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-invalid",
+			Annotations: map[string]string{GCUDrsCapacity: encoded},
+		}})
+		assert.Assert(t, err != nil, "annotation %q", encoded)
+	}
+}

@@ -589,6 +589,57 @@ func TestCountFittingPods(t *testing.T) {
 	})
 }
 
+func TestFilterSuperpodEphemeralStorage(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	node.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("20")}
+	resident := makeGPUPod("resident", "default", "", 1)
+	// The resident leaves 7Gi. Each worker peaks at 1Gi sidecar + 2Gi setup + 1Gi overhead.
+	storage := func(q string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse(q)}
+	}
+	node.Status.Allocatable[corev1.ResourceEphemeralStorage] = resource.MustParse("10Gi")
+	resident.Spec.Containers[0].Resources.Requests = storage("3Gi")
+	pod.Spec.Containers[0].Resources.Requests = storage("1Gi")
+	pod.Spec.Overhead = storage("1Gi")
+	always := corev1.ContainerRestartPolicyAlways
+	pod.Spec.InitContainers = []corev1.Container{
+		{Name: "sidecar", Image: "busybox", RestartPolicy: &always, Resources: corev1.ResourceRequirements{Requests: storage("1Gi")}},
+		{Name: "setup", Image: "busybox", Resources: corev1.ResourceRequirements{Requests: storage("2Gi")}},
+	}
+
+	s := schedulerWithPods(t, pod, resident)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	first, err := s.Filter(extenderv1.ExtenderArgs{Pod: resident, NodeNames: &names})
+	assert.NilError(t, err)
+	reservation, ok := s.podManager.GetPod(resident)
+	assert.Assert(t, ok, "resident was not reserved: %v", first.FailedNodes)
+	assert.Equal(t, reservation.NodeID, node.Name)
+
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Equal(t, result.FailedNodes[node.Name], common.SuperpodInsufficientCapacity)
+	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
+	_, reserved := s.podManager.GetPod(pod)
+	assert.Assert(t, !reserved, "rejected worker retained a reservation")
+}
+
 func TestHostResourceFitLimits(t *testing.T) {
 	current := makeGPUPod("current", "default", "task-1", 1)
 	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
@@ -1526,6 +1577,8 @@ func TestSuperpodOwnerReplicas(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	replicas := int32(3)
 	zero := int32(0)
+	four := int32(4)
+	two := int32(2)
 
 	tests := []struct {
 		name      string
@@ -1563,6 +1616,47 @@ func TestSuperpodOwnerReplicas(t *testing.T) {
 			},
 			wantTotal: 3,
 			wantFound: true,
+		},
+		{
+			name: "Job parallelism is capped at its completions",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &four, Completions: &two},
+			},
+			wantTotal: 2,
+			wantFound: true,
+		},
+		{
+			name: "Job counts only the completions still outstanding",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &four, Completions: &four},
+				Status:     batchv1.JobStatus{Succeeded: 3},
+			},
+			wantTotal: 1,
+			wantFound: true,
+		},
+		{
+			name: "Job without completions keeps its parallelism",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &four},
+				Status:     batchv1.JobStatus{Succeeded: 3},
+			},
+			wantTotal: 4,
+			wantFound: true,
+		},
+		{
+			name: "Job with every completion done is not considered resolved",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &two, Completions: &two},
+				Status:     batchv1.JobStatus{Succeeded: 2},
+			},
 		},
 		{
 			name: "zero replicas are not considered resolved",
@@ -1958,6 +2052,87 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 	// collectSuperpodCapacities requires a fully initialized Scheduler with
 	// a real nodeManager (getNodesUsage → ListNodes dereferences it), so
 	// every unanchored-mode test must use newSuperpodTestScheduler().
+}
+
+// A Job runs at most its outstanding completions at once. The capacity filter
+// must size the task the same way, or it rejects superpods that can hold every
+// pod the Job will run and the pod stays Pending.
+func TestApplySuperpodFilter_JobSizedByOutstandingCompletions(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	four, two := int32(4), int32(2)
+	tests := []struct {
+		name      string
+		job       batchv1.JobSpec
+		succeeded int32
+		// GPUs (one share each) on the node of sp-1 and sp-2; 0 means no node.
+		sp1, sp2   int
+		wantKept   []string
+		wantReason map[string]string
+	}{
+		{
+			name:     "parallelism above completions fits the completions",
+			job:      batchv1.JobSpec{Parallelism: &four, Completions: &two},
+			sp1:      2,
+			wantKept: []string{"n-sp1"},
+		},
+		{
+			name:      "a retried pod needs room only for itself",
+			job:       batchv1.JobSpec{Parallelism: &four, Completions: &four},
+			succeeded: 3,
+			sp1:       1,
+			wantKept:  []string{"n-sp1"},
+		},
+		{
+			name:       "binpack picks the smallest superpod that holds the pods the Job runs",
+			job:        batchv1.JobSpec{Parallelism: &four, Completions: &two},
+			sp1:        2,
+			sp2:        4,
+			wantKept:   []string{"n-sp1"},
+			wantReason: map[string]string{"n-sp2": common.SuperpodNotBestFit},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newSuperpodTestScheduler()
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "train", Namespace: "default"},
+				Spec:       tt.job,
+				Status:     batchv1.JobStatus{Succeeded: tt.succeeded},
+			}
+			rsLister, stsLister, jobLister := newSuperpodTestListers(t, job)
+			s.replicaSetLister, s.statefulSetLister, s.jobLister = rsLister, stsLister, jobLister
+
+			nodes := map[string]*NodeUsage{}
+			for name, gpus := range map[string]int{"n-sp1": tt.sp1, "n-sp2": tt.sp2} {
+				if gpus == 0 {
+					continue
+				}
+				labels := map[string]string{util.SuperPodIDLabel: name[len("n-"):]}
+				s.registerSuperpodNode(name, labels, gpus, 1)
+				nodes[name] = makeNodeUsageWithPhysicalCount(name, labels, gpus, 1, 0)
+			}
+			pod := makeGPUPod("train-pod", "default", "train", 1)
+			pod.Labels[util.TaskIDLabel] = "train"
+			pod.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: "train"}}
+			ctx := &superpodContext{
+				TaskID:          "train",
+				Superpods:       map[string]struct{}{},
+				PreferredRacks:  map[string]struct{}{},
+				RackFittingPods: make(map[string]map[string]int64),
+			}
+			failed := map[string]string{}
+
+			assert.NilError(t, s.applySuperpodFilter(ctx, pod, &nodes, failed))
+
+			for _, name := range tt.wantKept {
+				assert.Assert(t, nodes[name] != nil, "%s should be kept, failed: %v", name, failed)
+			}
+			assert.Equal(t, len(tt.wantKept), len(nodes))
+			for name, reason := range tt.wantReason {
+				assert.Equal(t, reason, failed[name])
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

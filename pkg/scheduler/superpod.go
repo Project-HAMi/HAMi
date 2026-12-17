@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
@@ -332,7 +333,7 @@ type devicePodDemand struct {
 }
 
 // countFittingPods estimates capacity arithmetically from device slots,
-// per-device memory/core headroom, and the node's remaining CPU/memory.
+// per-device memory/core headroom, and the node's remaining host resources.
 func (s *Scheduler) countFittingPods(
 	node *NodeUsage,
 	pod *corev1.Pod,
@@ -351,6 +352,10 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
+		var cordoned map[string]struct{}
+		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
+			cordoned = backend.CordonedDevices(node.Node.Annotations)
+		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
 		for _, ds := range node.Devices.DeviceLists {
@@ -360,6 +365,9 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			usage := ds.Device
+			if _, blocked := cordoned[usage.ID]; blocked {
+				continue
+			}
 			slots := max(usage.Count-usage.Used, 0)
 			if slots == 0 {
 				continue
@@ -523,6 +531,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 		return limits, nil
 	}
 	requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
+	storageRequest := requests.StorageEphemeral().Value()
 	var cpuRequest, memoryRequest int64
 	if quantity, ok := requests[corev1.ResourceCPU]; ok {
 		cpuRequest = quantity.MilliValue()
@@ -570,8 +579,13 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 
 	usedCPUByNode := make(map[string]int64)
 	usedMemoryByNode := make(map[string]int64)
+	usedStorageByNode := make(map[string]int64)
 	for _, assignment := range podsByKey {
 		used := resourcehelper.PodRequests(assignment.pod, resourcehelper.PodResourcesOptions{})
+		if storageRequest > 0 {
+			usedStorageByNode[assignment.nodeName] = saturatingAdd(
+				usedStorageByNode[assignment.nodeName], used.StorageEphemeral().Value())
+		}
 		if quantity, ok := used[corev1.ResourceCPU]; ok {
 			usedCPUByNode[assignment.nodeName] = saturatingAdd(
 				usedCPUByNode[assignment.nodeName], quantity.MilliValue())
@@ -589,6 +603,10 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			continue
 		}
 		allocatable := usage.Node.Status.Allocatable
+		if storageRequest > 0 {
+			remaining := max(allocatable.StorageEphemeral().Value()-usedStorageByNode[nodeID], 0)
+			limit = min(limit, remaining/storageRequest)
+		}
 		if cpuRequest > 0 {
 			if quantity, ok := allocatable[corev1.ResourceCPU]; ok {
 				limit = min(limit, max(quantity.MilliValue()-usedCPUByNode[nodeID], 0)/cpuRequest)
@@ -723,11 +741,27 @@ func (s *Scheduler) superpodOwnerReplicas(task *corev1.Pod) (int64, bool, error)
 				"ownerKind", owner.Kind, "ownerName", owner.Name)
 			return 0, false, fmt.Errorf("failed to get owner %s %s: %w", owner.Kind, owner.Name, err)
 		}
-		if err == nil && job != nil && job.Spec.Parallelism != nil && *job.Spec.Parallelism > 0 {
-			return int64(*job.Spec.Parallelism), true, nil
+		if err == nil && job != nil {
+			if active := jobActivePods(job); active > 0 {
+				return active, true, nil
+			}
 		}
 	}
 	return 0, false, nil
+}
+
+// jobActivePods returns how many pods a Job runs at once. Like the Job
+// controller, it caps parallelism at the completions still outstanding, so a
+// Job whose earlier pods succeeded is not sized for pods it will not start.
+func jobActivePods(job *batchv1.Job) int64 {
+	if job.Spec.Parallelism == nil || *job.Spec.Parallelism <= 0 {
+		return 0
+	}
+	active := int64(*job.Spec.Parallelism)
+	if job.Spec.Completions != nil {
+		active = min(active, int64(*job.Spec.Completions)-int64(job.Status.Succeeded))
+	}
+	return max(active, 0)
 }
 
 // resolveSuperpodTotalRequest derives the number of pods the whole task
@@ -817,10 +851,13 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	}
 	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(currentTask)
 	for nodeID, usage := range *overall {
-		if usage == nil || usage.Node == nil || usage.Node.Spec.Unschedulable {
+		if usage == nil || usage.Node == nil {
 			continue
 		}
 		node := s.currentNode(nodeID, usage.Node)
+		if node.Spec.Unschedulable {
+			continue
+		}
 		matches, err := requiredNodeAffinity.Match(node)
 		if err != nil {
 			return nil, fmt.Errorf("failed to match node affinity for node %q: %w", nodeID, err)
