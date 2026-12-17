@@ -19,7 +19,6 @@ package remotegpu
 import (
 	"context"
 	"maps"
-	"sort"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -55,10 +54,9 @@ func testNamespace(name string, labels map[string]string) *corev1.Namespace {
 }
 
 // A namespace the webhook leaves out lets a pod carry an allocation and card
-// list it wrote itself, the same as a pod labeled to skip admission. Neither
-// Bind nor reconciliation starts a server for it, and a server it already has
-// is removed.
-func TestServers_SkipClientsAdmissionDoesNotSee(t *testing.T) {
+// list it wrote itself, the same as a pod labeled to skip admission. Bind
+// refuses to start a server for it.
+func TestStartServer_RefusesClientsAdmissionDoesNotSee(t *testing.T) {
 	for name, tc := range map[string]struct {
 		webhook   *admissionregistrationv1.MutatingWebhookConfiguration
 		namespace *corev1.Namespace
@@ -67,34 +65,30 @@ func TestServers_SkipClientsAdmissionDoesNotSee(t *testing.T) {
 		"pod labeled to skip admission":       {webhook: chartWebhook(), namespace: testNamespace("team", nil), podLabel: true},
 		"namespace labeled to skip admission": {webhook: chartWebhook(), namespace: testNamespace("team", map[string]string{"hami.io/webhook": "ignore"})},
 		"namespace in whitelistNamespaces":    {webhook: chartWebhook("team"), namespace: testNamespace("team", nil)},
+		"no admission webhook":                {namespace: testNamespace("team", nil)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			bypassed := placedPod("bypassed")
+			pod := placedPod("bypassed")
+			pod.Spec.NodeName = ""
 			if tc.podLabel {
-				bypassed.Labels["hami.io/webhook"] = "ignore"
+				pod.Labels["hami.io/webhook"] = "ignore"
 			}
-			pending := bypassed.DeepCopy()
-			pending.Name, pending.UID, pending.Spec.NodeName = "pending", "uid-pending", ""
-			dev, c := admissionScene(t, tc.webhook, tc.namespace, bypassed, pending, mustServer(t, bypassed))
-
-			assert.ErrorContains(t, dev.StartServer(context.Background(), pending), "skipped admission")
-			dev.ReconcileServers(context.Background())
+			dev, c := admissionScene(t, tc.webhook, tc.namespace, pod)
+			assert.Assert(t, dev.StartServer(context.Background(), pod) != nil)
 			assert.Equal(t, len(serverNames(t, c)), 0)
 		})
 	}
 }
 
-// Without the webhook configuration nothing tells which clients were
-// admitted, so no server is started and none is removed.
-func TestServers_NeedTheAdmissionWebhook(t *testing.T) {
-	client := placedPod("uid-a")
-	server := mustServer(t, client)
-	stale := mustServer(t, placedPod("deleted"))
-	dev, c := admissionScene(t, nil, testNamespace("team", nil), client, server, stale)
-
-	assert.ErrorIs(t, dev.StartServer(context.Background(), client), errNoAdmissionWebhook)
+// A pod stored with allocation annotations it wrote itself, say while the
+// webhook was down with failurePolicy Ignore, matches the webhook's selectors
+// once it is back. Placed through spec.nodeName it never reaches Bind, and
+// reconciliation does not start a server for it either.
+func TestReconcileServers_StartsNoServerForAPodBindNeverSaw(t *testing.T) {
+	forged := placedPod("forged")
+	dev, c := serverScene(t, forged)
 	dev.ReconcileServers(context.Background())
-	assert.Equal(t, len(serverNames(t, c)), 2)
+	assert.Equal(t, len(serverNames(t, c)), 0)
 }
 
 // admissionScene is serverScene with the given webhook configuration and
@@ -115,20 +109,4 @@ func admissionScene(t *testing.T, webhook *admissionregistrationv1.MutatingWebho
 		assert.NilError(t, err)
 	}
 	return dev, c
-}
-
-// A client whose namespace cannot be read keeps its server, and the rest of
-// the pass still starts and removes the others.
-func TestReconcileServers_UnreadableNamespaceOnlyHoldsItsOwnClient(t *testing.T) {
-	unreadable := placedPod("unreadable")
-	unreadable.Namespace = "missing"
-	kept := mustServer(t, unreadable)
-	running := placedPod("running")
-	orphan := mustServer(t, placedPod("deleted"))
-	dev, c := serverScene(t, unreadable, kept, running, orphan)
-
-	dev.ReconcileServers(context.Background())
-	want := []string{kept.Name, mustServer(t, running).Name}
-	sort.Strings(want)
-	assert.DeepEqual(t, serverNames(t, c), want)
 }

@@ -272,10 +272,17 @@ func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.P
 	}
 }
 
-// ReconcileServers keeps one Lupine server running for each placed client
-// pod, and removes servers whose client is gone, finished, or was placed
-// again. Kubernetes cannot do the removal through an owner reference: the
-// servers run in the scheduler's namespace, the clients in their own.
+// ReconcileServers keeps the Lupine server Bind started for each placed client
+// pod, restarts it if it failed, and removes servers whose client is gone,
+// finished, or was placed again. Kubernetes cannot do the removal through an
+// owner reference: the servers run in the scheduler's namespace, the clients
+// in their own.
+//
+// It never starts a server for a client that has none. Only Bind does, for a
+// pod this scheduler placed; a pod that was stored with its own allocation
+// annotations, say while the admission webhook was down, and placed itself
+// through spec.nodeName never reaches Bind, so it gets no server. A failed
+// server is restarted from its own spec, not from the client's annotations.
 //
 // Only the leader should call this.
 func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
@@ -296,32 +303,13 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		klog.ErrorS(err, "remotegpu: failed to list RemoteGPU pods")
 		return
 	}
-	scope, err := loadAdmissionScope(ctx, c)
-	if err != nil {
-		klog.ErrorS(err, "remotegpu: cannot tell which clients passed admission")
-		return
-	}
-	wanted := map[string]*corev1.Pod{}
+	// wanted names the server each placed client's annotations call for. A
+	// server under any other name no longer matches its client and goes.
+	wanted := map[string]bool{}
 	pending := map[types.UID]bool{}
-	unknown := map[types.UID]bool{}
 	for i := range clients.Items {
 		pod := &clients.Items[i]
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed || pod.Annotations[LupineServerAnno] == "" {
-			continue
-		}
-		// A client that skipped admission set its own allocation and card
-		// list. Bind refuses it too; see admissionScope.
-		admitted, err := scope.admits(ctx, pod)
-		if err != nil {
-			// Without the client's namespace its servers can be neither
-			// started nor removed safely, so leave them as they are and go
-			// on with the other clients.
-			klog.ErrorS(err, "remotegpu: cannot tell whether a client passed admission", "pod", klog.KObj(pod))
-			unknown[pod.UID] = true
-			continue
-		}
-		if !admitted {
-			klog.InfoS("remotegpu: not serving a client that skipped admission", "pod", klog.KObj(pod))
 			continue
 		}
 		if pod.Spec.NodeName == "" {
@@ -333,19 +321,18 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 			klog.V(4).InfoS("remotegpu: cannot build a Lupine server", "pod", klog.KObj(pod), "error", err)
 			continue
 		}
-		wanted[server.Name] = server
+		wanted[server.Name] = true
 	}
 	for i := range servers.Items {
 		server := &servers.Items[i]
 		if server.DeletionTimestamp != nil {
-			delete(wanted, server.Name)
 			continue
 		}
-		if unknown[types.UID(server.Labels[ServerClientLabel])] {
-			continue
-		}
-		if _, ok := wanted[server.Name]; ok && server.Status.Phase != corev1.PodFailed && server.Status.Phase != corev1.PodSucceeded {
-			delete(wanted, server.Name)
+		if wanted[server.Name] {
+			if server.Status.Phase == corev1.PodFailed || server.Status.Phase == corev1.PodSucceeded {
+				deleteServer(ctx, c, server)
+				restartServer(ctx, c, server)
+			}
 			continue
 		}
 		// Bind starts a server before it binds the client.
@@ -354,10 +341,22 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		}
 		deleteServer(ctx, c, server)
 	}
-	for _, server := range wanted {
-		if _, err := c.CoreV1().Pods(namespace).Create(ctx, server, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			klog.ErrorS(err, "remotegpu: failed to start Lupine server", "server", server.Name)
-		}
+}
+
+// restartServer creates a server again under the same name and from its own
+// spec, which Bind wrote.
+func restartServer(ctx context.Context, c kubernetes.Interface, server *corev1.Pod) {
+	again := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        server.Name,
+			Namespace:   server.Namespace,
+			Labels:      server.Labels,
+			Annotations: server.Annotations,
+		},
+		Spec: *server.Spec.DeepCopy(),
+	}
+	if _, err := c.CoreV1().Pods(server.Namespace).Create(ctx, again, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		klog.ErrorS(err, "remotegpu: failed to restart Lupine server", "server", server.Name)
 	}
 }
 

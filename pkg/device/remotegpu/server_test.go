@@ -343,17 +343,6 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 	assert.Equal(t, len(serverNames(t, c)), 0)
 }
 
-// Bind and reconciliation agree: a client that skipped admission gets no
-// server, since it set its own allocation and card list.
-func TestStartServer_RefusesAClientThatSkippedAdmission(t *testing.T) {
-	live := placedPod("uid-a")
-	live.Spec.NodeName = ""
-	live.Labels["hami.io/webhook"] = "ignore"
-	dev, c := serverScene(t, live)
-	assert.ErrorContains(t, dev.StartServer(context.Background(), live), "skipped admission")
-	assert.Equal(t, len(serverNames(t, c)), 0)
-}
-
 func TestStartServer_NeedsANamespace(t *testing.T) {
 	dev, _ := serverScene(t, placedPod("uid-a"))
 	t.Setenv(podNamespaceEnv, "")
@@ -381,23 +370,20 @@ func TestReconcileServers(t *testing.T) {
 	abandoned.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * serverBindGrace))
 	orphan := mustServer(t, placedPod("deleted"))
 	done := mustServer(t, finished)
-	// A client that skipped admission wrote its own allocation, so its
-	// server is removed and not started again.
-	bypassed := placedPod("bypassed")
-	bypassed.Labels["hami.io/webhook"] = "ignore"
-	forged := mustServer(t, bypassed)
-
-	dev, c := serverScene(t, running, finished, pending, stale, moved, crashed, bypassed,
-		old, failed, starting, abandoned, orphan, done, forged)
+	dev, c := serverScene(t, running, finished, pending, stale, moved, crashed,
+		old, failed, starting, abandoned, orphan, done)
 	dev.ReconcileServers(context.Background())
 
-	// The failed server is replaced under the same name.
-	want := []string{mustServer(t, running).Name, mustServer(t, moved).Name, starting.Name, failed.Name}
+	// The failed server is restarted under the same name. Neither the running
+	// client without a server nor the moved one gets a new server: only Bind
+	// starts one, so annotations a pod wrote itself never start a server.
+	want := []string{starting.Name, failed.Name}
 	sort.Strings(want)
 	assert.DeepEqual(t, serverNames(t, c), want)
 	replaced, err := c.CoreV1().Pods("hami").Get(context.Background(), failed.Name, metav1.GetOptions{})
 	assert.NilError(t, err)
 	assert.Equal(t, replaced.Status.Phase, corev1.PodPhase(""))
+	assert.DeepEqual(t, replaced.Spec, failed.Spec)
 
 	dev.ReconcileServers(context.Background())
 	assert.DeepEqual(t, serverNames(t, c), want)
