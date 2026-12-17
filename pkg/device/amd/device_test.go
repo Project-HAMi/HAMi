@@ -60,7 +60,7 @@ func Test_MutateAdmission(t *testing.T) {
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu-mem": *resource.NewQuantity(1024, resource.DecimalSI),
+						"amd.com/gpumem": *resource.NewQuantity(1024, resource.DecimalSI),
 					},
 				},
 			},
@@ -71,7 +71,7 @@ func Test_MutateAdmission(t *testing.T) {
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu-core-pct": *resource.NewQuantity(50, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(50, resource.DecimalSI),
 					},
 				},
 			},
@@ -93,8 +93,8 @@ func Test_MutateAdmission(t *testing.T) {
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu":          *resource.NewQuantity(1, resource.DecimalSI),
-						"amd.com/gpu-core-pct": *resource.NewQuantity(0, resource.DecimalSI),
+						"amd.com/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(0, resource.DecimalSI),
 					},
 				},
 			},
@@ -105,8 +105,44 @@ func Test_MutateAdmission(t *testing.T) {
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu":          *resource.NewQuantity(1, resource.DecimalSI),
-						"amd.com/gpu-core-pct": *resource.NewQuantity(101, resource.DecimalSI),
+						"amd.com/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(101, resource.DecimalSI),
+					},
+				},
+			},
+			wantErr: "must be an integer percentage between 1 and 100",
+		},
+		{
+			name: "accepts zero count with zero core percentage",
+			ctr: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"amd.com/gpu":      *resource.NewQuantity(0, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(0, resource.DecimalSI),
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "rejects zero count with core percentage above 100",
+			ctr: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"amd.com/gpu":      *resource.NewQuantity(0, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(101, resource.DecimalSI),
+					},
+				},
+			},
+			wantErr: "must be an integer percentage between 1 and 100",
+		},
+		{
+			name: "rejects zero count with negative core percentage",
+			ctr: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"amd.com/gpu":      *resource.NewQuantity(0, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(-1, resource.DecimalSI),
 					},
 				},
 			},
@@ -117,8 +153,8 @@ func Test_MutateAdmission(t *testing.T) {
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu":     *resource.NewQuantity(1, resource.DecimalSI),
-						"amd.com/gpu-mem": *resource.NewQuantity(1024, resource.DecimalSI),
+						"amd.com/gpu":    *resource.NewQuantity(1, resource.DecimalSI),
+						"amd.com/gpumem": *resource.NewQuantity(1024, resource.DecimalSI),
 					},
 				},
 			},
@@ -139,8 +175,8 @@ func Test_MutateAdmission(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dev := InitAMDGPUDevice(AMDConfig{
 				ResourceCountName:  "amd.com/gpu",
-				ResourceMemoryName: "amd.com/gpu-mem",
-				ResourceCoreName:   "amd.com/gpu-core-pct",
+				ResourceMemoryName: "amd.com/gpumem",
+				ResourceCoreName:   "amd.com/gpucores",
 			})
 			got, err := dev.MutateAdmission(tt.ctr, &corev1.Pod{})
 			if tt.wantErr != "" {
@@ -251,8 +287,8 @@ func Test_checkType(t *testing.T) {
 func Test_GenerateResourceRequests(t *testing.T) {
 	dev := InitAMDGPUDevice(AMDConfig{
 		ResourceCountName:  "amd.com/gpu",
-		ResourceMemoryName: "amd.com/gpu-mem",
-		ResourceCoreName:   "amd.com/gpu-core-pct",
+		ResourceMemoryName: "amd.com/gpumem",
+		ResourceCoreName:   "amd.com/gpucores",
 	})
 
 	t.Run("parses limits only", func(t *testing.T) {
@@ -260,15 +296,15 @@ func Test_GenerateResourceRequests(t *testing.T) {
 			Name: "c1",
 			Resources: corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
-					"amd.com/gpu":          *resource.NewQuantity(2, resource.DecimalSI),
-					"amd.com/gpu-mem":      *resource.NewQuantity(4096, resource.DecimalSI),
-					"amd.com/gpu-core-pct": *resource.NewQuantity(33, resource.DecimalSI),
+					"amd.com/gpu":      *resource.NewQuantity(2, resource.DecimalSI),
+					"amd.com/gpumem":   *resource.NewQuantity(4096, resource.DecimalSI),
+					"amd.com/gpucores": *resource.NewQuantity(33, resource.DecimalSI),
 				},
 				Requests: corev1.ResourceList{
 					// must be ignored
-					"amd.com/gpu":          *resource.NewQuantity(99, resource.DecimalSI),
-					"amd.com/gpu-mem":      *resource.NewQuantity(99, resource.DecimalSI),
-					"amd.com/gpu-core-pct": *resource.NewQuantity(99, resource.DecimalSI),
+					"amd.com/gpu":      *resource.NewQuantity(99, resource.DecimalSI),
+					"amd.com/gpumem":   *resource.NewQuantity(99, resource.DecimalSI),
+					"amd.com/gpucores": *resource.NewQuantity(99, resource.DecimalSI),
 				},
 			},
 		}
@@ -286,8 +322,8 @@ func Test_GenerateResourceRequests(t *testing.T) {
 		ctr := &corev1.Container{
 			Resources: corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
-					"amd.com/gpu-mem":      *resource.NewQuantity(4096, resource.DecimalSI),
-					"amd.com/gpu-core-pct": *resource.NewQuantity(33, resource.DecimalSI),
+					"amd.com/gpumem":   *resource.NewQuantity(4096, resource.DecimalSI),
+					"amd.com/gpucores": *resource.NewQuantity(33, resource.DecimalSI),
 				},
 			},
 		}
@@ -299,8 +335,8 @@ func Test_GenerateResourceRequests(t *testing.T) {
 		ctr := &corev1.Container{
 			Resources: corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
-					"amd.com/gpu":     *resource.NewQuantity(1, resource.DecimalSI),
-					"amd.com/gpu-mem": *resource.NewQuantity(4096, resource.DecimalSI),
+					"amd.com/gpu":    *resource.NewQuantity(1, resource.DecimalSI),
+					"amd.com/gpumem": *resource.NewQuantity(4096, resource.DecimalSI),
 				},
 			},
 		}
@@ -315,7 +351,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 					"amd.com/gpu": *resource.NewQuantity(1, resource.DecimalSI),
 				},
 				Requests: corev1.ResourceList{
-					"amd.com/gpu-core-pct": *resource.NewQuantity(42, resource.DecimalSI),
+					"amd.com/gpucores": *resource.NewQuantity(42, resource.DecimalSI),
 				},
 			},
 		}
@@ -328,8 +364,8 @@ func Test_GenerateResourceRequests(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu":          *resource.NewQuantity(1, resource.DecimalSI),
-						"amd.com/gpu-core-pct": *resource.NewQuantity(cores, resource.DecimalSI),
+						"amd.com/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(cores, resource.DecimalSI),
 					},
 				},
 			}
@@ -340,8 +376,8 @@ func Test_GenerateResourceRequests(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu":          *resource.NewQuantity(1, resource.DecimalSI),
-						"amd.com/gpu-core-pct": *resource.NewQuantity(cores, resource.DecimalSI),
+						"amd.com/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+						"amd.com/gpucores": *resource.NewQuantity(cores, resource.DecimalSI),
 					},
 				},
 			}
@@ -352,8 +388,8 @@ func Test_GenerateResourceRequests(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						"amd.com/gpu":          *resource.NewQuantity(1, resource.DecimalSI),
-						"amd.com/gpu-core-pct": resource.MustParse(rawCore),
+						"amd.com/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+						"amd.com/gpucores": resource.MustParse(rawCore),
 					},
 				},
 			}
@@ -376,9 +412,9 @@ func Test_GenerateResourceRequests(t *testing.T) {
 		resource corev1.ResourceName
 		value    int64
 	}{
-		{name: "rejects negative memory", resource: "amd.com/gpu-mem", value: -1},
-		{name: "rejects zero core percentage", resource: "amd.com/gpu-core-pct", value: 0},
-		{name: "rejects excessive core percentage", resource: "amd.com/gpu-core-pct", value: 101},
+		{name: "rejects negative memory", resource: "amd.com/gpumem", value: -1},
+		{name: "rejects zero core percentage", resource: "amd.com/gpucores", value: 0},
+		{name: "rejects excessive core percentage", resource: "amd.com/gpucores", value: 101},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			limits := corev1.ResourceList{

@@ -109,12 +109,16 @@ func (dev *AMDDevices) CommonWord() string {
 }
 
 func (dev *AMDDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
-	_, ok := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
+	count, ok := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
 	if ok {
 		core, coreRequested := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCoreName)]
 		if coreRequested {
 			corePercentage, coreIsInteger := core.AsInt64()
-			if !coreIsInteger || corePercentage < 1 || corePercentage > 100 {
+			// An explicit zero count asks for no card, so a matching zero
+			// core percentage (as rendered by CPU-only chart variants) is
+			// not an error. Anything else out of range still is.
+			zeroCountZeroCore := count.Sign() == 0 && coreIsInteger && corePercentage == 0
+			if !zeroCountZeroCore && (!coreIsInteger || corePercentage < 1 || corePercentage > 100) {
 				return false, fmt.Errorf("%s must be an integer percentage between 1 and 100", dev.resourceCoreName)
 			}
 		}
