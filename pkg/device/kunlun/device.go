@@ -200,6 +200,9 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 	return calcscore(prev, current)
 }
 
+// PolicyNeutralScore delegates score weighting and Spread inversion to the scheduler policy layer.
+func (dev *KunlunDevices) PolicyNeutralScore() {}
+
 func (dev *KunlunDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
 	return nil
