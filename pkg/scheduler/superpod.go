@@ -411,7 +411,14 @@ func (s *Scheduler) countFittingPods(
 // the identities and topology of the free cores. The first pod that does not
 // fit ends the count, so pods are placed on the copies without a rollback copy.
 func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
-	copyNode := &NodeUsage{Node: node.Node, NodeInfo: node.NodeInfo}
+	copyNode := &NodeUsage{
+		Node:     node.Node,
+		NodeInfo: node.NodeInfo,
+		Devices: schedulerpolicy.DeviceUsageList{
+			Policy:   node.Devices.Policy,
+			NumaBind: node.Devices.NumaBind,
+		},
+	}
 	var limit int64
 	for _, entry := range node.Devices.DeviceLists {
 		if entry == nil || entry.Device == nil || !entry.Device.Health || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
