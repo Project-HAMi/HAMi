@@ -144,6 +144,16 @@ func TestParseMetaxAnnos(t *testing.T) {
 			index: 8,
 			value: 1240,
 		},
+		{
+			name:  "{\"1\":10}",
+			index: 9,
+			value: 0,
+		},
+		{
+			name:  "not-json",
+			index: 1,
+			value: 0,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1072,4 +1082,35 @@ func TestCheckHealthAllocatable(t *testing.T) {
 	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
 	assert.Equal(t, true, healthy)
 	assert.Equal(t, true, needUpdate)
+}
+
+func TestMetaxDevices_PatchAnnotations(t *testing.T) {
+	dev := InitMetaxDevice(MetaxConfig{ResourceCountName: "metax-tech.com/gpu"})
+
+	t.Run("no metax entry leaves annotations unchanged", func(t *testing.T) {
+		annos := map[string]string{"existing": "val"}
+		got := dev.PatchAnnotations(&corev1.Pod{}, &annos, device.PodDevices{})
+		assert.DeepEqual(t, got, map[string]string{"existing": "val"})
+	})
+
+	t.Run("empty metax slice leaves annotations unchanged", func(t *testing.T) {
+		annos := map[string]string{"existing": "val"}
+		pd := device.PodDevices{MetaxGPUDevice: device.PodSingleDevice{}}
+		got := dev.PatchAnnotations(&corev1.Pod{}, &annos, pd)
+		assert.DeepEqual(t, got, map[string]string{"existing": "val"})
+	})
+
+	t.Run("patches request and support annotations", func(t *testing.T) {
+		devlist := device.PodSingleDevice{
+			{
+				{Idx: 0, UUID: "node-metax-0", Type: MetaxGPUDevice, Usedmem: 65536, Usedcores: 100},
+			},
+		}
+		annos := map[string]string{}
+		got := dev.PatchAnnotations(&corev1.Pod{}, &annos, device.PodDevices{MetaxGPUDevice: devlist})
+
+		wantEncoded := device.EncodePodSingleDevice(devlist)
+		assert.Equal(t, got[device.InRequestDevices[MetaxGPUDevice]], wantEncoded)
+		assert.Equal(t, got[device.SupportDevices[MetaxGPUDevice]], wantEncoded)
+	})
 }
