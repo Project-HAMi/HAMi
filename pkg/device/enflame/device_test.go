@@ -840,3 +840,196 @@ func TestGetNodeDevices_DRSEmptyInventory(t *testing.T) {
 		assert.Assert(t, err != nil, "annotation %q", encoded)
 	}
 }
+
+func TestParseProfilesFromCustomInfo(t *testing.T) {
+	tests := []struct {
+		name       string
+		customInfo map[string]any
+		want       map[string]string
+	}{
+		{
+			name:       "nil customInfo returns empty map",
+			customInfo: nil,
+			want:       map[string]string{},
+		},
+		{
+			name:       "missing profiles key returns empty map",
+			customInfo: map[string]any{"other": "value"},
+			want:       map[string]string{},
+		},
+		{
+			name: "map[string]string is returned as-is",
+			customInfo: map[string]any{
+				"profiles": map[string]string{"1g.6gb": "0", "2g.12gb": "1"},
+			},
+			want: map[string]string{"1g.6gb": "0", "2g.12gb": "1"},
+		},
+		{
+			name: "map[string]any keeps string values and skips non-strings",
+			customInfo: map[string]any{
+				"profiles": map[string]any{"1g.6gb": "0", "bad": 42},
+			},
+			want: map[string]string{"1g.6gb": "0"},
+		},
+		{
+			name:       "unexpected type returns empty map",
+			customInfo: map[string]any{"profiles": []string{"1g.6gb"}},
+			want:       map[string]string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseProfilesFromCustomInfo(tt.customInfo)
+			assert.DeepEqual(t, got, tt.want)
+		})
+	}
+}
+
+func TestParseDRSCapacity(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     any
+		want    int64
+		wantErr bool
+	}{
+		{name: "valid float64", raw: float64(6), want: 6},
+		{name: "NaN float64 errors", raw: math.NaN(), wantErr: true},
+		{name: "overflow float64 errors", raw: math.Inf(1), wantErr: true},
+		{name: "int", raw: int(4), want: 4},
+		{name: "int32", raw: int32(8), want: 8},
+		{name: "int64", raw: int64(12), want: 12},
+		{name: "trimmed numeric string", raw: " 16 ", want: 16},
+		{name: "non-numeric string errors", raw: "abc", wantErr: true},
+		{name: "unknown type errors", raw: true, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseDRSCapacity(tt.raw)
+			if tt.wantErr {
+				assert.Assert(t, err != nil)
+				return
+			}
+			assert.NilError(t, err)
+			assert.Equal(t, got, tt.want)
+		})
+	}
+}
+
+func TestNormalizeMemoryRequestToGB(t *testing.T) {
+	tests := []struct {
+		name               string
+		rawMemory          int64
+		maxProfileMemoryGB int64
+		want               int64
+	}{
+		{name: "non-positive request returns 0", rawMemory: 0, maxProfileMemoryGB: 24, want: 0},
+		{name: "negative request returns 0", rawMemory: -10, maxProfileMemoryGB: 24, want: 0},
+		{name: "non-positive maxProfile returns raw", rawMemory: 8, maxProfileMemoryGB: 0, want: 8},
+		{name: "overflow guard on maxProfile returns raw", rawMemory: 8, maxProfileMemoryGB: math.MaxInt64, want: 8},
+		{name: "request within 2x maxProfile stays GB", rawMemory: 24, maxProfileMemoryGB: 24, want: 24},
+		{name: "request at exact 2x maxProfile boundary stays GB", rawMemory: 48, maxProfileMemoryGB: 24, want: 48},
+		{name: "request just above 2x maxProfile converts MiB with ceil", rawMemory: 49, maxProfileMemoryGB: 24, want: 1},
+		{name: "request above 2x maxProfile converts MiB with ceil", rawMemory: 1500, maxProfileMemoryGB: 24, want: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, normalizeMemoryRequestToGB(tt.rawMemory, tt.maxProfileMemoryGB), tt.want)
+		})
+	}
+}
+
+func TestReadCustomInfoHelpers(t *testing.T) {
+	t.Run("readCustomInfoString", func(t *testing.T) {
+		assert.Equal(t, readCustomInfoString(nil, "k"), "")
+		assert.Equal(t, readCustomInfoString(map[string]any{}, "k"), "")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": "val"}, "k"), "val")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": int(7)}, "k"), "7")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": int32(8)}, "k"), "8")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": int64(9)}, "k"), "9")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": float64(10)}, "k"), "10")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": true}, "k"), "true")
+	})
+
+	t.Run("readCustomInfoInt", func(t *testing.T) {
+		assert.Equal(t, readCustomInfoInt(nil, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{}, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": int(7)}, "k"), int64(7))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": int32(8)}, "k"), int64(8))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": int64(9)}, "k"), int64(9))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": float64(10)}, "k"), int64(10))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": math.NaN()}, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": " 11 "}, "k"), int64(11))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": "bad"}, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": true}, "k"), int64(0))
+	})
+}
+
+func TestContainerNameByIndex(t *testing.T) {
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "init-0"}},
+			Containers:     []corev1.Container{{Name: "app-0"}, {Name: "app-1"}},
+		},
+	}
+
+	assert.Equal(t, containerNameByIndex(nil, 2), "container-2")
+	assert.Equal(t, containerNameByIndex(pod, 0), "init-0")
+	assert.Equal(t, containerNameByIndex(pod, 1), "app-0")
+	assert.Equal(t, containerNameByIndex(pod, 2), "app-1")
+	assert.Equal(t, containerNameByIndex(pod, 5), "container-5")
+}
+
+func TestGetContainerResourceRequest(t *testing.T) {
+	const resName = corev1.ResourceName("enflame.com/drs-gcu")
+
+	val, ok := getContainerResourceRequest(nil, resName)
+	assert.Equal(t, ok, false)
+	assert.Equal(t, val, int64(0))
+
+	val, ok = getContainerResourceRequest(&corev1.Container{}, "")
+	assert.Equal(t, ok, false)
+	assert.Equal(t, val, int64(0))
+
+	val, ok = getContainerResourceRequest(&corev1.Container{}, resName)
+	assert.Equal(t, ok, false)
+	assert.Equal(t, val, int64(0))
+
+	limitCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{resName: resource.MustParse("2")},
+		},
+	}
+	val, ok = getContainerResourceRequest(limitCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(2))
+
+	fracLimitCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{resName: resource.MustParse("1500m")},
+		},
+	}
+	val, ok = getContainerResourceRequest(fracLimitCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(-1))
+
+	reqCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{resName: resource.MustParse("3")},
+		},
+	}
+	val, ok = getContainerResourceRequest(reqCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(3))
+
+	fracReqCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{resName: resource.MustParse("500m")},
+		},
+	}
+	val, ok = getContainerResourceRequest(fracReqCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(-1))
+}
