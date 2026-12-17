@@ -242,6 +242,11 @@ type ContainerDeviceRequest struct {
 	TotalCoresreq int64
 }
 
+// ScoringResourceRequests resolves a request into the memory and cores booked by Fit.
+type ScoringResourceRequests interface {
+	ScoringResources(dev *DeviceUsage, request ContainerDeviceRequest) (memory, cores int64)
+}
+
 // CordonAware is implemented by backends that exclude cordoned devices.
 type CordonAware interface {
 	CordonedDevices(annotations map[string]string) map[string]struct{}
