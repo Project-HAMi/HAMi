@@ -988,6 +988,29 @@ func TestMutateAdmissionRuntimeClass(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Equal(t, "mine", *pod.Spec.RuntimeClassName)
 	})
+	t.Run("untouched for a zero GPU count", func(t *testing.T) {
+		pod := &corev1.Pod{}
+		ctr := &corev1.Container{Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"amd.com/gpu": resource.MustParse("0")},
+		}}
+		_, err := dev.MutateAdmission(ctr, pod)
+		assert.NilError(t, err)
+		assert.Assert(t, pod.Spec.RuntimeClassName == nil)
+	})
+	t.Run("untouched for a zero GPU count only in requests", func(t *testing.T) {
+		// The webhook copies the count into the limits, so the check there sees it.
+		memDev := InitAMDGPUDevice(AMDConfig{ResourceCountName: "amd.com/gpu",
+			ResourceMemoryName: "amd.com/gpumem", RuntimeClassName: "amd"})
+		pod := &corev1.Pod{}
+		ctr := &corev1.Container{Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{"amd.com/gpu": resource.MustParse("0")},
+			Limits:   corev1.ResourceList{"amd.com/gpumem": resource.MustParse("1024")},
+		}}
+		ok, err := memDev.MutateAdmission(ctr, pod)
+		assert.NilError(t, err)
+		assert.Equal(t, true, ok)
+		assert.Assert(t, pod.Spec.RuntimeClassName == nil)
+	})
 	t.Run("untouched without a GPU request", func(t *testing.T) {
 		pod := &corev1.Pod{}
 		ok, err := dev.MutateAdmission(&corev1.Container{}, pod)

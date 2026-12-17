@@ -146,11 +146,20 @@ func (dev *AMDDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bo
 			ok = true
 		}
 	}
-	if ok && p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
+	// A count of 0 asks for no card, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if ok && dev.requestsCard(ctr) && p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
 		p.Spec.RuntimeClassName = &dev.runtimeClassName
 	}
 	klog.Infoln("MutateAdmission result", ok)
 	return ok, nil
+}
+
+// requestsCard reports whether the container's card count is above zero.
+// MutateAdmission has put the count in the limits by the time this is called.
+func (dev *AMDDevices) requestsCard(ctr *corev1.Container) bool {
+	count := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
+	return count.Sign() > 0
 }
 
 func (dev *AMDDevices) hasResource(ctr *corev1.Container, name string) bool {
