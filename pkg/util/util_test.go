@@ -1489,3 +1489,16 @@ func TestPatchPodAnnotationsRejectsStaleUID(t *testing.T) {
 	assert.Equal(t, false, forged, "the stale patch landed on the pod that replaced the original")
 	assert.Equal(t, "untouched", current.Annotations["pre-existing"])
 }
+
+func TestPatchAndRemoveNodeLabelsGuards(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	assert.ErrorContains(t, PatchNodeLabelsWithContext(context.Background(), nil, map[string]string{"k": "v"}), "node is nil")
+	assert.ErrorContains(t, RemoveNodeLabels(nil, "k"), "node is nil")
+
+	client.KubeClient = nil
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-nil-client"}}
+	assert.ErrorContains(t, PatchNodeLabelsWithContext(context.Background(), node, map[string]string{"k": "v"}), "kubernetes client is not initialized")
+	assert.ErrorContains(t, RemoveNodeLabels(node, "k"), "kubernetes client is not initialized")
+}

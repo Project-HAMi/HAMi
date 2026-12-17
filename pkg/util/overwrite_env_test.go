@@ -169,3 +169,10 @@ func Test_OverwriteEnvDecision_NoWildcard(t *testing.T) {
 	got := OverwriteEnvDecision(podWithAnnos(annos), ctrNamed("main"))
 	assert.Equal(t, got, OverwriteEnvUnset)
 }
+
+func Test_OverwriteEnvMode_String(t *testing.T) {
+	assert.Equal(t, OverwriteEnvOn.String(), "On")
+	assert.Equal(t, OverwriteEnvOff.String(), "Off")
+	assert.Equal(t, OverwriteEnvUnset.String(), "Unset")
+	assert.Equal(t, OverwriteEnvMode(99).String(), "Unset")
+}

@@ -1614,3 +1614,115 @@ func TestGenerateNodeLockKeyByPodKeepsSubSecondPrecision(t *testing.T) {
 		t.Fatalf("whole-second lock no longer parses: %v", err)
 	}
 }
+
+func TestParseNodeLockEdgeCases(t *testing.T) {
+	ts := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("legacy timestamp without separator", func(t *testing.T) {
+		gotTime, ns, name, err := ParseNodeLock(ts.Format(time.RFC3339))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !gotTime.Equal(ts) || ns != "" || name != "" {
+			t.Fatalf("got (%v, %q, %q), want (%v, \"\", \"\")", gotTime, ns, name, ts)
+		}
+	})
+
+	t.Run("invalid legacy timestamp", func(t *testing.T) {
+		if _, _, _, err := ParseNodeLock("not-a-timestamp"); err == nil {
+			t.Fatalf("expected error for invalid timestamp")
+		}
+	})
+
+	t.Run("malformed part counts", func(t *testing.T) {
+		for _, raw := range []string{
+			ts.Format(time.RFC3339) + NodeLockSep + "default",
+			ts.Format(time.RFC3339) + NodeLockSep + "default" + NodeLockSep + "web-0" + NodeLockSep + "extra",
+		} {
+			if _, _, _, err := ParseNodeLock(raw); err == nil || !strings.Contains(err.Error(), "malformed lock annotation") {
+				t.Fatalf("ParseNodeLock(%q): got err=%v, want malformed lock annotation error", raw, err)
+			}
+		}
+	})
+
+	t.Run("invalid timestamp in three-part annotation", func(t *testing.T) {
+		if _, _, _, err := ParseNodeLock("bad-ts,default,web-0"); err == nil {
+			t.Fatalf("expected error for invalid timestamp in three-part lock")
+		}
+	})
+}
+
+func TestNilPodErrors(t *testing.T) {
+	if err := LockNode("node-a", "", nil); err == nil || !strings.Contains(err.Error(), "pod is nil") {
+		t.Fatalf("LockNode(nil): got %v, want pod is nil error", err)
+	}
+	if err := ReleaseNodeLock("node-a", "", nil, false); err == nil || !strings.Contains(err.Error(), "pod is nil") {
+		t.Fatalf("ReleaseNodeLock(nil): got %v, want pod is nil error", err)
+	}
+}
+
+func TestPodAwaitingAllocationEdgeCases(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+	client.KubeClient = fake.NewClientset()
+
+	lockTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	waiting, err := podAwaitingAllocation(context.Background(), "", "pod-a", lockTime)
+	if err != nil || waiting {
+		t.Fatalf("empty ns: got (%v, %v), want (false, nil)", waiting, err)
+	}
+	waiting, err = podAwaitingAllocation(context.Background(), "default", "", lockTime)
+	if err != nil || waiting {
+		t.Fatalf("empty name: got (%v, %v), want (false, nil)", waiting, err)
+	}
+
+	pods := []*corev1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "recreated-after-lock",
+				Namespace:         "default",
+				CreationTimestamp: metav1.NewTime(lockTime.Add(time.Second)),
+				Annotations:       map[string]string{deviceBindPhaseAnnotation: deviceBindAllocating},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "still-allocating",
+				Namespace:         "default",
+				CreationTimestamp: metav1.NewTime(lockTime.Add(-time.Second)),
+				Annotations:       map[string]string{deviceBindPhaseAnnotation: deviceBindAllocating},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodPending},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "already-running",
+				Namespace:         "default",
+				CreationTimestamp: metav1.NewTime(lockTime.Add(-time.Second)),
+				Annotations:       map[string]string{deviceBindPhaseAnnotation: deviceBindAllocating},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+	}
+	for _, p := range pods {
+		if _, err := client.KubeClient.CoreV1().Pods(p.Namespace).Create(context.Background(), p, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create pod %s: %v", p.Name, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"recreated-after-lock", false},
+		{"still-allocating", true},
+		{"already-running", false},
+	} {
+		got, err := podAwaitingAllocation(context.Background(), "default", tc.name, lockTime)
+		if err != nil || got != tc.want {
+			t.Fatalf("podAwaitingAllocation(%s): got (%v, %v), want (%v, nil)", tc.name, got, err, tc.want)
+		}
+	}
+}
