@@ -357,9 +357,14 @@ func TestReconcileServers(t *testing.T) {
 	abandoned.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * serverBindGrace))
 	orphan := mustServer(t, placedPod("deleted"))
 	done := mustServer(t, finished)
+	// A client that skipped admission wrote its own allocation, so its
+	// server is removed and not started again.
+	bypassed := placedPod("bypassed")
+	bypassed.Labels["hami.io/webhook"] = "ignore"
+	forged := mustServer(t, bypassed)
 
-	dev, c := serverScene(t, running, finished, pending, stale, moved, crashed,
-		old, failed, starting, abandoned, orphan, done)
+	dev, c := serverScene(t, running, finished, pending, stale, moved, crashed, bypassed,
+		old, failed, starting, abandoned, orphan, done, forged)
 	dev.ReconcileServers(context.Background())
 
 	// The failed server is replaced under the same name.

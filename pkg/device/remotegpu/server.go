@@ -57,6 +57,11 @@ const (
 	// serverBindGrace is how long a server may wait for its client to be
 	// bound. Bind starts the server just before it binds the client.
 	serverBindGrace = heldTTL
+
+	// webhookLabel set to webhookIgnore keeps a pod out of HAMi's admission
+	// webhook, which is what guards the annotations a server is built from.
+	webhookLabel  = "hami.io/webhook"
+	webhookIgnore = "ignore"
 )
 
 var errNoServerNamespace = errors.New("no namespace to run Lupine servers in: " + podNamespaceEnv + " is unset")
@@ -178,7 +183,7 @@ func serverPod(namespace string, clientPod *corev1.Pod, cfg ServerConfig) (*core
 				ServerClientLabel:              string(clientPod.UID),
 				"app.kubernetes.io/component":  "hami-lupine-server",
 				"app.kubernetes.io/managed-by": "hami-scheduler",
-				"hami.io/webhook":              "ignore",
+				webhookLabel:                   webhookIgnore,
 			},
 			Annotations: map[string]string{
 				LupineServerAnno: endpoint,
@@ -282,6 +287,12 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 	for i := range clients.Items {
 		pod := &clients.Items[i]
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed || pod.Annotations[LupineServerAnno] == "" {
+			continue
+		}
+		// Admission makes a pod a RemoteGPU client, so a client that skipped
+		// it wrote its own allocation and card list: serve it nothing.
+		if pod.Labels[webhookLabel] == webhookIgnore {
+			klog.InfoS("remotegpu: not serving a client that skipped admission", "pod", klog.KObj(pod))
 			continue
 		}
 		if pod.Spec.NodeName == "" {
