@@ -232,16 +232,11 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 	if fresh.UID != clientPod.UID {
 		return fmt.Errorf("pod %s/%s was replaced", clientPod.Namespace, clientPod.Name)
 	}
-	scope, err := loadAdmissionScope(ctx, c)
-	if err != nil {
-		return err
-	}
-	admitted, err := scope.admits(ctx, fresh)
-	if err != nil {
-		return err
-	}
-	if !admitted {
-		return fmt.Errorf("pod %s/%s skipped admission, so its allocation is not the scheduler's", fresh.Namespace, fresh.Name)
+	// The server is started only from what Filter wrote. A pod that skipped
+	// admission, through an excluded namespace or a webhook outage, can
+	// rewrite its annotations before Bind.
+	if err := dev.pool.matchesPlacement(fresh); err != nil {
+		return fmt.Errorf("pod %s/%s: %w", fresh.Namespace, fresh.Name, err)
 	}
 	server, err := serverPod(namespace, fresh, dev.server)
 	if err != nil {

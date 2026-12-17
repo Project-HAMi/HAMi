@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"gotest.tools/v3/assert"
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -119,6 +118,38 @@ func TestRemoteGPU_BindIgnoresAllocationThePodWrote(t *testing.T) {
 	server := list.Items[0]
 	assert.Equal(t, server.Annotations[remotegpu.LupineServerAnno], "10.0.0.5:14834")
 	assert.DeepEqual(t, server.Spec.Containers[0].Env[0], corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "GPU-a"})
+}
+
+// A pod that skipped admission can rewrite its annotations after Filter wrote
+// them. Bind then starts no server, and the pod is not bound.
+func TestRemoteGPU_BindRefusesAnnotationsRewrittenAfterFilter(t *testing.T) {
+	gpuA := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-a", 40000), fleetGPU("GPU-b", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	pod := remoteGPUPod("rewritten", 1, 0)
+	setupRemoteGPUScheduler(t, gpuA, clientNode, pod)
+	t.Setenv("POD_NAMESPACE", "hami")
+	s := remoteGPUBindScheduler(t, []*corev1.Node{gpuA, clientNode}, pod)
+
+	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	live, err := client.KubeClient.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, live.Annotations[remotegpu.ServerDevicesAnno] != "")
+	// Both cards, as if the pod had been given the whole server.
+	live.Annotations[remotegpu.AllocatedAnnos] = device.EncodePodSingleDevice(device.PodSingleDevice{{
+		{UUID: "gpu-a/GPU-a", Type: remotegpu.RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100},
+		{UUID: "gpu-a/GPU-b", Type: remotegpu.RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100},
+	}})
+	live.Annotations[remotegpu.ServerDevicesAnno] = "GPU-a,GPU-b"
+	_, err = client.KubeClient.CoreV1().Pods(pod.Namespace).Update(t.Context(), live, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+
+	bound, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name})
+	assert.NilError(t, err)
+	assert.Assert(t, strings.Contains(bound.Error, "no longer holds what the scheduler wrote"), bound.Error)
+	list, err := client.KubeClient.CoreV1().Pods("hami").List(t.Context(), metav1.ListOptions{LabelSelector: remotegpu.ServerClientLabel})
+	assert.NilError(t, err)
+	assert.Equal(t, len(list.Items), 0)
 }
 
 // A failed intermediate lock attempt must not discard the Filter booking;
@@ -241,10 +272,6 @@ func setupRemoteGPUScheduler(t *testing.T, objects ...runtime.Object) *remotegpu
 		util.HandshakeAnnos = prevHandshake
 	})
 
-	// Clients are admitted the way the chart installs the webhook; Lupine
-	// servers are only started for those.
-	objects = append(objects, chartAdmissionWebhook(),
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", Labels: map[string]string{corev1.LabelMetadataName: "default"}}})
 	client.KubeClient = fake.NewClientset(objects...)
 	device.InRequestDevices = map[string]string{}
 	device.SupportDevices = map[string]string{}
@@ -955,15 +982,4 @@ func TestRemoteGPU_ClientServerClientWithUnchangedFleet(t *testing.T) {
 	assert.NilError(t, err, "the node must become a remote GPU client host again")
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
 	assert.Equal(t, info.Devices[remotegpu.RemoteGPUDevice][0].ID, "gpu-a/GPU-a")
-}
-
-// chartAdmissionWebhook is HAMi's admission webhook as the chart installs it.
-func chartAdmissionWebhook() *admissionregistrationv1.MutatingWebhookConfiguration {
-	skip := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
-		{Key: "hami.io/webhook", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"ignore"}},
-	}}
-	return &admissionregistrationv1.MutatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: "hami-webhook"},
-		Webhooks:   []admissionregistrationv1.MutatingWebhook{{Name: "vgpu.hami.io", NamespaceSelector: skip, ObjectSelector: skip}},
-	}
 }

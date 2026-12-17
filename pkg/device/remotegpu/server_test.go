@@ -294,8 +294,6 @@ func serverScene(t *testing.T, objs ...runtime.Object) (*RemoteGPUDevices, *fake
 	cfg := testConfig()
 	cfg.Server = testServer
 	dev := InitRemoteGPUDevice(cfg)
-	// Clients are admitted the way the chart installs the webhook.
-	objs = append(objs, chartWebhook(), testNamespace("team", nil))
 	c := fake.NewSimpleClientset(objs...)
 	prev := client.GetClient()
 	client.KubeClient = c
@@ -330,6 +328,7 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 	live := placedPod("uid-a")
 	live.Spec.NodeName = ""
 	dev, c := serverScene(t, live)
+	placeAsFilter(dev, live)
 	cached := live.DeepCopy()
 	cached.Annotations[LupineServerAnno] = "10.0.0.5:14899"
 	assert.NilError(t, dev.StartServer(context.Background(), cached))
@@ -341,6 +340,48 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 
 	dev.StopServer(context.Background(), live)
 	assert.Equal(t, len(serverNames(t, c)), 0)
+}
+
+// placeAsFilter records the pod's server annotations the way Filter does when
+// it writes them.
+func placeAsFilter(dev *RemoteGPUDevices, pod *corev1.Pod) {
+	dev.pool.place(podKey(pod), placement{
+		allocation: pod.Annotations[AllocatedAnnos],
+		endpoint:   pod.Annotations[LupineServerAnno],
+		cards:      pod.Annotations[ServerDevicesAnno],
+	})
+}
+
+// A pod that skipped admission, in an excluded namespace or while the webhook
+// was down, can rewrite its annotations after Filter. Bind starts a server
+// only from what Filter wrote, so any change, or no Filter at all, starts
+// nothing.
+func TestStartServer_StartsOnlyWhatFilterWrote(t *testing.T) {
+	for name, tc := range map[string]struct {
+		anno, value string
+		noFilter    bool
+	}{
+		"allocation rewritten": {anno: AllocatedAnnos, value: device.EncodePodSingleDevice(device.PodSingleDevice{
+			{{UUID: "gpu-a/GPU-3", Type: RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100}},
+		})},
+		"endpoint rewritten":  {anno: LupineServerAnno, value: "10.0.0.5:14999"},
+		"card list rewritten": {anno: ServerDevicesAnno, value: "GPU-2,GPU-1"},
+		"never filtered":      {noFilter: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := placedPod("uid-a")
+			pod.Spec.NodeName = ""
+			if tc.anno != "" {
+				pod.Annotations[tc.anno] = tc.value
+			}
+			dev, c := serverScene(t, pod)
+			if !tc.noFilter {
+				placeAsFilter(dev, placedPod("uid-a"))
+			}
+			assert.Assert(t, dev.StartServer(context.Background(), pod) != nil)
+			assert.Equal(t, len(serverNames(t, c)), 0)
+		})
+	}
 }
 
 func TestStartServer_NeedsANamespace(t *testing.T) {
