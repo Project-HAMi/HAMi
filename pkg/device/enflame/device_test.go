@@ -1033,3 +1033,161 @@ func TestGetContainerResourceRequest(t *testing.T) {
 	assert.Equal(t, ok, true)
 	assert.Equal(t, val, int64(-1))
 }
+
+func TestMutateAdmission_DirectAndUnifiedMirroring(t *testing.T) {
+	dev := InitEnflameDevice(EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu",
+		ResourceNameMemory: "enflame.com/gcu-memory",
+		ResourceNameCore:   "enflame.com/gcu-core",
+	})
+
+	t.Run("no enflame resources returns false", func(t *testing.T) {
+		ctr := &corev1.Container{}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, false)
+	})
+
+	t.Run("direct DRS count <= 0 returns error", func(t *testing.T) {
+		for _, qty := range []string{"0", "-1"} {
+			ctr := &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"enflame.com/drs-gcu": resource.MustParse(qty),
+					},
+				},
+			}
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			assert.Equal(t, found, false)
+			assert.ErrorContains(t, err, "must be greater than 0")
+		}
+	})
+
+	t.Run("direct DRS in Requests only mirrors to Limits", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					"enflame.com/drs-gcu": resource.MustParse("2"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		lim := ctr.Resources.Limits["enflame.com/drs-gcu"]
+		assert.Equal(t, lim.Value(), int64(2))
+	})
+
+	t.Run("direct DRS in Limits only mirrors to Requests", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/drs-gcu": resource.MustParse("3"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		req := ctr.Resources.Requests["enflame.com/drs-gcu"]
+		assert.Equal(t, req.Value(), int64(3))
+	})
+
+	t.Run("unified memory <= 0 returns error", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/gcu-memory": resource.MustParse("0"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.Equal(t, found, false)
+		assert.ErrorContains(t, err, "must be greater than 0")
+	})
+
+	t.Run("unified memory and core in Requests only mirror to Limits", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					"enflame.com/gcu-memory": resource.MustParse("12"),
+					"enflame.com/gcu-core":   resource.MustParse("50"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		limMem := ctr.Resources.Limits["enflame.com/gcu-memory"]
+		limCore := ctr.Resources.Limits["enflame.com/gcu-core"]
+		assert.Equal(t, limMem.Value(), int64(12))
+		assert.Equal(t, limCore.Value(), int64(50))
+	})
+
+	t.Run("unified memory and core in Limits only mirror to Requests", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/gcu-memory": resource.MustParse("16"),
+					"enflame.com/gcu-core":   resource.MustParse("40"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		reqMem := ctr.Resources.Requests["enflame.com/gcu-memory"]
+		reqCore := ctr.Resources.Requests["enflame.com/gcu-core"]
+		assert.Equal(t, reqMem.Value(), int64(16))
+		assert.Equal(t, reqCore.Value(), int64(40))
+	})
+}
+
+func TestSelectProfileByRequest_EdgeCases(t *testing.T) {
+	dev := &EnflameDevices{}
+
+	t.Run("no profiles returns false", func(t *testing.T) {
+		_, ok := dev.selectProfileByRequest(nil, device.ContainerDeviceRequest{Memreq: 1})
+		assert.Equal(t, ok, false)
+	})
+
+	devices := []*device.DeviceUsage{
+		{
+			ID: "dev-0",
+			CustomInfo: map[string]any{
+				"maxSlice": int64(4),
+				"profiles": map[string]string{
+					"1g.6gb":  "0",
+					"2g.12gb": "1",
+				},
+			},
+		},
+	}
+
+	t.Run("direct mode matches exact slice size", func(t *testing.T) {
+		got, ok := dev.selectProfileByRequest(devices, device.ContainerDeviceRequest{
+			Memreq:           2,
+			MemPercentagereq: enflameRequestModeDirect,
+		})
+		assert.Equal(t, ok, true)
+		assert.Equal(t, got.Name, "2g.12gb")
+		assert.Equal(t, got.ID, "1")
+	})
+
+	t.Run("direct mode returns false for unknown slice size", func(t *testing.T) {
+		_, ok := dev.selectProfileByRequest(devices, device.ContainerDeviceRequest{
+			Memreq:           4,
+			MemPercentagereq: enflameRequestModeDirect,
+		})
+		assert.Equal(t, ok, false)
+	})
+
+	t.Run("unified mode returns false when core exceeds largest profile", func(t *testing.T) {
+		_, ok := dev.selectProfileByRequest(devices, device.ContainerDeviceRequest{
+			Memreq:           6,
+			MemPercentagereq: enflameRequestModeBySpec,
+			Coresreq:         90,
+		})
+		assert.Equal(t, ok, false)
+	})
+}
