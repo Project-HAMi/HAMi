@@ -679,6 +679,62 @@ func TestFilterSuperpodPodLimit(t *testing.T) {
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
 }
 
+func TestSuperpodReleasedInitReservation(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	for _, tc := range []struct {
+		name, total string
+		wantFree    int64
+	}{
+		{"sole running replica", "1", 1},
+		{"pending sibling", "2", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			running := makeGPUPod("running", "default", "a", 1)
+			running.Labels[util.TaskIDLabel] = "a"
+			running.Labels[util.SuperpodTotalRequestLabel] = tc.total
+			running.Spec.InitContainers = running.Spec.Containers
+			running.Spec.Containers = []corev1.Container{{Name: "app", Image: "busybox"}}
+			pods := []*corev1.Pod{running}
+			if tc.total == "2" {
+				pending := running.DeepCopy()
+				pending.Name, pending.UID = "pending", "pending-uid"
+				pending.Status.Phase = corev1.PodPending
+				pods = append(pods, pending)
+			}
+			running.Spec.NodeName = "n"
+			running.Status.Phase = corev1.PodRunning
+			running.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+				Name: "worker", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
+			}}
+			s := schedulerWithPods(t, pods...)
+			t.Cleanup(s.Stop)
+			node := makeNodeWithLabels("n", map[string]string{util.SuperPodIDLabel: "sp"})
+			node.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("2"), "hami.io/gpu": resource.MustParse("10")}
+			s.nodeLister = newTestNodeLister(t, node)
+			s.addNode("n", &device.NodeInfo{ID: "n", Node: node, Devices: map[string][]device.DeviceInfo{
+				nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10)},
+			}})
+			raw := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "gpu0", Usedmem: 1000, Usedcores: 30}}, nil}}
+			s.podManager.AddPod(running, "n", raw)
+			s.releaseCompletedInitContainersLocked(running, nil, raw)
+			info, ok := s.podManager.GetPod(running)
+			assert.Assert(t, ok && info.InitContainerResourceReleased)
+
+			incoming := makeGPUPod("incoming", "default", "b", 1)
+			incoming.Labels[util.TaskIDLabel] = "b"
+			spids := map[string]struct{}{"sp": {}}
+			capacity, err := s.collectSuperpodCapacities(spids, incoming)
+			assert.NilError(t, err)
+			assert.Equal(t, tc.wantFree, capacity["sp"])
+
+			// A zero capacity alone could hide an extra reservation after clamping.
+			reserved, err := s.collectAnchoredTaskReservations(spids, map[string]*NodeUsage{"n": {Node: node}}, incoming)
+			assert.NilError(t, err)
+			assert.Equal(t, 1-tc.wantFree, reserved["sp"])
+		})
+	}
+}
+
 func TestHostResourceFitLimits(t *testing.T) {
 	current := makeGPUPod("current", "default", "task-1", 1)
 	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
