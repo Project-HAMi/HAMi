@@ -203,6 +203,10 @@ func hasDeviceRequest(resourceReqs device.PodDeviceRequests) bool {
 // it removes all candidates and puts them back one by one, first the ones a
 // budget protects. Callers hold allocLock.
 func (s *Scheduler) selectVictims(pod *corev1.Pod, resourceReqs device.PodDeviceRequests, nodeName string, nodePods []*device.PodInfo, proposed *extenderv1.MetaVictims, budgets *disruptionBudgets) ([]*device.PodInfo, device.PodDevices, int64, bool) {
+	return s.selectVictimsMode(pod, resourceReqs, nodeName, nodePods, proposed, budgets, true)
+}
+
+func (s *Scheduler) selectVictimsMode(pod *corev1.Pod, resourceReqs device.PodDeviceRequests, nodeName string, nodePods []*device.PodInfo, proposed *extenderv1.MetaVictims, budgets *disruptionBudgets, incremental bool) ([]*device.PodInfo, device.PodDevices, int64, bool) {
 	// Like Filter, ignore what the pod holds from an earlier attempt.
 	gone := map[k8stypes.UID]struct{}{pod.UID: {}}
 	taken := make(map[k8stypes.UID]struct{}, len(proposed.Pods))
@@ -214,7 +218,21 @@ func (s *Scheduler) selectVictims(pod *corev1.Pod, resourceReqs device.PodDevice
 	for _, candidate := range candidates {
 		gone[candidate.UID] = struct{}{}
 	}
-	planned, fits := s.fitsWithout(pod, resourceReqs, nodeName, nodePods, gone)
+	var simulation *preemptionSimulation
+	if incremental {
+		simulation = s.newPreemptionSimulation(pod, resourceReqs, nodeName, nodePods, gone)
+	}
+	fit := func() (device.PodDevices, bool) {
+		if simulation != nil {
+			devices, fits, current := simulation.fitIfCurrent(nodePods, gone)
+			if !current {
+				simulation = nil
+			}
+			return devices, fits
+		}
+		return s.fitsWithout(pod, resourceReqs, nodeName, nodePods, gone)
+	}
+	planned, fits := fit()
 	if !fits {
 		return nil, nil, 0, false
 	}
@@ -223,9 +241,16 @@ func (s *Scheduler) selectVictims(pod *corev1.Pod, resourceReqs device.PodDevice
 	// spare puts candidate back, or makes it a victim if pod no longer fits.
 	spare := func(candidate *device.PodInfo) bool {
 		delete(gone, candidate.UID)
-		if devices, stillFits := s.fitsWithout(pod, resourceReqs, nodeName, nodePods, gone); stillFits {
+		var rollback func()
+		if simulation != nil {
+			rollback = simulation.restore(candidate)
+		}
+		if devices, stillFits := fit(); stillFits {
 			planned = devices
 			return true
+		}
+		if rollback != nil {
+			rollback()
 		}
 		gone[candidate.UID] = struct{}{}
 		victims = append(victims, candidate)

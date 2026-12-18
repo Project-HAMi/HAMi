@@ -58,8 +58,9 @@ func (n *NodeUsage) DeepCopy() *NodeUsage {
 }
 
 type nodeManager struct {
-	nodes map[string]*device.NodeInfo
-	mutex sync.RWMutex
+	nodes    map[string]*device.NodeInfo
+	mutex    sync.RWMutex
+	revision uint64
 }
 
 func newNodeManager() *nodeManager {
@@ -79,6 +80,7 @@ func (m *nodeManager) addNode(nodeID string, nodeInfo *device.NodeInfo) {
 	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	m.revision++
 	_, ok := m.nodes[nodeID]
 	if ok {
 		for vendor := range nodeInfo.Devices {
@@ -125,6 +127,7 @@ func (m *nodeManager) refreshNodeAnnotation(nodeID, key string, node *corev1.Nod
 	if !ok || existing.Node == nil {
 		return
 	}
+	m.revision++
 	value, present := node.Annotations[key]
 	if !present {
 		delete(existing.Node.Annotations, key)
@@ -143,6 +146,7 @@ func (m *nodeManager) rmNodeDevices(nodeID string, deviceVendor string) {
 	if nodeInfo == nil {
 		return
 	}
+	m.revision++
 	delete(m.nodes[nodeID].Devices, deviceVendor)
 	if len(m.nodes[nodeID].Devices) == 0 {
 		delete(m.nodes, nodeID)
@@ -154,9 +158,17 @@ func (m *nodeManager) rmNode(nodeID string) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	if _, ok := m.nodes[nodeID]; ok {
+		m.revision++
 		delete(m.nodes, nodeID)
 		klog.InfoS("Removing node from nodeManager", "nodeName", nodeID)
 	}
+}
+
+// nodeRevision identifies a point-in-time view of the node cache.
+func (m *nodeManager) nodeRevision() uint64 {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	return m.revision
 }
 
 func (m *nodeManager) GetNode(nodeID string) (*device.NodeInfo, error) {
