@@ -193,6 +193,23 @@ func (d *policyRecordingDevice) ScoreNode(_ *corev1.Node, _ device.PodSingleDevi
 	return d.score
 }
 
+func TestOverrideScoreSkipsEmptyAllocations(t *testing.T) {
+	originalDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = originalDevices })
+	scorer := &policyRecordingDevice{gotPolicy: "not called", score: 17}
+	device.DevicesMap = map[string]device.Devices{"test": scorer}
+
+	ns := &NodeScore{
+		Node:    &corev1.Node{},
+		Devices: device.PodDevices{"test": {nil, {}, nil}},
+		Score:   42,
+	}
+	ns.OverrideScore(nil, "binpack")
+	if scorer.gotPolicy != "not called" || ns.Score != 42 {
+		t.Fatalf("ScoreNode policy = %q, score = %v; want no call and score 42", scorer.gotPolicy, ns.Score)
+	}
+}
+
 func TestOverrideScorePassesPrimarySortKeyToDevice(t *testing.T) {
 	originalDevices := device.DevicesMap
 	t.Cleanup(func() { device.DevicesMap = originalDevices })
