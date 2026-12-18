@@ -43,7 +43,7 @@ remove_stale_lock() {
   local now lock_mtime
   now="$(date +%s)"
   lock_mtime="$(lock_info_mtime)"
-  if (( now - lock_mtime > STALE_AFTER )); then
+  if (( lock_mtime > 0 && now - lock_mtime > STALE_AFTER )); then
     echo "Removing stale e2e runner lock (older than ${STALE_AFTER}s): ${LOCK_DIR}"
     rm -rf "${LOCK_DIR}"
     return 0
@@ -61,6 +61,7 @@ acquire_lock() {
       cat > "${LOCK_DIR}/info" <<EOF
 repository=${GITHUB_REPOSITORY:-unknown}
 run_id=${GITHUB_RUN_ID:-unknown}
+e2e_run=${HAMI_E2E_RUN:-}
 run_attempt=${GITHUB_RUN_ATTEMPT:-unknown}
 workflow=${GITHUB_WORKFLOW:-unknown}
 job=${GITHUB_JOB:-unknown}
@@ -99,6 +100,11 @@ release_lock() {
   if [[ ! -d "${LOCK_DIR}" ]]; then
     echo "Shared e2e runner lock already released: ${LOCK_DIR}"
     return 0
+  fi
+
+  if [[ -n "${HAMI_E2E_RUN:-}" ]] && ! grep -Fxq "e2e_run=$HAMI_E2E_RUN" "${LOCK_DIR}/info"; then
+    echo "Refusing to release a lock not owned by E2E job $HAMI_E2E_RUN" >&2
+    return 1
   fi
 
   if [[ -f "${LOCK_DIR}/info" ]]; then
