@@ -18,7 +18,6 @@ package remotegpu
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,8 +29,8 @@ import (
 func TestHTTPBusyDevices(t *testing.T) {
 	t.Run("fetches and parses the metrics endpoint", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			assert.Equal(t, r.Method, http.MethodGet)
-			assert.Equal(t, r.URL.Path, "/metrics")
+			assert.Check(t, r.Method == http.MethodGet, "method = %q, want GET", r.Method)
+			assert.Check(t, r.URL.Path == "/metrics", "path = %q, want /metrics", r.URL.Path)
 			_, _ = w.Write([]byte("lupine_monitor_nvml_up 1\n" +
 				"lupine_client_device_memory_used_bytes{device_uuid=\"GPU-0\",client_id=\"client-a\"} 1\n" +
 				"lupine_client_device_memory_used_bytes{device_uuid=\"GPU-0\",client_id=\"client-b\"} 1\n"))
@@ -62,7 +61,7 @@ func TestHTTPBusyDevices(t *testing.T) {
 		cancel()
 
 		got, err := httpBusyDevices(ctx, strings.TrimPrefix(server.URL, "http://"))
-		assert.Assert(t, errors.Is(err, context.Canceled), "error = %v, want context.Canceled", err)
+		assert.ErrorIs(t, err, context.Canceled)
 		assert.Assert(t, got == nil, "devices = %#v, want nil on failure", got)
 	})
 }
