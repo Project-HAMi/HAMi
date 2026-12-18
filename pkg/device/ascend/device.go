@@ -196,6 +196,14 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		return false, nil
 	}
 
+	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
+	// it too. Leave the container and pod as they are: no runtime class, memory,
+	// vNPU mode or template check, since the pod may land on a node without the
+	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
+	if count.IsZero() && !isENPU {
+		return true, nil
+	}
+
 	reqNum := count.Value()
 	if dev.config.CommonWord == Ascend910CType && dev.config.SuperPod && !isENPU {
 		if reqNum == 1 {
@@ -319,7 +327,7 @@ func (dev *Devices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) 
 	}
 	if len(nodeDevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", anno)
-		return []*device.DeviceInfo{}, errors.New("no device found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodeDevices, nil
 }

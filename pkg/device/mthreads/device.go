@@ -17,7 +17,6 @@ limitations under the License.
 package mthreads
 
 import (
-	"flag"
 	"fmt"
 	"math"
 	"slices"
@@ -64,10 +63,11 @@ const (
 	MemoryFactor = 512
 )
 
+// The resource names come from the device configuration; InitMthreadsDevice sets them.
 var (
-	MthreadsResourceCount  string
-	MthreadsResourceMemory string
-	MthreadsResourceCores  string
+	MthreadsResourceCount  = "mthreads.com/vgpu"
+	MthreadsResourceMemory = "mthreads.com/sgpu-memory"
+	MthreadsResourceCores  = "mthreads.com/sgpu-core"
 	legalMemoryslices      = buildLegalMemorySlices(defaultMemoryPerMthreadsGPU)
 )
 
@@ -153,12 +153,6 @@ func (dev *MthreadsDevices) CommonWord() string {
 	return MthreadsGPUCommonWord
 }
 
-func ParseConfig(fs *flag.FlagSet) {
-	fs.StringVar(&MthreadsResourceCount, "mthreads-name", "mthreads.com/vgpu", "mthreads resource count")
-	fs.StringVar(&MthreadsResourceMemory, "mthreads-memory", "mthreads.com/sgpu-memory", "mthreads memory resource")
-	fs.StringVar(&MthreadsResourceCores, "mthreads-cores", "mthreads.com/sgpu-core", "mthreads core resource")
-}
-
 func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	// Reject pods that mix whole-card and slice delivery: the whole-card
 	// resource is allocated by the vendor device plugin outside HAMi's
@@ -170,7 +164,7 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 			return false
 		}
 		for _, n := range names {
-			if _, ok := rl[corev1.ResourceName(n)]; ok {
+			if quantity, ok := rl[corev1.ResourceName(n)]; ok && quantity.Sign() > 0 {
 				return true
 			}
 		}
@@ -183,13 +177,34 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		return true, fmt.Errorf("cannot mix %s (whole card, delivered outside HAMi) with %s/%s/%s (sGPU slices) in the same container",
 			MthreadsWholeGPUResource, MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores)
 	}
+	if hasWhole {
+		for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+			for _, name := range []string{MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores} {
+				if quantity, exists := list[corev1.ResourceName(name)]; exists && quantity.Sign() == 0 {
+					delete(list, corev1.ResourceName(name))
+				}
+			}
+		}
+	}
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceCount)]
 	if !ok {
 		count, ok = ctr.Resources.Requests[corev1.ResourceName(MthreadsResourceCount)]
 	}
 	if ok {
+		// An explicit zero count with no slice memory or cores asks for no
+		// device, which is how GenerateResourceRequests reads it too. Denying
+		// it would reject every pod that templates its count down to 0.
+		if count.Sign() == 0 && !hasSlice {
+			return true, nil
+		}
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", MthreadsResourceCount)
+		}
+		// Kubelet checks device health even for a zero-valued limit.
+		for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+			if quantity, exists := list[corev1.ResourceName(MthreadsWholeGPUResource)]; exists && quantity.Sign() == 0 {
+				delete(list, corev1.ResourceName(MthreadsWholeGPUResource))
+			}
 		}
 		if ctr.Resources.Limits == nil {
 			ctr.Resources.Limits = corev1.ResourceList{}

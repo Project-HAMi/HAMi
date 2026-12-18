@@ -41,7 +41,9 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/ascend"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
+	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
+	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -1793,6 +1795,9 @@ func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 	} {
@@ -1898,6 +1903,9 @@ func TestPatchedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 	} {
@@ -2300,5 +2308,189 @@ func TestUnrelatedAnnotationsStillAdmitted(t *testing.T) {
 	}))
 	if !resp.Allowed {
 		t.Fatalf("a pod with unrelated annotations was denied: %v", resp.Result)
+	}
+}
+
+func TestMthreadsAdmissionReturnsZeroWholeCardRemoval(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = oldCount, oldMemory, oldCores
+	})
+	mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = "mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"
+	device.DevicesMap = map[string]device.Devices{mthreads.MthreadsGPUDevice: &mthreads.MthreadsDevices{}}
+	limits := corev1.ResourceList{
+		"mthreads.com/gpu":         resource.MustParse("0"),
+		"mthreads.com/vgpu":        resource.MustParse("1"),
+		"mthreads.com/sgpu-memory": resource.MustParse("32"),
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mthreads-zero", Namespace: "mthreads-webhook-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits.DeepCopy()}}}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("valid slice request was denied: %v", resp.Result)
+	}
+	patched := admitted(t, pod, resp)
+	resources := patched.Spec.Containers[0].Resources
+	if _, ok := resources.Limits["mthreads.com/gpu"]; ok {
+		t.Error("webhook patch retained zero whole-card limit")
+	}
+	if _, ok := resources.Requests["mthreads.com/gpu"]; ok {
+		t.Error("webhook patch retained zero whole-card request")
+	}
+	if q := resources.Limits["mthreads.com/vgpu"]; q.Value() != 1 {
+		t.Errorf("webhook patch changed slice count: %v", q.String())
+	}
+}
+
+func TestMthreadsAdmissionReturnsZeroSliceRemoval(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = oldCount, oldMemory, oldCores
+	})
+	mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = "mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"
+	device.DevicesMap = map[string]device.Devices{mthreads.MthreadsGPUDevice: &mthreads.MthreadsDevices{}}
+	limits := corev1.ResourceList{
+		"mthreads.com/gpu":         resource.MustParse("1"),
+		"mthreads.com/vgpu":        resource.MustParse("0"),
+		"mthreads.com/sgpu-memory": resource.MustParse("0"),
+		"mthreads.com/sgpu-core":   resource.MustParse("0"),
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mthreads-whole", Namespace: "mthreads-webhook-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits.DeepCopy()}}}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("whole-card request was denied: %v", resp.Result)
+	}
+	resources := admitted(t, pod, resp).Spec.Containers[0].Resources
+	for _, list := range []corev1.ResourceList{resources.Limits, resources.Requests} {
+		for _, name := range []corev1.ResourceName{"mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"} {
+			if _, ok := list[name]; ok {
+				t.Errorf("webhook patch retained zero slice resource %s", name)
+			}
+		}
+		if q := list["mthreads.com/gpu"]; q.Value() != 1 {
+			t.Errorf("webhook patch changed whole-card count: %v", q.String())
+		}
+	}
+}
+
+// A device resource listed with a zero count allocates nothing, so it must not
+// trip the checks that protect an allocation: a privileged container or a pod
+// already bound to a node is admitted as it would be without the key.
+func TestZeroDeviceCountSkipsAllocationChecks(t *testing.T) {
+	oldName, oldForce := config.SchedulerName, config.ForceOverwriteDefaultScheduler
+	t.Cleanup(func() { config.SchedulerName, config.ForceOverwriteDefaultScheduler = oldName, oldForce })
+	config.SchedulerName = "hami-scheduler"
+	config.ForceOverwriteDefaultScheduler = true
+	if err := config.InitDevicesWithConfig(&config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	privileged := true
+	newPod := func(count string) *corev1.Pod {
+		limits := corev1.ResourceList{"hami.io/gpu": resource.MustParse(count)}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "zero-gpu", Namespace: "zero-gpu-test"},
+			Spec: corev1.PodSpec{
+				SchedulerName: corev1.DefaultSchedulerName,
+				Containers:    []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits}}},
+			},
+		}
+	}
+
+	pod := newPod("0")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("privileged pod asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("0")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("pod with nodeName asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("1")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("privileged pod asking for a GPU was admitted")
+	}
+
+	pod = newPod("1")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with nodeName asking for a GPU was admitted")
+	}
+
+	// A privileged container can reach its neighbour's GPU, so the pod is denied
+	// whether that container is a regular or an init container.
+	zeroPrivileged := corev1.Container{
+		Name:            "sidecar",
+		SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("0")},
+		},
+	}
+	pod = newPod("1")
+	pod.Spec.Containers = append(pod.Spec.Containers, zeroPrivileged)
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU container was admitted")
+	}
+	pod = newPod("1")
+	pod.Spec.InitContainers = []corev1.Container{zeroPrivileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU init container was admitted")
+	}
+}
+
+// A zero device count asks for no device, so the webhook must admit the pod
+// for every backend, not only the ones whose admission already allowed it.
+func TestWebhookAdmitsZeroDeviceCounts(t *testing.T) {
+	if err := config.InitDevicesWithConfig(&config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
+			ResourceCoreName: "nvidia.com/gpucores",
+		},
+		MthreadsConfig: mthreads.MthreadsConfig{
+			ResourceCountName: "mthreads.com/vgpu", ResourceMemoryName: "mthreads.com/sgpu-memory",
+			ResourceCoreName: "mthreads.com/sgpu-core",
+		},
+		AWSNeuronConfig: awsneuron.AWSNeuronConfig{
+			ResourceCountName: "aws.amazon.com/neuron", ResourceCoreName: "aws.amazon.com/neuroncore",
+		},
+		EnflameConfig: enflame.EnflameConfig{
+			ResourceNameDRSGCU: "enflame.com/drs-gcu", ResourceNameMemory: "enflame.com/gcu-memory",
+			ResourceNameCore: "enflame.com/gcu-core",
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	for _, name := range []string{"nvidia.com/gpu", "mthreads.com/vgpu", "aws.amazon.com/neuron", "enflame.com/drs-gcu"} {
+		t.Run(name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "zero-count", Namespace: "zero-count-test"},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name: "main",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{corev1.ResourceName(name): resource.MustParse("0")},
+					},
+				}}},
+			}
+			if resp := admitPod(t, pod); !resp.Allowed {
+				t.Fatalf("pod asking for zero %s was denied: %v", name, resp.Result)
+			}
+		})
 	}
 }

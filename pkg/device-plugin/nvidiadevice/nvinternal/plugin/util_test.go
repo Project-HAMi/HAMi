@@ -19,10 +19,14 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -273,6 +277,14 @@ func cardPlugin(mode string, uuid string, totalMemoryMB uint64, scaling float64)
 	}
 }
 
+// unifiedMemoryPlugin builds a plugin that knows one card whose memory NVML
+// cannot report, as on GB10, so the card registered preConfiguredDeviceMemory.
+func unifiedMemoryPlugin(uuid string, preConfiguredMB int64, scaling float64) *NvidiaDevicePlugin {
+	plugin := cardPlugin("hami-core", uuid, 0, scaling)
+	plugin.schedulerConfig.PreConfiguredDeviceMemory = &preConfiguredMB
+	return plugin
+}
+
 // A forged hami.io/vgpu-devices-to-allocate annotation must not raise a
 // container's memory limit past what it requested (issue #3041).
 func TestValidateContainerAllocation(t *testing.T) {
@@ -351,6 +363,38 @@ func TestValidateContainerAllocation(t *testing.T) {
 			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 24000}},
 		},
 		{
+			name:      "memory left to the default on a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 65536}},
+		},
+		{
+			name:      "within the requested percentage of a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem-percentage": resource.MustParse("50")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 32768}},
+		},
+		{
+			name:      "more than the requested percentage of a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem-percentage": resource.MustParse("50")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 40000}},
+			wantErr:   true,
+		},
+		{
+			name:      "percentage of an oversubscribed unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 2),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem-percentage": resource.MustParse("50")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 65536}},
+		},
+		{
+			name:      "more than the whole of a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 131072}},
+			wantErr:   true,
+		},
+		{
 			name:      "mig slice charged its profile",
 			plugin:    cardPlugin("mig", uuid, 24000, 1),
 			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem": resource.MustParse("3000")},
@@ -423,6 +467,17 @@ func TestValidateMigAllocation(t *testing.T) {
 			limits:      gpu("8000"),
 			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "7g.80gb", Placement: placement}},
 			wantErr:     "does not offer",
+		},
+		{
+			name:        "profile named by an older allowlist",
+			limits:      gpu("8000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.12gb", Placement: placement}},
+		},
+		{
+			name:        "older profile name too small for the request",
+			limits:      gpu("20000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.40gb", Placement: placement}},
+			wantErr:     "requests 20000 MB",
 		},
 		{
 			name:        "profile too small for the request",
@@ -523,6 +578,96 @@ func TestValidateContainerAllocationWithoutDevices(t *testing.T) {
 	}
 }
 
+// registeredMemoryMB has to give back what register published for the card, or
+// a request sized by the scheduler is measured against a different total here.
+func TestRegisteredMemoryMB(t *testing.T) {
+	const uuid = "GPU-1"
+	preConfigured := func(p *NvidiaDevicePlugin, mb int64) *NvidiaDevicePlugin {
+		p.schedulerConfig.PreConfiguredDeviceMemory = &mb
+		return p
+	}
+	tests := []struct {
+		name   string
+		plugin *NvidiaDevicePlugin
+		uuid   string
+		want   int64
+		wantOK bool
+	}{
+		{name: "card memory from NVML", plugin: cardPlugin("hami-core", uuid, 24000, 1), uuid: uuid, want: 24000, wantOK: true},
+		{name: "card memory from NVML scaled", plugin: cardPlugin("hami-core", uuid, 24000, 1.5), uuid: uuid, want: 36000, wantOK: true},
+		{name: "NVML memory wins over the configured value", plugin: preConfigured(cardPlugin("hami-core", uuid, 24000, 1), 65536), uuid: uuid, want: 24000, wantOK: true},
+		{name: "unified memory card uses the configured value", plugin: unifiedMemoryPlugin(uuid, 65536, 1), uuid: uuid, want: 65536, wantOK: true},
+		{name: "unified memory card scales the configured value", plugin: unifiedMemoryPlugin(uuid, 65536, 2), uuid: uuid, want: 131072, wantOK: true},
+		{name: "unified memory card without a configured value", plugin: cardPlugin("hami-core", uuid, 0, 1), uuid: uuid, want: 0, wantOK: true},
+		{name: "unified memory card with the configured value left at 0", plugin: unifiedMemoryPlugin(uuid, 0, 1), uuid: uuid, want: 0, wantOK: true},
+		{name: "unified memory card with a negative configured value", plugin: unifiedMemoryPlugin(uuid, -1, 1), uuid: uuid, want: 0, wantOK: true},
+		{name: "unknown card", plugin: unifiedMemoryPlugin(uuid, 65536, 1), uuid: "GPU-other", wantOK: false},
+		{name: "no resource manager", plugin: &NvidiaDevicePlugin{}, uuid: uuid, wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := tt.plugin.registeredMemoryMB(tt.uuid)
+			if ok != tt.wantOK || got != tt.want {
+				t.Fatalf("registeredMemoryMB(%q) = %d, %v, want %d, %v", tt.uuid, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+// On a GB10 the card registers preConfiguredDeviceMemory, and a container that
+// asks for a GPU without a memory size gets all of it. Allocate must accept that.
+func TestAllocate_UnifiedMemoryCardDefaultRequest(t *testing.T) {
+	setupInRequestDevices(t)
+	restore := device.DevicesMap
+	defer func() { device.DevicesMap = restore }()
+	if err := config.InitDevicesWithConfig(&config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName:            "nvidia.com/gpu",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			DefaultGPUNum:                1,
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	card := &rm.Device{}
+	card.ID = "GPU-gb10"
+	plugin := newTestPluginWithRM(t, map[string]*rm.Device{"GPU-gb10": card})
+	preConfigured := int64(65536)
+	plugin.schedulerConfig.PreConfiguredDeviceMemory = &preConfigured
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gb10-pod", Namespace: "default", UID: "gb10-uid",
+			Annotations: map[string]string{
+				"hami.io/vgpu-devices-to-allocate": "GPU-gb10,NVIDIA,65536,0:;",
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "c0",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			}},
+		}}},
+	}
+	setupFakeClient(t, pod)
+	mockAllocateGlobals(t, pod)
+
+	response, err := plugin.Allocate(context.Background(), &kubeletdevicepluginv1beta1.AllocateRequest{
+		ContainerRequests: []*kubeletdevicepluginv1beta1.ContainerAllocateRequest{
+			{DevicesIds: []string{"GPU-gb10"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("the allocation was rejected: %v", err)
+	}
+	if got := response.ContainerResponses[0].Envs["CUDA_DEVICE_MEMORY_LIMIT_0"]; got != "65536m" {
+		t.Errorf("CUDA_DEVICE_MEMORY_LIMIT_0 = %q, want 65536m", got)
+	}
+}
+
 // Alignment can move an annotated entry onto the card the kubelet picked, so
 // the share has to be measured against that card rather than the one the
 // annotation named. Half of an 80 GB card is 40 GB, and carrying that onto a
@@ -582,4 +727,59 @@ func TestAllocate_PercentageCheckedAgainstAlignedDevice(t *testing.T) {
 	if !strings.Contains(err.Error(), "GPU-bbb") {
 		t.Errorf("error %q does not name the card the container got", err)
 	}
+}
+
+// The chart's default allowlist must give each NVML name its own profiles,
+// not those of a model whose name it contains, such as H20 inside H200.
+func TestChartMigAllowlistMatchesNVMLNames(t *testing.T) {
+	raw, err := os.ReadFile("../../../../../charts/hami/values.yaml")
+	require.NoError(t, err)
+	var values struct {
+		Devices struct {
+			Nvidia struct {
+				MigProfileAllowlist []device.AllowedMigProfiles `yaml:"migProfileAllowlist"`
+			} `yaml:"nvidia"`
+		} `yaml:"devices"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &values))
+	plugin := &NvidiaDevicePlugin{schedulerConfig: nvidia.NvidiaConfig{MigProfileAllowlist: values.Devices.Nvidia.MigProfileAllowlist}}
+	dev := &nvmlmock.Device{
+		GetGpuInstanceProfileInfoFunc: func(id int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+			return nvml.GpuInstanceProfileInfo{Id: uint32(id)}, nvml.SUCCESS
+		},
+		GetGpuInstancePossiblePlacementsFunc: func(*nvml.GpuInstanceProfileInfo) ([]nvml.GpuInstancePlacement, nvml.Return) {
+			return nil, nvml.SUCCESS
+		},
+	}
+	// want is the largest profile, which tells apart models whose smallest one is the same.
+	for name, want := range map[string]string{
+		"NVIDIA A30":                    "4g.24gb",
+		"NVIDIA A800 40GB Active":       "7g.40gb",
+		"NVIDIA A800-SXM4-40GB":         "7g.40gb",
+		"NVIDIA A800 80GB PCIe":         "7g.79gb",
+		"NVIDIA H100 NVL":               "7g.94gb",
+		"NVIDIA H100":                   "7g.94gb",
+		"NVIDIA H100 80GB HBM3":         "7g.80gb",
+		"NVIDIA H100 PCIe":              "7g.80gb",
+		"NVIDIA H800":                   "7g.80gb",
+		"NVIDIA H800 NVL":               "7g.94gb",
+		"NVIDIA GH200 480GB":            "7g.96gb",
+		"NVIDIA H100 on GH200":          "7g.96gb",
+		"NVIDIA GH200 144G HBM3e":       "7g.144gb",
+		"NVIDIA H200":                   "7g.141gb",
+		"NVIDIA H200 NVL":               "7g.141gb",
+		"NVIDIA H20":                    "7g.96gb",
+		"NVIDIA GB200":                  "7g.186gb",
+		"NVIDIA B200":                   "7g.180gb",
+		"NVIDIA GB300-252":              "7g.251gb",
+		"NVIDIA B300 SXM6 AC":           "7g.269gb",
+		"NVIDIA RTX PRO 5000 Blackwell": "2g.48gb",
+		"NVIDIA RTX PRO 4500 Blackwell": "2g.32gb",
+		"NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": "4g.96gb",
+	} {
+		profiles := plugin.discoverMigProfiles(dev, nvidia.NormalizeDeviceModel(name))
+		require.NotEmpty(t, profiles, name)
+		require.Equal(t, want, profiles[len(profiles)-1].Name, name)
+	}
+	require.Empty(t, plugin.discoverMigProfiles(dev, "NVIDIA RTX A3000 Laptop GPU"))
 }

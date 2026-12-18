@@ -319,7 +319,7 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
 		}
 		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
-		if patchErr := util.PatchNodeStatusCapacity(node, resList); patchErr != nil {
+		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
 			klog.Errorf("failed to patch node status capacity: %v", patchErr)
 		}
 	}
@@ -334,20 +334,26 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	} else {
 		encodeddevices = device.MarshalNodeDevices(*devices)
 	}
-	if encodeddevices == plugin.deviceCache && node.Annotations[nvidia.RegisterAnnos] == encodeddevices {
+	topologyEnabled := os.Getenv("ENABLE_TOPOLOGY_SCORE") == "true"
+	// The score annotation is patched with the inventory, so it can be deleted
+	// or overwritten the same way. Compare it with the last score this plugin
+	// patched rather than recomputing it on every pass.
+	scoreCurrent := !topologyEnabled || plugin.topologyScoreCache == "" ||
+		node.Annotations[nvidia.RegisterGPUPairScore] == plugin.topologyScoreCache
+	if encodeddevices == plugin.deviceCache && node.Annotations[nvidia.RegisterAnnos] == encodeddevices && scoreCurrent {
 		klog.V(3).Info("Device info unchanged, skipping annotation update")
 		return false, nil
 	}
 
 	var data []byte
-	if os.Getenv("ENABLE_TOPOLOGY_SCORE") == "true" {
+	if topologyEnabled {
 		gpuScore, hasAsymmetry, err := plugin.topologyScore(device.GetDevicesUUIDList(*devices))
 		if err != nil {
 			klog.ErrorS(err, "calculate gpu topo score error")
 			return false, err
 		}
 		if hasAsymmetry {
-			util.EmitNodeWarningEvent(node, "AsymmetricGPUP2PLink",
+			util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "AsymmetricGPUP2PLink",
 				"One or more GPU pairs on this node have asymmetric P2P link data; "+
 					"affected pairs scored 0 (possible NVLink hardware or driver issue)",
 				time.Hour)
@@ -368,12 +374,13 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	err = util.PatchNodeAnnotationsWithContext(plugin.operationContext(), node, annos)
 	if err != nil {
 		klog.Errorln("patch node error", err.Error())
-		util.EmitNodeWarningEvent(node, "RegistrationFailed",
+		util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "RegistrationFailed",
 			fmt.Sprintf("Failed to patch node annotation: %v", err),
 			10*time.Minute)
 		return true, err
 	}
 	plugin.deviceCache = encodeddevices
+	plugin.topologyScoreCache = string(data)
 	return true, nil
 }
 

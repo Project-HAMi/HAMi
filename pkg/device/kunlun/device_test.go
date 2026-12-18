@@ -964,3 +964,32 @@ func TestKunlunDevices_AddResourceUsage(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, usage.Used, int64(3))
 }
+
+func TestKunlunScoreIgnoresUnrelatedInventory(t *testing.T) {
+	dev := &KunlunDevices{}
+	node := &corev1.Node{}
+	var previous []*device.DeviceUsage
+	for i := range 8 {
+		card := &device.DeviceUsage{Index: uint(i), Type: KunlunGPUDevice, DeviceVendor: KunlunGPUCommonWord, Health: true}
+		if i < 2 {
+			card.Used = 1
+		}
+		previous = append(previous, card)
+	}
+	allocated := device.PodSingleDevice{{{Idx: 2, Type: KunlunGPUDevice}, {Idx: 3, Type: KunlunGPUDevice}}}
+	want := dev.ScoreNode(node, allocated, previous, "binpack")
+	assert.Assert(t, want > 0)
+	previous = append(previous, &device.DeviceUsage{Type: "NVIDIA-A100", DeviceVendor: "NVIDIA", Health: true})
+	assert.Equal(t, dev.ScoreNode(node, allocated, previous, "binpack"), want)
+}
+
+func TestKunlunScoreWithoutAllocation(t *testing.T) {
+	dev := &KunlunDevices{}
+	node := &corev1.Node{}
+	previous := []*device.DeviceUsage{
+		{Index: 0, Type: KunlunGPUDevice, Used: 1},
+		{Index: 1, Type: KunlunGPUDevice, Used: 1},
+		{Type: "NVIDIA-A100", DeviceVendor: "NVIDIA", Used: 1},
+	}
+	assert.Equal(t, dev.ScoreNode(node, device.PodSingleDevice{{}}, previous, "binpack"), float32(0))
+}

@@ -993,6 +993,46 @@ func TestEmitNodeWarningEvent(t *testing.T) {
 	})
 }
 
+func TestEmitNodeWarningEventWithContextListFailure(t *testing.T) {
+	previous := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+
+	for _, tc := range []struct {
+		name       string
+		cancel     bool
+		wantCreate bool
+	}{
+		{name: "canceled list", cancel: true},
+		{name: "ordinary list error creates warning", wantCreate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset()
+			client.KubeClient = cs
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cs.PrependReactor("list", "events", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+				if tc.cancel {
+					cancel()
+					return true, nil, context.Canceled
+				}
+				return true, nil, errors.New("list failed")
+			})
+
+			EmitNodeWarningEventWithContext(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, "Test", "warning", time.Minute)
+			actions := cs.Actions()
+			wantActions := 1
+			if tc.wantCreate {
+				wantActions++
+			}
+			assert.Equal(t, len(actions), wantActions)
+			assert.Equal(t, actions[0].GetVerb(), "list")
+			if tc.wantCreate {
+				assert.Equal(t, actions[1].GetVerb(), "create")
+			}
+		})
+	}
+}
+
 func TestIsSidecarContainer(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
 	other := corev1.ContainerRestartPolicy("Never")

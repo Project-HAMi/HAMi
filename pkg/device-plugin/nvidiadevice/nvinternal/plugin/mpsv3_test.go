@@ -413,6 +413,34 @@ func TestMPSV3Response(t *testing.T) {
 	require.False(t, hasLdSoPreloadMount(response.Mounts))
 }
 
+// A GB10 card has no NVML memory total, so MPS has to size it by the
+// preConfiguredDeviceMemory it registered rather than refuse every container.
+func TestMPSV3ResponseUnifiedMemoryCard(t *testing.T) {
+	m, _ := testMPSV3(t)
+	plugin := newTestPlugin(t)
+	plugin.operatingMode = nvidia.MpsV3Mode
+	plugin.mpsV3 = m
+	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
+	plugin.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+		return rm.Devices{"GPU-a": {Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-a"}}}
+	}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod"}}
+	ctr := &corev1.Container{Name: "main"}
+
+	response := &kubeletdevicepluginv1beta1.ContainerAllocateResponse{Envs: map[string]string{}}
+	_, _, err := plugin.allocateMPSV3(context.Background(), pod, ctr, device.ContainerDevices{cd("GPU-a", "NVIDIA", 2048, 25)}, response)
+	require.ErrorContains(t, err, "exceeds physical GPU memory", "a card with no known memory must still be refused")
+
+	preConfigured := int64(8192)
+	plugin.schedulerConfig.PreConfiguredDeviceMemory = &preConfigured
+	_, _, err = plugin.allocateMPSV3(context.Background(), pod, ctr, device.ContainerDevices{cd("GPU-a", "NVIDIA", 16384, 25)}, response)
+	require.ErrorContains(t, err, "exceeds physical GPU memory")
+
+	_, _, err = plugin.allocateMPSV3(context.Background(), pod, ctr, device.ContainerDevices{cd("GPU-a", "NVIDIA", 2048, 25)}, response)
+	require.NoError(t, err)
+	require.Equal(t, "2048", response.Envs["NVIDIA_GPU_MEMORY_LIMIT"])
+}
+
 func TestAllocateMPSV3ExcludesHAMiCore(t *testing.T) {
 	setupInRequestDevices(t)
 	plugin := newTestPlugin(t)

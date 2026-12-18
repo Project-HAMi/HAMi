@@ -18,7 +18,6 @@ package cambricon
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"testing"
 	"time"
@@ -244,23 +243,6 @@ func Test_MutateAdmission(t *testing.T) {
 			dev := CambriconDevices{}
 			result, _ := dev.MutateAdmission(&test.args.ctr, &test.args.pod)
 			assert.Equal(t, test.want, result)
-		})
-	}
-}
-
-func Test_ParseConfig(t *testing.T) {
-	tests := []struct {
-		name string
-		args flag.FlagSet
-	}{
-		{
-			name: "test",
-			args: flag.FlagSet{},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			ParseConfig(&test.args)
 		})
 	}
 }
@@ -1957,8 +1939,7 @@ func TestDevices_AddResourceUsage(t *testing.T) {
 
 func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
 	dev := &CambriconDevices{}
-	fs := flag.FlagSet{}
-	ParseConfig(&fs)
+	resetResourceNames()
 
 	tests := []struct {
 		name    string
@@ -2128,4 +2109,12 @@ func TestFit_CoresValidation(t *testing.T) {
 		assert.False(t, ok)
 		assert.Equal(t, "core limit out of range", reason)
 	})
+}
+
+// resetResourceNames restores the default resource names another test may
+// have changed through InitMLUDevice.
+func resetResourceNames() {
+	MLUResourceCount = "cambricon.com/mlu"
+	MLUResourceMemory = "cambricon.com/mlu.smlu.vmemory"
+	MLUResourceCores = "cambricon.com/mlu.smlu.vcore"
 }

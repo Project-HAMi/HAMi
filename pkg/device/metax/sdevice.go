@@ -54,10 +54,11 @@ const (
 	CardAppClassMismatch  = "CardAppClassMismatch"
 )
 
+// These come from the device configuration; InitMetaxSDevice sets them.
 var (
-	MetaxResourceNameVCount  string
-	MetaxResourceNameVCore   string
-	MetaxResourceNameVMemory string
+	MetaxResourceNameVCount  = "metax-tech.com/sgpu"
+	MetaxResourceNameVCore   = "metax-tech.com/vcore"
+	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
 	MetaxTopologyAware       bool
 )
 
@@ -90,6 +91,9 @@ func (sdev *MetaxSDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVCount)]
 	if !ok {
 		return false, nil
+	}
+	if count.IsZero() {
+		return true, nil
 	}
 
 	appClass, ok := p.GetAnnotations()[MetaxSGPUAppClass]
