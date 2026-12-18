@@ -1,0 +1,84 @@
+suite: NVIDIA topology score
+templates:
+  - device-plugin/daemonsetnvidia.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+  - validate-values.yaml
+capabilities:
+  majorVersion: 1
+  minorVersion: 31
+tests:
+  - it: leaves the topology score off for the default spread policy
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: ENABLE_TOPOLOGY_SCORE
+        template: device-plugin/daemonsetnvidia.yaml
+
+  - it: turns the topology score on for topology-aware
+    set:
+      scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy: topology-aware
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ENABLE_TOPOLOGY_SCORE
+            value: "true"
+        template: device-plugin/daemonsetnvidia.yaml
+
+  - it: turns the topology score on for a chain that ends with topology-aware
+    set:
+      scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy: mutex,topology-aware
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ENABLE_TOPOLOGY_SCORE
+            value: "true"
+        template: device-plugin/daemonsetnvidia.yaml
+
+  - it: turns the topology score on for a chain that starts with topology-aware
+    set:
+      scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy: topology-aware,numa
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ENABLE_TOPOLOGY_SCORE
+            value: "true"
+        template: device-plugin/daemonsetnvidia.yaml
+
+  - it: turns the topology score on for a padded chain
+    set:
+      scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy: " binpack , topology-aware "
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ENABLE_TOPOLOGY_SCORE
+            value: "true"
+        template: device-plugin/daemonsetnvidia.yaml
+
+  - it: leaves the topology score off for a chain without topology-aware
+    set:
+      scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy: binpack,numa
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: ENABLE_TOPOLOGY_SCORE
+        template: device-plugin/daemonsetnvidia.yaml
+
+  - it: leaves the topology score off for a name that only contains topology-aware
+    set:
+      scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy: topology-aware-v2
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: ENABLE_TOPOLOGY_SCORE
+        template: device-plugin/daemonsetnvidia.yaml

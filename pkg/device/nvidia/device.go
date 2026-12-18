@@ -470,7 +470,9 @@ func (dev *NvidiaGPUDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		}
 	}
 
-	if hasResource {
+	// A count of 0 asks for no GPU, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if hasResource && dev.requestsGPU(ctr) {
 		// Set runtime class name if it is not set by user and the runtime class name is configured
 		if p.Spec.RuntimeClassName == nil && dev.config.RuntimeClassName != "" {
 			p.Spec.RuntimeClassName = &dev.config.RuntimeClassName
@@ -609,6 +611,12 @@ func resourceQuantity(ctr *corev1.Container, name corev1.ResourceName) (resource
 	}
 	qty, ok := ctr.Resources.Requests[name]
 	return qty, ok
+}
+
+// requestsGPU reports whether the container's GPU count is above zero.
+func (dev *NvidiaGPUDevices) requestsGPU(ctr *corev1.Container) bool {
+	count, present := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceCountName))
+	return present && count.Sign() > 0
 }
 
 func resourcePresent(ctr *corev1.Container, name corev1.ResourceName) bool {
@@ -993,6 +1001,11 @@ func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated
 	return true
 }
 
+// CordonedDevices returns devices excluded from placement on this node.
+func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
+}
+
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	fit, result, reason := nv.fit(devices, request, pod, nodeInfo, allocated)
 	if fit || request.Nums < 2 || util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyTopology) {
@@ -1060,7 +1073,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	isMutex := util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyMutex)
 	var cordoned map[string]struct{}
 	if nodeInfo != nil && nodeInfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
+		cordoned = nv.CordonedDevices(nodeInfo.Node.Annotations)
 	}
 	var idle map[string]bool
 	if needTopology && request.Nums > 1 {

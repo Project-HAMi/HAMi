@@ -64,6 +64,31 @@ func getNodeResources(list NodeUsage, t string) []*device.DeviceUsage {
 	return l
 }
 
+// Device IDs come from independent vendor registrations and are only unique
+// within a backend. Keep the vendor in every scheduler lookup and usage key.
+type deviceKey struct {
+	vendor string
+	id     string
+}
+
+func keyForDevice(d *device.DeviceUsage) deviceKey {
+	vendor := d.DeviceVendor
+	if vendor == "" {
+		vendor = d.Type // Older node records may omit devicevendor.
+	}
+	return deviceKey{vendor: vendor, id: d.ID}
+}
+
+func matchesDevice(d *device.DeviceUsage, vendor, id string) bool {
+	if d.ID != id {
+		return false
+	}
+	if d.DeviceVendor != "" {
+		return d.DeviceVendor == vendor
+	}
+	return deviceTypeMatches(d.Type, vendor)
+}
+
 func isMIGRequest(request device.ContainerDeviceRequest, devices []*device.DeviceUsage, pod *corev1.Pod) bool {
 	if request.Type != nvidia.NvidiaGPUDevice {
 		return false
@@ -127,7 +152,7 @@ func fitInDevices(node *NodeUsage, requests device.ContainerDeviceRequests, pod 
 		for idx, val := range tmpDevs[k.Type] {
 			targetIdx := -1
 			for nidx, v := range node.Devices.DeviceLists {
-				if v.Device.ID == val.UUID {
+				if matchesDevice(v.Device, k.Type, val.UUID) {
 					targetIdx = nidx
 					break
 				}
@@ -238,10 +263,10 @@ type peakUsageSnapshot struct {
 	usedmem   int64
 }
 
-func snapshotPeakUsage(devices policy.DeviceUsageList) map[string]peakUsageSnapshot {
-	peakUsage := make(map[string]peakUsageSnapshot)
+func snapshotPeakUsage(devices policy.DeviceUsageList) map[deviceKey]peakUsageSnapshot {
+	peakUsage := make(map[deviceKey]peakUsageSnapshot)
 	for _, dl := range devices.DeviceLists {
-		peakUsage[dl.Device.ID] = peakUsageSnapshot{
+		peakUsage[keyForDevice(dl.Device)] = peakUsageSnapshot{
 			used:      dl.Device.Used,
 			usedcores: dl.Device.Usedcores,
 			usedmem:   dl.Device.Usedmem,
@@ -260,12 +285,12 @@ func peakCores(dev *device.DeviceUsage, a, b int64) int64 {
 	return max(a, b)
 }
 
-func updatePeakUsage(peakUsage map[string]peakUsageSnapshot, nodeCopy *NodeUsage) {
+func updatePeakUsage(peakUsage map[deviceKey]peakUsageSnapshot, nodeCopy *NodeUsage) {
 	for _, dl := range nodeCopy.Devices.DeviceLists {
-		id := dl.Device.ID
-		p, ok := peakUsage[id]
+		key := keyForDevice(dl.Device)
+		p, ok := peakUsage[key]
 		if !ok {
-			peakUsage[id] = peakUsageSnapshot{
+			peakUsage[key] = peakUsageSnapshot{
 				used:      dl.Device.Used,
 				usedcores: dl.Device.Usedcores,
 				usedmem:   dl.Device.Usedmem,
@@ -279,16 +304,16 @@ func updatePeakUsage(peakUsage map[string]peakUsageSnapshot, nodeCopy *NodeUsage
 		if dl.Device.Usedmem > p.usedmem {
 			p.usedmem = dl.Device.Usedmem
 		}
-		peakUsage[id] = p
+		peakUsage[key] = p
 	}
 }
 
-func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[string]peakUsageSnapshot) {
+func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[deviceKey]peakUsageSnapshot) {
 	for _, dl := range node.Devices.DeviceLists {
-		id := dl.Device.ID
+		key := keyForDevice(dl.Device)
 		var appDev *device.DeviceUsage
 		for _, adl := range appNodeCopy.Devices.DeviceLists {
-			if adl.Device.ID == id {
+			if keyForDevice(adl.Device) == key {
 				appDev = adl.Device
 				break
 			}
@@ -301,7 +326,7 @@ func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[strin
 			finalCores = appDev.Usedcores
 			finalMem = appDev.Usedmem
 		}
-		if p, ok := peakUsage[id]; ok {
+		if p, ok := peakUsage[key]; ok {
 			if p.used > finalUsed {
 				finalUsed = p.used
 			}
@@ -340,7 +365,7 @@ func sidecarInitIndexes(task *corev1.Pod) map[int]struct{} {
 	return idx
 }
 
-func allocateInitContainers(appNodeCopy *NodeUsage, nodeID string, resourceReqs device.PodDeviceRequests, task *corev1.Pod, nodeInfo *device.NodeInfo, allocTypes map[string]struct{}, sidecarIdx map[int]struct{}, numInitContainers int, peakUsage map[string]peakUsageSnapshot, weights util.DeviceScoringWeights) (device.PodDevices, bool, string) {
+func allocateInitContainers(appNodeCopy *NodeUsage, nodeID string, resourceReqs device.PodDeviceRequests, task *corev1.Pod, nodeInfo *device.NodeInfo, allocTypes map[string]struct{}, sidecarIdx map[int]struct{}, numInitContainers int, peakUsage map[deviceKey]peakUsageSnapshot, weights util.DeviceScoringWeights) (device.PodDevices, bool, string) {
 	initAllocs := make(device.PodDevices)
 
 	for i, req := range resourceReqs {

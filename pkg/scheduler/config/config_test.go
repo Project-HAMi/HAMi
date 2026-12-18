@@ -647,6 +647,27 @@ func Test_GlobalFlagSet(t *testing.T) {
 	assert.Equal(t, configFile, "test-config-file.yaml", "Expected configFile to be test-config-file.yaml")
 }
 
+// The device configuration sets these resource names when the devices are
+// initialized, so the flags that used to set them had no effect.
+func Test_GlobalFlagSetDropsResourceNameFlags(t *testing.T) {
+	fs := GlobalFlagSet()
+	for _, name := range []string{
+		"cambricon-mlu-name", "cambricon-mlu-memory", "cambricon-mlu-cores",
+		"mthreads-name", "mthreads-memory", "mthreads-cores",
+		"kunlun-name", "kunlun-vcount", "kunlun-vmemory",
+		"metax-name", "metax-vcount", "metax-vcore", "metax-vmemory", "sgpu-topology-aware",
+		"enflame-gcu-resource-name", "enflame-drs-gcu-resource-name",
+		"enflame-gcu-memory-resource-name", "enflame-gcu-core-resource-name",
+		"enflame-vgcu-resource-name", "enflame-vgcu-legacy-resource-name",
+		"enflame-vgcu-percentage-resource-name",
+	} {
+		assert.Assert(t, fs.Lookup(name) == nil, "flag --%s is still registered", name)
+	}
+	for _, name := range []string{"enable-ascend", "enable-iluvatar", "hcu-prefix", "debug", "device-config-file"} {
+		assert.Assert(t, fs.Lookup(name) != nil, "flag --%s is missing", name)
+	}
+}
+
 func Test_validateConfig(t *testing.T) {
 	validConfig := &Config{
 		NvidiaConfig: nvidia.NvidiaConfig{

@@ -75,8 +75,8 @@ scheduler:
     # -- Default node scoring policy: `binpack` fills busy nodes first, `spread` prefers idle ones.
     # The `hami.io/node-scheduler-policy` Pod annotation overrides it.
     nodeSchedulerPolicy: binpack
-    # -- Default device scoring policy within a node: `binpack`, `spread`, or `topology-aware`.
-    # `topology-aware` also makes the NVIDIA device plugin report GPU topology scores. The `hami.io/gpu-scheduler-policy` Pod annotation overrides it.
+    # -- Default device scoring policy within a node: `binpack`, `spread`, `numa`, `mutex`, `topology-aware`, or a comma-separated chain of them such as `binpack,numa`.
+    # A policy that includes `topology-aware`, alone or in a chain such as `mutex,topology-aware`, also makes the NVIDIA device plugin report GPU topology scores. The `hami.io/gpu-scheduler-policy` Pod annotation overrides it, but an annotation alone does not turn on topology scores: a Pod that asks for `topology-aware` needs this value to include it.
     gpuSchedulerPolicy: spread
     # -- (float) Bonus added to the node score for nodes matching a Pod's preferred `nodeAffinity`, scaled by the matched weight ratio (0..1).
     # `0` disables it. HAMi returns a single node from Filter, so other kube-scheduler score plugins are still ignored. Values above `30` let the preference outweigh GPU usage.
@@ -389,15 +389,11 @@ devicePlugin:
     # -- Scheduler base URL override. Defaults to the in-cluster scheduler
     # service, `https://<release>-scheduler.<namespace>.svc:<scheduler.service.httpPort>`.
     schedulerEndpoint: ""
-    # -- The scheduler serves the admission webhook's self-signed certificate,
-    # so verification is skipped by default with the same posture as the
-    # extender configmap (tlsConfig.insecure). Set false to verify, and use
-    # caFile to point at a CA bundle mounted into the device plugin.
-    tlsInsecure: true
     # -- Path to a CA bundle already present inside the device-plugin container.
     caFile: ""
-    # -- Name of a Secret (key ca.crt) to mount as the CA bundle instead; used
-    # when caFile is empty.
+    # -- Name of a Secret (key ca.crt) to mount as the CA bundle when caFile is
+    # empty. Defaults to the chart's scheduler TLS secret when
+    # scheduler.admissionWebhook.enabled is true.
     caSecret: ""
   # -- Report GPU memory and core resources in Node capacity and allocatable. The `reportnodecapacity`
   # JSON field in `nodeConfiguration.config` overrides this setting for matching nodes.
@@ -492,7 +488,9 @@ devicePlugin:
   # the plugin default unchanged (disabled). Requires the corresponding host drivers and runtime support.
   mofedEnabled: null
 
-  # -- Additional NVIDIA device plugin command-line arguments as a list of strings.
+  # -- Additional NVIDIA device plugin command-line arguments as a list of strings. The flags `--node-name`,
+  # `--device-split-count`, `--device-memory-scaling`, `--device-cores-scaling`, and `--resource-name` are no
+  # longer supported and make the plugin fail at startup; configure `devices.nvidia.*` instead.
   extraArgs:
     - -v=4
   # -- Extra Kubernetes env entries for the device plugin, as a list of objects with name and value or
@@ -744,35 +742,45 @@ devices:
     # -- In the `mig` operating mode, let the device plugin adopt, when it starts, MIG instances HAMi has no record of creating, so it can reuse or destroy them.
     # When false, they are left untouched. Enable it only when HAMi alone manages the MIG layout of the node.
     adoptExistingMIGInstances: false
-    # -- MIG profiles HAMi may create on nodes whose device plugin runs in the `mig` operating mode.
-    # Each entry has `models`, a list of GPU model names matched as substrings of the name NVML reports,
-    # and `profiles`, a list of MIG profile names such as `1g.10gb`, for example `{models: ["A30"], profiles: ["1g.6gb", "2g.12gb"]}`.
-    # The first entry that matches a GPU's model decides the profiles for that GPU; a GPU that no entry matches is not registered.
-    # The `nvidia.com/mig-profile-preference` Pod annotation accepts only listed profiles or their slice prefix, such as `4g`.
-    # The scheduler and device plugin fail to start if an entry has empty `models` or `profiles`, or if a profile name has no `.`
-    # or its part before the first `.` is not at least two characters ending in `g`. The part after the `.` is not checked.
-    # A profile that passes this check but names a slice count the GPU does not support, such as `5g.20gb`, is skipped on the node.
-    # Setting this value replaces the whole default list.
-    # @default -- Profiles for A30, A100, H100, H20, GH200, H200, B200, and RTX PRO 6000 Blackwell Server Edition
+    # -- MIG profiles allowed per GPU model in the `mig` operating mode. A model matches any part of the NVML GPU name,
+    # and the first matching entry wins, so put `H200` before `H20`. Unmatched GPUs are not registered.
+    # Setting this replaces the whole list.
+    # @default -- Profiles for A30, A100, A800, H100, H800, GH200, H200, H20, GB200, B200, GB300, B300, and RTX PRO 6000, 5000 and 4500 Blackwell
     migProfileAllowlist:
-      - models: [ "A30" ]
+      - models: [ "NVIDIA A30" ]
         profiles: [ "1g.6gb", "2g.12gb", "4g.24gb" ]
-      - models: [ "A100-SXM4-40GB", "A100-40GB-PCIe", "A100-PCIE-40GB"]
+      - models: [ "A100-SXM4-40GB", "A100-40GB-PCIe", "A100-PCIE-40GB", "A800-SXM4-40GB", "A800 40GB Active"]
         profiles: [ "1g.5gb", "2g.10gb", "3g.20gb", "4g.20gb", "7g.40gb" ]
-      - models: [ "A100-SXM4-80GB", "A100-80GB-PCIe", "A100-PCIE-80GB", "A100 80GB PCIe"]
+      - models: [ "A100-SXM4-80GB", "A100-80GB-PCIe", "A100-PCIE-80GB", "A100 80GB PCIe", "A800-SXM4-80GB", "A800 80GB PCIe"]
         profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.79gb" ]
-      - models: [ "H100-PCIE-80GB", "H100-SXM5-80GB", "H100 80GB HBM3", "H100 PCIe"]
-        profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb" ]
-      - models: [ "H100-PCIE-94GB", "H100-SXM5-94GB", "H100 NVL"]
+      - models: [ "H100-PCIE-94GB", "H100-SXM5-94GB", "H100 NVL", "H800 NVL"]
         profiles: [ "1g.12gb", "2g.24gb", "3g.47gb", "4g.47gb", "7g.94gb" ]
-      - models: [ "H20", "H100 on GH200"]
+      - models: [ "H100-PCIE-80GB", "H100-SXM5-80GB", "H100 80GB HBM3", "H100 PCIe", "H800"]
+        profiles: [ "1g.10gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb" ]
+      - models: [ "GH200 120GB", "GH200 480GB", "H100 on GH200" ]
         profiles: [ "1g.12gb", "2g.24gb", "3g.48gb", "4g.48gb", "7g.96gb" ]
-      - models: [ "H200 NVL", "H200-SXM5"]
+      - models: [ "NVIDIA H100" ]
+        profiles: [ "1g.12gb", "2g.24gb", "3g.47gb", "4g.47gb", "7g.94gb" ]
+      - models: [ "GH200 144G HBM3e" ]
+        profiles: [ "1g.18gb", "2g.36gb", "3g.72gb", "4g.72gb", "7g.144gb" ]
+      - models: [ "H200" ]
         profiles: [ "1g.18gb", "2g.35gb", "3g.71gb", "4g.71gb", "7g.141gb" ]
+      - models: [ "H20" ]
+        profiles: [ "1g.12gb", "2g.24gb", "3g.48gb", "4g.48gb", "7g.96gb" ]
+      - models: [ "GB200" ]
+        profiles: [ "1g.23gb", "2g.47gb", "3g.93gb", "4g.93gb", "7g.186gb" ]
       - models: [ "B200" ]
         profiles: [ "1g.23gb", "2g.45gb", "3g.90gb", "4g.90gb", "7g.180gb" ]
-      - models: [ "RTX PRO 6000 Blackwell Server Edition" ]
+      - models: [ "GB300-252" ]
+        profiles: [ "1g.31gb", "2g.63gb", "3g.126gb", "4g.126gb", "7g.251gb" ]
+      - models: [ "B300 SXM6" ]
+        profiles: [ "1g.34gb", "2g.67gb", "3g.135gb", "4g.135gb", "7g.269gb" ]
+      - models: [ "RTX PRO 6000 Blackwell" ]
         profiles: [ "1g.24gb", "2g.48gb", "4g.96gb" ]
+      - models: [ "RTX PRO 5000 Blackwell" ]
+        profiles: [ "1g.24gb", "2g.48gb" ]
+      - models: [ "RTX PRO 4500 Blackwell" ]
+        profiles: [ "1g.16gb", "2g.32gb" ]
     # -- GPU memory in MiB assigned to each requested GPU when a container sets neither the `resourceMemoryName` nor the `resourceMemoryPercentageName` resource, or sets them to `0`.
     # `0` assigns the whole memory of the GPU. `memoryFactor` does not apply to this value. Must not be negative.
     defaultMemory: 0

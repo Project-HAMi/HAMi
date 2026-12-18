@@ -1174,3 +1174,60 @@ func Test_AWSNeuronDevices_CheckHealth(t *testing.T) {
 	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{0, 0}, [2]int64{4, 16}), false, false)
 	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{2, 4}, [2]int64{4, 16}), true, true)
 }
+
+func zeroCountContainer(limits, requests map[string]string) *corev1.Container {
+	toList := func(m map[string]string) corev1.ResourceList {
+		if m == nil {
+			return nil
+		}
+		rl := corev1.ResourceList{}
+		for k, v := range m {
+			rl[corev1.ResourceName(k)] = resource.MustParse(v)
+		}
+		return rl
+	}
+	return &corev1.Container{Name: "ctr", Resources: corev1.ResourceRequirements{Limits: toList(limits), Requests: toList(requests)}}
+}
+
+type zeroCountCase struct {
+	name             string
+	limits, requests map[string]string
+	wantErr          bool
+}
+
+func TestMutateAdmissionZeroCount(t *testing.T) {
+	dev := InitAWSNeuronDevice(AWSNeuronConfig{
+		ResourceCountName: "aws.amazon.com/neuron",
+		ResourceCoreName:  "aws.amazon.com/neuroncore",
+	})
+	tests := []zeroCountCase{
+		{name: "zero count in limits", limits: map[string]string{"aws.amazon.com/neuron": "0"}},
+		{name: "zero count in requests", requests: map[string]string{"aws.amazon.com/neuron": "0"}},
+		{name: "zero count with cores is still rejected", limits: map[string]string{"aws.amazon.com/neuron": "0", "aws.amazon.com/neuroncore": "2"}, wantErr: true},
+		{name: "zero cores is still rejected", limits: map[string]string{"aws.amazon.com/neuroncore": "0"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := zeroCountContainer(tt.limits, tt.requests)
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("MutateAdmission() admitted the container, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MutateAdmission() error = %v, want the container admitted", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission() = false, want a zero count to route the pod like other backends")
+			}
+			// Admission must agree with how the scheduler reads the request.
+			req, err := dev.GenerateResourceRequests(ctr)
+			if err != nil || req.Nums != 0 {
+				t.Fatalf("GenerateResourceRequests() = %+v, %v; want no device", req, err)
+			}
+		})
+	}
+}

@@ -16,15 +16,15 @@ limitations under the License.
 
 package enflame
 
-import "flag"
-
+// The resource names come from the device configuration; InitGCUDevice and
+// InitEnflameDevice set them.
 var (
-	EnflameResourceNameGCU            string
-	EnflameResourceNameDRSGCU         string
-	EnflameResourceNameGCUMemory      string
-	EnflameResourceNameGCUCore        string
-	EnflameResourceNameVGCU           string
-	EnflameResourceNameVGCUPercentage string
+	EnflameResourceNameGCU            = "enflame.com/gcu"
+	EnflameResourceNameDRSGCU         = "enflame.com/drs-gcu"
+	EnflameResourceNameGCUMemory      = "enflame.com/gcu-memory"
+	EnflameResourceNameGCUCore        = "enflame.com/gcu-core"
+	EnflameResourceNameVGCU           = "enflame.com/vgcu"
+	EnflameResourceNameVGCUPercentage = "enflame.com/vgcu-percentage"
 )
 
 type EnflameConfig struct {
@@ -39,19 +39,4 @@ type EnflameConfig struct {
 	// Legacy shared-GCU key kept for compatibility.
 	ResourceNameVGCU           string `yaml:"resourceNameVGCU"`
 	ResourceNameVGCUPercentage string `yaml:"resourceNameVGCUPercentage"`
-}
-
-func ParseConfig(fs *flag.FlagSet) {
-	// GCU
-	fs.StringVar(&EnflameResourceNameGCU, "enflame-gcu-resource-name", "enflame.com/gcu", "enflame gcu resource name")
-
-	// DRS-GCU.
-	fs.StringVar(&EnflameResourceNameDRSGCU, "enflame-drs-gcu-resource-name", "enflame.com/drs-gcu", "enflame drs gcu resource name")
-	fs.StringVar(&EnflameResourceNameGCUMemory, "enflame-gcu-memory-resource-name", "enflame.com/gcu-memory", "enflame gcu memory request resource name")
-	fs.StringVar(&EnflameResourceNameGCUCore, "enflame-gcu-core-resource-name", "enflame.com/gcu-core", "enflame gcu core request resource name")
-	// Legacy flag alias for backward compatibility.
-	fs.StringVar(&EnflameResourceNameDRSGCU, "enflame-vgcu-resource-name", "enflame.com/drs-gcu", "legacy enflame vgcu resource name, now maps to drs-gcu")
-	// Legacy shared-GCU related flags.
-	fs.StringVar(&EnflameResourceNameVGCU, "enflame-vgcu-legacy-resource-name", "enflame.com/vgcu", "legacy enflame shared gcu count resource name")
-	fs.StringVar(&EnflameResourceNameVGCUPercentage, "enflame-vgcu-percentage-resource-name", "enflame.com/vgcu-percentage", "enflame shared gcu percentage resource name")
 }

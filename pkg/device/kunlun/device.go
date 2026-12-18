@@ -178,7 +178,7 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 	prev := []int{}
 	for _, dev := range previous {
 		if !strings.Contains(dev.Type, KunlunGPUDevice) {
-			return 0
+			continue
 		}
 		if dev.Used > 0 {
 			prev = addidx(prev, int(dev.Index))
@@ -191,6 +191,10 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 			}
 			current = addidx(current, val.Idx)
 		}
+	}
+	// Mixed nodes also have empty Kunlun rows for pods requesting other vendors.
+	if len(current) == 0 {
+		return 0
 	}
 	klog.V(3).Infoln("Score kunlun device previous=", prev, "current=", current)
 	return calcscore(prev, current)

@@ -493,6 +493,7 @@ is not hcu. Any other explicit value is kept.
   "devicePlugin.runtimeClassName" "devices.nvidia.runtimeClassName"
   "devicePlugin.createRuntimeClass" "devices.nvidia.createRuntimeClass"
   "devices.ascend.enpu" "devices.ascend.hamiVnpuMode (template, hami-core, or enpu)"
+  "devicePlugin.numaRefit.tlsInsecure" "caFile or caSecret"
   "scheduler.patch.image" "scheduler.patch.imageNew"
 -}}
 {{- $errors := list -}}
@@ -550,6 +551,12 @@ is not hcu. Any other explicit value is kept.
 {{- $_ := include "hami-vgpu.hygon.prefix" . -}}
 {{/* Before 1.38, kube-scheduler ends a preemption for extender-managed resources
      before it calls the extender, so the preempt verb has no effect. */}}
+{{- if and .Values.devicePlugin.enabled .Values.devicePlugin.numaRefit.enabled -}}
+  {{- $hasAutoSchedulerCA := and .Values.scheduler.admissionWebhook.enabled (or .Values.scheduler.patch.enabled .Values.scheduler.certManager.enabled) -}}
+  {{- if and (not .Values.devicePlugin.numaRefit.schedulerEndpoint) (not .Values.devicePlugin.numaRefit.caFile) (not .Values.devicePlugin.numaRefit.caSecret) (not $hasAutoSchedulerCA) -}}
+    {{- fail "devicePlugin.numaRefit.enabled requires caFile, caSecret, schedulerEndpoint, or chart-managed scheduler TLS" -}}
+  {{- end -}}
+{{- end -}}
 {{- if and .Values.scheduler.kubeScheduler.enabled .Values.scheduler.preemption.enabled -}}
   {{- $version := include "hami-vgpu.kubeSchedulerVersion" . -}}
   {{- $parts := splitList "." $version -}}
