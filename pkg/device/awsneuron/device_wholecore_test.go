@@ -366,7 +366,7 @@ func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 				AWSNeuronUseUUID: "node1-AWSNeuron-0",
 			},
 			wantFit:     false,
-			wantReasons: []string{common.CardUUIDMismatch, common.NumaNotFit},
+			wantReasons: []string{common.CardUUIDMismatch},
 		},
 		{
 			name: "fails when included devices are non-contiguous",
@@ -527,7 +527,7 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			quantity:     "5",
 			annotations:  map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
 			wantFit:      false,
-			wantReason:   common.NumaNotFit,
+			wantReason:   common.ExclusiveDeviceAllocateConflict,
 		},
 		{
 			name: "multi-device whole device request rejects partially occupied device",
@@ -538,7 +538,7 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			resourceName: "aws.amazon.com/neuron",
 			quantity:     "2",
 			wantFit:      false,
-			wantReason:   common.NumaNotFit,
+			wantReason:   common.CardInsufficientCore,
 		},
 	}
 

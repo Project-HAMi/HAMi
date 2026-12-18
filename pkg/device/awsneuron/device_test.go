@@ -949,6 +949,139 @@ func TestDevices_Fit(t *testing.T) {
 			wantDevIDs: []string{},
 			wantReason: "1/1 CardNotHealth",
 		},
+		{
+			name: "inf multi-device: all unhealthy",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 0, 4, 15, 0, "inf1.6xlarge", false),
+				makeAWSDeviceUsage("dev-1", 1, 0, 4, 15, 0, "inf1.6xlarge", false),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 2, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "2/2 CardNotHealth",
+		},
+		{
+			name: "inf multi-device: all in use",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 1, 4, 15, 15, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 1, 4, 15, 15, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 2, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "2/2 CardInsufficientCore",
+		},
+		{
+			name: "inf multi-device: mutex rejects used devices",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 1, 4, 15, 1, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 1, 4, 15, 1, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 1, TotalCoresreq: 5, Type: AWSNeuronDevice},
+			annos:      map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
+			wantReason: "2/2 ExclusiveDeviceAllocateConflict",
+		},
+		{
+			name: "inf multi-device: UUID mismatch",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 0, 4, 15, 0, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 0, 4, 15, 0, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 1, TotalCoresreq: 5, Type: AWSNeuronDevice},
+			annos:      map[string]string{AWSNeuronNoUseUUID: "dev-1"},
+			wantReason: "1/2 CardUuidMismatch",
+		},
+		{
+			name: "trn multi-device: mixed causes count each device once",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 0, 2, 3, 0, "trn1.32xlarge", false),
+				makeAWSDeviceUsage("dev-1", 1, 0, 2, 3, 0, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-2", 2, 2, 2, 3, 3, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-3", 3, 1, 2, 3, 1, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-4", 4, 0, 2, 3, 0, "trn1.32xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 4, Type: AWSNeuronDevice},
+			annos:      map[string]string{"hami.io/gpu-scheduler-policy": "mutex", AWSNeuronNoUseUUID: "dev-0,dev-1"},
+			wantReason: "1/5 CardNotHealth, 1/5 CardTimeSlicingExhausted, 1/5 CardUuidMismatch, 1/5 ExclusiveDeviceAllocateConflict",
+		},
+		{
+			name: "inf core request: no free cores",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 1, 4, 15, 15, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 1, 4, 15, 15, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 1, TotalCoresreq: 5, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "2/2 CardInsufficientCore",
+		},
+		{
+			name: "inf core request: too few free cores in total",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 1, 4, 15, 7, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 1, 4, 15, 7, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 1, TotalCoresreq: 5, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "2/2 CardInsufficientCore",
+		},
+		{
+			name: "trn multi-device: enough free devices but no aligned group",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 0, 2, 3, 0, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 1, 2, 3, 3, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-2", 2, 0, 2, 3, 0, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-3", 3, 0, 2, 3, 0, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-4", 4, 0, 2, 3, 0, "trn1.32xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 4, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "1/5 NumaNotFit",
+		},
+		{
+			name: "inf multi-device: enough free devices but not adjacent",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 0, 4, 15, 0, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 1, 4, 15, 15, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-2", 2, 0, 4, 15, 0, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-3", 3, 1, 4, 15, 15, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 2, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "1/4 NumaNotFit",
+		},
+		{
+			name: "trn core request: enough free cores but no aligned group",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 0, 2, 3, 0, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 1, 2, 3, 3, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-2", 2, 0, 2, 3, 0, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-3", 3, 0, 2, 3, 0, "trn1.32xlarge", true),
+				makeAWSDeviceUsage("dev-4", 4, 0, 2, 3, 0, "trn1.32xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 1, TotalCoresreq: 7, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "1/5 NumaNotFit",
+		},
+		{
+			name: "inf core request: enough free cores but not contiguous",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 1, 4, 15, 8, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 0, 4, 15, 0, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 1, TotalCoresreq: 5, Type: AWSNeuronDevice},
+			annos:      map[string]string{},
+			wantReason: "1/2 NumaNotFit",
+		},
+		{
+			name: "inf multi-device: position failure keeps only the UUID mismatch",
+			devices: []*device.DeviceUsage{
+				makeAWSDeviceUsage("dev-0", 0, 0, 4, 15, 0, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-1", 1, 0, 4, 15, 0, "inf1.6xlarge", false),
+				makeAWSDeviceUsage("dev-2", 2, 0, 4, 15, 0, "inf1.6xlarge", true),
+				makeAWSDeviceUsage("dev-3", 3, 0, 4, 15, 0, "inf1.6xlarge", true),
+			},
+			request:    device.ContainerDeviceRequest{Nums: 2, Type: AWSNeuronDevice},
+			annos:      map[string]string{AWSNeuronNoUseUUID: "dev-3"},
+			wantReason: "1/4 CardUuidMismatch, 1/4 NumaNotFit",
+		},
 	}
 
 	for _, test := range tests {

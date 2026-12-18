@@ -534,6 +534,48 @@ func graphSelect(devices []*device.DeviceUsage, count int, totalCoresreq int64) 
 	return []int{}, nil
 }
 
+// multiDeviceFailReasons explains why graphSelect found no group of devices. It
+// reads the original devices, because Fit clears Health on its copies for UUID
+// and mutex, and counts each one once in the order the single-device path checks.
+func (neuron *AWSNeuronDevices) multiDeviceFailReasons(devices []*device.DeviceUsage, annos map[string]string, isMutex bool, nums int, totalCoresreq int64) map[string]int {
+	reason := make(map[string]int)
+	usable, partlyUsed, freeCores := 0, 0, int64(0)
+	for _, dev := range devices {
+		free := countMaskAvailable(dev.Totalcore &^ dev.Usedcores)
+		switch {
+		case !dev.Health:
+			reason[common.CardNotHealth]++
+		case !device.CheckUUID(annos, dev.ID, AWSNeuronUseUUID, AWSNeuronNoUseUUID, neuron.CommonWord()):
+			reason[common.CardUUIDMismatch]++
+		case dev.Count <= dev.Used:
+			reason[common.CardTimeSlicingExhausted]++
+		case isMutex && dev.Used > 0:
+			reason[common.ExclusiveDeviceAllocateConflict]++
+		case totalCoresreq == 0 && dev.Used > 0, totalCoresreq > 0 && free == 0:
+			reason[common.CardInsufficientCore]++
+		default:
+			usable++
+			freeCores += free
+			if dev.Usedcores > 0 {
+				partlyUsed++
+			}
+		}
+	}
+	if usable >= nums && freeCores >= totalCoresreq {
+		// Enough devices and cores are free, so only their positions are wrong.
+		maps.DeleteFunc(reason, func(cause string, _ int) bool { return cause != common.CardUUIDMismatch })
+		reason[common.NumaNotFit]++
+		return reason
+	}
+	if freeCores < totalCoresreq && partlyUsed > 0 {
+		reason[common.CardInsufficientCore] += partlyUsed
+	}
+	if len(reason) == 0 {
+		reason[common.NumaNotFit]++
+	}
+	return reason
+}
+
 func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeinfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	k := request
 	originReq := k.Nums
@@ -554,12 +596,10 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 		k.Nums = deviceCount
 	}
 	if k.Nums > 1 {
-		uuidMismatches := 0
 		candidates := make([]*device.DeviceUsage, len(devices))
 		for i, candidate := range devices {
 			copy := candidate.DeepCopy()
 			if !device.CheckUUID(pod.GetAnnotations(), copy.ID, AWSNeuronUseUUID, AWSNeuronNoUseUUID, neuron.CommonWord()) {
-				uuidMismatches++
 				copy.Health = false
 				klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", copy.ID)
 			}
@@ -573,12 +613,9 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 			alloc, masks = graphSelect(candidates, int(k.Nums)+1, remainingCores)
 		}
 		if len(alloc) == 0 {
-			reason[common.NumaNotFit]++
-			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", k.Nums, "numa")
-			if uuidMismatches > 0 {
-				reason[common.CardUUIDMismatch] += uuidMismatches
-			}
-			return false, tmpDevs, common.GenReason(reason, len(devices))
+			failReason := common.GenReason(neuron.multiDeviceFailReasons(devices, pod.GetAnnotations(), isMutex, int(k.Nums), remainingCores), len(devices))
+			klog.V(5).InfoS("Multi-device allocation failed", "pod", klog.KObj(pod), "reason", failReason, "device", devices, "request nums", k.Nums)
+			return false, tmpDevs, failReason
 		}
 		for devIdx, dev := range alloc {
 			for _, val := range devices {
