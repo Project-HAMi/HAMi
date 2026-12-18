@@ -502,6 +502,7 @@ func fakeT4Handle(uuid string) (nvml.Device, nvml.Return) {
 		GetIndexFunc:      func() (int, nvml.Return) { return index, nvml.SUCCESS },
 		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
 		GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
+		GetMigModeFunc:    func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 		GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
 	}, nvml.SUCCESS
 }
