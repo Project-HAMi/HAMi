@@ -144,7 +144,7 @@ func AddDefaultResourcesToConfig(infolib info.Interface, nvmllib nvml.Interface,
 			}
 		}()
 
-		return devicelib.VisitMigProfiles(func(p device.MigProfile) error {
+		return nvidia.NewUsableDevices(nvmllib, devicelib).VisitMigProfiles(func(p device.MigProfile) error {
 			info := p.GetInfo()
 			if info.C != info.G {
 				return nil

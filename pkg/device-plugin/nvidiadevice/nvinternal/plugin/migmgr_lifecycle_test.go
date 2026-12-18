@@ -290,7 +290,7 @@ func TestDisableIdleGPUsTurnsOffMig(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
-	disabled, err := m.DisableIdleGPUs(1, nil)
+	disabled, err := m.DisableIdleGPUs(1, nil, nil)
 	if err != nil || len(disabled) != 1 || disabled[0] != 0 || setCalls != 1 {
 		t.Fatalf("DisableIdleGPUs = %v, %v, setCalls=%d", disabled, err, setCalls)
 	}
@@ -326,7 +326,7 @@ func TestDisableIdleGPUsRequiresReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
-	_, err := m.DisableIdleGPUs(1, nil)
+	_, err := m.DisableIdleGPUs(1, nil, nil)
 	if err == nil {
 		t.Fatal("expected pending-reset error")
 	}
@@ -357,7 +357,7 @@ func TestDisableIdleGPUsUnsupportedIsNoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
-	disabled, err := m.DisableIdleGPUs(1, nil)
+	disabled, err := m.DisableIdleGPUs(1, nil, nil)
 	if err != nil || len(disabled) != 1 || setCalls != 0 {
 		t.Fatalf("DisableIdleGPUs = %v, %v, setCalls=%d", disabled, err, setCalls)
 	}
@@ -384,7 +384,7 @@ func TestDisableIdleGPUsAlreadyPendingMatchesResetSentinel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
-	_, err := m.DisableIdleGPUs(1, nil)
+	_, err := m.DisableIdleGPUs(1, nil, nil)
 	if err == nil || setCalls != 0 {
 		t.Fatalf("DisableIdleGPUs = %v, setCalls=%d", err, setCalls)
 	}
@@ -418,7 +418,7 @@ func TestDisableIdleGPUsBusyMIGFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
-	_, err := m.DisableIdleGPUs(1, map[int]struct{}{0: {}})
+	_, err := m.DisableIdleGPUs(1, map[int]struct{}{0: {}}, nil)
 	if err == nil || !strings.Contains(err.Error(), "in use") || setCalls != 0 {
 		t.Fatalf("DisableIdleGPUs error = %v, setCalls=%d", err, setCalls)
 	}
