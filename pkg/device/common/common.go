@@ -52,6 +52,7 @@ const (
 	CardComputeUnitsExhausted         = "CardComputeUnitsExhausted"
 	CardInsufficientMemory            = "CardInsufficientMemory"
 	CardInsufficientCore              = "CardInsufficientCore"
+	CardMemoryProfileMismatch         = "CardMemoryProfileMismatch"
 	CardNotHealth                     = "CardNotHealth"
 	CardCordoned                      = "CardCordoned"
 	NumaNotFit                        = "NumaNotFit"
