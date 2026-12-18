@@ -22,9 +22,9 @@ var orderedMIGProfiles = []string{"1g", "2g", "3g", "4g", "6g", "7g", "8g"}
 // RestoreAllocations rebuilds manager state from the actual NVML GI/CI layout.
 // Active Pod allocations must be adopted before this call. Unknown instances
 // are preserved unless adoptExisting is explicitly enabled for a HAMi-exclusive
-// MIG layout. A GPU that is lost or needs a reset is skipped, unless no GPU
-// can be read. A failed MIG mode change still fails.
-func (m *MigInstanceManager) RestoreAllocations(deviceCount int, inUse map[int]struct{}, owned map[string]migOwnershipRecord, adoptExisting bool) error {
+// MIG layout. A GPU that is lost or needs a reset is skipped, unless it is in
+// served or no GPU can be read. A failed MIG mode change still fails.
+func (m *MigInstanceManager) RestoreAllocations(deviceCount int, inUse, served map[int]struct{}, owned map[string]migOwnershipRecord, adoptExisting bool) error {
 	done, err := m.beginOperation()
 	if err != nil {
 		return err
@@ -35,7 +35,7 @@ func (m *MigInstanceManager) RestoreAllocations(deviceCount int, inUse map[int]s
 	var skipErr error
 	for gpuIndex := 0; gpuIndex < deviceCount; gpuIndex++ {
 		err := m.restoreGPU(gpuIndex, inUse, owned, adoptExisting)
-		if isUnusableGPUError(err) {
+		if skippableGPU(err, gpuIndex, served) {
 			klog.Warningf("Skipping GPU %d during MIG recovery: %v", gpuIndex, err)
 			skipErr = err
 			continue
@@ -57,11 +57,13 @@ func (m *MigInstanceManager) restoreGPU(gpuIndex int, inUse map[int]struct{}, ow
 	lk := m.gpuLock(gpuIndex)
 	lk.Lock()
 	defer lk.Unlock()
-	_, busy := inUse[gpuIndex]
-	if !busy {
-		if err := m.ensureMigModeEnabled(gpuIndex); err != nil {
+	if _, busy := inUse[gpuIndex]; !busy {
+		// Reuse the checked handle: a new lookup could skip a GPU whose mode was just written.
+		dev, err := m.ensureMigModeEnabled(gpuIndex)
+		if err != nil || dev == nil {
 			return err
 		}
+		return m.restoreGPUAllocationsLocked(gpuIndex, dev, owned, adoptExisting, true)
 	}
 	dev, err := m.deviceHandleByIndex(gpuIndex)
 	if err != nil {
@@ -80,7 +82,7 @@ func (m *MigInstanceManager) restoreGPU(gpuIndex int, inUse map[int]struct{}, ow
 	if current != nvml.DEVICE_MIG_ENABLE {
 		return nil
 	}
-	return m.restoreGPUAllocationsLocked(gpuIndex, dev, owned, adoptExisting, !busy)
+	return m.restoreGPUAllocationsLocked(gpuIndex, dev, owned, adoptExisting, false)
 }
 
 func (m *MigInstanceManager) restoreGPUAllocationsLocked(gpuIndex int, dev nvml.Device, owned map[string]migOwnershipRecord, adoptExisting, allowOrphanCleanup bool) error {

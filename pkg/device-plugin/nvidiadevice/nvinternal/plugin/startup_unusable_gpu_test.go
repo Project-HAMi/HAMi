@@ -22,9 +22,13 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/rm"
 )
+
+// noServedGPUs is a resource map without full GPUs.
+var noServedGPUs = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return nil }}
 
 // unusableGPUFault describes how GPU 1 of four fails.
 type unusableGPUFault struct {
@@ -167,19 +171,19 @@ func TestRestoreAllocationsSkipsUnusableGPU(t *testing.T) {
 		"mig mode unknown":        {migMode: nvml.ERROR_UNKNOWN},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.NoError(t, unusableGPUManager(t, fault).RestoreAllocations(4, inUse, nil, false))
+			require.NoError(t, unusableGPUManager(t, fault).RestoreAllocations(4, inUse, nil, nil, false))
 		})
 	}
 }
 
 func TestRestoreAllocationsFailsOnOtherErrors(t *testing.T) {
 	inUse := map[int]struct{}{0: {}, 2: {}, 3: {}}
-	err := unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).RestoreAllocations(4, inUse, nil, false)
+	err := unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).RestoreAllocations(4, inUse, nil, nil, false)
 	require.ErrorContains(t, err, "gpu 1 get mig mode")
 }
 
 func TestRestoreAllocationsFailsWithoutUsableGPU(t *testing.T) {
-	err := unusableGPUManager(t, unusableGPUFault{handle: nvml.ERROR_GPU_IS_LOST}, 0, 1, 2, 3).RestoreAllocations(4, nil, nil, false)
+	err := unusableGPUManager(t, unusableGPUFault{handle: nvml.ERROR_GPU_IS_LOST}, 0, 1, 2, 3).RestoreAllocations(4, nil, nil, nil, false)
 	require.ErrorContains(t, err, "no usable GPU")
 }
 
@@ -191,6 +195,93 @@ func TestStartupWalksFailOnServedUnusableGPU(t *testing.T) {
 	require.ErrorContains(t, err, "gpu 1 get mig mode")
 	_, err = unusableGPUManager(t, fault).DisableIdleGPUs(4, nil, served)
 	require.ErrorContains(t, err, "gpu 1 get mig mode")
+	err = unusableGPUManager(t, fault).RestoreAllocations(4, map[int]struct{}{0: {}, 2: {}, 3: {}}, served, nil, false)
+	require.ErrorContains(t, err, "gpu 1 get mig mode")
+}
+
+func TestDisableIdleGPUsFailsWhenQueryFailsOnce(t *testing.T) {
+	// The first MIG mode query fails, a second one would succeed.
+	queries := 0
+	dev := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) {
+		queries++
+		if queries == 1 {
+			return 0, 0, nvml.ERROR_NO_PERMISSION
+		}
+		return nvml.DEVICE_MIG_DISABLE, nvml.DEVICE_MIG_DISABLE, nvml.SUCCESS
+	}}
+	manager := newMigInstanceManager(&nvmlmock.Interface{
+		InitFunc:                   func() nvml.Return { return nvml.SUCCESS },
+		ShutdownFunc:               func() nvml.Return { return nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) { return dev, nvml.SUCCESS },
+	})
+	require.NoError(t, manager.Init())
+	t.Cleanup(manager.Shutdown)
+	_, err := manager.DisableIdleGPUs(1, nil, nil)
+	require.ErrorContains(t, err, "gpu 0 get mig mode")
+}
+
+func TestRestoreAllocationsUsesHandleCheckedAfterSet(t *testing.T) {
+	// GPU 0 is idle: recovery enables MIG on it, and a third handle lookup
+	// would report it lost. GPU 1 is in use and has no MIG.
+	mode, gpu0Lookups := nvml.DEVICE_MIG_DISABLE, 0
+	devices := []*nvmlmock.Device{{
+		GetMigModeFunc: func() (int, int, nvml.Return) { return mode, mode, nvml.SUCCESS },
+		SetMigModeFunc: func(m int) (nvml.Return, nvml.Return) {
+			mode = m
+			return nvml.SUCCESS, nvml.SUCCESS
+		},
+		GetGpuInstanceProfileInfoFunc: func(int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+			return nvml.GpuInstanceProfileInfo{}, nvml.ERROR_NO_PERMISSION
+		},
+	}, {
+		GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
+	}}
+	manager := newMigInstanceManager(&nvmlmock.Interface{
+		InitFunc:     func() nvml.Return { return nvml.SUCCESS },
+		ShutdownFunc: func() nvml.Return { return nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+			if i == 0 {
+				gpu0Lookups++
+				if gpu0Lookups > 2 {
+					return nil, nvml.ERROR_GPU_IS_LOST
+				}
+			}
+			return devices[i], nvml.SUCCESS
+		},
+	})
+	require.NoError(t, manager.Init())
+	t.Cleanup(manager.Shutdown)
+	err := manager.RestoreAllocations(2, map[int]struct{}{1: {}}, nil, nil, false)
+	require.ErrorContains(t, err, "get GI profile 1g on gpu 0 during recovery")
+}
+
+func TestMIGStartupRestoreFailsOnServedUnusableGPU(t *testing.T) {
+	// GPU 0 is in the resource map and needs a reset. GPU 1 has no MIG.
+	devices := []*nvmlmock.Device{
+		{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_RESET_REQUIRED }},
+		{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED }},
+	}
+	for _, d := range devices {
+		d.GetComputeRunningProcessesFunc = func() ([]nvml.ProcessInfo, nvml.Return) { return nil, nvml.SUCCESS }
+		d.GetGraphicsRunningProcessesFunc = d.GetComputeRunningProcessesFunc
+	}
+	manager := newMigInstanceManager(&nvmlmock.Interface{
+		InitFunc:                   func() nvml.Return { return nvml.SUCCESS },
+		ShutdownFunc:               func() nvml.Return { return nvml.SUCCESS },
+		DeviceGetCountFunc:         func() (int, nvml.Return) { return len(devices), nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) { return devices[i], nvml.SUCCESS },
+	})
+	require.NoError(t, manager.Init())
+	t.Cleanup(manager.Shutdown)
+	noPods := func() ([]*corev1.Pod, error) { return nil, nil }
+	plugin := &NvidiaDevicePlugin{
+		migMgr: manager, migResetDeviceCount: 2,
+		rm:           &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return rm.Devices{"GPU-0": {Index: "0"}} }},
+		listNodePods: noPods, listLiveNodePods: noPods,
+	}
+	err := plugin.reconcileActiveMigAllocations()
+	require.ErrorContains(t, err, "gpu 0 get mig mode")
+	require.False(t, plugin.migPrimed)
 }
 
 func TestRestoreAllocationsFailsWhenCheckAfterSetFails(t *testing.T) {
@@ -223,7 +314,7 @@ func TestRestoreAllocationsFailsWhenCheckAfterSetFails(t *testing.T) {
 	})
 	require.NoError(t, manager.Init())
 	t.Cleanup(manager.Shutdown)
-	err := manager.RestoreAllocations(2, map[int]struct{}{1: {}}, nil, false)
+	err := manager.RestoreAllocations(2, map[int]struct{}{1: {}}, nil, nil, false)
 	require.ErrorContains(t, err, "gpu 0 verify mig mode after set")
 }
 

@@ -1750,7 +1750,7 @@ func TestDynamicMIGRecoveryWaitsForSnapshotAndRetriesPublication(t *testing.T) {
 	now := time.Now()
 	plugin := &NvidiaDevicePlugin{
 		confirmationNow: func() time.Time { return now },
-		operatingMode:   nvidia.MigMode, migMgr: manager,
+		operatingMode:   nvidia.MigMode, migMgr: manager, rm: noServedGPUs,
 		deviceListStrategies: strategies, cdiHandler: handler,
 		listNodePods: func() ([]*corev1.Pod, error) { return nil, nodepodinformer.ErrNotSynced },
 	}

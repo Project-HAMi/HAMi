@@ -224,7 +224,7 @@ func TestMigRecoveryAllowsPendingReservations(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodPending},
 	}
 	plugin := &NvidiaDevicePlugin{
-		migMgr: manager, migResetDeviceCount: 1,
+		migMgr: manager, migResetDeviceCount: 1, rm: noServedGPUs,
 		listNodePods: func() ([]*corev1.Pod, error) { return []*corev1.Pod{pod}, nil },
 	}
 	plugin.listLiveNodePods = plugin.listNodePods
@@ -254,7 +254,7 @@ func TestMigRecoveryRejectsInvalidRuntimeIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, _ := mockMigRecoveryDevice(t)
 			plugin := &NvidiaDevicePlugin{
-				migMgr: manager, migResetDeviceCount: 1,
+				migMgr: manager, migResetDeviceCount: 1, rm: noServedGPUs,
 				listNodePods: func() ([]*corev1.Pod, error) {
 					return []*corev1.Pod{{
 						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{nvidia.MigAllocationsAnnotation: tc.raw}},
@@ -333,7 +333,7 @@ func TestMigRecoveryRetriesRestoreAfterInformerSync(t *testing.T) {
 		GPUInstanceID: 1, ComputeInstanceID: 2,
 	}))
 	plugin := &NvidiaDevicePlugin{
-		migMgr: manager, migResetDeviceCount: 1,
+		migMgr: manager, migResetDeviceCount: 1, rm: noServedGPUs,
 		migOwnership: store,
 		listNodePods: func() ([]*corev1.Pod, error) {
 			if !synced {
@@ -358,8 +358,8 @@ func TestMigRecoveryRetriesRestoreAfterInformerSync(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.True(t, plugin.migPrimed)
-	// Once for busy detection and twice for restore mode checks; subsequent reconciles do neither.
-	require.Equal(t, 3, resets)
+	// Once for busy detection and once for the restore mode check; subsequent reconciles do neither.
+	require.Equal(t, 2, resets)
 	require.Zero(t, destroyedGI)
 	require.Zero(t, destroyedCI)
 	require.Equal(t, migInstanceIdle, manager.byAllocation[allocationKey(0, "1g.5gb", placement)].State)
@@ -529,7 +529,7 @@ func TestMIGCleanupRequiresLiveConfirmation(t *testing.T) {
 			manager, _ := mockMigRecoveryDevice(t)
 			key := allocationKey(0, "1g.5gb", nvml.GpuInstancePlacement{Start: 0, Size: 1})
 			manager.byAllocation[key] = &migInstance{MigUUID: "MIG-test"}
-			plugin := &NvidiaDevicePlugin{migMgr: manager, migPrimed: primed, migResetDeviceCount: 1,
+			plugin := &NvidiaDevicePlugin{migMgr: manager, migPrimed: primed, migResetDeviceCount: 1, rm: noServedGPUs,
 				listNodePods: func() ([]*corev1.Pod, error) { return nil, nil },
 			}
 			if configured {

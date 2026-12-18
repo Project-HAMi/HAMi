@@ -269,11 +269,12 @@ func (m *MigInstanceManager) DisableIdleGPUs(deviceCount int, inUse, served map[
 			klog.Warningf("Skipping GPU %d while disabling MIG: %v", gpuIndex, err)
 			continue
 		}
+		if err != nil {
+			lk.Unlock()
+			return disabled, err
+		}
 		if _, busy := inUse[gpuIndex]; busy {
 			lk.Unlock()
-			if err != nil {
-				return disabled, err
-			}
 			if enabled {
 				return disabled, fmt.Errorf("gpu %d is in use; cannot disable MIG", gpuIndex)
 			}
@@ -321,57 +322,57 @@ func (m *MigInstanceManager) deviceHandleByIndex(gpuIndex int) (nvml.Device, err
 // in non-MIG mode. No-op when MIG mode is unsupported (non-MIG cards) so the
 // caller can invoke it uniformly.
 //
-// SetMigMode may reset/unbind the device; callers must re-fetch the device
-// handle after this returns successfully before further NVML operations.
-func (m *MigInstanceManager) ensureMigModeEnabled(gpuIndex int) error {
+// It returns the device handle it verified, or nil when the card has no MIG.
+// SetMigMode may reset/unbind the device, so callers use the returned handle.
+func (m *MigInstanceManager) ensureMigModeEnabled(gpuIndex int) (nvml.Device, error) {
 	dev, err := m.deviceHandleByIndex(gpuIndex)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	curMode, pendingMode, ret := dev.GetMigMode()
 	if ret == nvml.ERROR_NOT_SUPPORTED {
-		return nil
+		return nil, nil
 	}
 	if ret != nvml.SUCCESS {
-		return &gpuQueryError{
+		return nil, &gpuQueryError{
 			msg: fmt.Sprintf("gpu %d get mig mode: %s", gpuIndex, nvml.ErrorString(ret)),
 			ret: ret,
 		}
 	}
 	if curMode == nvml.DEVICE_MIG_ENABLE {
 		if pendingMode == nvml.DEVICE_MIG_ENABLE {
-			return nil
+			return dev, nil
 		}
-		return errMigModePending(gpuIndex, "disable", curMode, pendingMode)
+		return nil, errMigModePending(gpuIndex, "disable", curMode, pendingMode)
 	}
 	if pendingMode == nvml.DEVICE_MIG_ENABLE {
-		return errMigModePending(gpuIndex, "enable", curMode, pendingMode)
+		return nil, errMigModePending(gpuIndex, "enable", curMode, pendingMode)
 	}
 
 	activation, ret := dev.SetMigMode(nvml.DEVICE_MIG_ENABLE)
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("gpu %d set mig mode: %s", gpuIndex, nvml.ErrorString(ret))
+		return nil, fmt.Errorf("gpu %d set mig mode: %s", gpuIndex, nvml.ErrorString(ret))
 	}
 	if activation != nvml.SUCCESS {
-		return errMigModeActivation(gpuIndex, "activate", activation)
+		return nil, errMigModeActivation(gpuIndex, "activate", activation)
 	}
 
 	// The mode was written, so a failed check must not look like a skippable GPU.
 	dev, err = m.deviceHandleByIndex(gpuIndex)
 	if err != nil {
-		return fmt.Errorf("gpu %d verify mig mode after set: %v", gpuIndex, err)
+		return nil, fmt.Errorf("gpu %d verify mig mode after set: %v", gpuIndex, err)
 	}
 	curMode, pendingMode, ret = dev.GetMigMode()
 	if ret != nvml.SUCCESS {
-		return fmt.Errorf("gpu %d verify mig mode after set: %s", gpuIndex, nvml.ErrorString(ret))
+		return nil, fmt.Errorf("gpu %d verify mig mode after set: %s", gpuIndex, nvml.ErrorString(ret))
 	}
 	if curMode == nvml.DEVICE_MIG_ENABLE {
-		return nil
+		return dev, nil
 	}
 	if pendingMode == nvml.DEVICE_MIG_ENABLE {
-		return errMigModePending(gpuIndex, "enable", curMode, pendingMode)
+		return nil, errMigModePending(gpuIndex, "enable", curMode, pendingMode)
 	}
-	return fmt.Errorf("gpu %d mig mode is not enabled after set (current=%d pending=%d)", gpuIndex, curMode, pendingMode)
+	return nil, fmt.Errorf("gpu %d mig mode is not enabled after set (current=%d pending=%d)", gpuIndex, curMode, pendingMode)
 }
 
 func (m *MigInstanceManager) migCurrentlyEnabled(gpuIndex int) (bool, error) {
@@ -632,7 +633,7 @@ func (m *MigInstanceManager) EnsureAllocation(gpuIndex int, profile string, plac
 	m.mu.Unlock()
 
 	result := migAllocationResult{}
-	if err := m.ensureMigModeEnabled(gpuIndex); err != nil {
+	if _, err := m.ensureMigModeEnabled(gpuIndex); err != nil {
 		return result, err
 	}
 	profileKey := profileSliceKey(profile)

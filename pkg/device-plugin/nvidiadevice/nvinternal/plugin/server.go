@@ -732,7 +732,7 @@ func (plugin *NvidiaDevicePlugin) reconcileActiveMigAllocationsLocked() error {
 				return fmt.Errorf("load dynamic MIG ownership: %w", err)
 			}
 		}
-		if err := plugin.migMgr.RestoreAllocations(plugin.migResetDeviceCount, inUse, owned, plugin.schedulerConfig.AdoptExistingMIGInstances); err != nil {
+		if err := plugin.migMgr.RestoreAllocations(plugin.migResetDeviceCount, inUse, plugin.servedGPUIndices(), owned, plugin.schedulerConfig.AdoptExistingMIGInstances); err != nil {
 			return fmt.Errorf("restore MIG instances during initialization: %w", err)
 		}
 		if err := plugin.persistTrackedMIGOwnership(); err != nil {
