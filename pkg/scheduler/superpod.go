@@ -352,13 +352,13 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
+		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
+			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
+			continue
+		}
 		var cordoned map[string]struct{}
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
-		}
-		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok && demand.cores > 0 {
-			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
-			continue
 		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
@@ -422,11 +422,14 @@ func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDe
 	}
 	var limit int64
 	for _, entry := range node.Devices.DeviceLists {
-		if entry == nil || entry.Device == nil || !entry.Device.Health || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
+		if entry == nil || entry.Device == nil || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
 			continue
 		}
-		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: entry.Device.DeepCopy()})
-		limit = saturatingAdd(limit, max(entry.Device.Count-entry.Device.Used, 0))
+		dev := entry.Device.DeepCopy()
+		if dev.Health {
+			limit = saturatingAdd(limit, max(dev.Count-dev.Used, 0))
+		}
+		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: dev})
 	}
 	limit = min(limit, max(hostFitLimit, 0))
 	if limit == 0 {
