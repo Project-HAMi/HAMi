@@ -174,11 +174,7 @@ func (dev *CambriconDevices) LockNode(n *corev1.Node, p *corev1.Pod) error {
 		if err != nil {
 			return fmt.Errorf("marshal node lock patch: %w", err)
 		}
-		// Record the lock before the patch is sent. A patch can be applied
-		// while its response is lost; the next attempt then reads this value
-		// back and reports the node as locked, and ReleaseNodeLock still
-		// removes the lock on the bind failure path instead of leaving it to
-		// expire.
+		// Record the lock before the patch: a lost response can still leave it applied.
 		st.owner, st.value = lockOwner(p), value
 		_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return err
