@@ -161,6 +161,11 @@ func TestServerPod_RefusesAnIncompletePlacement(t *testing.T) {
 		"bad port":    func(p *corev1.Pod) { p.Annotations[LupineServerAnno] = "10.0.0.5:0" },
 		"no cards":    func(p *corev1.Pod) { delete(p.Annotations, ServerDevicesAnno) },
 		"no alloc":    func(p *corev1.Pod) { delete(p.Annotations, AllocatedAnnos) },
+		// The card list must name the allocation's cards and nothing else:
+		// the server would otherwise expose a card no share limits.
+		"unallocated card": func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1,GPU-2,GPU-3" },
+		"missing card":     func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1" },
+		"repeated card":    func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1,GPU-1" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod := placedPod("uid-a")
@@ -168,6 +173,17 @@ func TestServerPod_RefusesAnIncompletePlacement(t *testing.T) {
 			_, err := serverPod("hami", pod, testServer)
 			assert.Assert(t, err != nil)
 		})
+	}
+	// Each wrong card list is reported for what it is.
+	for list, want := range map[string]string{
+		"GPU-1,GPU-2,GPU-3": `card "GPU-3" in hami.io/lupine-server-devices is not allocated to the pod`,
+		"GPU-1,GPU-1":       `card "GPU-1" is listed twice in hami.io/lupine-server-devices`,
+		"GPU-2":             "hami.io/lupine-server-devices does not list every card allocated to the pod",
+	} {
+		pod := placedPod("uid-a")
+		pod.Annotations[ServerDevicesAnno] = list
+		_, err := serverPod("hami", pod, testServer)
+		assert.Error(t, err, want)
 	}
 	_, err := serverPod("hami", placedPod("uid-a"), ServerConfig{})
 	assert.ErrorContains(t, err, "image")
@@ -312,6 +328,7 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 	live := placedPod("uid-a")
 	live.Spec.NodeName = ""
 	dev, c := serverScene(t, live)
+	placeAsFilter(dev, live)
 	cached := live.DeepCopy()
 	cached.Annotations[LupineServerAnno] = "10.0.0.5:14899"
 	assert.NilError(t, dev.StartServer(context.Background(), cached))
@@ -323,6 +340,48 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 
 	dev.StopServer(context.Background(), live)
 	assert.Equal(t, len(serverNames(t, c)), 0)
+}
+
+// placeAsFilter records the pod's server annotations the way Filter does when
+// it writes them.
+func placeAsFilter(dev *RemoteGPUDevices, pod *corev1.Pod) {
+	dev.pool.place(podKey(pod), placement{
+		allocation: pod.Annotations[AllocatedAnnos],
+		endpoint:   pod.Annotations[LupineServerAnno],
+		cards:      pod.Annotations[ServerDevicesAnno],
+	})
+}
+
+// A pod that skipped admission, in an excluded namespace or while the webhook
+// was down, can rewrite its annotations after Filter. Bind starts a server
+// only from what Filter wrote, so any change, or no Filter at all, starts
+// nothing.
+func TestStartServer_StartsOnlyWhatFilterWrote(t *testing.T) {
+	for name, tc := range map[string]struct {
+		anno, value string
+		noFilter    bool
+	}{
+		"allocation rewritten": {anno: AllocatedAnnos, value: device.EncodePodSingleDevice(device.PodSingleDevice{
+			{{UUID: "gpu-a/GPU-3", Type: RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100}},
+		})},
+		"endpoint rewritten":  {anno: LupineServerAnno, value: "10.0.0.5:14999"},
+		"card list rewritten": {anno: ServerDevicesAnno, value: "GPU-2,GPU-1"},
+		"never filtered":      {noFilter: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := placedPod("uid-a")
+			pod.Spec.NodeName = ""
+			if tc.anno != "" {
+				pod.Annotations[tc.anno] = tc.value
+			}
+			dev, c := serverScene(t, pod)
+			if !tc.noFilter {
+				placeAsFilter(dev, placedPod("uid-a"))
+			}
+			assert.Assert(t, dev.StartServer(context.Background(), pod) != nil)
+			assert.Equal(t, len(serverNames(t, c)), 0)
+		})
+	}
 }
 
 func TestStartServer_NeedsANamespace(t *testing.T) {
@@ -352,18 +411,20 @@ func TestReconcileServers(t *testing.T) {
 	abandoned.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * serverBindGrace))
 	orphan := mustServer(t, placedPod("deleted"))
 	done := mustServer(t, finished)
-
 	dev, c := serverScene(t, running, finished, pending, stale, moved, crashed,
 		old, failed, starting, abandoned, orphan, done)
 	dev.ReconcileServers(context.Background())
 
-	// The failed server is replaced under the same name.
-	want := []string{mustServer(t, running).Name, mustServer(t, moved).Name, starting.Name, failed.Name}
+	// The failed server is restarted under the same name. Neither the running
+	// client without a server nor the moved one gets a new server: only Bind
+	// starts one, so annotations a pod wrote itself never start a server.
+	want := []string{starting.Name, failed.Name}
 	sort.Strings(want)
 	assert.DeepEqual(t, serverNames(t, c), want)
 	replaced, err := c.CoreV1().Pods("hami").Get(context.Background(), failed.Name, metav1.GetOptions{})
 	assert.NilError(t, err)
 	assert.Equal(t, replaced.Status.Phase, corev1.PodPhase(""))
+	assert.DeepEqual(t, replaced.Spec, failed.Spec)
 
 	dev.ReconcileServers(context.Background())
 	assert.DeepEqual(t, serverNames(t, c), want)
@@ -382,4 +443,72 @@ func TestReconcileServers_KeepsServersWhenClientsCannotBeListed(t *testing.T) {
 	})
 	dev.ReconcileServers(context.Background())
 	assert.DeepEqual(t, serverNames(t, c), []string{server.Name})
+}
+
+// A server deleted while its client runs comes back from the copy Bind
+// started, with the same name and spec, and a later pass leaves it alone.
+func TestReconcileServers_RecreatesADeletedServer(t *testing.T) {
+	ctx := context.Background()
+	live := placedPod("uid-a")
+	live.Spec.NodeName = ""
+	dev, c := serverScene(t, live)
+	placeAsFilter(dev, live)
+	assert.NilError(t, dev.StartServer(ctx, live))
+	started := mustServer(t, live)
+
+	live.Spec.NodeName = "cpu-1"
+	_, err := c.CoreV1().Pods(live.Namespace).Update(ctx, live, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, started.Name, metav1.DeleteOptions{}))
+
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, started.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, again.Spec, started.Spec)
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, serverNames(t, c), []string{started.Name})
+}
+
+// After a scheduler restart the copy comes from the server as listed, so a
+// server deleted later still comes back.
+func TestReconcileServers_RecreatesADeletedServerAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	dev, c := serverScene(t, pod, server)
+
+	dev.ReconcileServers(ctx)
+	assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, server.Name, metav1.DeleteOptions{}))
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, again.Spec, server.Spec)
+}
+
+// A client whose annotations no longer name its server, or that finished,
+// gets nothing back, and its copy is dropped.
+func TestReconcileServers_DoesNotRecreateForAChangedOrFinishedClient(t *testing.T) {
+	ctx := context.Background()
+	changed := placedPod("changed")
+	finished := placedPod("finished")
+	changedServer, finishedServer := mustServer(t, changed), mustServer(t, finished)
+	dev, c := serverScene(t, changed, finished, changedServer, finishedServer)
+	dev.ReconcileServers(ctx)
+
+	changed.Annotations[LupineServerAnno] = "10.0.0.5:14999"
+	_, err := c.CoreV1().Pods(changed.Namespace).Update(ctx, changed, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	finished.Status.Phase = corev1.PodSucceeded
+	_, err = c.CoreV1().Pods(finished.Namespace).Update(ctx, finished, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	for _, name := range []string{changedServer.Name, finishedServer.Name} {
+		assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, name, metav1.DeleteOptions{}))
+	}
+
+	dev.ReconcileServers(ctx)
+	assert.Equal(t, len(serverNames(t, c)), 0)
+	for _, name := range []string{changedServer.Name, finishedServer.Name} {
+		_, ok := dev.startedServer(name)
+		assert.Assert(t, !ok, name)
+	}
 }

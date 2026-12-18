@@ -1800,6 +1800,8 @@ func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
 	} {
 		t.Run(key, func(t *testing.T) {
 			resp := admitPod(t, gpuPodWithAnnotations(map[string]string{key: "forged"}))
@@ -1908,6 +1910,8 @@ func TestPatchedAllocationAnnotationsDenied(t *testing.T) {
 		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
 	} {
 		t.Run(key, func(t *testing.T) {
 			oldPod := scheduledGPUPod("hami-scheduler", nil)
@@ -2490,6 +2494,49 @@ func TestWebhookAdmitsZeroDeviceCounts(t *testing.T) {
 			}
 			if resp := admitPod(t, pod); !resp.Allowed {
 				t.Fatalf("pod asking for zero %s was denied: %v", name, resp.Result)
+			}
+		})
+	}
+}
+
+// The hami.io/webhook=ignore label decides whether admission sees a pod. A pod
+// created with it can carry annotations the scheduler never wrote, so the
+// label may not be dropped; a pod given it later can rewrite its allocation in
+// updates admission no longer sees, so it may not be added either.
+func TestChangingWebhookSkipLabelDenied(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t, "system:serviceaccount:hami-system:hami-scheduler")
+	forged := map[string]string{remotegpu.ServerDevicesAnno: "GPU-1,GPU-2,GPU-3"}
+
+	labeled := func(annotations map[string]string, label bool) *corev1.Pod {
+		pod := scheduledGPUPod("hami-scheduler", annotations)
+		if label {
+			pod.Labels = map[string]string{"hami.io/webhook": "ignore"}
+		}
+		return pod
+	}
+
+	const tenant = "system:serviceaccount:team-b:builder"
+	for _, tc := range []struct {
+		name               string
+		annotations        map[string]string
+		oldLabel, newLabel bool
+		username           string
+		allowed            bool
+	}{
+		{name: "dropped with scheduler-owned annotations", annotations: forged, oldLabel: true, username: tenant},
+		{name: "added with scheduler-owned annotations", annotations: forged, newLabel: true, username: tenant},
+		{name: "dropped by a HAMi component", annotations: forged, oldLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "added by a HAMi component", annotations: forged, newLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "dropped without scheduler-owned annotations", oldLabel: true, username: tenant, allowed: true},
+		{name: "added without scheduler-owned annotations", newLabel: true, username: tenant, allowed: true},
+		{name: "kept", annotations: forged, oldLabel: true, newLabel: true, username: tenant, allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := labeled(tc.annotations, tc.oldLabel)
+			newPod := labeled(tc.annotations, tc.newLabel)
+			if resp := updatePod(t, oldPod, newPod, tc.username); resp.Allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
 			}
 		})
 	}

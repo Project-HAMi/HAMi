@@ -117,6 +117,12 @@ type RemoteGPUDevices struct {
 	// that has not moved is not re-registered for every node on every tick.
 	seenMu  sync.Mutex
 	seenRev map[string]uint64
+
+	// started holds, by name, each server Bind started, so a server deleted
+	// while its client runs can be created again from what Bind built rather
+	// than from the client's annotations.
+	startedMu sync.Mutex
+	started   map[string]*corev1.Pod
 }
 
 func InitRemoteGPUDevice(config RemoteGPUConfig) *RemoteGPUDevices {
@@ -361,6 +367,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod)); ok {
 			(*annoinput)[LupineServerAnno] = ep
 			(*annoinput)[ServerDevicesAnno] = strings.Join(physical, ",")
+			dev.pool.place(podKey(pod), placement{allocation: deviceStr, endpoint: ep, cards: (*annoinput)[ServerDevicesAnno]})
 			return *annoinput
 		}
 	}

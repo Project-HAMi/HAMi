@@ -47,6 +47,12 @@ import (
 
 const template = "Processing admission hook for pod %v/%v, UID: %v"
 
+// The chart keeps pods labeled hami.io/webhook=ignore out of this webhook.
+const (
+	webhookSkipLabel = "hami.io/webhook"
+	webhookSkipValue = "ignore"
+)
+
 type webhook struct {
 	decoder admission.Decoder
 }
@@ -235,6 +241,21 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 			return admission.Denied(err.Error())
 		}
 	}
+	// The skip label decides whether this webhook sees the pod at all.
+	// Kubernetes calls the webhook when either object matches its selector,
+	// so both changes are seen here. Dropping the label would let annotations
+	// that admission never checked through, and adding it would let the pod
+	// rewrite its allocation in later updates the webhook no longer sees.
+	if skipped, skips := oldPod.Labels[webhookSkipLabel] == webhookSkipValue, pod.Labels[webhookSkipLabel] == webhookSkipValue; skipped != skips {
+		if annotation, found := schedulerOwnedAnnotation(pod); found && !canWriteNodes(ctx, req.UserInfo) {
+			verb := "removed from"
+			if skips {
+				verb = "added to"
+			}
+			klog.Warningf(template+" - Denying update as %s changes %s on a pod carrying %s", pod.Namespace, pod.Name, pod.UID, req.UserInfo.Username, webhookSkipLabel, annotation)
+			return admission.Denied(fmt.Sprintf("label %s cannot be %s a pod carrying %s", webhookSkipLabel, verb, annotation))
+		}
+	}
 	annotation, changed := changedSchedulerOwnedAnnotation(oldPod, pod)
 	if !changed {
 		return admission.Allowed("no scheduler-owned annotation changed")
@@ -304,6 +325,10 @@ func schedulerOwnedAnnotationKeys() []string {
 		util.AssignedTimeAnnotations,
 		util.AllocationIDAnnotation,
 		nvidia.MigAllocationsAnnotation,
+		// A RemoteGPU pod's Lupine server is rebuilt from these, so a changed
+		// value would start it on another port or with other cards.
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
 	}
 	for _, perDevice := range []map[string]string{device.InRequestDevices, device.SupportDevices} {
 		for _, key := range perDevice {
