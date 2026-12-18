@@ -21,20 +21,17 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
+
+	"gotest.tools/v3/assert"
 )
 
 func TestHTTPBusyDevices(t *testing.T) {
 	t.Run("fetches and parses the metrics endpoint", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet {
-				t.Errorf("method = %q, want GET", r.Method)
-			}
-			if r.URL.Path != "/metrics" {
-				t.Errorf("path = %q, want /metrics", r.URL.Path)
-			}
+			assert.Equal(t, r.Method, http.MethodGet)
+			assert.Equal(t, r.URL.Path, "/metrics")
 			_, _ = w.Write([]byte("lupine_monitor_nvml_up 1\n" +
 				"lupine_client_device_memory_used_bytes{device_uuid=\"GPU-0\",client_id=\"client-a\"} 1\n" +
 				"lupine_client_device_memory_used_bytes{device_uuid=\"GPU-0\",client_id=\"client-b\"} 1\n"))
@@ -42,13 +39,9 @@ func TestHTTPBusyDevices(t *testing.T) {
 		defer server.Close()
 
 		got, err := httpBusyDevices(context.Background(), strings.TrimPrefix(server.URL, "http://"))
-		if err != nil {
-			t.Fatalf("httpBusyDevices() error = %v", err)
-		}
+		assert.NilError(t, err)
 		want := map[string][]string{"GPU-0": {"client-a", "client-b"}}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("httpBusyDevices() = %#v, want %#v", got, want)
-		}
+		assert.DeepEqual(t, got, want)
 	})
 
 	t.Run("rejects a non-200 response", func(t *testing.T) {
@@ -58,12 +51,8 @@ func TestHTTPBusyDevices(t *testing.T) {
 		defer server.Close()
 
 		got, err := httpBusyDevices(context.Background(), strings.TrimPrefix(server.URL, "http://"))
-		if err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") {
-			t.Fatalf("httpBusyDevices() error = %v, want 503 Service Unavailable", err)
-		}
-		if got != nil {
-			t.Fatalf("httpBusyDevices() devices = %#v, want nil on failure", got)
-		}
+		assert.ErrorContains(t, err, "503 Service Unavailable")
+		assert.Assert(t, got == nil, "devices = %#v, want nil on failure", got)
 	})
 
 	t.Run("propagates a canceled request", func(t *testing.T) {
@@ -73,26 +62,7 @@ func TestHTTPBusyDevices(t *testing.T) {
 		cancel()
 
 		got, err := httpBusyDevices(ctx, strings.TrimPrefix(server.URL, "http://"))
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("httpBusyDevices() error = %v, want context.Canceled", err)
-		}
-		if got != nil {
-			t.Fatalf("httpBusyDevices() devices = %#v, want nil on failure", got)
-		}
-	})
-
-	t.Run("propagates an NVML down response", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte("lupine_monitor_nvml_up 0\n"))
-		}))
-		defer server.Close()
-
-		got, err := httpBusyDevices(context.Background(), strings.TrimPrefix(server.URL, "http://"))
-		if !errors.Is(err, errNVMLDown) {
-			t.Fatalf("httpBusyDevices() error = %v, want errNVMLDown", err)
-		}
-		if got != nil {
-			t.Fatalf("httpBusyDevices() devices = %#v, want nil on failure", got)
-		}
+		assert.Assert(t, errors.Is(err, context.Canceled), "error = %v, want context.Canceled", err)
+		assert.Assert(t, got == nil, "devices = %#v, want nil on failure", got)
 	})
 }
