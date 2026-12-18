@@ -19,10 +19,14 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -465,6 +469,17 @@ func TestValidateMigAllocation(t *testing.T) {
 			wantErr:     "does not offer",
 		},
 		{
+			name:        "profile named by an older allowlist",
+			limits:      gpu("8000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.12gb", Placement: placement}},
+		},
+		{
+			name:        "older profile name too small for the request",
+			limits:      gpu("20000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.40gb", Placement: placement}},
+			wantErr:     "requests 20000 MB",
+		},
+		{
 			name:        "profile too small for the request",
 			limits:      gpu("20000"),
 			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.10gb", Placement: placement}},
@@ -712,4 +727,59 @@ func TestAllocate_PercentageCheckedAgainstAlignedDevice(t *testing.T) {
 	if !strings.Contains(err.Error(), "GPU-bbb") {
 		t.Errorf("error %q does not name the card the container got", err)
 	}
+}
+
+// The chart's default allowlist must give each NVML name its own profiles,
+// not those of a model whose name it contains, such as H20 inside H200.
+func TestChartMigAllowlistMatchesNVMLNames(t *testing.T) {
+	raw, err := os.ReadFile("../../../../../charts/hami/values.yaml")
+	require.NoError(t, err)
+	var values struct {
+		Devices struct {
+			Nvidia struct {
+				MigProfileAllowlist []device.AllowedMigProfiles `yaml:"migProfileAllowlist"`
+			} `yaml:"nvidia"`
+		} `yaml:"devices"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &values))
+	plugin := &NvidiaDevicePlugin{schedulerConfig: nvidia.NvidiaConfig{MigProfileAllowlist: values.Devices.Nvidia.MigProfileAllowlist}}
+	dev := &nvmlmock.Device{
+		GetGpuInstanceProfileInfoFunc: func(id int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+			return nvml.GpuInstanceProfileInfo{Id: uint32(id)}, nvml.SUCCESS
+		},
+		GetGpuInstancePossiblePlacementsFunc: func(*nvml.GpuInstanceProfileInfo) ([]nvml.GpuInstancePlacement, nvml.Return) {
+			return nil, nvml.SUCCESS
+		},
+	}
+	// want is the largest profile, which tells apart models whose smallest one is the same.
+	for name, want := range map[string]string{
+		"NVIDIA A30":                    "4g.24gb",
+		"NVIDIA A800 40GB Active":       "7g.40gb",
+		"NVIDIA A800-SXM4-40GB":         "7g.40gb",
+		"NVIDIA A800 80GB PCIe":         "7g.79gb",
+		"NVIDIA H100 NVL":               "7g.94gb",
+		"NVIDIA H100":                   "7g.94gb",
+		"NVIDIA H100 80GB HBM3":         "7g.80gb",
+		"NVIDIA H100 PCIe":              "7g.80gb",
+		"NVIDIA H800":                   "7g.80gb",
+		"NVIDIA H800 NVL":               "7g.94gb",
+		"NVIDIA GH200 480GB":            "7g.96gb",
+		"NVIDIA H100 on GH200":          "7g.96gb",
+		"NVIDIA GH200 144G HBM3e":       "7g.144gb",
+		"NVIDIA H200":                   "7g.141gb",
+		"NVIDIA H200 NVL":               "7g.141gb",
+		"NVIDIA H20":                    "7g.96gb",
+		"NVIDIA GB200":                  "7g.186gb",
+		"NVIDIA B200":                   "7g.180gb",
+		"NVIDIA GB300-252":              "7g.251gb",
+		"NVIDIA B300 SXM6 AC":           "7g.269gb",
+		"NVIDIA RTX PRO 5000 Blackwell": "2g.48gb",
+		"NVIDIA RTX PRO 4500 Blackwell": "2g.32gb",
+		"NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": "4g.96gb",
+	} {
+		profiles := plugin.discoverMigProfiles(dev, nvidia.NormalizeDeviceModel(name))
+		require.NotEmpty(t, profiles, name)
+		require.Equal(t, want, profiles[len(profiles)-1].Name, name)
+	}
+	require.Empty(t, plugin.discoverMigProfiles(dev, "NVIDIA RTX A3000 Laptop GPU"))
 }
