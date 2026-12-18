@@ -422,14 +422,16 @@ func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDe
 	}
 	var limit int64
 	for _, entry := range node.Devices.DeviceLists {
-		if entry == nil || entry.Device == nil || !entry.Device.Health || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
+		if entry == nil || entry.Device == nil || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
 			continue
 		}
-		if _, blocked := cordoned[entry.Device.ID]; blocked {
-			continue
+		dev := entry.Device.DeepCopy()
+		if _, blocked := cordoned[entry.Device.ID]; !entry.Device.Health || blocked {
+			dev.Health = false
+		} else {
+			limit = saturatingAdd(limit, max(dev.Count-dev.Used, 0))
 		}
-		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: entry.Device.DeepCopy()})
-		limit = saturatingAdd(limit, max(entry.Device.Count-entry.Device.Used, 0))
+		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: dev})
 	}
 	limit = min(limit, max(hostFitLimit, 0))
 	if limit == 0 {

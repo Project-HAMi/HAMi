@@ -431,3 +431,20 @@ func TestSuperpodNeuronWholeDeviceTwoDevices(t *testing.T) {
 	gotAfterPartial := s.countFittingPods(node, pod, requests, math.MaxInt64)
 	assert.Equal(t, int64(1), gotAfterPartial, "2-device node with 1 partially occupied device must fit 1 whole-device pod")
 }
+
+func TestSuperpodNeuronWholeDeviceUnhealthyAlignment(t *testing.T) {
+	backend := initSuperpodNeuronTestDevices(t)
+	node := makeNeuronSuperpodNode(t, backend, "neuron-node-8", 8, 16)
+	node.Devices.DeviceLists[0].Device.Health = false
+	node.Devices.DeviceLists[4].Device.Health = false
+
+	pod := makeNeuronWholeDevicePod("neuron-4dev-pod", 4)
+	requests, err := device.Resourcereqs(pod)
+	assert.NilError(t, err)
+
+	fit, _, _ := backend.Fit(getNodeResources(*node, awsneuron.AWSNeuronDevice), requests[0][awsneuron.AWSNeuronDevice], pod, node.NodeInfo, &device.PodDevices{})
+	assert.Assert(t, !fit, "real Fit must reject 4-device request when each aligned group has an unhealthy device")
+
+	got := (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64)
+	assert.Equal(t, int64(0), got, "capacity replay must preserve device positions so unhealthy devices break aligned 4-device groups")
+}
