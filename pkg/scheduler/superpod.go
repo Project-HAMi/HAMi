@@ -643,7 +643,8 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	usedStorageByNode := make(map[string]int64)
 	for _, assignment := range podsByKey {
 		usedPodsByNode[assignment.nodeName]++
-		used := resourcehelper.PodRequests(assignment.pod, resourcehelper.PodResourcesOptions{})
+		// A pending in-place downsize can leave more resources allocated than the spec requests.
+		used := resourcehelper.PodRequests(assignment.pod, resourcehelper.PodResourcesOptions{UseStatusResources: true})
 		if storageRequest > 0 {
 			usedStorageByNode[assignment.nodeName] = saturatingAdd(
 				usedStorageByNode[assignment.nodeName], used.StorageEphemeral().Value())

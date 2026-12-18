@@ -823,6 +823,28 @@ func TestHostResourceFitLimits(t *testing.T) {
 	assert.Equal(t, int64(3), limits["n1"])
 }
 
+func TestHostResourceFitLimitsPendingDownsize(t *testing.T) {
+	current := makeGPUPod("new", "default", "task-1", 1)
+	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	existing := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "default"},
+		Spec: corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{
+			Name: "worker", Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			},
+		}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "worker", AllocatedResources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
+		}}},
+	}
+	node := makeNodeWithLabels("n1", nil)
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	s := &Scheduler{podLister: newTestPodLister(t, existing)}
+	limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+	assert.NilError(t, err)
+	assert.Equal(t, int64(1), limits["n1"])
+}
+
 func TestHostResourceFitLimitsPodLifecycle(t *testing.T) {
 	now := metav1.Now()
 	for _, tc := range []struct {
