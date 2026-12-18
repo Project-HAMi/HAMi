@@ -199,6 +199,7 @@ func TestKunlunFitFailureReasons(t *testing.T) {
 		dev        device.Devices
 		devs       []*device.DeviceUsage
 		req        device.ContainerDeviceRequest
+		pod        *corev1.Pod
 		wantFit    bool
 		wantReason string
 	}{
@@ -258,9 +259,24 @@ func TestKunlunFitFailureReasons(t *testing.T) {
 			req:     device.ContainerDeviceRequest{Nums: 2, Type: KunlunGPUDevice},
 			wantFit: true,
 		},
+		{
+			name: "VXPU mutex policy with no-use uuid",
+			dev:  &KunlunVDevices{},
+			devs: eight(true, 1, 24576),
+			req:  device.ContainerDeviceRequest{Nums: 1, Memreq: 24576},
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+				NoUseUUIDAnno:                  "xpu-0",
+			}}},
+			wantReason: "1/8 " + common.CardUUIDMismatch + ", 7/8 " + common.ExclusiveDeviceAllocateConflict,
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			fit, _, reason := c.dev.Fit(c.devs, c.req, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+			pod := c.pod
+			if pod == nil {
+				pod = &corev1.Pod{}
+			}
+			fit, _, reason := c.dev.Fit(c.devs, c.req, pod, &device.NodeInfo{}, &device.PodDevices{})
 			assert.Equal(t, fit, c.wantFit)
 			assert.Equal(t, reason, c.wantReason)
 		})
