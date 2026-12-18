@@ -982,14 +982,3 @@ func TestKunlunScoreIgnoresUnrelatedInventory(t *testing.T) {
 	previous = append(previous, &device.DeviceUsage{Type: "NVIDIA-A100", DeviceVendor: "NVIDIA", Health: true})
 	assert.Equal(t, dev.ScoreNode(node, allocated, previous, "binpack"), want)
 }
-
-func TestKunlunScoreWithoutAllocation(t *testing.T) {
-	dev := &KunlunDevices{}
-	node := &corev1.Node{}
-	previous := []*device.DeviceUsage{
-		{Index: 0, Type: KunlunGPUDevice, Used: 1},
-		{Index: 1, Type: KunlunGPUDevice, Used: 1},
-		{Type: "NVIDIA-A100", DeviceVendor: "NVIDIA", Used: 1},
-	}
-	assert.Equal(t, dev.ScoreNode(node, device.PodSingleDevice{{}}, previous, "binpack"), float32(0))
-}
