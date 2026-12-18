@@ -22,6 +22,8 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/rm"
 )
 
 // unusableGPUFault describes how GPU 1 of four fails.
@@ -116,13 +118,13 @@ func TestNeedsMigDisableSkipsUnusableGPU(t *testing.T) {
 		"handle lost":             {handle: nvml.ERROR_GPU_IS_LOST},
 	} {
 		t.Run(name, func(t *testing.T) {
-			needsDisable, err := unusableGPUManager(t, fault).needsMigDisable(4)
+			needsDisable, err := unusableGPUManager(t, fault).needsMigDisable(4, nil)
 			require.NoError(t, err)
 			require.False(t, needsDisable)
 
 			// MIG on a healthy GPU is still reported.
 			fault.migEnabledGPU = 2
-			needsDisable, err = unusableGPUManager(t, fault).needsMigDisable(4)
+			needsDisable, err = unusableGPUManager(t, fault).needsMigDisable(4, nil)
 			require.NoError(t, err)
 			require.True(t, needsDisable)
 		})
@@ -130,29 +132,29 @@ func TestNeedsMigDisableSkipsUnusableGPU(t *testing.T) {
 }
 
 func TestNeedsMigDisableFailsOnOtherErrors(t *testing.T) {
-	_, err := unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).needsMigDisable(4)
+	_, err := unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).needsMigDisable(4, nil)
 	require.ErrorContains(t, err, "gpu 1 get mig mode")
 }
 
 func TestNeedsMigDisableFailsWithoutUsableGPU(t *testing.T) {
-	_, err := unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_RESET_REQUIRED}, 0, 1, 2, 3).needsMigDisable(4)
+	_, err := unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_RESET_REQUIRED}, 0, 1, 2, 3).needsMigDisable(4, nil)
 	require.ErrorContains(t, err, "no usable GPU")
 }
 
 func TestDisableIdleGPUsSkipsUnusableGPU(t *testing.T) {
 	fault := unusableGPUFault{migMode: nvml.ERROR_RESET_REQUIRED}
 
-	disabled, err := unusableGPUManager(t, fault).DisableIdleGPUs(4, nil)
+	disabled, err := unusableGPUManager(t, fault).DisableIdleGPUs(4, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 2, 3}, disabled)
 
 	// Allocation detection failed, so every GPU is treated as in use.
 	inUse := map[int]struct{}{0: {}, 1: {}, 2: {}, 3: {}}
-	disabled, err = unusableGPUManager(t, fault).DisableIdleGPUs(4, inUse)
+	disabled, err = unusableGPUManager(t, fault).DisableIdleGPUs(4, inUse, nil)
 	require.NoError(t, err)
 	require.Empty(t, disabled)
 
-	_, err = unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).DisableIdleGPUs(4, nil)
+	_, err = unusableGPUManager(t, unusableGPUFault{migMode: nvml.ERROR_NO_PERMISSION}).DisableIdleGPUs(4, nil, nil)
 	require.ErrorContains(t, err, "gpu 1 get mig mode")
 }
 
@@ -179,4 +181,57 @@ func TestRestoreAllocationsFailsOnOtherErrors(t *testing.T) {
 func TestRestoreAllocationsFailsWithoutUsableGPU(t *testing.T) {
 	err := unusableGPUManager(t, unusableGPUFault{handle: nvml.ERROR_GPU_IS_LOST}, 0, 1, 2, 3).RestoreAllocations(4, nil, nil, false)
 	require.ErrorContains(t, err, "no usable GPU")
+}
+
+func TestStartupWalksFailOnServedUnusableGPU(t *testing.T) {
+	// GPU 1 is in the resource map, so its MIG mode must be verified.
+	served := map[int]struct{}{0: {}, 1: {}, 2: {}, 3: {}}
+	fault := unusableGPUFault{migMode: nvml.ERROR_RESET_REQUIRED}
+	_, err := unusableGPUManager(t, fault).needsMigDisable(4, served)
+	require.ErrorContains(t, err, "gpu 1 get mig mode")
+	_, err = unusableGPUManager(t, fault).DisableIdleGPUs(4, nil, served)
+	require.ErrorContains(t, err, "gpu 1 get mig mode")
+}
+
+func TestRestoreAllocationsFailsWhenCheckAfterSetFails(t *testing.T) {
+	// GPU 0 is idle, so recovery enables MIG on it and then loses its handle.
+	// GPU 1 is in use and readable.
+	gpu0Lookups := 0
+	devices := []*nvmlmock.Device{{
+		GetMigModeFunc: func() (int, int, nvml.Return) {
+			return nvml.DEVICE_MIG_DISABLE, nvml.DEVICE_MIG_DISABLE, nvml.SUCCESS
+		},
+		SetMigModeFunc: func(int) (nvml.Return, nvml.Return) { return nvml.SUCCESS, nvml.SUCCESS },
+	}, {
+		GetMigModeFunc: func() (int, int, nvml.Return) {
+			return nvml.DEVICE_MIG_DISABLE, nvml.DEVICE_MIG_DISABLE, nvml.SUCCESS
+		},
+	}}
+	manager := newMigInstanceManager(&nvmlmock.Interface{
+		InitFunc:           func() nvml.Return { return nvml.SUCCESS },
+		ShutdownFunc:       func() nvml.Return { return nvml.SUCCESS },
+		DeviceGetCountFunc: func() (int, nvml.Return) { return len(devices), nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+			if i == 0 {
+				gpu0Lookups++
+				if gpu0Lookups > 1 {
+					return nil, nvml.ERROR_GPU_IS_LOST
+				}
+			}
+			return devices[i], nvml.SUCCESS
+		},
+	})
+	require.NoError(t, manager.Init())
+	t.Cleanup(manager.Shutdown)
+	err := manager.RestoreAllocations(2, map[int]struct{}{1: {}}, nil, false)
+	require.ErrorContains(t, err, "gpu 0 verify mig mode after set")
+}
+
+func TestApplyStartupMigModeFailsOnServedUnusableGPU(t *testing.T) {
+	dev := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_RESET_REQUIRED }}
+	p, _ := a100HamiCorePlugin(t, dev)
+	p.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return rm.Devices{"GPU-0": {Index: "0"}} }}
+	err := p.applyStartupMigMode(1, nil)
+	require.ErrorContains(t, err, "gpu 0 get mig mode")
+	require.NotContains(t, err.Error(), "no usable GPU")
 }
