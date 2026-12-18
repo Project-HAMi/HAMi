@@ -5084,4 +5084,27 @@ func TestGetNodesUsageCandidateAndAll(t *testing.T) {
 	assert.Equal(t, len(*all), 2)
 	assert.Equal(t, (*all)["node-0"].Devices.DeviceLists[0].Device.Used, int64(1))
 	assert.Equal(t, (*all)["node-1"].Devices.DeviceLists[0].Device.Used, int64(1))
+
+	// Adding unrelated pods must not cause additional per-pod snapshots.
+	allocations := func() float64 {
+		return testing.AllocsPerRun(5, func() {
+			_, _, _, err := s.getNodesUsage(&candidates, task)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	before := allocations()
+	for i := range 1000 {
+		id := "unrelated-" + strconv.Itoa(i)
+		s.podManager.AddPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: id, UID: types.UID(id),
+		}}, "node-1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{
+			UUID: "node-1-gpu-0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1,
+		}}}})
+	}
+	after := allocations()
+	if after > before+20 {
+		t.Fatalf("unrelated pods increased candidate allocations: before %.0f, after %.0f", before, after)
+	}
 }
