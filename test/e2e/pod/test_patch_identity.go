@@ -60,6 +60,7 @@ var _ = ginkgo.Describe("Pod annotation patch identity", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "patch-identity-" + utils.GetRandom(),
 				Namespace: utils.GPUNameSpace,
+				Labels:    utils.E2ERunLabels(),
 			},
 			Spec: corev1.PodSpec{
 				SchedulerName:                 "hami-e2e-unscheduled",

@@ -29,7 +29,6 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -89,19 +88,16 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 		}
 		fmt.Printf("Using AMD GPU node %s, GPU %s (%s, %d MiB, %d CUs, shared %d times)\n", nodeName, gpu.ID, gpu.Type, gpu.Devmem, gpu.Devcore, gpu.Count)
 
-		_, err = clientSet.CoreV1().Namespaces().Create(context.TODO(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-			Name:   namespace,
-			Labels: map[string]string{"pod-security.kubernetes.io/enforce": "privileged"},
+		labels := map[string]string{"pod-security.kubernetes.io/enforce": "privileged"}
+		maps.Copy(labels, utils.E2ERunLabels())
+		namespaces := clientSet.CoreV1().Namespaces()
+		_, err = namespaces.Create(context.TODO(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: namespace, Labels: labels,
 		}}, metav1.CreateOptions{})
-		if err != nil && !apierrors.IsAlreadyExists(err) {
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		}
-	})
-
-	ginkgo.AfterAll(func() {
-		if clientSet != nil && nodeName != "" {
-			_ = clientSet.CoreV1().Namespaces().Delete(context.TODO(), namespace, metav1.DeleteOptions{})
-		}
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(func() error {
+			return namespaces.Delete(context.TODO(), namespace, metav1.DeleteOptions{})
+		})
 	})
 
 	// newPod prints the environment the GPU shows up with and exits.

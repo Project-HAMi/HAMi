@@ -252,11 +252,32 @@ func (m *PodManager) ListPodsUID() ([]*corev1.Pod, error) {
 }
 
 func (m *PodManager) ListPodsInfo() []*PodInfo {
+	return m.ListPodsInfoForNodes(nil)
+}
+
+// ListPodsInfoForNodes snapshots only pods on the requested nodes. Nil selects
+// all nodes; a non-nil empty list selects none.
+func (m *PodManager) ListPodsInfoForNodes(nodes *[]string) []*PodInfo {
+	var selected map[string]struct{}
+	if nodes != nil {
+		selected = make(map[string]struct{}, len(*nodes))
+		for _, node := range *nodes {
+			selected[node] = struct{}{}
+		}
+	}
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
-	pods := make([]*PodInfo, 0, len(m.pods))
+	var pods []*PodInfo
+	if nodes == nil {
+		pods = make([]*PodInfo, 0, len(m.pods))
+	}
 	for _, pod := range m.pods {
+		if nodes != nil {
+			if _, ok := selected[pod.NodeID]; !ok {
+				continue
+			}
+		}
 		pods = append(pods, pod.Snapshot())
 		klog.V(5).InfoS("Pod info",
 			"pod", klog.KRef(pod.Namespace, pod.Name),

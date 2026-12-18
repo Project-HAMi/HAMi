@@ -58,6 +58,14 @@ func TestDynamicMIGRuntimeIdentity(t *testing.T) {
 	if _, _, ready := resolveDynamicMIGCandidate(c, registry); ready {
 		t.Fatal("pending runtime accepted")
 	}
+	pod.Annotations[nv.MigAllocationsAnnotation] = strings.Replace(raw, `"1g.5gb"`, `"1g.6gb"`, 1)
+	if devices, _, ready := resolveDynamicMIGCandidate(c, registry); !ready || devices[0].UUID != "MIG-real" {
+		t.Fatal("older name of a registered profile rejected")
+	}
+	pod.Annotations[nv.MigAllocationsAnnotation] = strings.Replace(raw, `"1g.5gb"`, `"2g.5gb"`, 1)
+	if _, _, ready := resolveDynamicMIGCandidate(c, registry); ready {
+		t.Fatal("profile with another slice count accepted")
+	}
 	pod.Annotations[nv.MigAllocationsAnnotation] = raw
 	c.devices[0].Usedmem = 9984
 	if _, _, ready := resolveDynamicMIGCandidate(c, registry); ready {

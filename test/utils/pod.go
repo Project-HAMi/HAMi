@@ -19,6 +19,7 @@ package utils
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -29,10 +30,22 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// E2ERunLabels scopes fallback cleanup to a single CI job attempt.
+func E2ERunLabels() map[string]string {
+	if run := os.Getenv("HAMI_E2E_RUN"); run != "" {
+		return map[string]string{
+			"hami.io/e2e-run":    run,
+			"hami.io/e2e-runner": "shared-gpu",
+		}
+	}
+	return nil
+}
+
 var Pod = &corev1.Pod{
 	ObjectMeta: metav1.ObjectMeta{
 		Name:      "gpu-pod",
 		Namespace: "default",
+		Labels:    E2ERunLabels(),
 	},
 	Spec: corev1.PodSpec{
 		Containers: []corev1.Container{

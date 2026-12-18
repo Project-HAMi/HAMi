@@ -66,3 +66,28 @@ func TestMutateAdmissionDoesNotDefaultCoresForZeroGPUCount(t *testing.T) {
 		t.Fatalf("GPU count = %d, want 0", req.Nums)
 	}
 }
+
+func TestRuntimeClassOnlyForPositiveGPUCount(t *testing.T) {
+	dev := &NvidiaGPUDevices{config: NvidiaConfig{ResourceCountName: "nvidia.com/gpu", ResourceCoreName: "nvidia.com/gpucores", ResourceMemoryName: "nvidia.com/gpumem", ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage", DefaultGPUNum: 1, RuntimeClassName: "nvidia"}}
+	for _, tc := range []struct {
+		name   string
+		limits corev1.ResourceList
+		want   bool
+	}{
+		{name: "zero count", limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0")}, want: false},
+		{name: "zero count with memory", limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0"), "nvidia.com/gpumem": resource.MustParse("1024")}, want: false},
+		{name: "one GPU", limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}, want: true},
+		{name: "memory only gets the default count", limits: corev1.ResourceList{"nvidia.com/gpumem": resource.MustParse("1024")}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctr := &corev1.Container{Resources: corev1.ResourceRequirements{Limits: tc.limits}}
+			pod := &corev1.Pod{}
+			if _, err := dev.MutateAdmission(ctr, pod); err != nil {
+				t.Fatalf("MutateAdmission: %v", err)
+			}
+			if got := pod.Spec.RuntimeClassName != nil; got != tc.want {
+				t.Fatalf("runtime class set = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

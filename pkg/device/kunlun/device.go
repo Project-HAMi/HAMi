@@ -178,7 +178,7 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 	prev := []int{}
 	for _, dev := range previous {
 		if !strings.Contains(dev.Type, KunlunGPUDevice) {
-			return 0
+			continue
 		}
 		if dev.Used > 0 {
 			prev = addidx(prev, int(dev.Index))
@@ -222,10 +222,37 @@ func (kl *KunlunDevices) Fit(devices []*device.DeviceUsage, request device.Conta
 
 	alloc := graghSelect(devices, request, fitFn)
 	if len(alloc) == 0 {
-		uuidMismatch := len(uuidMismatches)
-		if uuidMismatch > 0 {
+		eligible := 0
+		failures := make(map[string]int)
+		for _, d := range devices {
+			if _, bad := uuidMismatches[d.ID]; bad {
+				continue
+			}
+			if FitXPU(d, request) {
+				eligible++
+				continue
+			}
+			if !d.Health {
+				failures[common.CardNotHealth]++
+				klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", d.ID, "health", d.Health)
+				continue
+			}
+			failures[common.CardTimeSlicingExhausted]++
+			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
+		}
+		if uuidMismatch := len(uuidMismatches); uuidMismatch > 0 {
 			reason[common.CardUUIDMismatch] += uuidMismatch
+		}
+		if eligible >= int(request.Nums) {
+			// Enough cards fit on their own, so the failure is the topology.
+			reason[common.NumaNotFit]++
+			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", request.Nums, "numa")
 		} else {
+			for r, n := range failures {
+				reason[r] += n
+			}
+		}
+		if len(reason) == 0 {
 			reason[common.NumaNotFit]++
 			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", request.Nums, "numa")
 		}

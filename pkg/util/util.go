@@ -502,7 +502,7 @@ func SchedulerPolicyAnnotationError(pod *corev1.Pod) error {
 // defaultPolicy. An annotation that does not name a known policy is ignored
 // with a warning, so defaultPolicy stands.
 func GetGPUSchedulerPolicyByPod(defaultPolicy string, task *corev1.Pod) string {
-	// --gpu-scheduler-policy is a free-form string that nothing validates, so
+	// Startup validation of --gpu-scheduler-policy accepts padded tokens, so
 	// a padded cluster default reaches DeviceUsageList.Less the same way a
 	// padded annotation would.
 	userGPUPolicy := normalizeSchedulerPolicy(defaultPolicy)

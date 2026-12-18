@@ -1971,3 +1971,77 @@ func TestGetNodeDevicesEmptyInventory(t *testing.T) {
 	}})
 	assert.Assert(t, err != nil)
 }
+
+func TestHCUDevices_NodeCleanUp(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+	client.KubeClient = fake.NewClientset()
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "hygon-node-cleanup",
+			Annotations: map[string]string{
+				HandshakeAnnos: "Requesting_2026-01-01 00:00:00",
+				"keep":         "yes",
+			},
+		},
+	}
+	_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+	assert.NilError(t, err)
+
+	dev := &HCUDevices{}
+	assert.NilError(t, dev.NodeCleanUp(node.Name))
+
+	got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasHandshake := got.Annotations[HandshakeAnnos]
+	assert.Equal(t, hasHandshake, false)
+	assert.Equal(t, got.Annotations["keep"], "yes")
+}
+
+func TestIsHygonRequest(t *testing.T) {
+	tests := []struct {
+		input string
+		want  bool
+	}{
+		{input: "HCU", want: true},
+		{input: "hcu", want: true},
+		{input: "Hcu", want: true},
+		{input: "DCU", want: false},
+		{input: "NVIDIA", want: false},
+		{input: "", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			assert.Equal(t, IsHygonRequest(tt.input), tt.want)
+		})
+	}
+}
+
+func TestModelMatchesPrefixEdgeCases(t *testing.T) {
+	prevPrefix := configuredResourcePrefix
+	t.Cleanup(func() { configuredResourcePrefix = prevPrefix })
+
+	t.Run("empty configured prefix defaults to hcu", func(t *testing.T) {
+		configuredResourcePrefix = ""
+		assert.Equal(t, ModelMatchesPrefix("HCU-K100"), true)
+		assert.Equal(t, ModelMatchesPrefix("DCU-K100"), false)
+	})
+
+	t.Run("blank availableType returns false", func(t *testing.T) {
+		configuredResourcePrefix = "hcu"
+		assert.Equal(t, ModelMatchesPrefix(""), false)
+		assert.Equal(t, ModelMatchesPrefix("   "), false)
+	})
+
+	t.Run("legacy unprefixed models require valid token characters", func(t *testing.T) {
+		configuredResourcePrefix = "hcu"
+		assert.Equal(t, ModelMatchesPrefix("K100_AI"), true)
+		assert.Equal(t, ModelMatchesPrefix("Z100L"), true)
+		assert.Equal(t, ModelMatchesPrefix("K100-AI"), false)
+		assert.Equal(t, ModelMatchesPrefix("K100 AI"), false)
+		assert.Equal(t, ModelMatchesPrefix("MLU370"), false)
+		assert.Equal(t, hygonModelToken(""), false)
+	})
+}

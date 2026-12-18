@@ -36,7 +36,10 @@ import (
 	"github.com/Project-HAMi/HAMi/test/utils"
 )
 
-const cordonAnnotation = "hami.io/device-cordon"
+const (
+	cordonAnnotation = "hami.io/device-cordon"
+	recoveryKey      = "hami.io/e2e-cordon"
+)
 
 // vendor is one GPU backend that honors the cordon.
 type vendor struct {
@@ -55,12 +58,14 @@ var _ = ginkgo.Describe("device cordon", func() {
 	for _, v := range vendors {
 		ginkgo.Describe(v.name, ginkgo.Ordered, func() {
 			namespace := "hami-cordon-e2e-" + v.name
+			run := os.Getenv("HAMI_E2E_RUN")
+			sharedRunner := run != ""
 			var (
 				clientSet *kubernetes.Clientset
 				nodeName  string
 				ids       []string
 				// cordon value from before the run, put back at the end
-				previous string
+				previous *string
 			)
 
 			ginkgo.BeforeAll(func() {
@@ -75,7 +80,9 @@ var _ = ginkgo.Describe("device cordon", func() {
 						continue
 					}
 					nodeName = n.Name
-					previous = n.Annotations[cordonAnnotation]
+					if value, ok := n.Annotations[cordonAnnotation]; ok {
+						previous = &value
+					}
 					for _, d := range devices {
 						ids = append(ids, d.ID)
 					}
@@ -86,23 +93,48 @@ var _ = ginkgo.Describe("device cordon", func() {
 				}
 				fmt.Printf("Cordoning %s GPUs %v on node %s\n", v.name, ids, nodeName)
 
-				// a namespace left by a run that just ended may still be terminating
-				gomega.Eventually(func(g gomega.Gomega) {
-					_, err := clientSet.CoreV1().Namespaces().Create(context.TODO(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, metav1.CreateOptions{})
-					if !apierrors.IsAlreadyExists(err) {
-						g.Expect(err).NotTo(gomega.HaveOccurred())
-						return
+				meta := metav1.ObjectMeta{Name: namespace, Labels: utils.E2ERunLabels()}
+				namespaces := clientSet.CoreV1().Namespaces()
+				// Wait for deletion, then create our own namespace. Never adopt
+				// an existing namespace and delete someone else's workloads.
+				gomega.Eventually(func() bool {
+					ns, err := namespaces.Get(context.TODO(), namespace, metav1.GetOptions{})
+					if apierrors.IsNotFound(err) {
+						return true
 					}
-					ns, err := clientSet.CoreV1().Namespaces().Get(context.TODO(), namespace, metav1.GetOptions{})
-					g.Expect(err).NotTo(gomega.HaveOccurred())
-					g.Expect(ns.Status.Phase).NotTo(gomega.Equal(corev1.NamespaceTerminating))
-				}, 3*time.Minute, 2*time.Second).Should(gomega.Succeed())
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					if ns.Status.Phase != corev1.NamespaceTerminating {
+						gomega.StopTrying("refusing to reuse active namespace " + namespace).Now()
+					}
+					return false
+				}, 3*time.Minute, 2*time.Second).Should(gomega.BeTrue())
+				_, err = namespaces.Create(context.TODO(), &corev1.Namespace{ObjectMeta: meta}, metav1.CreateOptions{})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				ginkgo.DeferCleanup(func() {
-					// deferred, so a failed restore still drops the namespace
-					defer func() { _ = clientSet.CoreV1().Namespaces().Delete(context.TODO(), namespace, metav1.DeleteOptions{}) }()
-					cordon(clientSet, nodeName, previous)
+					err := namespaces.Delete(context.TODO(), namespace, metav1.DeleteOptions{})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				})
+				ginkgo.DeferCleanup(func() {
+					patchCordon(clientSet, nodeName, previous, nil, sharedRunner)
 				})
 			})
+
+			cordon := func(value string) {
+				var current *string
+				if value != "" {
+					current = &value
+				}
+				var recovery *string
+				if sharedRunner {
+					// The runner can kill Ginkgo before DeferCleanup. Record both
+					// values in the same patch as the change for the next lock holder.
+					raw, err := json.Marshal(map[string]any{"run": run, "previous": previous, "current": current})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					encoded := string(raw)
+					recovery = &encoded
+				}
+				patchCordon(clientSet, nodeName, current, recovery, sharedRunner)
+			}
 
 			// remove deletes a pod if it still exists.
 			remove := func(name string) {
@@ -197,17 +229,17 @@ var _ = ginkgo.Describe("device cordon", func() {
 			ginkgo.It("keeps pods off cordoned GPUs and back on uncordoned ones", func() {
 				// stray spaces, empty entries and an unknown id, like a hand-written value.
 				// place only counts a rejection that names every GPU as cordoned.
-				cordon(clientSet, nodeName, " "+strings.Join(ids, " , ,")+" ,not-a-gpu,")
+				cordon(" " + strings.Join(ids, " , ,") + " ,not-a-gpu,")
 				until("all-cordoned", rejected)
 
 				free := ids[len(ids)-1]
-				cordon(clientSet, nodeName, strings.Join(ids[:len(ids)-1], ","))
+				cordon(strings.Join(ids[:len(ids)-1], ","))
 				_, got := until("one-free", accepted)
 				gomega.Expect(got).To(gomega.HavePrefix(free + ","))
 			})
 
 			ginkgo.It("leaves a running pod alone when its GPU gets cordoned", func() {
-				cordon(clientSet, nodeName, "")
+				cordon("")
 				name, _ := until("running", accepted)
 				// read the allocation once the pod runs: a bind that waits for HAMi's
 				// node lock sends the pod through Filter again, which may pick another GPU
@@ -219,7 +251,7 @@ var _ = ginkgo.Describe("device cordon", func() {
 					before = p
 				}, 3*time.Minute, 2*time.Second).Should(gomega.Succeed())
 
-				cordon(clientSet, nodeName, strings.Join(ids, ","))
+				cordon(strings.Join(ids, ","))
 				until("next-to-running", rejected)
 				gomega.Consistently(func(g gomega.Gomega) {
 					p, err := clientSet.CoreV1().Pods(namespace).Get(context.TODO(), name, metav1.GetOptions{})
@@ -232,12 +264,12 @@ var _ = ginkgo.Describe("device cordon", func() {
 			})
 
 			ginkgo.It("keeps the cordon after the scheduler restarts", func() {
-				cordon(clientSet, nodeName, strings.Join(ids, ","))
+				cordon(strings.Join(ids, ","))
 				restartScheduler(clientSet)
 				until("restarted", rejected)
 
 				free := ids[0]
-				cordon(clientSet, nodeName, strings.Join(ids[1:], ","))
+				cordon(strings.Join(ids[1:], ","))
 				_, got := until("restarted-free", accepted)
 				gomega.Expect(got).To(gomega.HavePrefix(free + ","))
 			})
@@ -245,16 +277,14 @@ var _ = ginkgo.Describe("device cordon", func() {
 	}
 })
 
-// cordon sets the cordon annotation, or removes it when value is empty.
-func cordon(clientSet *kubernetes.Clientset, node, value string) {
-	encoded := "null"
-	if value != "" {
-		raw, err := json.Marshal(value)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		encoded = string(raw)
+func patchCordon(clientSet *kubernetes.Clientset, node string, value, recovery *string, sharedRunner bool) {
+	annotations := map[string]*string{cordonAnnotation: value}
+	if sharedRunner {
+		annotations[recoveryKey] = recovery
 	}
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%s}}}`, cordonAnnotation, encoded)
-	_, err := clientSet.CoreV1().Nodes().Patch(context.TODO(), node, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = clientSet.CoreV1().Nodes().Patch(context.TODO(), node, types.MergePatchType, patch, metav1.PatchOptions{})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 }
 

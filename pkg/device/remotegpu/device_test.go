@@ -735,7 +735,7 @@ func TestFit_ConcurrentRefreshKeepsHealthAndReservationsConsistent(t *testing.T)
 	unexpectedFits := 0
 	for range 10000 {
 		req := request(1, 0)
-		fit, _, _, _ := dev.tryFit(usage, []string{"gpu-a"}, req, []phasedRequest{{request: req}}, &corev1.Pod{}, nil)
+		fit, _, _, _ := dev.tryFit(usage, []string{"gpu-a"}, req, []phasedRequest{{request: req}}, &corev1.Pod{}, nil, nil)
 		if fit {
 			unexpectedFits++
 		}
@@ -1566,4 +1566,61 @@ func TestMutateAdmission_WiresTheVisibleCards(t *testing.T) {
 		}
 	}
 	assert.Equal(t, found, 1)
+}
+
+func TestFit_SkipsServerOverMemoryQuota(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory := RemoteGPUResourceCount, RemoteGPUResourceMemory
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		RemoteGPUResourceCount, RemoteGPUResourceMemory = oldCount, oldMemory
+	})
+	cfg := testConfig()
+	RemoteGPUResourceCount, RemoteGPUResourceMemory = cfg.ResourceCountName, cfg.ResourceMemoryName
+	dev := &RemoteGPUDevices{pool: newPool(cfg.DefaultPort)}
+	device.DevicesMap = map[string]device.Devices{RemoteGPUCommonWord: dev}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "remote-server-choice"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{requestingContainer("worker", 1, 0)}},
+	}
+	quota := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "memory", Namespace: pod.Namespace},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			corev1.ResourceName("requests." + RemoteGPUResourceMemory): resource.MustParse("40000"),
+		}},
+	}
+	qm := device.NewQuotaManager()
+	qm.AddQuota(quota)
+	t.Cleanup(func() {
+		qm.DelQuota(quota)
+		delete(qm.Quotas, pod.Namespace)
+	})
+
+	devices := []*device.DeviceUsage{card("gpu-a", "GPU-1", 80000), card("gpu-b", "GPU-2", 40000)}
+	devices[0].Count = 4
+	registerFitDevices(dev, devices)
+	req, err := dev.GenerateResourceRequests(&pod.Spec.Containers[0])
+	assert.NilError(t, err)
+	fit, allocated, reason := dev.Fit(devices, req, pod, nil, nil)
+	assert.Assert(t, fit, "expected gpu-b to fit: %s", reason)
+	got := allocated[RemoteGPUCommonWord]
+	assert.Equal(t, len(got), 1)
+	assert.Equal(t, got[0].UUID, devices[1].ID)
+	assert.Equal(t, got[0].Usedmem, int64(40000))
+	// A completed init container frees its share but pins the endpoint.
+	pinned := pod.DeepCopy()
+	pinned.Spec.InitContainers = []corev1.Container{requestingContainer("setup", 1, 2000)}
+	prior := device.PodDevices{RemoteGPUCommonWord: {{{UUID: devices[0].ID, Type: RemoteGPUCommonWord, Usedmem: 2000}}}}
+	fit, allocated, reason = dev.Fit(devices, req, pinned, nil, &prior)
+	assert.Assert(t, !fit && len(allocated) == 0, "must not switch servers: %v", allocated)
+	assert.Assert(t, strings.Contains(reason, common.ResourceQuotaNotFit), "reason: %s", reason)
+
+	// Neither server can satisfy the reduced quota.
+	lower := quota.DeepCopy()
+	lower.Spec.Hard[corev1.ResourceName("requests."+RemoteGPUResourceMemory)] = resource.MustParse("39999")
+	qm.UpdateQuota(quota, lower)
+	fit, allocated, reason = dev.Fit(devices, req, pod, nil, nil)
+	assert.Assert(t, !fit && len(allocated) == 0)
+	assert.Equal(t, common.ParseReason(reason)[common.ResourceQuotaNotFit], 2)
+	assert.Equal(t, (*qm.GetResourceQuota()[pod.Namespace])[RemoteGPUResourceMemory].Used, int64(0))
 }

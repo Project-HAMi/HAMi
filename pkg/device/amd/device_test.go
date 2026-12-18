@@ -988,6 +988,29 @@ func TestMutateAdmissionRuntimeClass(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Equal(t, "mine", *pod.Spec.RuntimeClassName)
 	})
+	t.Run("untouched for a zero GPU count", func(t *testing.T) {
+		pod := &corev1.Pod{}
+		ctr := &corev1.Container{Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"amd.com/gpu": resource.MustParse("0")},
+		}}
+		_, err := dev.MutateAdmission(ctr, pod)
+		assert.NilError(t, err)
+		assert.Assert(t, pod.Spec.RuntimeClassName == nil)
+	})
+	t.Run("untouched for a zero GPU count only in requests", func(t *testing.T) {
+		// The webhook copies the count into the limits, so the check there sees it.
+		memDev := InitAMDGPUDevice(AMDConfig{ResourceCountName: "amd.com/gpu",
+			ResourceMemoryName: "amd.com/gpumem", RuntimeClassName: "amd"})
+		pod := &corev1.Pod{}
+		ctr := &corev1.Container{Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{"amd.com/gpu": resource.MustParse("0")},
+			Limits:   corev1.ResourceList{"amd.com/gpumem": resource.MustParse("1024")},
+		}}
+		ok, err := memDev.MutateAdmission(ctr, pod)
+		assert.NilError(t, err)
+		assert.Equal(t, true, ok)
+		assert.Assert(t, pod.Spec.RuntimeClassName == nil)
+	})
 	t.Run("untouched without a GPU request", func(t *testing.T) {
 		pod := &corev1.Pod{}
 		ok, err := dev.MutateAdmission(&corev1.Container{}, pod)
@@ -1484,6 +1507,28 @@ func TestFitSkipsCordonedDevices(t *testing.T) {
 		ok, _, reason = dev.Fit(devices(), req, pod, n, &device.PodDevices{})
 		assert.Equal(t, true, ok, reason)
 	}
+}
+
+func TestFitRejectsCoreRequestWhenDeviceReportsNoCores(t *testing.T) {
+	dev := InitAMDGPUDevice(AMDConfig{})
+	devices := []*device.DeviceUsage{{ID: "gpu-0", Type: AMDDevice, Health: true, Count: 1, Totalmem: 1000}}
+	request := device.ContainerDeviceRequest{Type: AMDDevice, Nums: 1, Memreq: 100, Coresreq: 10}
+	ok, _, reason := dev.Fit(devices, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Equal(t, ok, false)
+	assert.Assert(t, strings.Contains(reason, common.CardInsufficientCore), "reason: %s", reason)
+}
+
+func TestRequestedCoresForPartialMemoryWithoutCoreLimit(t *testing.T) {
+	dev := &device.DeviceUsage{Totalmem: 1000, Totalcore: 80}
+	assert.Equal(t, requestedCores(dev, 500, 0), int64(0))
+}
+
+func TestScoringResourcesResolvesMemoryAndCores(t *testing.T) {
+	backend := InitAMDGPUDevice(AMDConfig{})
+	card := &device.DeviceUsage{Totalmem: 1000, Totalcore: 80}
+	memory, cores := backend.ScoringResources(card, device.ContainerDeviceRequest{MemPercentagereq: 25, Coresreq: 50})
+	assert.Equal(t, memory, int64(250))
+	assert.Equal(t, cores, int64(40))
 }
 
 func TestAMDDevices_LockAndReleaseNodeLock(t *testing.T) {
