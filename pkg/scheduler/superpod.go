@@ -352,13 +352,13 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
+		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
+			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
+			continue
+		}
 		var cordoned map[string]struct{}
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
-		}
-		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
-			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, cordoned, hostFitLimit))
-			continue
 		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
@@ -411,7 +411,7 @@ func (s *Scheduler) countFittingPods(
 // masks cannot be divided per card: placement can span cards and depends on
 // the identities and topology of the free cores. The first pod that does not
 // fit ends the count, so pods are placed on the copies without a rollback copy.
-func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, cordoned map[string]struct{}, hostFitLimit int64) int64 {
+func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
 	copyNode := &NodeUsage{
 		Node:     node.Node,
 		NodeInfo: node.NodeInfo,
@@ -426,9 +426,7 @@ func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDe
 			continue
 		}
 		dev := entry.Device.DeepCopy()
-		if _, blocked := cordoned[entry.Device.ID]; !entry.Device.Health || blocked {
-			dev.Health = false
-		} else {
+		if dev.Health {
 			limit = saturatingAdd(limit, max(dev.Count-dev.Used, 0))
 		}
 		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: dev})
