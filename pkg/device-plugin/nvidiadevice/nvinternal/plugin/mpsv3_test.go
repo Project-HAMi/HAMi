@@ -391,7 +391,8 @@ func TestMPSV3AllocationValidation(t *testing.T) {
 func TestMPSV3Response(t *testing.T) {
 	m, _ := testMPSV3(t)
 	plugin := newTestPlugin(t)
-	plugin.operatingMode = nvidia.MpsV3Mode
+	plugin.operatingMode = nvidia.CgroupMode
+	plugin.cgroupCompute = nvidia.CgroupComputeMPSV3
 	plugin.mpsV3 = m
 	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
 	plugin.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
@@ -418,7 +419,8 @@ func TestMPSV3Response(t *testing.T) {
 func TestMPSV3ResponseUnifiedMemoryCard(t *testing.T) {
 	m, _ := testMPSV3(t)
 	plugin := newTestPlugin(t)
-	plugin.operatingMode = nvidia.MpsV3Mode
+	plugin.operatingMode = nvidia.CgroupMode
+	plugin.cgroupCompute = nvidia.CgroupComputeMPSV3
 	plugin.mpsV3 = m
 	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
 	plugin.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
@@ -444,7 +446,8 @@ func TestMPSV3ResponseUnifiedMemoryCard(t *testing.T) {
 func TestAllocateMPSV3ExcludesHAMiCore(t *testing.T) {
 	setupInRequestDevices(t)
 	plugin := newTestPlugin(t)
-	plugin.operatingMode = nvidia.MpsV3Mode
+	plugin.operatingMode = nvidia.CgroupMode
+	plugin.cgroupCompute = nvidia.CgroupComputeMPSV3
 	plugin.mpsV3, _ = testMPSV3(t)
 	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
 	*plugin.config.Flags.Plugin.DeviceIDStrategy = "uuid"
@@ -702,17 +705,32 @@ func TestMPSV3NodeConfigOverride(t *testing.T) {
 	t.Setenv(util.NodeNameEnvName, "node1")
 	path := filepath.Join(t.TempDir(), "node.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"nodeconfig":[
-		{"name":"node1","operatingmode":"mps-v3","mpsv3":{"computeMode":"server-timeslice","timeslice":"long","timesliceYieldLevel":1}},
+		{"name":"node1","operatingmode":"cgroup","cgroup":{"computeMode":"mps-v3"},"mpsv3":{"computeMode":"server-timeslice","timeslice":"long","timesliceYieldLevel":1}},
 		{"name":"node1","mpsv3":{"computeMode":"namespace-cap"}}
 	]}`), 0600))
 	var config nvidia.NvidiaConfig
 	mode, err := readFromConfigFile(&config, path, nil)
 	require.NoError(t, err)
-	require.Equal(t, nvidia.MpsV3Mode, mode)
+	require.Equal(t, nvidia.CgroupMode, mode)
+	require.NotNil(t, config.Cgroup)
+	require.Equal(t, nvidia.CgroupComputeMPSV3, config.Cgroup.ComputeMode)
 	require.NotNil(t, config.MPSV3)
 	resolved, err := config.MPSV3.Resolve()
 	require.NoError(t, err)
 	require.Equal(t, nvidia.MPSV3NodeConfig{ComputeMode: nvidia.MPSV3NamespaceCap}, resolved)
+}
+
+func TestUnknownOperatingMode(t *testing.T) {
+	for _, mode := range []string{"mps-v3", "quota"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(util.NodeNameEnvName, "node1")
+			path := filepath.Join(t.TempDir(), "node.json")
+			require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(`{"nodeconfig":[{"name":"node1","operatingmode":%q}]}`, mode)), 0600))
+			var config nvidia.NvidiaConfig
+			_, err := readFromConfigFile(&config, path, nil)
+			require.ErrorContains(t, err, fmt.Sprintf("unknown operatingmode %q", mode))
+		})
+	}
 }
 
 func TestMPSV3BorrowingAndBindingDrift(t *testing.T) {

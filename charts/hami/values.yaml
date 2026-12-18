@@ -399,7 +399,10 @@ devicePlugin:
   # JSON field in `nodeConfiguration.config` overrides this setting for matching nodes.
   reportNodeCapacity: false
   nodeConfiguration:
-    # operatingmode is per-node: "hami-core", "mig", "mps-v3", or "remote".
+    # operatingmode is per-node: "hami-core", "mig", "cgroup", or "remote".
+    # cgroup needs driver r620 or newer. An older driver is logged as an error and fails device-plugin
+    # startup. Set `cgroup.fallbackToHamiCore: true` to register hami-core instead, labeled
+    # hami.io/cgroup-fallback.
     # "remote" makes this node a Lupine GPU server; the plugin applies
     # hami.io/lupine-server (empty value = devices.remotegpu.defaultPort).
     # -- JSON content for the generated device plugin ConfigMap key `config.json`; ignored when
@@ -412,10 +415,19 @@ devicePlugin:
     # Selected entries apply in list order; later overrides take precedence. For per-node resource
     # settings, null, zero, or false does not replace an existing non-zero or true value. Empty
     # `operatingmode` and `filterdevices` values are ignored. Entries with both or neither of `name` and
-    # `nodelabelselector`, or with an empty or invalid label selector, are skipped. For
-    # `operatingmode: mps-v3`, `mpsv3.computeMode` defaults to `namespace-cap`.
-    # `server-timeslice` also accepts `mpsv3.timeslice` (default, short, medium, long)
-    # and optional `mpsv3.timesliceYieldLevel` (1 or 2). Each `mpsv3` object replaces the previous one.
+    # `nodelabelselector`, or with an empty or invalid label selector, are skipped.
+    # `operatingmode: cgroup` applies a hard GPU memory limit through CDI, never mounts libvgpu, and requires
+    # NVIDIA driver r620 or newer and exclusively CDI strategies. It defaults to `cgroup.computeMode: time-slicing`, which starts no MPS server:
+    # every task submits work to the GPU directly, and `nvidia.com/gpucores` is not enforced.
+    # Set `cgroup.computeMode: mps-v3` to run tasks through MPS servers of a host-managed MPS v3 daemon
+    # (`devicePlugin.mpsV3.enabled`). The MPS servers share the GPU by space or by time,
+    # selected by `mpsv3.computeMode`. `namespace-cap` (default) shares by space: each GPU container is capped to the
+    # SM share in `nvidia.com/gpucores`, and the GPU must be in EXCLUSIVE_PROCESS compute mode.
+    # `server-timeslice` shares by time: each GPU container gets its own MPS server weighted by `nvidia.com/gpucores`,
+    # and the GPU must be in DEFAULT compute mode. It also accepts `mpsv3.timeslice` (default, short,
+    # medium, long) for the slice length and optional `mpsv3.timesliceYieldLevel` (1 or 2).
+    # Each `cgroup` and `mpsv3` object replaces the previous one. For example,
+    # `{"name":"gpu-node","operatingmode":"cgroup","devicememoryscaling":1,"devicecorescaling":1,"cgroup":{"computeMode":"mps-v3"},"mpsv3":{"computeMode":"namespace-cap"}}`.
     # @default -- Example node configuration; see [values.yaml](values.yaml).
     config: |
       {
@@ -456,8 +468,8 @@ devicePlugin:
   # `cdi-annotations`, or `cdi-cri`. CDI strategies require a CDI-capable runtime; `cdi-cri` also requires
   # kubelet/CRI support for CDI devices.
   deviceListStrategy: "envvar"
-  # -- Connection to a host-managed MPS v3 daemon. Select operatingmode: mps-v3 in nodeConfiguration.
-  # Requires exclusively CDI strategies, Toolkit >=1.20.1, NVIDIA driver branch r620, and cgroup v2.
+  # -- Connection to a host-managed MPS v3 daemon. Select operatingmode: cgroup with cgroup.computeMode: mps-v3 in nodeConfiguration.
+  # Requires exclusively CDI strategies, Toolkit >=1.20.1, NVIDIA driver branch r620 or newer, and cgroup v2.
   mpsV3:
     # -- Enable device-plugin integration with a host-managed MPS v3 daemon.
     enabled: false

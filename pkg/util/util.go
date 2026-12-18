@@ -351,6 +351,11 @@ func PatchNodeLabelsWithContext(ctx context.Context, node *corev1.Node, labels m
 
 // RemoveNodeLabels deletes the named labels from the node via a merge patch.
 func RemoveNodeLabels(node *corev1.Node, labelKeys ...string) error {
+	return RemoveNodeLabelsWithContext(context.Background(), node, labelKeys...)
+}
+
+// RemoveNodeLabelsWithContext allows callers to cancel a label removal on shutdown.
+func RemoveNodeLabelsWithContext(ctx context.Context, node *corev1.Node, labelKeys ...string) error {
 	if node == nil {
 		return fmt.Errorf("node is nil")
 	}
@@ -372,7 +377,7 @@ func RemoveNodeLabels(node *corev1.Node, labelKeys ...string) error {
 		return fmt.Errorf("kubernetes client is not initialized")
 	}
 	_, err = c.CoreV1().Nodes().
-		Patch(context.Background(), node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
+		Patch(ctx, node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
 	if err != nil {
 		klog.InfoS("remove node labels failed", "node", node.Name, "labelKeys", labelKeys, "err", err)
 	}

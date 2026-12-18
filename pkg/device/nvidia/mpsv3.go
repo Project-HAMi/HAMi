@@ -39,8 +39,8 @@ const (
 	MPSV3SMMaxChunksAnnotation = "hami.io/mps-sm-max-chunks"
 )
 
-func requestsMPSV3(annotations map[string]string) bool {
-	if MatchesOperatingMode(annotations[AllocateMode], MpsV3Mode) {
+func requestsCgroupBackend(annotations map[string]string) bool {
+	if MatchesOperatingMode(annotations[AllocateMode], CgroupMode) {
 		return true
 	}
 	for _, key := range []string{MPSV3ComputeModeAnnotation, MPSV3SMCountAnnotation, MPSV3SMShareableAnnotation, MPSV3SMMaxChunksAnnotation} {
@@ -218,7 +218,7 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 	if err != nil {
 		return 0, false
 	}
-	if dev.Mode != MpsV3Mode {
+	if !UsesMPSV3Compute(dev) {
 		_, optedIn := pod.Annotations[MPSV3ComputeModeAnnotation]
 		return cores, sms == 0 && !optedIn
 	}
