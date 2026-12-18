@@ -355,6 +355,12 @@ func (s *Scheduler) countFittingPods(
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
+		coresPerSlot := ceilDiv(demand.cores, demand.slots)
+		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok && coresPerSlot == 0 {
+			fittingPods = min(fittingPods, countCoreMaskDevicePods(
+				node, pod, resourceRequests, deviceType, cordoned, min(fittingPods, max(hostFitLimit, 0))))
+			continue
+		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
 		for _, ds := range node.Devices.DeviceLists {
@@ -386,7 +392,6 @@ func (s *Scheduler) countFittingPods(
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
-			coresPerSlot := ceilDiv(demand.cores, demand.slots)
 			if coresPerSlot > 0 {
 				usedCores := usage.Usedcores
 				if accounting, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
@@ -404,6 +409,58 @@ func (s *Scheduler) countFittingPods(
 			deviceCapacities, availableSlots, demand.slots, demand.minDevices))
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
+}
+
+func countCoreMaskDevicePods(
+	node *NodeUsage,
+	pod *corev1.Pod,
+	resourceRequests device.PodDeviceRequests,
+	deviceType string,
+	cordoned map[string]struct{},
+	maxPods int64,
+) int64 {
+	if maxPods <= 0 {
+		return 0
+	}
+	typeRequests := make([]device.ContainerDeviceRequests, 0, len(resourceRequests))
+	for _, containerReqs := range resourceRequests {
+		req, ok := containerReqs[deviceType]
+		if !ok {
+			continue
+		}
+		typeRequests = append(typeRequests, device.ContainerDeviceRequests{
+			deviceType: req,
+		})
+	}
+	if len(typeRequests) == 0 {
+		return 0
+	}
+
+	simNode := node.DeepCopy()
+	for _, ds := range simNode.Devices.DeviceLists {
+		if ds == nil || ds.Device == nil {
+			continue
+		}
+		if ds.Device.DeviceVendor == deviceType && deviceTypeMatches(ds.Device.Type, deviceType) {
+			if _, blocked := cordoned[ds.Device.ID]; blocked {
+				ds.Device.Health = false
+			}
+		}
+	}
+
+	weights := util.DefaultDeviceScoringWeights()
+	var fitted int64
+	for fitted < maxPods {
+		devinput := make(device.PodDevices)
+		for _, req := range typeRequests {
+			fit, _ := fitInDevices(simNode, req, pod, simNode.NodeInfo, &devinput, weights)
+			if !fit {
+				return fitted
+			}
+		}
+		fitted++
+	}
+	return fitted
 }
 
 func countPodsWithDistinctDevices(deviceCapacities []int64, totalSlots, slotsPerPod, minDevicesPerPod int64) int64 {
