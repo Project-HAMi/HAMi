@@ -35,6 +35,7 @@ jobs:
       HAMI_VERSION: ${{ inputs.ref }}
       TARGET_NODE: ${{ vars.MIG_TARGET_NODE }}
       MIG_TEST_TYPE: ${{ inputs.type }}
+      HAMI_E2E_RUN: ${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
     steps:
       - name: checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -88,7 +89,7 @@ jobs:
           fi
 
       - name: cleanup e2e env
-        if: always()
+        if: always() && steps.acquire_lock.outcome == 'success'
         run: |
           echo "Cleaning up HAMi deployment..."
           helm uninstall hami -n hami-system --kubeconfig "${KUBE_CONF:-${HOME}/.kube/config}" 2>/dev/null || true

@@ -389,7 +389,7 @@ func newPolicyFixture(cluster *policyCluster) *policyFixture {
 	client := cluster.client
 	namespace := fmt.Sprintf("%s%s", policyTestNamespacePrefix, utils.GetRandom())
 	_, err := client.CoreV1().Namespaces().Create(context.Background(), &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: namespace, Labels: utils.E2ERunLabels()},
 	}, metav1.CreateOptions{})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
