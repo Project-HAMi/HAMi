@@ -198,6 +198,24 @@ func (g MPSV3Geometry) Percent(sms int64) (int64, error) {
 	return (sms*100 + g.SMs - 1) / g.SMs, nil
 }
 
+// reservedSMs returns the largest partition on g that is charged percent, so a
+// recorded charge never counts fewer SMs than its partition holds.
+func (g MPSV3Geometry) reservedSMs(percent int64) (int64, bool) {
+	for sms := g.SMs; sms > 0; sms-- {
+		p, err := g.Percent(sms)
+		if err != nil {
+			continue
+		}
+		if p == percent {
+			return sms, true
+		}
+		if p < percent {
+			break
+		}
+	}
+	return 0, false
+}
+
 func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	var g MPSV3Geometry
 	data, err := json.Marshal(info[MPSV3GeometryKey])
@@ -310,16 +328,26 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 	if err != nil {
 		return false, true
 	}
+	// Placed partitions are counted from their recorded charge, because the SM
+	// annotation of a running Pod can still be changed.
 	used := sms
-	count := func(sets device.PodSingleDevice, each int64) {
+	add := func(sets device.PodSingleDevice) bool {
 		for _, set := range sets {
-			if slices.ContainsFunc(set, func(d device.ContainerDevice) bool { return d.UUID == dev.ID }) {
-				used += each
+			for _, d := range set {
+				if d.UUID != dev.ID {
+					continue
+				}
+				reserved, ok := g.reservedSMs(d.Usedcores)
+				if !ok {
+					return false
+				}
+				used += reserved
 			}
 		}
+		return true
 	}
-	if allocated != nil {
-		count((*allocated)[NvidiaGPUDevice], sms)
+	if allocated != nil && !add((*allocated)[NvidiaGPUDevice]) {
+		return false, true
 	}
 	for _, p := range dev.PodInfos {
 		if p == nil || p.Pod == nil {
@@ -329,15 +357,10 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 		if pod.UID != "" && p.UID == pod.UID {
 			continue
 		}
-		other, err := MPSV3RequestedSMs(p.Annotations)
-		if err != nil {
-			return false, true
-		}
 		sets, err := mpsV3PodGPUSet(p)
-		if err != nil {
+		if err != nil || !add(sets) {
 			return false, true
 		}
-		count(sets, other)
 	}
 	return used <= g.SMs, true
 }

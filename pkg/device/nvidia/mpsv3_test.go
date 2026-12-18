@@ -625,17 +625,54 @@ func TestMPSV3StaticSMsFitSkipsRefittedPod(t *testing.T) {
 	dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
 	annotations := map[string]string{MPSV3SMCountAnnotation: "8"}
 	for range 7 {
-		raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID}}}}
+		raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}}}
 		dev.PodInfos = append(dev.PodInfos, &device.PodInfo{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}, RawDevices: raw})
 	}
 	// During a NUMA refit the Pod's own reservation is still listed, and its
 	// other container comes in again as allocated.
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "refitted", Annotations: annotations}}
-	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID}}, {{UUID: dev.ID}}}}
+	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}, {{UUID: dev.ID, Usedcores: 12}}}}
 	dev.PodInfos = append(dev.PodInfos, &device.PodInfo{Pod: pod, RawDevices: raw})
-	allocated := &device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID}}}}
+	allocated := &device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}}}
 
 	fits, static := mpsV3StaticSMsFit(pod, dev, allocated)
 	require.True(t, static)
 	require.True(t, fits, "7 other Pods use 56 SMs and the refitted Pod 16 of the 72")
+}
+
+func TestMPSV3StaticSMsFitUsesRecordedCharge(t *testing.T) {
+	dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+	// A Pod holds a 64-SM partition (charge 89), then its SM annotation is changed to 8.
+	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
+	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: 89}}}}
+	dev.PodInfos = []*device.PodInfo{{Pod: running, RawDevices: raw, Devices: raw}}
+	dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, 89
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "16"}}}
+	req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
+	ok, _, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, nil)
+	require.False(t, ok, "64 + 16 SMs do not fit in 72")
+	require.Contains(t, reason, common.CardInsufficientCore)
+}
+
+func TestMPSV3ReservedSMs(t *testing.T) {
+	for _, tc := range []struct {
+		geometry MPSV3Geometry
+		percent  int64
+		sms      int64
+		ok       bool
+	}{
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 12, sms: 8, ok: true},
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 89, sms: 64, ok: true},
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 100, sms: 72, ok: true},
+		{geometry: MPSV3Geometry{SMs: 34, Chunk: 2}, percent: 6, sms: 2, ok: true},
+		// No partition on this GPU is charged 1.
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 1},
+		// 4 and 5 SMs are both charged 4, so the larger one is counted.
+		{geometry: MPSV3Geometry{SMs: 132, Chunk: 1}, percent: 4, sms: 5, ok: true},
+	} {
+		sms, ok := tc.geometry.reservedSMs(tc.percent)
+		require.Equal(t, tc.ok, ok, "%+v charged %d", tc.geometry, tc.percent)
+		require.Equal(t, tc.sms, sms, "%+v charged %d", tc.geometry, tc.percent)
+	}
 }
