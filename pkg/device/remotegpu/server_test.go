@@ -444,3 +444,71 @@ func TestReconcileServers_KeepsServersWhenClientsCannotBeListed(t *testing.T) {
 	dev.ReconcileServers(context.Background())
 	assert.DeepEqual(t, serverNames(t, c), []string{server.Name})
 }
+
+// A server deleted while its client runs comes back from the copy Bind
+// started, with the same name and spec, and a later pass leaves it alone.
+func TestReconcileServers_RecreatesADeletedServer(t *testing.T) {
+	ctx := context.Background()
+	live := placedPod("uid-a")
+	live.Spec.NodeName = ""
+	dev, c := serverScene(t, live)
+	placeAsFilter(dev, live)
+	assert.NilError(t, dev.StartServer(ctx, live))
+	started := mustServer(t, live)
+
+	live.Spec.NodeName = "cpu-1"
+	_, err := c.CoreV1().Pods(live.Namespace).Update(ctx, live, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, started.Name, metav1.DeleteOptions{}))
+
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, started.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, again.Spec, started.Spec)
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, serverNames(t, c), []string{started.Name})
+}
+
+// After a scheduler restart the copy comes from the server as listed, so a
+// server deleted later still comes back.
+func TestReconcileServers_RecreatesADeletedServerAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	dev, c := serverScene(t, pod, server)
+
+	dev.ReconcileServers(ctx)
+	assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, server.Name, metav1.DeleteOptions{}))
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, again.Spec, server.Spec)
+}
+
+// A client whose annotations no longer name its server, or that finished,
+// gets nothing back, and its copy is dropped.
+func TestReconcileServers_DoesNotRecreateForAChangedOrFinishedClient(t *testing.T) {
+	ctx := context.Background()
+	changed := placedPod("changed")
+	finished := placedPod("finished")
+	changedServer, finishedServer := mustServer(t, changed), mustServer(t, finished)
+	dev, c := serverScene(t, changed, finished, changedServer, finishedServer)
+	dev.ReconcileServers(ctx)
+
+	changed.Annotations[LupineServerAnno] = "10.0.0.5:14999"
+	_, err := c.CoreV1().Pods(changed.Namespace).Update(ctx, changed, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	finished.Status.Phase = corev1.PodSucceeded
+	_, err = c.CoreV1().Pods(finished.Namespace).Update(ctx, finished, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	for _, name := range []string{changedServer.Name, finishedServer.Name} {
+		assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, name, metav1.DeleteOptions{}))
+	}
+
+	dev.ReconcileServers(ctx)
+	assert.Equal(t, len(serverNames(t, c)), 0)
+	for _, name := range []string{changedServer.Name, finishedServer.Name} {
+		_, ok := dev.startedServer(name)
+		assert.Assert(t, !ok, name)
+	}
+}

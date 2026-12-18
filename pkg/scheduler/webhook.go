@@ -241,14 +241,19 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 			return admission.Denied(err.Error())
 		}
 	}
-	// A pod labeled to skip admission was never checked when it was created,
-	// so its scheduler-owned annotations may be its own. Kubernetes calls the
-	// webhook when either object matches its selector, so dropping the label
-	// is seen here, and it must not let those annotations through.
-	if oldPod.Labels[webhookSkipLabel] == webhookSkipValue && pod.Labels[webhookSkipLabel] != webhookSkipValue {
+	// The skip label decides whether this webhook sees the pod at all.
+	// Kubernetes calls the webhook when either object matches its selector,
+	// so both changes are seen here. Dropping the label would let annotations
+	// that admission never checked through, and adding it would let the pod
+	// rewrite its allocation in later updates the webhook no longer sees.
+	if skipped, skips := oldPod.Labels[webhookSkipLabel] == webhookSkipValue, pod.Labels[webhookSkipLabel] == webhookSkipValue; skipped != skips {
 		if annotation, found := schedulerOwnedAnnotation(pod); found && !canWriteNodes(ctx, req.UserInfo) {
-			klog.Warningf(template+" - Denying update as %s drops %s from a pod carrying %s", pod.Namespace, pod.Name, pod.UID, req.UserInfo.Username, webhookSkipLabel, annotation)
-			return admission.Denied(fmt.Sprintf("label %s cannot be removed from a pod carrying %s, which admission never checked", webhookSkipLabel, annotation))
+			verb := "removed from"
+			if skips {
+				verb = "added to"
+			}
+			klog.Warningf(template+" - Denying update as %s changes %s on a pod carrying %s", pod.Namespace, pod.Name, pod.UID, req.UserInfo.Username, webhookSkipLabel, annotation)
+			return admission.Denied(fmt.Sprintf("label %s cannot be %s a pod carrying %s", webhookSkipLabel, verb, annotation))
 		}
 	}
 	annotation, changed := changedSchedulerOwnedAnnotation(oldPod, pod)

@@ -245,6 +245,7 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 	if _, err := c.CoreV1().Pods(namespace).Create(ctx, server, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
+	dev.rememberServer(server)
 	klog.InfoS("remotegpu: started Lupine server", "pod", klog.KObj(fresh), "server", server.Name, "endpoint", server.Annotations[LupineServerAnno])
 	return nil
 }
@@ -262,8 +263,41 @@ func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.P
 		klog.ErrorS(err, "remotegpu: failed to list Lupine servers", "pod", klog.KObj(clientPod))
 		return
 	}
+	dev.forgetServers(func(server *corev1.Pod) bool {
+		return server.Labels[ServerClientLabel] == string(clientPod.UID)
+	})
 	for i := range servers.Items {
 		deleteServer(ctx, c, &servers.Items[i])
+	}
+}
+
+// rememberServer keeps the server Bind started.
+func (dev *RemoteGPUDevices) rememberServer(server *corev1.Pod) {
+	dev.startedMu.Lock()
+	defer dev.startedMu.Unlock()
+	if dev.started == nil {
+		dev.started = map[string]*corev1.Pod{}
+	}
+	dev.started[server.Name] = server.DeepCopy()
+}
+
+// startedServer returns the server Bind started under name, if it is still
+// remembered.
+func (dev *RemoteGPUDevices) startedServer(name string) (*corev1.Pod, bool) {
+	dev.startedMu.Lock()
+	defer dev.startedMu.Unlock()
+	server, ok := dev.started[name]
+	return server, ok
+}
+
+// forgetServers drops the remembered servers drop reports.
+func (dev *RemoteGPUDevices) forgetServers(drop func(*corev1.Pod) bool) {
+	dev.startedMu.Lock()
+	defer dev.startedMu.Unlock()
+	for name, server := range dev.started {
+		if drop(server) {
+			delete(dev.started, name)
+		}
 	}
 }
 
@@ -273,11 +307,12 @@ func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.P
 // owner reference: the servers run in the scheduler's namespace, the clients
 // in their own.
 //
-// It never starts a server for a client that has none. Only Bind does, for a
+// It never builds a server from a client's annotations. Only Bind does, for a
 // pod this scheduler placed; a pod that was stored with its own allocation
 // annotations, say while the admission webhook was down, and placed itself
 // through spec.nodeName never reaches Bind, so it gets no server. A failed
-// server is restarted from its own spec, not from the client's annotations.
+// server is restarted from its own spec, and a deleted one from the copy kept
+// when Bind started it or reconciliation last listed it.
 //
 // Only the leader should call this.
 func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
@@ -318,12 +353,18 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		}
 		wanted[server.Name] = true
 	}
+	listed := map[string]bool{}
 	for i := range servers.Items {
 		server := &servers.Items[i]
+		listed[server.Name] = true
 		if server.DeletionTimestamp != nil {
 			continue
 		}
 		if wanted[server.Name] {
+			// A server in the scheduler's namespace was started by Bind, so
+			// it is remembered too, which carries the record over a
+			// scheduler restart.
+			dev.rememberServer(server)
 			if server.Status.Phase == corev1.PodFailed || server.Status.Phase == corev1.PodSucceeded {
 				deleteServer(ctx, c, server)
 				restartServer(ctx, c, server)
@@ -336,6 +377,21 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		}
 		deleteServer(ctx, c, server)
 	}
+	// A server deleted while its client still runs is created again from
+	// what Bind started, never from the client's annotations: a client with
+	// no remembered server, or whose annotations no longer name it, gets none.
+	for name := range wanted {
+		if listed[name] {
+			continue
+		}
+		if server, ok := dev.startedServer(name); ok {
+			klog.InfoS("remotegpu: recreating deleted Lupine server", "server", name)
+			restartServer(ctx, c, server)
+		}
+	}
+	dev.forgetServers(func(server *corev1.Pod) bool {
+		return !wanted[server.Name] && !pending[types.UID(server.Labels[ServerClientLabel])]
+	})
 }
 
 // restartServer creates a server again under the same name and from its own
