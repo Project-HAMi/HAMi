@@ -298,6 +298,50 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 	return cores, true
 }
 
+// mpsV3StaticSMsFit reports whether a static SM partition fits next to those
+// already on dev, which mpsV3Fits accepted. Charges are rounded up per partition
+// and can pass 100 while the SMs still fit. static is false for other requests.
+func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *device.PodDevices) (fits, static bool) {
+	sms, err := MPSV3RequestedSMs(pod.Annotations)
+	if err != nil || sms == 0 {
+		return false, false
+	}
+	g, err := MPSV3DeviceGeometry(dev.CustomInfo)
+	if err != nil {
+		return false, true
+	}
+	used := sms
+	count := func(sets device.PodSingleDevice, each int64) {
+		for _, set := range sets {
+			if slices.ContainsFunc(set, func(d device.ContainerDevice) bool { return d.UUID == dev.ID }) {
+				used += each
+			}
+		}
+	}
+	if allocated != nil {
+		count((*allocated)[NvidiaGPUDevice], sms)
+	}
+	for _, p := range dev.PodInfos {
+		if p == nil || p.Pod == nil {
+			return false, true
+		}
+		// A NUMA refit lists the Pod itself, whose other containers are in allocated.
+		if pod.UID != "" && p.UID == pod.UID {
+			continue
+		}
+		other, err := MPSV3RequestedSMs(p.Annotations)
+		if err != nil {
+			return false, true
+		}
+		sets, err := mpsV3PodGPUSet(p)
+		if err != nil {
+			return false, true
+		}
+		count(sets, other)
+	}
+	return used <= g.SMs, true
+}
+
 func mpsV3FitsPreviousSets(previous device.PodSingleDevice, id string, count int64, selected device.ContainerDevices) bool {
 	for _, set := range previous {
 		contains := func(uuid string) bool {
