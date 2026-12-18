@@ -111,5 +111,5 @@ jobs:
           sudo ctr -n k8s.io images ls -q | grep "/projecthami/hami:" | xargs -r sudo ctr -n k8s.io images rm 2>/dev/null || true
 
       - name: Release shared e2e runner lock
-        if: always() && steps.lock.outcome == 'success'
+        if: always() && steps.lock.outcome != 'skipped'
         run: bash hack/e2e-runner-lock.sh release
