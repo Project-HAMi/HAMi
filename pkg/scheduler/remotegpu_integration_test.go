@@ -919,3 +919,19 @@ func TestRemoteGPU_ClientServerClientWithUnchangedFleet(t *testing.T) {
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
 	assert.Equal(t, info.Devices[remotegpu.RemoteGPUDevice][0].ID, "gpu-a/GPU-a")
 }
+
+func TestRemoteGPU_FilterRespectsReservationOnOtherClient(t *testing.T) {
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	clientA, clientB := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first, second := remoteGPUPod("first-filter", 1, 0), remoteGPUPod("second-filter", 1, 0)
+	setupRemoteGPUScheduler(t, server, clientA, clientB, first, second)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, clientA, clientB}, first, second)
+	t.Cleanup(s.Stop)
+
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: first, NodeNames: &[]string{clientA.Name}})
+	assert.NilError(t, err)
+	assert.Assert(t, result.NodeNames != nil && len(*result.NodeNames) == 1)
+	result, err = s.Filter(extenderv1.ExtenderArgs{Pod: second, NodeNames: &[]string{clientB.Name}})
+	assert.NilError(t, err)
+	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0, "the first client holds the only remote card")
+}

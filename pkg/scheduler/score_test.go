@@ -5068,3 +5068,20 @@ func TestBinpackPacksSmallerCardOnMixedCapacityNode(t *testing.T) {
 	assert.Equal(t, containers[0][0].UUID, "gpu-40g",
 		"binpack placed the pod by current usage instead of usage after placement")
 }
+
+func TestGetNodesUsageCandidateAndAll(t *testing.T) {
+	s := newBenchmarkScheduler(2, 1, 2)
+	task := newBenchmarkPod(0)
+	candidates := []string{"node-0"}
+	selected, _, failed, err := s.getNodesUsage(&candidates, task)
+	assert.NilError(t, err)
+	assert.Equal(t, len(failed), 0)
+	assert.Equal(t, len(*selected), 1)
+	assert.Equal(t, (*selected)["node-0"].Devices.DeviceLists[0].Device.Used, int64(1))
+
+	_, all, _, err := s.getNodesUsage(nil, task)
+	assert.NilError(t, err)
+	assert.Equal(t, len(*all), 2)
+	assert.Equal(t, (*all)["node-0"].Devices.DeviceLists[0].Device.Used, int64(1))
+	assert.Equal(t, (*all)["node-1"].Devices.DeviceLists[0].Device.Used, int64(1))
+}
