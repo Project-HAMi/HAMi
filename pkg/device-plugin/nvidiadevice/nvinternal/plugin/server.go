@@ -1020,12 +1020,13 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 	return nil
 }
 
-// servedGPUIndices returns the NVML indices of the full GPUs in the resource
-// map, which kubelet is told about.
+// servedGPUIndices returns the NVML indices of the GPUs in the resource map,
+// which kubelet is told about. A MIG device index "gpu:mig" counts its parent.
 func (plugin *NvidiaDevicePlugin) servedGPUIndices() map[int]struct{} {
 	served := map[int]struct{}{}
 	for _, d := range plugin.rm.Devices() {
-		if i, err := strconv.Atoi(d.Index); err == nil {
+		parent, _, _ := strings.Cut(d.Index, ":")
+		if i, err := strconv.Atoi(parent); err == nil {
 			served[i] = struct{}{}
 		}
 	}

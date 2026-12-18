@@ -319,10 +319,15 @@ func TestRestoreAllocationsFailsWhenCheckAfterSetFails(t *testing.T) {
 }
 
 func TestApplyStartupMigModeFailsOnServedUnusableGPU(t *testing.T) {
-	dev := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_RESET_REQUIRED }}
-	p, _ := a100HamiCorePlugin(t, dev)
-	p.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return rm.Devices{"GPU-0": {Index: "0"}} }}
-	err := p.applyStartupMigMode(1, nil)
-	require.ErrorContains(t, err, "gpu 0 get mig mode")
-	require.NotContains(t, err.Error(), "no usable GPU")
+	// GPU 0 is served as a full GPU or through one of its MIG devices.
+	for _, index := range []string{"0", "0:1"} {
+		t.Run(index, func(t *testing.T) {
+			dev := &nvmlmock.Device{GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_RESET_REQUIRED }}
+			p, _ := a100HamiCorePlugin(t, dev)
+			p.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return rm.Devices{"dev": {Index: index}} }}
+			err := p.applyStartupMigMode(1, nil)
+			require.ErrorContains(t, err, "gpu 0 get mig mode")
+			require.NotContains(t, err.Error(), "no usable GPU")
+		})
+	}
 }
