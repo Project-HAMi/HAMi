@@ -928,3 +928,26 @@ func TestFitPodQuota(t *testing.T) {
 		t.Error("FitPodQuota should fit when the namespace has no quota")
 	}
 }
+
+type binaryMemoryDevice struct{ *MockDevices }
+
+func (*binaryMemoryDevice) MemoryQuotaMiB(quantity resource.Quantity) (int64, bool) {
+	bytes, ok := quantity.AsInt64()
+	return bytes / (1 << 20), ok
+}
+
+func TestBinaryMemoryQuotaOptIn(t *testing.T) {
+	old := DevicesMap
+	t.Cleanup(func() { DevicesMap = old })
+	initScaledTest()
+	DevicesMap["binary"] = &binaryMemoryDevice{&MockDevices{resourceNames: ResourceNames{
+		ResourceMemoryName: "example.com/memory", MemoryFactor: 1024,
+	}}}
+	limits := managedLimits(&corev1.ResourceQuota{Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+		"requests.example.com/memory":             resource.MustParse("1Gi"),
+		"requests.cambricon.com/mlu.smlu.vmemory": resource.MustParse("1Gi"),
+	}}}, false)
+	if limits["example.com/memory"] != 1024 || limits["cambricon.com/mlu.smlu.vmemory"] != 256<<30 {
+		t.Fatalf("unexpected memory limits: %v", limits)
+	}
+}
