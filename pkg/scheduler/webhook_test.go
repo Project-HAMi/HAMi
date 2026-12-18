@@ -2499,38 +2499,110 @@ func TestWebhookAdmitsZeroDeviceCounts(t *testing.T) {
 	}
 }
 
-// A pod labeled hami.io/webhook=ignore is created without admission, so it can
-// carry annotations the scheduler never wrote. Removing the label afterwards
-// is an update the webhook sees, and it must not let them through.
-func TestDroppingWebhookSkipLabelDenied(t *testing.T) {
+// The hami.io/webhook=ignore label decides whether admission sees a pod. A pod
+// created with it can carry annotations the scheduler never wrote, so the
+// label may not be dropped; a pod given it later can rewrite its allocation in
+// updates admission no longer sees, so it may not be added either.
+func TestChangingWebhookSkipLabelDenied(t *testing.T) {
 	initHAMiScheduler(t)
 	allowNodeWriters(t, "system:serviceaccount:hami-system:hami-scheduler")
 	forged := map[string]string{remotegpu.ServerDevicesAnno: "GPU-1,GPU-2,GPU-3"}
 
-	skipped := func(annotations map[string]string, label bool) *corev1.Pod {
+	labeled := func(annotations map[string]string, label, remoteGPU bool) *corev1.Pod {
 		pod := scheduledGPUPod("hami-scheduler", annotations)
+		pod.Labels = map[string]string{}
 		if label {
-			pod.Labels = map[string]string{"hami.io/webhook": "ignore"}
+			pod.Labels["hami.io/webhook"] = "ignore"
+		}
+		if remoteGPU {
+			pod.Labels["hami.io/remote-gpu"] = "true"
 		}
 		return pod
 	}
 
+	const tenant = "system:serviceaccount:team-b:builder"
 	for _, tc := range []struct {
-		name        string
-		annotations map[string]string
-		keepLabel   bool
-		username    string
-		allowed     bool
+		name               string
+		annotations        map[string]string
+		oldLabel, newLabel bool
+		remoteGPU          bool
+		username           string
+		allowed            bool
 	}{
-		{name: "dropped with forged annotations", annotations: forged, username: "system:serviceaccount:team-b:builder"},
-		{name: "dropped by a HAMi component", annotations: forged, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
-		{name: "dropped without scheduler-owned annotations", username: "system:serviceaccount:team-b:builder", allowed: true},
-		{name: "kept", annotations: forged, keepLabel: true, username: "system:serviceaccount:team-b:builder", allowed: true},
+		{name: "dropped with scheduler-owned annotations", annotations: forged, oldLabel: true, username: tenant},
+		{name: "added with scheduler-owned annotations", annotations: forged, newLabel: true, username: tenant},
+		{name: "dropped by a HAMi component", annotations: forged, oldLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "added by a HAMi component", annotations: forged, newLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "dropped without scheduler-owned annotations", oldLabel: true, username: tenant, allowed: true},
+		{name: "added without scheduler-owned annotations", newLabel: true, username: tenant, allowed: true},
+		{name: "added to a RemoteGPU pod without annotations", newLabel: true, remoteGPU: true, username: tenant},
+		{name: "dropped from a RemoteGPU pod without annotations", oldLabel: true, remoteGPU: true, username: tenant},
+		{name: "added to a RemoteGPU pod by a HAMi component", newLabel: true, remoteGPU: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "kept", annotations: forged, oldLabel: true, newLabel: true, username: tenant, allowed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			oldPod := skipped(tc.annotations, true)
-			newPod := skipped(tc.annotations, tc.keepLabel)
+			oldPod := labeled(tc.annotations, tc.oldLabel, tc.remoteGPU)
+			newPod := labeled(tc.annotations, tc.newLabel, tc.remoteGPU)
 			if resp := updatePod(t, oldPod, newPod, tc.username); resp.Allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
+			}
+		})
+	}
+}
+
+// A RemoteGPU pod is known by its request, not only its hami.io/remote-gpu
+// label. Otherwise a tenant drops that label in one update and changes the
+// skip label in the next. Dropping the label is denied on its own too:
+// reconcile finds the pod's Lupine server through it and would delete the
+// server of a running pod.
+func TestRemoteGPULabelsOfARemoteGPUPod(t *testing.T) {
+	initHAMiScheduler(t)
+	resourceName := initRemoteGPUWebhookDevice(t)
+	const hami = "system:serviceaccount:hami-system:hami-scheduler"
+	const tenant = "system:serviceaccount:team-b:builder"
+	allowNodeWriters(t, hami)
+
+	pod := func(requests bool, labels ...string) *corev1.Pod {
+		p := remoteGPUWebhookPod(resourceName, nil)
+		if !requests {
+			p.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		}
+		p.Labels = map[string]string{}
+		for _, l := range labels {
+			switch l {
+			case "remote":
+				p.Labels[remotegpu.RemoteGPUPodLabel] = "true"
+			case "skip":
+				p.Labels[remotegpu.WebhookSkipLabel] = remotegpu.WebhookSkipValue
+			}
+		}
+		return p
+	}
+
+	for _, tc := range []struct {
+		name     string
+		old, new *corev1.Pod
+		username string
+		allowed  bool
+	}{
+		{name: "skip label added after the remote-gpu label was dropped", old: pod(true), new: pod(true, "skip"), username: tenant},
+		{name: "skip label dropped after the remote-gpu label was dropped", old: pod(true, "skip"), new: pod(true), username: tenant},
+		{name: "remote-gpu label dropped", old: pod(true, "remote"), new: pod(true), username: tenant},
+		{name: "remote-gpu label set to another value", old: pod(true, "remote"), new: func() *corev1.Pod {
+			p := pod(true)
+			p.Labels[remotegpu.RemoteGPUPodLabel] = "false"
+			return p
+		}(), username: tenant},
+		{name: "remote-gpu label dropped by a HAMi component", old: pod(true, "remote"), new: pod(true), username: hami, allowed: true},
+		{name: "remote-gpu label kept", old: pod(true, "remote"), new: func() *corev1.Pod {
+			p := pod(true, "remote")
+			p.Labels["team"] = "b"
+			return p
+		}(), username: tenant, allowed: true},
+		{name: "remote-gpu label dropped from a pod without a RemoteGPU request", old: pod(false, "remote"), new: pod(false), username: tenant, allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if resp := updatePod(t, tc.old, tc.new, tc.username); resp.Allowed != tc.allowed {
 				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
 			}
 		})

@@ -252,7 +252,7 @@ func sessionStub(namespace, node, endpoint, image string, pullSecrets []string) 
 				sessionStubLabel:               key,
 				"app.kubernetes.io/component":  "hami-lupine-session",
 				"app.kubernetes.io/managed-by": "hami-scheduler",
-				"hami.io/webhook":              "ignore",
+				WebhookSkipLabel:               WebhookSkipValue,
 			},
 		},
 		Spec: corev1.PodSpec{
