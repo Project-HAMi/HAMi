@@ -19,6 +19,7 @@ package metax
 import (
 	"fmt"
 	"maps"
+	"math"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -130,7 +131,7 @@ func TestMetaxSDevices_Fit_SelectedDevicesRespectMemoryQuota(t *testing.T) {
 
 func TestSGPUWholeCardWithBinaryMemoryQuota(t *testing.T) {
 	dev := initSGPUQuotaTest(t)
-	for _, limit := range []string{"32Gi", "65535Mi", "64Gi"} {
+	for _, limit := range []string{"32G", "32Gi", "65535Mi", "64Gi"} {
 		t.Run(limit, func(t *testing.T) {
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sgpu-binary-quota"}}
 			quota := &corev1.ResourceQuota{
@@ -158,19 +159,20 @@ func TestSGPUWholeCardWithBinaryMemoryQuota(t *testing.T) {
 	}
 }
 
-// Only BinarySI quotas change. Decimal quotas retain the GiB multiplier
-// even when the same quantity is interpreted as bytes on the pod path.
+// Pod and quota quantities use the same interpretation after canonicalization.
 func TestSGPUMemoryCompatibility(t *testing.T) {
 	dev := initSGPUQuotaTest(t)
 	for _, tc := range []struct {
 		raw              string
 		podMiB, quotaMiB int64
 	}{
+		{"0", 0, 0},
+		{"512Ki", 0, 0},
 		{"16", 16384, 16384},
-		{"1000", 0, 1024000}, // canonical 1k resolves to a whole card
-		{"500M", 476, 500000000 * 1024},
-		{"32G", 30517, 32000000000 * 1024},
-		{"1e9", 953, 1000000000 * 1024},
+		{"1000", 0, 0}, // canonical 1k resolves to a whole card
+		{"500M", 476, 476},
+		{"32G", 30517, 30517},
+		{"1e9", 953, 953},
 		{"1.5Gi", 1536, 1536},
 		{"65535Mi", 65535, 65535},
 	} {
@@ -200,4 +202,16 @@ func TestSGPUMemoryCompatibility(t *testing.T) {
 			assert.Equal(t, got.Limit, tc.quotaMiB)
 		})
 	}
+}
+
+func TestMemoryQuantityOverflow(t *testing.T) {
+	q := *resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
+	_, ok := memoryQuantityMiB(q)
+	assert.Assert(t, !ok)
+	dev := initSGPUQuotaTest(t)
+	_, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+		"metax-tech.com/sgpu":    resource.MustParse("1"),
+		"metax-tech.com/vmemory": q,
+	}}})
+	assert.Assert(t, err != nil)
 }

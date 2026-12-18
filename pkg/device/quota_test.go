@@ -931,8 +931,9 @@ func TestFitPodQuota(t *testing.T) {
 
 type binaryMemoryDevice struct{ *MockDevices }
 
-func (*binaryMemoryDevice) BinaryMemoryQuotaMiB(bytes int64) int64 {
-	return bytes / (1 << 20)
+func (*binaryMemoryDevice) MemoryQuotaMiB(quantity resource.Quantity) (int64, bool) {
+	bytes, ok := quantity.AsInt64()
+	return bytes / (1 << 20), ok
 }
 
 func TestBinaryMemoryQuotaOptIn(t *testing.T) {

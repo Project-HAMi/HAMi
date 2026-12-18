@@ -34,6 +34,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 )
 
@@ -253,25 +254,11 @@ func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	mem := int64(0)
 	memQuantity, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVMemory)]
 	if ok {
-		if v, ok := memQuantity.AsInt64(); ok {
-			hasUnit := strings.IndexFunc(memQuantity.String(), func(c rune) bool {
-				return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-			}) >= 0
-
-			// if user not set unit, default unit is Gi
-			if hasUnit {
-				mem = v / 1024 / 1024
-			} else {
-				if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
-					klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
-					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
-				}
-				mem = v * int64(MemoryFactor)
-			}
-			if mem < 0 {
-				klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
-				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
-			}
+		var valid bool
+		mem, valid = memoryQuantityMiB(memQuantity)
+		if !valid {
+			klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
+			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
 		}
 	}
 
@@ -520,9 +507,28 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	return true, map[string]device.ContainerDevices{request.Type: containerDevices}, ""
 }
 
-// BinaryMemoryQuotaMiB converts a BinarySI vmemory quota to whole MiB.
-func (*MetaxSDevices) BinaryMemoryQuotaMiB(bytes int64) int64 {
-	return bytes / (1 << 20)
+// memoryQuantityMiB applies the same unit interpretation to pods and quotas.
+func memoryQuantityMiB(quantity resource.Quantity) (int64, bool) {
+	v, ok := quantity.AsInt64()
+	if !ok {
+		return 0, true
+	}
+	hasUnit := strings.IndexFunc(quantity.String(), func(c rune) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}) >= 0
+	if hasUnit {
+		v /= 1024 * 1024
+	} else {
+		if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
+			return 0, false
+		}
+		v *= int64(MemoryFactor)
+	}
+	return v, v >= 0
+}
+
+func (*MetaxSDevices) MemoryQuotaMiB(quantity resource.Quantity) (int64, bool) {
+	return memoryQuantityMiB(quantity)
 }
 
 func (dev *MetaxSDevices) GetResourceNames() device.ResourceNames {
