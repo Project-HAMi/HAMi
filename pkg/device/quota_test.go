@@ -931,11 +931,11 @@ func TestFitPodQuota(t *testing.T) {
 
 type binaryMemoryDevice struct{ *MockDevices }
 
-func (*binaryMemoryDevice) MemoryInMiB(v int64, format resource.Format) (int64, bool) {
-	return v >> 20, format == resource.BinarySI
+func (*binaryMemoryDevice) BinaryMemoryQuotaMiB(bytes int64) int64 {
+	return bytes / (1 << 20)
 }
 
-func TestQuotaForwardsMemoryFormat(t *testing.T) {
+func TestBinaryMemoryQuotaOptIn(t *testing.T) {
 	old := DevicesMap
 	t.Cleanup(func() { DevicesMap = old })
 	initScaledTest()

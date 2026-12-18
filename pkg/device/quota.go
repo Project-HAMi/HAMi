@@ -260,13 +260,12 @@ func IsManagedQuota(quotaName string) bool {
 	return false
 }
 
-type memoryConverter interface {
-	MemoryInMiB(int64, resource.Format) (int64, bool)
+type binaryMemoryQuotaConverter interface {
+	BinaryMemoryQuotaMiB(bytes int64) int64
 }
 
 // scaledQuotaLimit converts a ResourceQuota limit into the unit Used is
-// recorded in. Backends that support explicit units need the quantity
-// format as well as its numeric value. Others use their memory factor.
+// recorded in. Only opted-in backends treat BinarySI limits as bytes.
 // It reports false when the scaled limit overflows int64.
 func scaledQuotaLimit(resourceName string, limit int64, format resource.Format) (int64, bool) {
 	for _, val := range GetDevices() {
@@ -274,8 +273,8 @@ func scaledQuotaLimit(resourceName string, limit int64, format resource.Format) 
 		if names.ResourceMemoryName != resourceName || names.MemoryFactor <= 1 {
 			continue
 		}
-		if converter, ok := val.(memoryConverter); ok {
-			return converter.MemoryInMiB(limit, format)
+		if converter, ok := val.(binaryMemoryQuotaConverter); ok && format == resource.BinarySI {
+			return converter.BinaryMemoryQuotaMiB(limit), true
 		}
 		if limit > math.MaxInt64/names.MemoryFactor {
 			return 0, false

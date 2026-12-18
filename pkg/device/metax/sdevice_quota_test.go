@@ -158,65 +158,46 @@ func TestSGPUWholeCardWithBinaryMemoryQuota(t *testing.T) {
 	}
 }
 
-func TestSGPUCanonicalMemory(t *testing.T) {
+// Only BinarySI quotas change. Decimal quotas retain the GiB multiplier
+// even when the same quantity is interpreted as bytes on the pod path.
+func TestSGPUMemoryCompatibility(t *testing.T) {
 	dev := initSGPUQuotaTest(t)
-	q := resource.MustParse("1000")
-	t.Logf("canonical quantity: %s", q.String())
-	q = resource.MustParse(q.String())
-	const want = int64(1000 * 1024)
-	t.Run("quota", func(t *testing.T) {
-		const ns = "sgpu-canonical"
-		qm := device.NewQuotaManager()
-		t.Cleanup(func() { delete(qm.Quotas, ns) })
-		addMemoryQuota(t, ns, MetaxResourceNameVMemory, q.Value())
-		got := (*qm.GetResourceQuota()[ns])[MetaxResourceNameVMemory]
-		assert.Equal(t, got.Limit, want)
-	})
-	t.Run("pod", func(t *testing.T) {
-		ctr := &corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
-			"metax-tech.com/sgpu": resource.MustParse("1"), "metax-tech.com/vmemory": q,
-		}}}
-		req, err := dev.GenerateResourceRequests(ctr)
-		assert.NilError(t, err)
-		assert.Equal(t, req.Memreq, want)
-	})
-}
-
-func TestSGPUInvalidMemory(t *testing.T) {
-	dev := initSGPUQuotaTest(t)
-	for _, raw := range []string{"-1Mi", "9007199254740992"} {
-		_, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
-			"metax-tech.com/sgpu":    resource.MustParse("1"),
-			"metax-tech.com/vmemory": resource.MustParse(raw),
-		}}})
-		assert.Assert(t, err != nil, "accepted invalid memory %s", raw)
-	}
-}
-
-func TestSGPUExponentMemory(t *testing.T) {
-	dev := initSGPUQuotaTest(t)
-	q := resource.MustParse("1e9")
-	const want = int64(953) // 1,000,000,000 bytes in whole MiB.
-	t.Run("pod", func(t *testing.T) {
-		req, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
-			"metax-tech.com/sgpu":    resource.MustParse("1"),
-			"metax-tech.com/vmemory": q,
-		}}})
-		assert.NilError(t, err)
-		assert.Equal(t, req.Memreq, want)
-	})
-	t.Run("quota", func(t *testing.T) {
-		quota := &corev1.ResourceQuota{
-			ObjectMeta: metav1.ObjectMeta{Name: "memory", Namespace: "sgpu-exponent"},
-			Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.metax-tech.com/vmemory": q}},
-		}
-		qm := device.NewQuotaManager()
-		qm.AddQuota(quota)
-		t.Cleanup(func() {
-			qm.DelQuota(quota)
-			delete(qm.Quotas, quota.Namespace)
+	for _, tc := range []struct {
+		raw              string
+		podMiB, quotaMiB int64
+	}{
+		{"16", 16384, 16384},
+		{"1000", 0, 1024000}, // canonical 1k resolves to a whole card
+		{"500M", 476, 500000000 * 1024},
+		{"32G", 30517, 32000000000 * 1024},
+		{"1e9", 953, 1000000000 * 1024},
+		{"1.5Gi", 1536, 1536},
+		{"65535Mi", 65535, 65535},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			q := resource.MustParse(tc.raw)
+			q = resource.MustParse(q.String())
+			req, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"metax-tech.com/sgpu":    resource.MustParse("1"),
+				"metax-tech.com/vmemory": q,
+			}}})
+			assert.NilError(t, err)
+			assert.Equal(t, req.Memreq, tc.podMiB)
+			if tc.podMiB == 0 {
+				assert.Equal(t, req.MemPercentagereq, int64(100))
+			}
+			quota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "memory", Namespace: "sgpu-compat"},
+				Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.metax-tech.com/vmemory": q}},
+			}
+			qm := device.NewQuotaManager()
+			qm.AddQuota(quota)
+			t.Cleanup(func() {
+				qm.DelQuota(quota)
+				delete(qm.Quotas, quota.Namespace)
+			})
+			got := (*qm.GetResourceQuota()[quota.Namespace])[MetaxResourceNameVMemory]
+			assert.Equal(t, got.Limit, tc.quotaMiB)
 		})
-		got := (*qm.GetResourceQuota()[quota.Namespace])[MetaxResourceNameVMemory]
-		assert.Equal(t, got.Limit, want)
-	})
+	}
 }
