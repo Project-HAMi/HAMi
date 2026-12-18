@@ -516,7 +516,8 @@ func memoryQuantityMiB(quantity resource.Quantity) (int64, bool) {
 	hasUnit := strings.IndexFunc(quantity.String(), func(c rune) bool {
 		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 	}) >= 0
-	if hasUnit {
+	// Kubernetes canonicalizes bare multiples of 1000 to the k suffix.
+	if hasUnit && (quantity.Format != resource.DecimalSI || !strings.HasSuffix(quantity.String(), "k")) {
 		v /= 1024 * 1024
 	} else {
 		if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
