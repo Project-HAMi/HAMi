@@ -395,7 +395,7 @@ devicePlugin:
     # empty. Defaults to the chart's scheduler TLS secret when
     # scheduler.admissionWebhook.enabled is true.
     caSecret: ""
-  # -- Report GPU memory and core resources in Node capacity and allocatable. The `reportnodecapacity`
+  # -- Report GPU memory, core and memory-percentage resources in Node capacity and allocatable. The `reportnodecapacity`
   # JSON field in `nodeConfiguration.config` overrides this setting for matching nodes.
   reportNodeCapacity: false
   nodeConfiguration:
