@@ -216,6 +216,24 @@ func (g MPSV3Geometry) reservedSMs(percent int64) (int64, bool) {
 	return 0, false
 }
 
+// wholeChunksOnly reports whether every partition matching a recorded
+// charge leaves the device remainder free. A rounded charge can match
+// both a whole chunk count and a smaller partition with the remainder.
+func (g MPSV3Geometry) wholeChunksOnly(percent int64) bool {
+	sms, ok := g.reservedSMs(percent)
+	if !ok || sms%g.Chunk != 0 {
+		return false
+	}
+	if rem := g.SMs % g.Chunk; rem != 0 {
+		// Check the largest smaller size that uses the remainder.
+		p, err := g.Percent(sms - g.Chunk + rem)
+		if err == nil && p == percent {
+			return false
+		}
+	}
+	return true
+}
+
 func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	var g MPSV3Geometry
 	data, err := json.Marshal(info[MPSV3GeometryKey])
@@ -274,11 +292,16 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 				return 0, false
 			}
 			for _, p := range dev.PodInfos {
-				otherSMs, _ := MPSV3RequestedSMs(p.Annotations)
-				_, otherRemainder, _ := g.Partition(otherSMs)
 				sets, err := mpsV3PodGPUSet(p)
-				if err != nil || (otherRemainder && mpsV3GPUSetsContain(sets, dev.ID)) {
+				if err != nil {
 					return 0, false
+				}
+				for _, set := range sets {
+					for _, d := range set {
+						if d.UUID == dev.ID && !g.wholeChunksOnly(d.Usedcores) {
+							return 0, false
+						}
+					}
 				}
 			}
 		}

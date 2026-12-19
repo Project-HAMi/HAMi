@@ -247,7 +247,7 @@ func TestMPSV3SMRemainderCanOnlyBeClaimedOnce(t *testing.T) {
 	dev := &device.DeviceUsage{ID: "GPU-a", Mode: MpsV3Mode, CustomInfo: map[string]any{
 		MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{SMs: 188, Chunk: 8},
 	}}
-	set := device.PodSingleDevice{{{UUID: dev.ID}}}
+	set := device.PodSingleDevice{{{UUID: dev.ID, Usedcores: 7}}}
 	prior := device.PodDevices{NvidiaGPUDevice: set}
 
 	_, ok := mpsV3Fits(request, dev, 1, nil, 0, &prior)
@@ -257,9 +257,21 @@ func TestMPSV3SMRemainderCanOnlyBeClaimedOnce(t *testing.T) {
 	require.False(t, ok, "an existing Pod already claims the remainder")
 
 	previous.Annotations[MPSV3SMCountAnnotation] = "16"
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.False(t, ok, "the recorded 12-SM partition still uses the remainder")
+
+	set[0][0].Usedcores = 9 // A 16-SM partition on this device.
 	charge, ok := mpsV3Fits(request, dev, 1, nil, 0, nil)
 	require.True(t, ok, "the existing partition uses whole chunks")
 	require.EqualValues(t, 7, charge)
+}
+
+func TestMPSV3RemainderChargeAmbiguity(t *testing.T) {
+	// A synthetic geometry where 3 and 4 SMs both cost 2 percent.
+	g := MPSV3Geometry{SMs: 205, Chunk: 2}
+	require.False(t, g.wholeChunksOnly(2))
+	require.False(t, g.wholeChunksOnly(0))
+	require.True(t, (MPSV3Geometry{SMs: 188, Chunk: 8}).wholeChunksOnly(9))
 }
 
 func TestMPSV3RegistrationPreservesSchedulingMetadata(t *testing.T) {
