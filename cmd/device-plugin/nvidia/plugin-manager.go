@@ -40,6 +40,7 @@ func GetPlugins(
 	devicelib device.Interface,
 	config *nvidia.DeviceConfig,
 	listNodePods, listLiveNodePods func() ([]*corev1.Pod, error),
+	listLiveNodePodsContext func(context.Context) ([]*corev1.Pod, error),
 	waitForNodePodSync func(context.Context) error,
 	prepareVGPUCache func(string, string) (string, error),
 ) ([]plugin.Interface, error) {
@@ -83,6 +84,7 @@ func GetPlugins(
 		plugin.WithNodePodList(listNodePods),
 		plugin.WithNodePodSync(waitForNodePodSync),
 		plugin.WithLiveNodePodList(listLiveNodePods),
+		plugin.WithLiveNodePodListContext(listLiveNodePodsContext),
 		plugin.WithVGPUCachePreparer(prepareVGPUCache),
 	)
 	if err != nil {

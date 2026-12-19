@@ -61,6 +61,7 @@ type mpsV3Allocation struct {
 type mpsV3Manager struct {
 	policy           nvidia.MPSV3NodeConfig
 	mu               sync.Mutex
+	healthMu         sync.Mutex
 	root             string
 	binary           string
 	cdiRoot          string
@@ -406,6 +407,14 @@ type mpsV3AllocationConflict struct {
 	allocations []mpsV3Allocation
 }
 
+type mpsV3PartitionCreateError struct {
+	gpu string
+	err error
+}
+
+func (e *mpsV3PartitionCreateError) Error() string { return e.err.Error() }
+func (e *mpsV3PartitionCreateError) Unwrap() error { return e.err }
+
 func (m *mpsV3Manager) ensure(ctx context.Context, a mpsV3Allocation) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -476,6 +485,14 @@ func (m *mpsV3Manager) ensure(ctx context.Context, a mpsV3Allocation) (bool, err
 		return false, err
 	}
 	exists := slices.Contains(servers, a.Server)
+	if exists && !shared && a.ComputeMode == nvidia.MPSV3NamespaceCap {
+		for _, old := range m.allocations {
+			if old.Server == a.Server && old.CleanupPending {
+				shared = true
+				break
+			}
+		}
+	}
 	if exists != shared {
 		return false, fmt.Errorf("MPS server %s presence does not match recorded ownership", a.Server)
 	}
@@ -550,6 +567,9 @@ func (m *mpsV3Manager) ensure(ctx context.Context, a mpsV3Allocation) (bool, err
 				args = append(args, "--max-chunks="+a.SMPolicy.MaxChunks)
 			}
 			if _, err = m.run(ctx, args...); err != nil {
+				if ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "not enough free chunks") {
+					return true, &mpsV3PartitionCreateError{gpu: gpu, err: err}
+				}
 				return true, err
 			}
 			if _, err = m.run(ctx, "namespace", "set", a.Namespace, "--server="+a.Server, "--device="+gpu, "--sm-partition="+m.partitionName(a, gpu)); err != nil {
@@ -1094,7 +1114,13 @@ func mpsV3AllocationFor(pod *corev1.Pod, ctr *corev1.Container, devs device.Cont
 // ensureMPSV3Allocation runs under applyMutex, which also serializes background cleanup.
 func (plugin *NvidiaDevicePlugin) ensureMPSV3Allocation(ctx context.Context, a mpsV3Allocation) (bool, error) {
 	m := plugin.mpsV3
+	if err := plugin.refreshMPSV3ForAllocation(ctx, a); err != nil {
+		return false, err
+	}
 	created, err := m.ensure(ctx, a)
+	if partitionErr, ok := errors.AsType[*mpsV3PartitionCreateError](err); ok {
+		return plugin.retryMPSV3AfterPartitionFailure(ctx, a, partitionErr)
+	}
 	var conflict *mpsV3AllocationConflict
 	if !errors.As(err, &conflict) {
 		return created, err
@@ -1116,6 +1142,121 @@ func (plugin *NvidiaDevicePlugin) ensureMPSV3Allocation(ctx context.Context, a m
 	for _, old := range conflict.allocations {
 		if releaseErr := m.release(cleanupCtx, old.Namespace); releaseErr != nil {
 			return false, fmt.Errorf("%w: release stale MPS namespace %s: %w", err, old.Namespace, releaseErr)
+		}
+	}
+	return m.ensure(ctx, a)
+}
+
+// refreshMPSV3ForAllocation retries confirmed-absent pending cleanup before
+// rechecking health. The caller holds applyMutex throughout.
+func (plugin *NvidiaDevicePlugin) refreshMPSV3ForAllocation(ctx context.Context, a mpsV3Allocation) error {
+	m := plugin.mpsV3
+	if a.SMCount == 0 || !m.healthy.Load() {
+		return nil
+	}
+	unhealthy := false
+	for _, gpu := range a.GPUs {
+		if m.incompatibleGPUs[gpu] {
+			return nil
+		}
+		unhealthy = unhealthy || !m.gpuHealthy(gpu)
+	}
+	if !unhealthy {
+		return nil
+	}
+	m.mu.Lock()
+	var pending []mpsV3Allocation
+	for _, old := range m.allocations {
+		if old.PodUID == a.PodUID || !old.CleanupPending || old.SMCount == 0 {
+			continue
+		}
+		for _, gpu := range a.GPUs {
+			if slices.Contains(old.GPUs, gpu) {
+				pending = append(pending, old)
+				break
+			}
+		}
+	}
+	m.mu.Unlock()
+	if len(pending) > 0 {
+		if plugin.listLiveNodePodsContext == nil {
+			return fmt.Errorf("request-scoped Pod confirmation is not configured")
+		}
+		pods, err := plugin.listLiveNodePodsContext(ctx)
+		if err != nil {
+			return fmt.Errorf("cannot confirm pending MPS Pods: %w", err)
+		}
+		present := make(map[string]bool, len(pods))
+		for _, pod := range pods {
+			if pod != nil {
+				present[string(pod.UID)] = true
+			}
+		}
+		cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for _, old := range pending {
+			if !present[old.PodUID] {
+				if err := m.release(cleanupCtx, old.Namespace); err != nil {
+					return fmt.Errorf("release pending MPS namespace %s: %w", old.Namespace, err)
+				}
+			}
+		}
+	}
+	m.mu.Lock()
+	snapshot := maps.Clone(m.allocations)
+	generation := m.generation
+	m.mu.Unlock()
+	healthCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return plugin.refreshMPSV3Health(healthCtx, snapshot, generation, true)
+}
+
+// retryMPSV3AfterPartitionFailure runs under applyMutex, as does allocation
+// and reconciler cleanup. Only confirmed absent Pods may be reclaimed.
+func (plugin *NvidiaDevicePlugin) retryMPSV3AfterPartitionFailure(ctx context.Context, a mpsV3Allocation, partitionErr *mpsV3PartitionCreateError) (bool, error) {
+	m := plugin.mpsV3
+	m.mu.Lock()
+	var candidates []mpsV3Allocation
+	for _, old := range m.allocations {
+		if old.PodUID != a.PodUID && (old.Prepared || old.CleanupPending) && old.SMCount > 0 && slices.Contains(old.GPUs, partitionErr.gpu) {
+			candidates = append(candidates, old)
+		}
+	}
+	m.mu.Unlock()
+	if len(candidates) == 0 {
+		return true, partitionErr
+	}
+	if plugin.listLiveNodePodsContext == nil {
+		return true, fmt.Errorf("%w: request-scoped Pod confirmation is not configured", partitionErr)
+	}
+	pods, err := plugin.listLiveNodePodsContext(ctx)
+	if err != nil {
+		return true, fmt.Errorf("%w: cannot confirm stale Pods: %w", partitionErr, err)
+	}
+	present := make(map[string]bool, len(pods))
+	for _, pod := range pods {
+		if pod != nil {
+			present[string(pod.UID)] = true
+		}
+	}
+	var stale []mpsV3Allocation
+	for _, old := range candidates {
+		if !present[old.PodUID] {
+			stale = append(stale, old)
+		}
+	}
+	if len(stale) == 0 {
+		return true, partitionErr
+	}
+	cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// The failed attempt persisted its own intent and may have created resources.
+	if err := m.release(cleanupCtx, a.Namespace); err != nil {
+		return true, fmt.Errorf("%w: release failed allocation: %w", partitionErr, err)
+	}
+	for _, old := range stale {
+		if err := m.release(cleanupCtx, old.Namespace); err != nil {
+			return false, fmt.Errorf("%w: release stale MPS namespace %s: %w", partitionErr, old.Namespace, err)
 		}
 	}
 	return m.ensure(ctx, a)
@@ -1289,17 +1430,15 @@ func (m *mpsV3Manager) gpuHealthy(gpu string) bool {
 	return m.healthy.Load() && !m.incompatibleGPUs[gpu] && (unhealthy == nil || !(*unhealthy)[gpu])
 }
 
-func (plugin *NvidiaDevicePlugin) reconcileMPSV3() {
+// refreshMPSV3Health publishes only checks made against the current allocation generation.
+func (plugin *NvidiaDevicePlugin) refreshMPSV3Health(ctx context.Context, snapshot map[string]mpsV3Allocation, generation uint64, onDemand bool) error {
 	m := plugin.mpsV3
-	if !m.mu.TryLock() {
-		return
+	if !m.healthMu.TryLock() {
+		return fmt.Errorf("MPS v3 health refresh in progress")
 	}
-	snapshot := maps.Clone(m.allocations)
-	generation := m.generation
-	m.mu.Unlock()
-
+	defer m.healthMu.Unlock()
 	// Probe daemon liveness here; validate the policy before server creation.
-	_, err := m.run(plugin.runCtx, "compute-policy", "get", "timeslice")
+	_, err := m.run(ctx, "compute-policy", "get", "timeslice")
 	unhealthy := make(map[string]bool)
 	if err != nil {
 		klog.ErrorS(err, "MPS v3 daemon health check failed")
@@ -1314,7 +1453,7 @@ func (plugin *NvidiaDevicePlugin) reconcileMPSV3() {
 			if !a.Prepared {
 				continue
 			}
-			if checkErr := m.checkPublishedAllocation(plugin.runCtx, a); checkErr != nil {
+			if checkErr := m.checkPublishedAllocation(ctx, a); checkErr != nil {
 				klog.ErrorS(checkErr, "MPS v3 allocation health check failed", "namespace", a.Namespace)
 				for _, gpu := range a.GPUs {
 					unhealthy[gpu] = true
@@ -1322,21 +1461,38 @@ func (plugin *NvidiaDevicePlugin) reconcileMPSV3() {
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	m.mu.Lock()
 	if err == nil {
-		m.daemonFailures = 0
-		m.healthy.Store(true)
+		if !onDemand {
+			m.daemonFailures = 0
+			m.healthy.Store(true)
+		}
 		if generation == m.generation {
 			m.unhealthyGPUs.Store(&unhealthy)
 		}
-	} else {
+	} else if !onDemand && ctx.Err() == nil {
 		m.daemonFailures++
 		if m.daemonFailures >= 3 {
 			m.healthy.Store(false)
 		}
 	}
 	m.mu.Unlock()
-	if err != nil {
+	return err
+}
+
+func (plugin *NvidiaDevicePlugin) reconcileMPSV3() {
+	m := plugin.mpsV3
+	if !m.mu.TryLock() {
+		return
+	}
+	snapshot := maps.Clone(m.allocations)
+	generation := m.generation
+	m.mu.Unlock()
+
+	if err := plugin.refreshMPSV3Health(plugin.runCtx, snapshot, generation, false); err != nil {
 		return
 	}
 
