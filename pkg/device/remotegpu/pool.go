@@ -1075,6 +1075,43 @@ func (p *pool) booked(pod string) bool {
 	return false
 }
 
+// pin keeps a booking made by Filter from expiring while Bind validates the
+// selected Lupine server. It returns false when the booking has already been
+// released or expired, in which case Bind must not proceed.
+func (p *pool) pin(pod string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pods := range p.held {
+		if _, ok := pods[pod]; ok {
+			p.binding[pod] = true
+			return true
+		}
+	}
+	return false
+}
+
+// unpin ends what pin started. A successfully bound Pod receives a fresh
+// hold period so the booking remains until reservation reconciliation sees it.
+func (p *pool) unpin(pod string, bound bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.binding, pod)
+	if !bound {
+		return
+	}
+	now := time.Now()
+	for _, pods := range p.held {
+		if b, ok := pods[pod]; ok {
+			b.at = now
+			pods[pod] = b
+		}
+	}
+	if h, ok := p.heldEndpoints[pod]; ok {
+		h.at = now
+		p.heldEndpoints[pod] = h
+	}
+}
+
 // release gives back every card booked for a pod. The scheduler calls this
 // when an attempt it had already allocated for falls through, which is sooner
 // than heldTTL would notice.
