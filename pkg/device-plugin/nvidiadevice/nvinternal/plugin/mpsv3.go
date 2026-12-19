@@ -484,6 +484,14 @@ func (m *mpsV3Manager) ensure(ctx context.Context, a mpsV3Allocation) (bool, err
 		return false, err
 	}
 	exists := slices.Contains(servers, a.Server)
+	if exists && !shared && a.ComputeMode == nvidia.MPSV3NamespaceCap {
+		for _, old := range m.allocations {
+			if old.Server == a.Server && old.CleanupPending {
+				shared = true
+				break
+			}
+		}
+	}
 	if exists != shared {
 		return false, fmt.Errorf("MPS server %s presence does not match recorded ownership", a.Server)
 	}
@@ -1142,7 +1150,7 @@ func (plugin *NvidiaDevicePlugin) retryMPSV3AfterPartitionFailure(ctx context.Co
 	m.mu.Lock()
 	var candidates []mpsV3Allocation
 	for _, old := range m.allocations {
-		if old.PodUID != a.PodUID && old.Prepared && !old.CleanupPending && old.SMCount > 0 && slices.Contains(old.GPUs, partitionErr.gpu) {
+		if old.PodUID != a.PodUID && (old.Prepared || old.CleanupPending) && old.SMCount > 0 && slices.Contains(old.GPUs, partitionErr.gpu) {
 			candidates = append(candidates, old)
 		}
 	}
@@ -1157,10 +1165,15 @@ func (plugin *NvidiaDevicePlugin) retryMPSV3AfterPartitionFailure(ctx context.Co
 	if err != nil {
 		return true, fmt.Errorf("%w: cannot confirm stale Pods: %w", partitionErr, err)
 	}
-	live := liveMPSV3PodUIDs(pods)
+	present := make(map[string]bool, len(pods))
+	for _, pod := range pods {
+		if pod != nil {
+			present[string(pod.UID)] = true
+		}
+	}
 	var stale []mpsV3Allocation
 	for _, old := range candidates {
-		if !live[old.PodUID] {
+		if !present[old.PodUID] {
 			stale = append(stale, old)
 		}
 	}

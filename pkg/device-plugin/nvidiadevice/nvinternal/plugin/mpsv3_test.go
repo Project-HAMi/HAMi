@@ -377,6 +377,8 @@ func TestMPSV3AllocateReclaimsStaleFullPartition(t *testing.T) {
 		{name: "deleted"},
 		{name: "live", pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "test-pod"}}, wantError: "not enough free chunks"},
 		{name: "terminating", pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "test-pod", DeletionTimestamp: &metav1.Time{Time: time.Now()}}}, wantError: "not enough free chunks"},
+		{name: "succeeded", pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "test-pod"}, Status: corev1.PodStatus{Phase: corev1.PodSucceeded}}, wantError: "not enough free chunks"},
+		{name: "failed", pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "test-pod"}, Status: corev1.PodStatus{Phase: corev1.PodFailed}}, wantError: "not enough free chunks"},
 		{name: "API unavailable", listErr: fmt.Errorf("API unavailable"), wantError: "API unavailable"},
 		{name: "client still attached", busy: true, wantError: "active client"},
 	} {
@@ -433,6 +435,105 @@ func TestMPSV3AllocateReclaimsStaleFullPartition(t *testing.T) {
 			require.Greater(t, retry, deleteOld)
 		})
 	}
+}
+
+func TestMPSV3FullPartitionReclaimsCleanupPending(t *testing.T) {
+	for _, tc := range []struct {
+		name, failure    string
+		prepared, keeper bool
+	}{
+		{name: "prepared shared", failure: "namespace delete", prepared: true, keeper: true},
+		{name: "unprepared shared", failure: "sm-partition delete", keeper: true},
+		{name: "prepared last", failure: "namespace delete", prepared: true},
+		{name: "unprepared last", failure: "sm-partition delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := testMPSV3(t)
+			ctx := context.Background()
+			old := testMPSAllocation(t, 2)
+			keeper := old
+			keeper.PodUID = "keeper"
+			keeper.Namespace = mpsV3Name("ns", keeper.PodUID+"/"+keeper.Container)
+			f.maxChunks = 1
+			if tc.keeper {
+				f.maxChunks = 2
+			}
+			_, err := m.ensure(ctx, old)
+			require.NoError(t, err)
+			if tc.keeper {
+				_, err = m.ensure(ctx, keeper)
+				require.NoError(t, err)
+			}
+			f.fail = tc.failure
+			require.Error(t, m.release(ctx, old.Namespace))
+			require.True(t, m.allocations[old.Namespace].CleanupPending)
+			require.Equal(t, tc.prepared, m.allocations[old.Namespace].Prepared)
+			require.Contains(t, f.partitions, "GPU-a/"+m.partitionName(old, "GPU-a"))
+			f.fail = ""
+			next := old
+			next.PodUID = "next-pod"
+			next.Namespace = mpsV3Name("ns", next.PodUID+"/"+next.Container)
+			p := &NvidiaDevicePlugin{mpsV3: m, listLiveNodePodsContext: func(context.Context) ([]*corev1.Pod, error) {
+				return []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{UID: "keeper"}}}, nil
+			}}
+			created, err := p.ensureMPSV3Allocation(ctx, next)
+			require.NoError(t, err)
+			require.True(t, created)
+			require.NotContains(t, m.allocations, old.Namespace)
+			if tc.keeper {
+				require.Contains(t, m.allocations, keeper.Namespace)
+			}
+			require.Contains(t, m.allocations, next.Namespace)
+		})
+	}
+}
+
+func TestMPSV3FullPartitionWithoutOwnedCandidates(t *testing.T) {
+	m, f := testMPSV3(t)
+	originalRun := m.run
+	m.run = func(ctx context.Context, args ...string) (string, error) {
+		if len(args) > 1 && args[0] == "sm-partition" && args[1] == "create" {
+			return "", fmt.Errorf("not enough free chunks")
+		}
+		return originalRun(ctx, args...)
+	}
+	a := testMPSAllocation(t, 2)
+	queried := false
+	p := &NvidiaDevicePlugin{mpsV3: m, listLiveNodePodsContext: func(context.Context) ([]*corev1.Pod, error) { queried = true; return nil, nil }}
+	created, err := p.ensureMPSV3Allocation(context.Background(), a)
+	require.True(t, created)
+	require.ErrorContains(t, err, "not enough free chunks")
+	require.False(t, queried)
+	require.NoError(t, m.release(context.Background(), a.Namespace))
+	require.Empty(t, f.partitions)
+}
+
+func TestMPSV3FullPartitionWithoutPodConfirmation(t *testing.T) {
+	m, f := testMPSV3(t)
+	old := testMPSAllocation(t, 2)
+	f.maxChunks = 1
+	_, err := m.ensure(context.Background(), old)
+	require.NoError(t, err)
+	next := old
+	next.PodUID = "next-pod"
+	next.Namespace = mpsV3Name("ns", next.PodUID+"/"+next.Container)
+	p := &NvidiaDevicePlugin{mpsV3: m}
+	created, err := p.ensureMPSV3Allocation(context.Background(), next)
+	require.True(t, created)
+	require.ErrorContains(t, err, "request-scoped Pod confirmation is not configured")
+	require.Contains(t, m.allocations, old.Namespace)
+	require.Contains(t, f.partitions, "GPU-a/"+m.partitionName(old, "GPU-a"))
+	require.NoError(t, m.release(context.Background(), next.Namespace))
+}
+
+func TestWithLiveNodePodListContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var o options
+	WithLiveNodePodListContext(func(ctx context.Context) ([]*corev1.Pod, error) { return nil, ctx.Err() })(&o)
+	require.NotNil(t, o.listLiveNodePodsContext)
+	_, err := o.listLiveNodePodsContext(ctx)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestMPSV3PartitionCreateFailureDoesNotReclaimStale(t *testing.T) {
@@ -553,8 +654,8 @@ func TestMPSV3FullPartitionCancellation(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		p.applyMutex.Lock()
-		defer p.applyMutex.Unlock()
 		_, err := p.ensureMPSV3Allocation(ctx, next)
+		p.applyMutex.Unlock()
 		done <- err
 	}()
 	select {
