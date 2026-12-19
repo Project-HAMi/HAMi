@@ -367,7 +367,7 @@ restart:
 	}
 
 	klog.Info("Starting Plugins.")
-	plugins, restartPlugins, err := startPlugins(processCtx, c, o, hostPIDBroker, nodePods.List, listLiveNodePods, nodePods.WaitForSync, cacheManager.Prepare)
+	plugins, restartPlugins, err := startPlugins(processCtx, c, o, hostPIDBroker, nodePods.List, listLiveNodePods, nodePods.ListFresh, nodePods.WaitForSync, cacheManager.Prepare)
 	if err != nil {
 		return fmt.Errorf("error starting plugins: %v", err)
 	}
@@ -463,6 +463,7 @@ func startPlugins(
 	o *options,
 	hostPIDBroker *runningHostPIDBroker,
 	listNodePods, listLiveNodePods func() ([]*corev1.Pod, error),
+	listLiveNodePodsContext func(context.Context) ([]*corev1.Pod, error),
 	waitForNodePodSync func(context.Context) error,
 	prepareVGPUCache func(string, string) (string, error),
 ) ([]plugin.Interface, bool, error) {
@@ -518,7 +519,7 @@ func startPlugins(
 
 	// Get the set of plugins.
 	klog.Info("Retrieving plugins.")
-	plugins, err := GetPlugins(processCtx, infolib, nvmllib, devicelib, &devConfig, listNodePods, listLiveNodePods, waitForNodePodSync, prepareVGPUCache)
+	plugins, err := GetPlugins(processCtx, infolib, nvmllib, devicelib, &devConfig, listNodePods, listLiveNodePods, listLiveNodePodsContext, waitForNodePodSync, prepareVGPUCache)
 	if err != nil {
 		return nil, false, fmt.Errorf("error getting plugins: %v", err)
 	}

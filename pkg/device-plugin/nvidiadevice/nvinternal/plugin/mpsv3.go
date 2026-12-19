@@ -406,6 +406,14 @@ type mpsV3AllocationConflict struct {
 	allocations []mpsV3Allocation
 }
 
+type mpsV3PartitionCreateError struct {
+	gpu string
+	err error
+}
+
+func (e *mpsV3PartitionCreateError) Error() string { return e.err.Error() }
+func (e *mpsV3PartitionCreateError) Unwrap() error { return e.err }
+
 func (m *mpsV3Manager) ensure(ctx context.Context, a mpsV3Allocation) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -550,6 +558,9 @@ func (m *mpsV3Manager) ensure(ctx context.Context, a mpsV3Allocation) (bool, err
 				args = append(args, "--max-chunks="+a.SMPolicy.MaxChunks)
 			}
 			if _, err = m.run(ctx, args...); err != nil {
+				if ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "not enough free chunks") {
+					return true, &mpsV3PartitionCreateError{gpu: gpu, err: err}
+				}
 				return true, err
 			}
 			if _, err = m.run(ctx, "namespace", "set", a.Namespace, "--server="+a.Server, "--device="+gpu, "--sm-partition="+m.partitionName(a, gpu)); err != nil {
@@ -1095,6 +1106,9 @@ func mpsV3AllocationFor(pod *corev1.Pod, ctr *corev1.Container, devs device.Cont
 func (plugin *NvidiaDevicePlugin) ensureMPSV3Allocation(ctx context.Context, a mpsV3Allocation) (bool, error) {
 	m := plugin.mpsV3
 	created, err := m.ensure(ctx, a)
+	if partitionErr, ok := errors.AsType[*mpsV3PartitionCreateError](err); ok {
+		return plugin.retryMPSV3AfterPartitionFailure(ctx, a, partitionErr)
+	}
 	var conflict *mpsV3AllocationConflict
 	if !errors.As(err, &conflict) {
 		return created, err
@@ -1116,6 +1130,52 @@ func (plugin *NvidiaDevicePlugin) ensureMPSV3Allocation(ctx context.Context, a m
 	for _, old := range conflict.allocations {
 		if releaseErr := m.release(cleanupCtx, old.Namespace); releaseErr != nil {
 			return false, fmt.Errorf("%w: release stale MPS namespace %s: %w", err, old.Namespace, releaseErr)
+		}
+	}
+	return m.ensure(ctx, a)
+}
+
+// retryMPSV3AfterPartitionFailure runs under applyMutex, as does allocation
+// and reconciler cleanup. Only confirmed absent Pods may be reclaimed.
+func (plugin *NvidiaDevicePlugin) retryMPSV3AfterPartitionFailure(ctx context.Context, a mpsV3Allocation, partitionErr *mpsV3PartitionCreateError) (bool, error) {
+	m := plugin.mpsV3
+	m.mu.Lock()
+	var candidates []mpsV3Allocation
+	for _, old := range m.allocations {
+		if old.PodUID != a.PodUID && old.Prepared && !old.CleanupPending && old.SMCount > 0 && slices.Contains(old.GPUs, partitionErr.gpu) {
+			candidates = append(candidates, old)
+		}
+	}
+	m.mu.Unlock()
+	if len(candidates) == 0 {
+		return true, partitionErr
+	}
+	if plugin.listLiveNodePodsContext == nil {
+		return true, fmt.Errorf("%w: request-scoped Pod confirmation is not configured", partitionErr)
+	}
+	pods, err := plugin.listLiveNodePodsContext(ctx)
+	if err != nil {
+		return true, fmt.Errorf("%w: cannot confirm stale Pods: %w", partitionErr, err)
+	}
+	live := liveMPSV3PodUIDs(pods)
+	var stale []mpsV3Allocation
+	for _, old := range candidates {
+		if !live[old.PodUID] {
+			stale = append(stale, old)
+		}
+	}
+	if len(stale) == 0 {
+		return true, partitionErr
+	}
+	cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// The failed attempt persisted its own intent and may have created resources.
+	if err := m.release(cleanupCtx, a.Namespace); err != nil {
+		return true, fmt.Errorf("%w: release failed allocation: %w", partitionErr, err)
+	}
+	for _, old := range stale {
+		if err := m.release(cleanupCtx, old.Namespace); err != nil {
+			return false, fmt.Errorf("%w: release stale MPS namespace %s: %w", partitionErr, old.Namespace, err)
 		}
 	}
 	return m.ensure(ctx, a)

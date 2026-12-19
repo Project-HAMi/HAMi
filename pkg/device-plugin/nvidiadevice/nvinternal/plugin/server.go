@@ -131,6 +131,7 @@ type NvidiaDevicePlugin struct {
 	topologyScoreCache          string // the hami.io/node-nvidia-score value last patched
 	listNodePods                func() ([]*corev1.Pod, error)
 	listLiveNodePods            func() ([]*corev1.Pod, error)
+	listLiveNodePodsContext     func(context.Context) ([]*corev1.Pod, error)
 	prepareCache                func(string, string) (string, error)
 
 	// migMgr owns the plugin start-cycle NVML session used for MIG hardware
@@ -419,6 +420,7 @@ func (o *options) newNvidiaDevicePlugin(
 		deviceCache:                 "",
 		listNodePods:                o.listNodePods,
 		listLiveNodePods:            o.listLiveNodePods,
+		listLiveNodePodsContext:     o.listLiveNodePodsContext,
 		prepareCache:                o.prepareVGPUCache,
 
 		// These will be reinitialized every

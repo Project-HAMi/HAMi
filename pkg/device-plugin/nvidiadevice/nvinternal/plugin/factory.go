@@ -64,10 +64,11 @@ type options struct {
 
 	imexChannels imex.Channels
 
-	waitForNodePodSync func(context.Context) error
-	listNodePods       func() ([]*corev1.Pod, error)
-	listLiveNodePods   func() ([]*corev1.Pod, error)
-	prepareVGPUCache   func(string, string) (string, error)
+	waitForNodePodSync      func(context.Context) error
+	listNodePods            func() ([]*corev1.Pod, error)
+	listLiveNodePods        func() ([]*corev1.Pod, error)
+	listLiveNodePodsContext func(context.Context) ([]*corev1.Pod, error)
+	prepareVGPUCache        func(string, string) (string, error)
 }
 
 // New a new set of plugins with the supplied options.
