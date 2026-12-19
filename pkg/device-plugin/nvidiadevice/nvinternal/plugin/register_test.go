@@ -868,8 +868,9 @@ func TestRegisterInAnnotationReportNodeCapacity(t *testing.T) {
 	plugin := &NvidiaDevicePlugin{
 		rm: mockRM,
 		schedulerConfig: nvidia.NvidiaConfig{
-			ResourceMemoryName: "nvidia.com/gpumem",
-			ResourceCoreName:   "nvidia.com/gpucores",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
 			NodeDefaultConfig: nvidia.NodeDefaultConfig{
 				DeviceSplitCount:    &splitCount,
 				DeviceCoreScaling:   &coreScaling,
@@ -900,6 +901,207 @@ func TestRegisterInAnnotationReportNodeCapacity(t *testing.T) {
 	if gpuCores.Value() != 100 {
 		t.Errorf("nvidia.com/gpucores capacity = %v, want 100", gpuCores.Value())
 	}
+	gpuMemPct := updatedNode.Status.Capacity["nvidia.com/gpumem-percentage"]
+	if gpuMemPct.Value() != 100 {
+		t.Errorf("nvidia.com/gpumem-percentage capacity = %v, want 100", gpuMemPct.Value())
+	}
+	allocMemPct := updatedNode.Status.Allocatable["nvidia.com/gpumem-percentage"]
+	if allocMemPct.Value() != 100 {
+		t.Errorf("nvidia.com/gpumem-percentage allocatable = %v, want 100", allocMemPct.Value())
+	}
+}
+
+func TestRegisterInAnnotationReportNodeCapacityMultiGPUAndCustomName(t *testing.T) {
+	previousKubeClient := client.KubeClient
+	previousNodeName := util.NodeName
+	t.Cleanup(func() {
+		client.KubeClient = previousKubeClient
+		util.NodeName = previousNodeName
+	})
+
+	originalInit := nvmlInit
+	originalShutdown := nvml.Shutdown
+	originalGetHandle := nvml.DeviceGetHandleByUUID
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	mockDev := &nvmlmock.Device{
+		GetIndexFunc: func() (int, nvml.Return) { return 0, nvml.SUCCESS },
+		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
+			return nvml.Memory{Total: 32768 * 1024 * 1024}, nvml.SUCCESS
+		},
+		GetNameFunc: func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS },
+		GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) {
+			return nvml.PciInfo{BusId: [32]int8{'0', '0', '0', '0', ':', '0', '0', ':', '0', '0', '.', '0'}}, nvml.SUCCESS
+		},
+	}
+	nvml.DeviceGetHandleByUUID = func(string) (nvml.Device, nvml.Return) {
+		return mockDev, nvml.SUCCESS
+	}
+	defer func() {
+		nvmlInit = originalInit
+		nvml.Shutdown = originalShutdown
+		nvml.DeviceGetHandleByUUID = originalGetHandle
+	}()
+
+	healthy := func(id string) *rm.Device {
+		return &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: id, Health: "Healthy"}}
+	}
+	unhealthy := func(id string) *rm.Device {
+		return &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: id, Health: "Unhealthy"}}
+	}
+
+	tests := []struct {
+		name          string
+		devices       rm.Devices
+		coreName      string
+		coreScaling   float64
+		countName     string
+		pctName       string
+		wantPctName   string
+		wantPct       int64
+		wantMem       int64
+		wantCores     int64
+		defaultAbsent bool
+	}{
+		{
+			name: "two healthy one unhealthy sums memory, cores, and percentage per healthy GPU",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+				"GPU-2": healthy("GPU-2"),
+				"GPU-3": unhealthy("GPU-3"),
+			},
+			pctName:     "nvidia.com/gpumem-percentage",
+			wantPctName: "nvidia.com/gpumem-percentage",
+			wantPct:     200,
+			wantMem:     65536,
+			wantCores:   200,
+		},
+		{
+			name: "custom resourceMemoryPercentageName is used instead of the default",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+			},
+			pctName:       "example.com/gpumem-percentage",
+			wantPctName:   "example.com/gpumem-percentage",
+			wantPct:       100,
+			wantMem:       32768,
+			wantCores:     100,
+			defaultAbsent: true,
+		},
+		{
+			name: "resourceMemoryPercentageName colliding with memory name is skipped",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+			},
+			pctName:       "nvidia.com/gpumem",
+			wantPctName:   "nvidia.com/gpumem",
+			wantPct:       32768,
+			wantMem:       32768,
+			wantCores:     100,
+			defaultAbsent: true,
+		},
+		{
+			name: "resourceMemoryPercentageName colliding with core name is skipped",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+			},
+			coreName:      "example.com/gpucores",
+			coreScaling:   0.5,
+			pctName:       "example.com/gpucores",
+			wantPctName:   "example.com/gpucores",
+			wantPct:       50,
+			wantMem:       32768,
+			wantCores:     50,
+			defaultAbsent: true,
+		},
+		{
+			name: "resourceMemoryPercentageName colliding with resource count name is skipped",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+			},
+			countName:     "nvidia.com/gpu",
+			pctName:       "nvidia.com/gpu",
+			wantPctName:   "nvidia.com/gpu",
+			wantPct:       0,
+			wantMem:       32768,
+			wantCores:     100,
+			defaultAbsent: true,
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewClientset()
+			client.KubeClient = fakeClient
+			nodeName := fmt.Sprintf("node-%d", i)
+			util.NodeName = nodeName
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+			if _, err := fakeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("failed to create fake node: %v", err)
+			}
+
+			splitCount := uint(2)
+			coreScaling := 1.0
+			if tc.coreScaling != 0 {
+				coreScaling = tc.coreScaling
+			}
+			coreName := tc.coreName
+			if coreName == "" {
+				coreName = "nvidia.com/gpucores"
+			}
+			memScaling := 1.0
+			reportCap := true
+			plugin := &NvidiaDevicePlugin{
+				rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return tc.devices }},
+				schedulerConfig: nvidia.NvidiaConfig{
+					ResourceCountName:            tc.countName,
+					ResourceMemoryName:           "nvidia.com/gpumem",
+					ResourceCoreName:             coreName,
+					ResourceMemoryPercentageName: tc.pctName,
+					NodeDefaultConfig: nvidia.NodeDefaultConfig{
+						DeviceSplitCount:    &splitCount,
+						DeviceCoreScaling:   &coreScaling,
+						DeviceMemoryScaling: &memScaling,
+						ReportNodeCapacity:  &reportCap,
+					},
+				},
+			}
+
+			if _, err := plugin.RegisterInAnnotation(); err != nil {
+				t.Fatalf("RegisterInAnnotation() error = %v", err)
+			}
+			updatedNode, err := fakeClient.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("failed to get updated node: %v", err)
+			}
+
+			for _, list := range []struct {
+				name string
+				m    corev1.ResourceList
+			}{
+				{"capacity", updatedNode.Status.Capacity},
+				{"allocatable", updatedNode.Status.Allocatable},
+			} {
+				gotMem := list.m["nvidia.com/gpumem"]
+				if gotMem.Value() != tc.wantMem {
+					t.Errorf("%s[nvidia.com/gpumem] = %d, want %d", list.name, gotMem.Value(), tc.wantMem)
+				}
+				gotCores := list.m[corev1.ResourceName(coreName)]
+				if gotCores.Value() != tc.wantCores {
+					t.Errorf("%s[%s] = %d, want %d", list.name, coreName, gotCores.Value(), tc.wantCores)
+				}
+				gotPct := list.m[corev1.ResourceName(tc.wantPctName)]
+				if gotPct.Value() != tc.wantPct {
+					t.Errorf("%s[%s] = %d, want %d", list.name, tc.wantPctName, gotPct.Value(), tc.wantPct)
+				}
+				if tc.defaultAbsent {
+					if _, ok := list.m["nvidia.com/gpumem-percentage"]; ok {
+						t.Errorf("%s unexpectedly contains default nvidia.com/gpumem-percentage", list.name)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
@@ -921,12 +1123,14 @@ func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
 		Status: corev1.NodeStatus{
 			Capacity: corev1.ResourceList{
-				"nvidia.com/gpumem":   *resource.NewQuantity(32768, resource.DecimalSI),
-				"nvidia.com/gpucores": *resource.NewQuantity(100, resource.DecimalSI),
+				"nvidia.com/gpumem":            *resource.NewQuantity(32768, resource.DecimalSI),
+				"nvidia.com/gpucores":          *resource.NewQuantity(100, resource.DecimalSI),
+				"nvidia.com/gpumem-percentage": *resource.NewQuantity(100, resource.DecimalSI),
 			},
 			Allocatable: corev1.ResourceList{
-				"nvidia.com/gpumem":   *resource.NewQuantity(32768, resource.DecimalSI),
-				"nvidia.com/gpucores": *resource.NewQuantity(100, resource.DecimalSI),
+				"nvidia.com/gpumem":            *resource.NewQuantity(32768, resource.DecimalSI),
+				"nvidia.com/gpucores":          *resource.NewQuantity(100, resource.DecimalSI),
+				"nvidia.com/gpumem-percentage": *resource.NewQuantity(100, resource.DecimalSI),
 			},
 		},
 	}
@@ -976,8 +1180,9 @@ func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
 	plugin := &NvidiaDevicePlugin{
 		rm: mockRM,
 		schedulerConfig: nvidia.NvidiaConfig{
-			ResourceMemoryName: "nvidia.com/gpumem",
-			ResourceCoreName:   "nvidia.com/gpucores",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
 			NodeDefaultConfig: nvidia.NodeDefaultConfig{
 				DeviceSplitCount:    &splitCount,
 				DeviceCoreScaling:   &coreScaling,
@@ -1012,10 +1217,26 @@ func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
 	if allocCores.Value() != 0 {
 		t.Errorf("nvidia.com/gpucores allocatable = %v, want 0 once all devices are unhealthy", allocCores.Value())
 	}
+	for _, list := range []struct {
+		name string
+		m    corev1.ResourceList
+	}{
+		{"capacity", updatedNode.Status.Capacity},
+		{"allocatable", updatedNode.Status.Allocatable},
+	} {
+		got, ok := list.m["nvidia.com/gpumem-percentage"]
+		if !ok {
+			t.Errorf("%s is missing nvidia.com/gpumem-percentage", list.name)
+			continue
+		}
+		if got.Value() != 0 {
+			t.Errorf("%s[nvidia.com/gpumem-percentage] = %v, want 0 once all devices are unhealthy", list.name, got.Value())
+		}
+	}
 }
 
 // TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError covers the
-// default resource-name fallback (ResourceMemoryName/ResourceCoreName unset)
+// default resource-name fallback (ResourceMemoryName/ResourceCoreName/ResourceMemoryPercentageName unset)
 // and the patch-error path, which is logged but does not fail registration.
 func TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError(t *testing.T) {
 	previousKubeClient := client.KubeClient
@@ -1090,8 +1311,9 @@ func TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError(t *testing.
 	plugin := &NvidiaDevicePlugin{
 		rm: mockRM,
 		schedulerConfig: nvidia.NvidiaConfig{
-			// ResourceMemoryName and ResourceCoreName left unset to exercise
-			// the "nvidia.com/gpumem"/"nvidia.com/gpucores" fallback defaults.
+			// ResourceMemoryName, ResourceCoreName, and ResourceMemoryPercentageName left unset
+			// to exercise the "nvidia.com/gpumem", "nvidia.com/gpucores", and
+			// "nvidia.com/gpumem-percentage" fallback defaults.
 			NodeDefaultConfig: nvidia.NodeDefaultConfig{
 				DeviceSplitCount:    &splitCount,
 				DeviceCoreScaling:   &coreScaling,
@@ -1110,7 +1332,7 @@ func TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError(t *testing.
 	if statusPatchBody == nil {
 		t.Fatal("status patch was never attempted")
 	}
-	for _, name := range []string{"nvidia.com/gpumem", "nvidia.com/gpucores"} {
+	for _, name := range []string{"nvidia.com/gpumem", "nvidia.com/gpucores", "nvidia.com/gpumem-percentage"} {
 		if !bytes.Contains(statusPatchBody, []byte(name)) {
 			t.Errorf("status patch body = %s, want it to contain fallback resource name %q", statusPatchBody, name)
 		}
