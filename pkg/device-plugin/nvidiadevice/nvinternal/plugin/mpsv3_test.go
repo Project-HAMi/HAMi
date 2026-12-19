@@ -1371,6 +1371,157 @@ func TestMPSV3AllocationHealthProbeHasDeadline(t *testing.T) {
 	require.True(t, hasDeadline, "allocation health probe needs an aggregate deadline")
 }
 
+func TestMPSV3RetryRefreshesHealthAfterReconcile(t *testing.T) {
+	for _, failure := range []string{"", "allocation", "daemon"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := context.Background()
+			m, f := testMPSV3(t)
+			f.maxChunks = 2
+			old := testMPSAllocation(t, 2)
+			keeper := old
+			keeper.PodUID = "keeper"
+			keeper.Namespace = mpsV3Name("ns", keeper.PodUID+"/"+keeper.Container)
+			_, err := m.ensure(ctx, old)
+			require.NoError(t, err)
+			_, err = m.ensure(ctx, keeper)
+			require.NoError(t, err)
+			p := newTestPlugin(t)
+			p.mpsV3, p.runCtx = m, ctx
+			pods := []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{UID: "keeper"}}}
+			p.listNodePods = func() ([]*corev1.Pod, error) { return pods, nil }
+			p.listLiveNodePods = func() ([]*corev1.Pod, error) { return pods, nil }
+			p.listLiveNodePodsContext = func(context.Context) ([]*corev1.Pod, error) {
+				f.fail = "namespace get " + old.Namespace
+				p.reconcileMPSV3()
+				f.fail = ""
+				switch failure {
+				case "allocation":
+					f.fail = "namespace get " + keeper.Namespace
+				case "daemon":
+					f.fail = "compute-policy get"
+				}
+				return pods, nil
+			}
+			next := old
+			next.PodUID = "next-pod"
+			next.Namespace = mpsV3Name("ns", next.PodUID+"/"+next.Container)
+			p.applyMutex.Lock()
+			created, err := p.ensureMPSV3Allocation(ctx, next)
+			p.applyMutex.Unlock()
+			require.NotContains(t, m.allocations, old.Namespace)
+			require.Contains(t, m.allocations, keeper.Namespace)
+			if failure != "" {
+				require.Error(t, err)
+				require.False(t, created)
+				require.False(t, m.gpuHealthy("GPU-a"))
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, created)
+		})
+	}
+}
+
+func TestMPSV3OnDemandHealthIgnoresOtherGPUs(t *testing.T) {
+	p, m, _, next := testMPSV3StaleHealth(t)
+	other := testMPSAllocation(t, 2)
+	other.PodUID = "other"
+	other.Namespace = mpsV3Name("ns", other.PodUID+"/"+other.Container)
+	other.GPUs = []string{"GPU-b"}
+	other.Server = other.serverName()
+	_, err := m.ensure(context.Background(), other)
+	require.NoError(t, err)
+	unhealthy := map[string]bool{"GPU-a": true, "GPU-b": true}
+	m.unhealthyGPUs.Store(&unhealthy)
+	originalRun := m.run
+	m.run = func(ctx context.Context, args ...string) (string, error) {
+		if len(args) > 2 && args[0] == "namespace" && args[1] == "get" && args[2] == other.Namespace {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return originalRun(ctx, args...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	p.applyMutex.Lock()
+	created, err := p.ensureMPSV3Allocation(ctx, next)
+	p.applyMutex.Unlock()
+	require.NoError(t, err)
+	require.True(t, created)
+	require.False(t, m.gpuHealthy("GPU-b"))
+}
+
+func TestMPSV3CleanupContinuesAfterStaleReleaseError(t *testing.T) {
+	m, f := testMPSV3(t)
+	ctx := context.Background()
+	f.maxChunks = 2
+	first := testMPSAllocation(t, 2)
+	second := first
+	second.PodUID = "other"
+	second.Namespace = mpsV3Name("ns", second.PodUID+"/"+second.Container)
+	_, err := m.ensure(ctx, first)
+	require.NoError(t, err)
+	_, err = m.ensure(ctx, second)
+	require.NoError(t, err)
+	next := first
+	next.PodUID = "next-pod"
+	next.Namespace = mpsV3Name("ns", next.PodUID+"/"+next.Container)
+	originalRun := m.run
+	failed := ""
+	otherAttempted := false
+	m.run = func(ctx context.Context, args ...string) (string, error) {
+		if len(args) > 2 && args[0] == "namespace" && args[1] == "delete" && (args[2] == first.Namespace || args[2] == second.Namespace) {
+			if failed == "" {
+				failed = args[2]
+			}
+			if failed == args[2] {
+				return "", fmt.Errorf("active client")
+			}
+			otherAttempted = true
+		}
+		return originalRun(ctx, args...)
+	}
+	p := &NvidiaDevicePlugin{mpsV3: m, listLiveNodePodsContext: func(context.Context) ([]*corev1.Pod, error) { return nil, nil }}
+	p.applyMutex.Lock()
+	created, err := p.ensureMPSV3Allocation(ctx, next)
+	p.applyMutex.Unlock()
+	require.ErrorContains(t, err, "active client")
+	require.False(t, created)
+	require.True(t, otherAttempted, "must try all absent stale owners")
+	require.True(t, m.allocations[failed].CleanupPending)
+	require.NotContains(t, m.allocations, next.Namespace)
+	require.Len(t, f.partitions, 1)
+	_, err = m.ensure(ctx, next)
+	require.ErrorContains(t, err, "cleanup is pending")
+	p.applyMutex.Lock()
+	_, err = p.ensureMPSV3Allocation(ctx, next)
+	p.applyMutex.Unlock()
+	require.Error(t, err, "a failed cleanup must not permit a later allocation")
+}
+
+func TestMPSV3PendingCleanupRequiresPodConfirmation(t *testing.T) {
+	m, f := testMPSV3(t)
+	old := testMPSAllocation(t, 2)
+	_, err := m.ensure(context.Background(), old)
+	require.NoError(t, err)
+	f.busyNamespace = old.Namespace
+	require.Error(t, m.release(context.Background(), old.Namespace))
+	next := old
+	next.PodUID = "next-pod"
+	next.Namespace = mpsV3Name("ns", next.PodUID+"/"+next.Container)
+	p := &NvidiaDevicePlugin{mpsV3: m}
+	require.ErrorContains(t, p.refreshMPSV3ForAllocation(context.Background(), next), "confirmation is not configured")
+	require.Contains(t, m.allocations, old.Namespace)
+}
+
+func TestMPSV3ReconcileSkipsBusyManager(t *testing.T) {
+	m, _ := testMPSV3(t)
+	p := &NvidiaDevicePlugin{mpsV3: m}
+	m.mu.Lock()
+	p.reconcileMPSV3()
+	m.mu.Unlock()
+}
+
 func TestMPSV3AllocationHealthIsScopedToGPU(t *testing.T) {
 	m, f := testMPSV3(t)
 	ctx := context.Background()
