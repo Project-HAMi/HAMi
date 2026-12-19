@@ -198,6 +198,42 @@ func (g MPSV3Geometry) Percent(sms int64) (int64, error) {
 	return (sms*100 + g.SMs - 1) / g.SMs, nil
 }
 
+// reservedSMs returns the largest partition on g that is charged percent, so a
+// recorded charge never counts fewer SMs than its partition holds.
+func (g MPSV3Geometry) reservedSMs(percent int64) (int64, bool) {
+	for sms := g.SMs; sms > 0; sms-- {
+		p, err := g.Percent(sms)
+		if err != nil {
+			continue
+		}
+		if p == percent {
+			return sms, true
+		}
+		if p < percent {
+			break
+		}
+	}
+	return 0, false
+}
+
+// wholeChunksOnly reports whether every partition matching a recorded
+// charge leaves the device remainder free. A rounded charge can match
+// both a whole chunk count and a smaller partition with the remainder.
+func (g MPSV3Geometry) wholeChunksOnly(percent int64) bool {
+	sms, ok := g.reservedSMs(percent)
+	if !ok || sms%g.Chunk != 0 {
+		return false
+	}
+	if rem := g.SMs % g.Chunk; rem != 0 {
+		// Check the largest smaller size that uses the remainder.
+		p, err := g.Percent(sms - g.Chunk + rem)
+		if err == nil && p == percent {
+			return false
+		}
+	}
+	return true
+}
+
 func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	var g MPSV3Geometry
 	data, err := json.Marshal(info[MPSV3GeometryKey])
@@ -256,11 +292,16 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 				return 0, false
 			}
 			for _, p := range dev.PodInfos {
-				otherSMs, _ := MPSV3RequestedSMs(p.Annotations)
-				_, otherRemainder, _ := g.Partition(otherSMs)
 				sets, err := mpsV3PodGPUSet(p)
-				if err != nil || (otherRemainder && mpsV3GPUSetsContain(sets, dev.ID)) {
+				if err != nil {
 					return 0, false
+				}
+				for _, set := range sets {
+					for _, d := range set {
+						if d.UUID == dev.ID && !g.wholeChunksOnly(d.Usedcores) {
+							return 0, false
+						}
+					}
 				}
 			}
 		}
@@ -296,6 +337,55 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 		}
 	}
 	return cores, true
+}
+
+// mpsV3StaticSMsFit reports whether a static SM partition fits next to those
+// already on dev, which mpsV3Fits accepted. Charges are rounded up per partition
+// and can pass 100 while the SMs still fit. static is false for other requests.
+func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *device.PodDevices) (fits, static bool) {
+	sms, err := MPSV3RequestedSMs(pod.Annotations)
+	if err != nil || sms == 0 {
+		return false, false
+	}
+	g, err := MPSV3DeviceGeometry(dev.CustomInfo)
+	if err != nil {
+		return false, true
+	}
+	// Placed partitions are counted from their recorded charge, because the SM
+	// annotation of a running Pod can still be changed.
+	used := sms
+	add := func(sets device.PodSingleDevice) bool {
+		for _, set := range sets {
+			for _, d := range set {
+				if d.UUID != dev.ID {
+					continue
+				}
+				reserved, ok := g.reservedSMs(d.Usedcores)
+				if !ok {
+					return false
+				}
+				used += reserved
+			}
+		}
+		return true
+	}
+	if allocated != nil && !add((*allocated)[NvidiaGPUDevice]) {
+		return false, true
+	}
+	for _, p := range dev.PodInfos {
+		if p == nil || p.Pod == nil {
+			return false, true
+		}
+		// A NUMA refit lists the Pod itself, whose other containers are in allocated.
+		if pod.UID != "" && p.UID == pod.UID {
+			continue
+		}
+		sets, err := mpsV3PodGPUSet(p)
+		if err != nil || !add(sets) {
+			return false, true
+		}
+	}
+	return used <= g.SMs, true
 }
 
 func mpsV3FitsPreviousSets(previous device.PodSingleDevice, id string, count int64, selected device.ContainerDevices) bool {
