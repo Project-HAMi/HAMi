@@ -422,7 +422,12 @@ func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
 			continue
 		}
 		live, err := s.podLister.Pods(plan.pod.Namespace).Get(plan.pod.Name)
-		if err != nil || live.UID != uid || live.Spec.NodeName != "" || util.IsPodTerminating(live) || util.IsPodInTerminatedState(live) {
+		if err != nil {
+			// Preempt can find a new pod through the API before its informer add.
+			// Keep the plan until the cache catches up or the plan times out.
+			continue
+		}
+		if live.UID != uid || live.Spec.NodeName != "" || util.IsPodTerminating(live) || util.IsPodInTerminatedState(live) {
 			delete(s.preemptionPlans, uid)
 			continue
 		}

@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -25,12 +26,52 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+func Test_Preempt_PlanSurvivesInformerLag(t *testing.T) {
+	high := asking("high", 1000, 4500)
+	other := asking("other", 10, 5000)
+	s := nominationScheduler(t, other)
+	_, err := s.kubeClient.CoreV1().Pods(high.Namespace).Create(context.Background(), high, metav1.CreateOptions{})
+	assert.NilError(t, err)
+	low := holding(trackedOn(moveNodeX, "low", 10), 8000)
+	track(t, s, low)
+	// Preempt resolves the newly created pod through the API before the informer sees it.
+	preemptOn(t, s, high, moveNodeX, "low")
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX))
+	assert.Equal(t, len(s.preemptionPlans), 1)
+
+	// The victim exits and the informer catches up with the nomination.
+	s.podManager.DelPod(low.Pod)
+	high.Status.NominatedNodeName = moveNodeX
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	assert.NilError(t, indexer.Add(high))
+	assert.NilError(t, indexer.Add(other))
+	s.podLister = corelisters.NewPodLister(indexer)
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "the nominated pod's devices must stay reserved")
+	assert.Assert(t, filterOn(t, s, high, moveNodeX), "the nominated pod can use its planned devices")
+}
+
+func Test_Preempt_MissingPodPlanStillExpires(t *testing.T) {
+	high := asking("high", 1000, 4500)
+	other := asking("other", 10, 5000)
+	s := nominationScheduler(t, other)
+	s.preemptionPlans = map[k8stypes.UID]*preemptionPlan{
+		high.UID: {pod: high, at: time.Now().Add(-preemptionPlanTimeout - time.Second)},
+	}
+	s.allocLock.Lock()
+	held := s.nominatedReservations(other)
+	s.allocLock.Unlock()
+	assert.Equal(t, len(held), 0)
+	assert.Equal(t, len(s.preemptionPlans), 0)
+}
 
 // asking returns a pod that waits for a node and asks for mem MiB of one GPU.
 func asking(name string, priority int32, mem int64) *corev1.Pod {
