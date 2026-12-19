@@ -953,6 +953,9 @@ func TestRegisterInAnnotationReportNodeCapacityMultiGPUAndCustomName(t *testing.
 	tests := []struct {
 		name          string
 		devices       rm.Devices
+		coreName      string
+		coreScaling   float64
+		countName     string
 		pctName       string
 		wantPctName   string
 		wantPct       int64
@@ -985,6 +988,45 @@ func TestRegisterInAnnotationReportNodeCapacityMultiGPUAndCustomName(t *testing.
 			wantCores:     100,
 			defaultAbsent: true,
 		},
+		{
+			name: "resourceMemoryPercentageName colliding with memory name is skipped",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+			},
+			pctName:       "nvidia.com/gpumem",
+			wantPctName:   "nvidia.com/gpumem",
+			wantPct:       32768,
+			wantMem:       32768,
+			wantCores:     100,
+			defaultAbsent: true,
+		},
+		{
+			name: "resourceMemoryPercentageName colliding with core name is skipped",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+			},
+			coreName:      "example.com/gpucores",
+			coreScaling:   0.5,
+			pctName:       "example.com/gpucores",
+			wantPctName:   "example.com/gpucores",
+			wantPct:       50,
+			wantMem:       32768,
+			wantCores:     50,
+			defaultAbsent: true,
+		},
+		{
+			name: "resourceMemoryPercentageName colliding with resource count name is skipped",
+			devices: rm.Devices{
+				"GPU-1": healthy("GPU-1"),
+			},
+			countName:     "nvidia.com/gpu",
+			pctName:       "nvidia.com/gpu",
+			wantPctName:   "nvidia.com/gpu",
+			wantPct:       0,
+			wantMem:       32768,
+			wantCores:     100,
+			defaultAbsent: true,
+		},
 	}
 
 	for i, tc := range tests {
@@ -1000,13 +1042,21 @@ func TestRegisterInAnnotationReportNodeCapacityMultiGPUAndCustomName(t *testing.
 
 			splitCount := uint(2)
 			coreScaling := 1.0
+			if tc.coreScaling != 0 {
+				coreScaling = tc.coreScaling
+			}
+			coreName := tc.coreName
+			if coreName == "" {
+				coreName = "nvidia.com/gpucores"
+			}
 			memScaling := 1.0
 			reportCap := true
 			plugin := &NvidiaDevicePlugin{
 				rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return tc.devices }},
 				schedulerConfig: nvidia.NvidiaConfig{
+					ResourceCountName:            tc.countName,
 					ResourceMemoryName:           "nvidia.com/gpumem",
-					ResourceCoreName:             "nvidia.com/gpucores",
+					ResourceCoreName:             coreName,
 					ResourceMemoryPercentageName: tc.pctName,
 					NodeDefaultConfig: nvidia.NodeDefaultConfig{
 						DeviceSplitCount:    &splitCount,
@@ -1036,9 +1086,9 @@ func TestRegisterInAnnotationReportNodeCapacityMultiGPUAndCustomName(t *testing.
 				if gotMem.Value() != tc.wantMem {
 					t.Errorf("%s[nvidia.com/gpumem] = %d, want %d", list.name, gotMem.Value(), tc.wantMem)
 				}
-				gotCores := list.m["nvidia.com/gpucores"]
+				gotCores := list.m[corev1.ResourceName(coreName)]
 				if gotCores.Value() != tc.wantCores {
-					t.Errorf("%s[nvidia.com/gpucores] = %d, want %d", list.name, gotCores.Value(), tc.wantCores)
+					t.Errorf("%s[%s] = %d, want %d", list.name, coreName, gotCores.Value(), tc.wantCores)
 				}
 				gotPct := list.m[corev1.ResourceName(tc.wantPctName)]
 				if gotPct.Value() != tc.wantPct {

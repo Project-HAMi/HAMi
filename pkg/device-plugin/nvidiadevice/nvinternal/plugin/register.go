@@ -316,9 +316,14 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			memPctName = "nvidia.com/gpumem-percentage"
 		}
 		resList := corev1.ResourceList{
-			corev1.ResourceName(memName):    *resource.NewQuantity(totalMemory, resource.DecimalSI),
-			corev1.ResourceName(coreName):   *resource.NewQuantity(totalCores, resource.DecimalSI),
-			corev1.ResourceName(memPctName): *resource.NewQuantity(healthyGPUCount*100, resource.DecimalSI),
+			corev1.ResourceName(memName):  *resource.NewQuantity(totalMemory, resource.DecimalSI),
+			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
+		}
+		if memPctName == memName || memPctName == coreName ||
+			(plugin.schedulerConfig.ResourceCountName != "" && memPctName == plugin.schedulerConfig.ResourceCountName) {
+			klog.Errorf("resourceMemoryPercentageName %q conflicts with an existing GPU capacity resource name; skipping percentage reporting", memPctName)
+		} else {
+			resList[corev1.ResourceName(memPctName)] = *resource.NewQuantity(healthyGPUCount*100, resource.DecimalSI)
 		}
 		klog.Infof("Updating node status capacity with memory/core/memory-percentage resources: %v", resList)
 		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
