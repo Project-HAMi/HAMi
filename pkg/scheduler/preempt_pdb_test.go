@@ -99,6 +99,10 @@ func Test_Preempt_CountsDisruptionBudgets(t *testing.T) {
 	}}
 	everyPod := budgetFor("all", 0)
 	everyPod.Spec.Selector = &metav1.LabelSelector{}
+	overlap := budgetFor("db", 2)
+	overlap.Name = "overlap"
+	strictOverlap := budgetFor("db", 0)
+	strictOverlap.Name = "strict-overlap"
 
 	tests := []struct {
 		name    string
@@ -139,6 +143,38 @@ func Test_Preempt_CountsDisruptionBudgets(t *testing.T) {
 			},
 			request: victims(0),
 			want:    victims(0, "protected"),
+		},
+		{
+			name:    "a spared candidate does not consume the budget",
+			budgets: []*policyv1.PodDisruptionBudget{budgetFor("db", 1)},
+			tracked: []*device.PodInfo{
+				labeled(holding(trackedOn(moveNodeX, "small", 500), 500), "db"),
+				labeled(holding(trackedOn(moveNodeX, "large", 10), 7600), "db"),
+			},
+			request: victims(0),
+			want:    victims(0, "large"),
+		},
+		{
+			name:    "proposed victims and overlapping budgets count only actual evictions",
+			budgets: []*policyv1.PodDisruptionBudget{budgetFor("db", 2), overlap},
+			tracked: []*device.PodInfo{
+				labeled(holding(trackedOn(moveNodeX, "small", 500), 500), "db"),
+				labeled(holding(trackedOn(moveNodeX, "large", 10), 7600), "db"),
+			},
+			others: []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{
+				Name: "cpu-only", Namespace: "default", UID: "cpu-only", Labels: map[string]string{"app": "db"},
+			}}},
+			request: victims(0, "cpu-only"),
+			want:    victims(0, "cpu-only", "large"),
+		},
+		{
+			name:    "a victim violating overlapping budgets counts once",
+			budgets: []*policyv1.PodDisruptionBudget{budgetFor("db", 0), strictOverlap},
+			tracked: []*device.PodInfo{
+				labeled(holding(trackedOn(moveNodeX, "large", 10), 7600), "db"),
+			},
+			request: victims(1, "cpu-only"),
+			want:    victims(2, "cpu-only", "large"),
 		},
 		{
 			// The budget allows one eviction, and db-a is first in line for

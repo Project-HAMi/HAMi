@@ -232,11 +232,8 @@ func (s *Scheduler) selectVictims(pod *corev1.Pod, resourceReqs device.PodDevice
 		return false
 	}
 	protected, others := budgets.split(nodePods, proposed.Pods, candidates)
-	var violations int64
 	for _, candidate := range protected {
-		if !spare(candidate) {
-			violations++
-		}
+		spare(candidate)
 	}
 	for _, candidate := range others {
 		spare(candidate)
@@ -246,7 +243,10 @@ func (s *Scheduler) selectVictims(pod *corev1.Pod, resourceReqs device.PodDevice
 			return moreImportantPod(victims[i].Pod, victims[j].Pod)
 		})
 	}
-	return victims, planned, violations, true
+	// Spared candidates do not consume PDB allowances. Count only the final
+	// victims after the victims already proposed by kube-scheduler.
+	violating, _ := budgets.split(nodePods, proposed.Pods, victims)
+	return victims, planned, int64(len(violating)), true
 }
 
 // disruptionBudgets are the PodDisruptionBudgets of the cluster with their
