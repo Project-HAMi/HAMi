@@ -44,26 +44,15 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	sConfig := &config.Config{
-		NvidiaConfig: nvidia.NvidiaConfig{
-			ResourceCountName:            "hami.io/gpu",
-			ResourceMemoryName:           "hami.io/gpumem",
-			ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
-			ResourceCoreName:             "hami.io/gpucores",
-			DefaultMemory:                0,
-			DefaultCores:                 0,
-			DefaultGPUNum:                1,
-		},
-	}
-
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := config.InitDevicesWithConfig(defaultTestDeviceConfig()); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	m.Run()
 }
 
 func TestAWSNeuronWholeDeviceNodeQuota(t *testing.T) {
-	if err := config.InitDevicesWithConfig(&config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
 		ResourceCountName: "aws.amazon.com/neuron",
 		ResourceCoreName:  "aws.amazon.com/neuroncore",
 	}}); err != nil {
@@ -4735,7 +4724,7 @@ func Test_calcScore_AscendHamiCoreOversellConcurrency(t *testing.T) {
 			}},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 	if _, ok := device.GetDevices()["Ascend910B3"]; !ok {
@@ -4948,7 +4937,7 @@ func Test_calcScore_AllocationRowsStayInLockstep(t *testing.T) {
 			},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 

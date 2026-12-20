@@ -51,7 +51,7 @@ import (
 
 func resetSuperpodTestDevices(t *testing.T) {
 	t.Helper()
-	err := config.InitDevicesWithConfig(&config.Config{
+	err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
 			ResourceMemoryName:           "hami.io/gpumem",
@@ -1208,6 +1208,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCollectRackFittingPods(t *testing.T) {
+	resetSuperpodTestDevices(t)
 	ctx := &superpodContext{
 		TaskID:          "task-1",
 		RackFittingPods: make(map[string]map[string]int64),

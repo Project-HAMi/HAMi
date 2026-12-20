@@ -125,7 +125,7 @@ func TestPodHasNodeName(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	// create a Pod object
@@ -202,7 +202,7 @@ func TestPodHasDifferentScheduler(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -260,6 +260,7 @@ func TestPodHasDifferentScheduler(t *testing.T) {
 }
 
 func TestFitResourceQuota(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	sConfig := &config.Config{
@@ -275,7 +276,7 @@ func TestFitResourceQuota(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -564,6 +565,7 @@ func addQuota(t *testing.T, qm *device.QuotaManager, ns, resourceName, limit str
 // A quota scoped to one PriorityClass used to be skipped, so admission let
 // pods of that class past its limit.
 func TestFitResourceQuotaScopedQuota(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -575,7 +577,7 @@ func TestFitResourceQuotaScopedQuota(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -619,6 +621,7 @@ func TestFitResourceQuotaScopedQuota(t *testing.T) {
 // Quota used to be checked for NVIDIA only, so a namespace limit on any other
 // vendor's memory or cores was silently ignored.
 func TestFitResourceQuotaNonNvidia(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	sConfig := &config.Config{
@@ -643,7 +646,7 @@ func TestFitResourceQuotaNonNvidia(t *testing.T) {
 			MemoryFactor: 2,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -723,7 +726,8 @@ func TestFitResourceQuotaNonNvidia(t *testing.T) {
 }
 
 func TestFitResourceQuotaAWSNeuronCoreRequest(t *testing.T) {
-	if err := config.InitDevicesWithConfig(&config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
 		ResourceCountName: "aws.amazon.com/neuron",
 		ResourceCoreName:  "aws.amazon.com/neuroncore",
 	}}); err != nil {
@@ -759,6 +763,7 @@ func TestFitResourceQuotaAWSNeuronCoreRequest(t *testing.T) {
 
 // A pod asking for two MLUs consumes twice the per-device memory.
 func TestFitResourceQuotaCountsEveryDevice(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	sConfig := &config.Config{
@@ -776,7 +781,7 @@ func TestFitResourceQuotaCountsEveryDevice(t *testing.T) {
 			ResourceCoreName:   "cambricon.com/mlu.smlu.vcore",
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -810,7 +815,7 @@ func TestFitResourceQuotaAllowsZeroCount(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -836,6 +841,7 @@ func TestFitResourceQuotaAllowsZeroCount(t *testing.T) {
 // Ascend applies a configurable factor to the memory it records, so the limit
 // has to be raised by the same factor or pods that are within quota get denied.
 func TestFitResourceQuotaAscendMemoryFactor(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	fs := flag.NewFlagSet("ascend-quota-test", flag.ContinueOnError)
@@ -870,7 +876,7 @@ func TestFitResourceQuotaAscendMemoryFactor(t *testing.T) {
 			}},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 	if _, ok := device.GetDevices()["Ascend910B"]; !ok {
@@ -934,7 +940,7 @@ func TestNonGPUPodAllowedAdmission(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1055,7 +1061,7 @@ func TestSchedulerNameEmptyNoOverwrite(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1131,6 +1137,7 @@ func TestSchedulerNameEmptyNoOverwrite(t *testing.T) {
 }
 
 func TestFitResourceQuota_InitContainerPeakSequence(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -1144,7 +1151,7 @@ func TestFitResourceQuota_InitContainerPeakSequence(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1229,6 +1236,7 @@ func TestFitResourceQuota_InitContainerPeakSequence(t *testing.T) {
 }
 
 func TestFitResourceQuota_SidecarOrdering(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -1242,7 +1250,7 @@ func TestFitResourceQuota_SidecarOrdering(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1782,7 +1790,7 @@ func gpuPodWithAnnotations(annotations map[string]string) *corev1.Pod {
 // against the webhook directly, so it needs no cluster.
 func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 	config.SchedulerName = "hami-scheduler"
-	if err := config.InitDevicesWithConfig(&config.Config{
+	if err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -2293,7 +2301,7 @@ func TestPrivilegedContainerName(t *testing.T) {
 // own, must still be admitted.
 func TestUnrelatedAnnotationsStillAdmitted(t *testing.T) {
 	config.SchedulerName = "hami-scheduler"
-	if err := config.InitDevicesWithConfig(&config.Config{
+	if err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -2390,7 +2398,7 @@ func TestZeroDeviceCountSkipsAllocationChecks(t *testing.T) {
 	t.Cleanup(func() { config.SchedulerName, config.ForceOverwriteDefaultScheduler = oldName, oldForce })
 	config.SchedulerName = "hami-scheduler"
 	config.ForceOverwriteDefaultScheduler = true
-	if err := config.InitDevicesWithConfig(&config.Config{
+	if err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -2458,7 +2466,7 @@ func TestZeroDeviceCountSkipsAllocationChecks(t *testing.T) {
 // A zero device count asks for no device, so the webhook must admit the pod
 // for every backend, not only the ones whose admission already allowed it.
 func TestWebhookAdmitsZeroDeviceCounts(t *testing.T) {
-	if err := config.InitDevicesWithConfig(&config.Config{
+	if err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
 			ResourceCoreName: "nvidia.com/gpucores",

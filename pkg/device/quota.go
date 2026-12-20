@@ -70,6 +70,18 @@ func NewQuotaManager() *QuotaManager {
 	return &localCache
 }
 
+// Reset drops every quota and all recorded usage. The manager is shared by
+// the whole process, so tests use it to start from, and leave behind, an
+// empty manager.
+func (q *QuotaManager) Reset() {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	q.Quotas = make(map[string]*DeviceQuota)
+	q.objectLimits = make(map[string]map[string]map[string]int64)
+	q.scoped = nil
+	q.podUsages = nil
+}
+
 // FitPodQuota reports whether the pod still fits the namespace quota of
 // devType when the current container gets the tentative devices plus the
 // candidates. allocated holds the devices of the pod's earlier containers;
