@@ -1104,10 +1104,18 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 	}
 
 	for key, superpods := range anchoredSuperpods {
+		// A task whose pods do not use the superpod policy never went through
+		// the superpod capacity check, so it reserves nothing. Otherwise size
+		// the task from one of its pods that uses the policy.
 		var representative *corev1.Pod
 		for _, pod := range taskPods[key] {
-			representative = pod
-			break
+			if util.PolicyContains(resolveNodeSchedulerPolicy(pod), util.NodeSchedulerPolicySuperpod) {
+				representative = pod
+				break
+			}
+		}
+		if representative == nil {
+			continue
 		}
 		singleRequest, err := singleSuperpodPodRequest(representative)
 		if err != nil {
@@ -1122,7 +1130,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 			continue
 		}
 		for spid := range superpods {
-			reservations[spid] += remaining
+			reservations[spid] = saturatingAdd(reservations[spid], remaining)
 		}
 	}
 	return reservations, nil
