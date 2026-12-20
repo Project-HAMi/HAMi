@@ -230,7 +230,7 @@ func TestMaskCapacityReplayCopiesOnlyDevices(t *testing.T) {
 
 func initSuperpodNeuronTestDevices(t *testing.T) device.Devices {
 	t.Helper()
-	err := config.InitDevicesWithConfig(&config.Config{
+	err := initTestDevices(t, &config.Config{
 		AWSNeuronConfig: awsneuron.AWSNeuronConfig{
 			ResourceCountName: "aws.amazon.com/neuron",
 			ResourceCoreName:  "aws.amazon.com/neuroncore",

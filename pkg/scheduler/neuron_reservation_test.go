@@ -35,6 +35,7 @@ import (
 )
 
 func TestFilterNeuronInitReservationPreservesCoreMasks(t *testing.T) {
+	resetQuotaManager(t)
 	oldDevices, oldSupport, oldClient := device.DevicesMap, maps.Clone(device.SupportDevices), client.KubeClient
 	t.Cleanup(func() {
 		device.DevicesMap, device.SupportDevices, client.KubeClient = oldDevices, oldSupport, oldClient
@@ -139,6 +140,7 @@ func TestFilterNeuronInitReservationPreservesCoreMasks(t *testing.T) {
 }
 
 func TestNeuronInitReservationQuota(t *testing.T) {
+	resetQuotaManager(t)
 	oldDevices, oldSupport := device.DevicesMap, maps.Clone(device.SupportDevices)
 	t.Cleanup(func() { device.DevicesMap, device.SupportDevices = oldDevices, oldSupport })
 	device.DevicesMap = map[string]device.Devices{awsneuron.AWSNeuronDevice: awsneuron.InitAWSNeuronDevice(awsneuron.AWSNeuronConfig{

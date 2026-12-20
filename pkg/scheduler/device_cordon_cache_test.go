@@ -92,7 +92,7 @@ func newCordonTestScheduler(t *testing.T) (*Scheduler, cache.Indexer) {
 	s.podLister = informerFactory.Core().V1().Pods().Lister()
 	indexer := informerFactory.Core().V1().Nodes().Informer().GetIndexer()
 
-	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
+	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
 			ResourceMemoryName:           "hami.io/gpumem",
