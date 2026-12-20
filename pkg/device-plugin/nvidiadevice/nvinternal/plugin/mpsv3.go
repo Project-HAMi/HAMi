@@ -448,7 +448,7 @@ func (m *mpsV3Manager) ensure(ctx context.Context, a mpsV3Allocation) (bool, err
 			if !slices.Contains(other.GPUs, gpu) {
 				continue
 			}
-			if other.CleanupPending {
+			if other.CleanupPending && a.SMCount > 0 && other.SMCount > 0 {
 				return false, fmt.Errorf("MPS v3 cleanup is pending on %s", gpu)
 			}
 			switch {
@@ -1142,7 +1142,7 @@ func (plugin *NvidiaDevicePlugin) ensureMPSV3Allocation(ctx context.Context, a m
 	return m.ensure(ctx, a)
 }
 
-// refreshMPSV3ForAllocation retries confirmed-absent pending cleanup before
+// refreshMPSV3ForAllocation retries inactive pending cleanup before
 // rechecking health. The caller holds applyMutex throughout.
 func (plugin *NvidiaDevicePlugin) refreshMPSV3ForAllocation(ctx context.Context, a mpsV3Allocation) error {
 	m := plugin.mpsV3
@@ -1174,19 +1174,17 @@ func (plugin *NvidiaDevicePlugin) refreshMPSV3ForAllocation(ctx context.Context,
 		return nil
 	}
 	if len(pending) > 0 {
-		if plugin.listLiveNodePodsContext == nil {
-			return fmt.Errorf("request-scoped Pod confirmation is not configured")
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		pods, err := plugin.listLiveNodePodsContext(ctx)
+		pods, err := plugin.listLiveNodePodSnapshot()
 		if err != nil {
 			return fmt.Errorf("cannot confirm pending MPS Pods: %w", err)
 		}
-		present := make(map[string]bool, len(pods))
-		for _, pod := range pods {
-			if pod != nil {
-				present[string(pod.UID)] = true
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		present := liveMPSV3PodUIDs(pods)
 		cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		var releaseErr error
@@ -1217,7 +1215,7 @@ func (plugin *NvidiaDevicePlugin) refreshMPSV3ForAllocation(ctx context.Context,
 }
 
 // retryMPSV3AfterPartitionFailure runs under applyMutex, as does allocation
-// and reconciler cleanup. Only confirmed absent Pods may be reclaimed.
+// and reconciler cleanup. Only confirmed inactive Pods may be reclaimed.
 func (plugin *NvidiaDevicePlugin) retryMPSV3AfterPartitionFailure(ctx context.Context, a mpsV3Allocation, partitionErr *mpsV3PartitionCreateError) (bool, error) {
 	m := plugin.mpsV3
 	m.mu.Lock()
@@ -1231,19 +1229,17 @@ func (plugin *NvidiaDevicePlugin) retryMPSV3AfterPartitionFailure(ctx context.Co
 	if len(candidates) == 0 {
 		return true, partitionErr
 	}
-	if plugin.listLiveNodePodsContext == nil {
-		return true, fmt.Errorf("%w: request-scoped Pod confirmation is not configured", partitionErr)
+	if err := ctx.Err(); err != nil {
+		return true, err
 	}
-	pods, err := plugin.listLiveNodePodsContext(ctx)
+	pods, err := plugin.listLiveNodePodSnapshot()
 	if err != nil {
 		return true, fmt.Errorf("%w: cannot confirm stale Pods: %w", partitionErr, err)
 	}
-	present := make(map[string]bool, len(pods))
-	for _, pod := range pods {
-		if pod != nil {
-			present[string(pod.UID)] = true
-		}
+	if err := ctx.Err(); err != nil {
+		return true, err
 	}
+	present := liveMPSV3PodUIDs(pods)
 	var stale []mpsV3Allocation
 	for _, old := range candidates {
 		if !present[old.PodUID] {

@@ -111,11 +111,6 @@ func WithLiveNodePodList(list func() ([]*corev1.Pod, error)) Option {
 	return func(m *options) { m.listLiveNodePods = list }
 }
 
-// WithLiveNodePodListContext injects request-scoped API confirmation for MPS cleanup.
-func WithLiveNodePodListContext(list func(context.Context) ([]*corev1.Pod, error)) Option {
-	return func(m *options) { m.listLiveNodePodsContext = list }
-}
-
 // WithVGPUCachePreparer injects Allocate-time preparation of a container's
 // libvgpu cache directory.
 func WithVGPUCachePreparer(prepare func(string, string) (string, error)) Option {
