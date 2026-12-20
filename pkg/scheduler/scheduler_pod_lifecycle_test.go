@@ -690,7 +690,7 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 					refitted := device.PodDevices{nvidia.NvidiaGPUDevice: {
 						{{UUID: "GPU1", Type: nvidia.NvidiaGPUDevice, Usedmem: 8000, Usedcores: 20, Slots: 1}},
 					}}
-					oldDevices, ok := s.podManager.ReplacePodDevices(pod, refitted)
+					oldDevices, ok := s.podManager.ReplacePodDevices(pod, refitted, refitted)
 					require.True(t, ok)
 					s.quotaManager.ReplaceUsage(pod, oldDevices, refitted)
 					s.onAddPod(pod)

@@ -198,6 +198,21 @@ func (g MPSV3Geometry) Percent(sms int64) (int64, error) {
 	return (sms*100 + g.SMs - 1) / g.SMs, nil
 }
 
+// reservedSMs returns the largest valid partition on g charged at most percent.
+// g must be valid for Partition.
+func (g MPSV3Geometry) reservedSMs(percent int64) int64 {
+	sms := g.SMs
+	if percent < 100 {
+		sms = percent * g.SMs / 100
+	}
+	largest := sms - sms%g.Chunk
+	// The other valid sizes take whole chunks and the remainder.
+	if rem := g.SMs % g.Chunk; rem != 0 && sms >= g.Chunk+rem {
+		largest = max(largest, sms-(sms-rem)%g.Chunk)
+	}
+	return largest
+}
+
 func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	var g MPSV3Geometry
 	data, err := json.Marshal(info[MPSV3GeometryKey])
@@ -296,6 +311,41 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 		}
 	}
 	return cores, true
+}
+
+// mpsV3StaticSMsFit reports whether pod's static SM partition fits next to
+// those already on dev. Call it only after mpsV3Fits accepts pod on dev.
+// Charges round up per partition and can pass 100 while the SMs still fit.
+// static is false for other requests.
+func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *device.PodDevices) (fits, static bool) {
+	sms, _ := MPSV3RequestedSMs(pod.Annotations)
+	if sms == 0 {
+		return false, false
+	}
+	g, _ := MPSV3DeviceGeometry(dev.CustomInfo)
+	// Count partitions by their charge: a placed pod's SM annotation can change.
+	used := sms
+	add := func(sets device.PodSingleDevice) {
+		for _, set := range sets {
+			for _, d := range set {
+				if d.UUID == dev.ID {
+					used += g.reservedSMs(d.Usedcores)
+				}
+			}
+		}
+	}
+	if allocated != nil {
+		add((*allocated)[NvidiaGPUDevice])
+	}
+	for _, p := range dev.PodInfos {
+		// A NUMA refit lists the pod itself, whose other containers are in allocated.
+		if p.UID == pod.UID {
+			continue
+		}
+		sets, _ := mpsV3PodGPUSet(p)
+		add(sets)
+	}
+	return used <= g.SMs, true
 }
 
 func mpsV3FitsPreviousSets(previous device.PodSingleDevice, id string, count int64, selected device.ContainerDevices) bool {
