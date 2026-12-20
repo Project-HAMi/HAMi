@@ -450,6 +450,9 @@ func TestRefitNumaAllocationMovesReservation(t *testing.T) {
 	assert.Equal(t, trackedUUID(t, s), "GPU-b")
 	pi, _ := s.podManager.GetPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: refitPodUID}})
 	assert.Equal(t, pi.InitContainerResourceReleased, false)
+	raw, err := device.DecodePodDevices(device.SupportDevices, captured)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, pi.RawDevices, raw)
 }
 
 func TestRefitNumaAllocationNoOpWhenAlreadyAllowed(t *testing.T) {
@@ -1838,6 +1841,10 @@ func TestOnUpdatePodFollowsLaterRefitByAnotherReplica(t *testing.T) {
 	s.onUpdatePod(assigned, movedAgain)
 	assert.Equal(t, trackedUUID(t, s), "GPU-c")
 	assert.Equal(t, len(s.refitWrites), 0)
+	pi, _ := s.podManager.GetPod(pod)
+	raw, err := device.DecodePodDevices(device.SupportDevices, movedAgain.Annotations)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, pi.RawDevices, raw)
 }
 
 // TestOnUpdatePodEndsWaitWithoutRewrite checks that any update showing the

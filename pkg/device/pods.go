@@ -199,11 +199,11 @@ func (m *PodManager) TakeAndDeletePod(pod *corev1.Pod) (*PodInfo, bool) {
 	return pi, true
 }
 
-// ReplacePodDevices swaps the tracked devices for pod and returns the
-// previous set. Unlike UpdatePodDevice it leaves
+// ReplacePodDevices swaps the tracked and raw devices for pod and returns the
+// previous tracked set. Unlike UpdatePodDevice it leaves
 // InitContainerResourceReleased untouched, so a device swap (for example the
 // NUMA refit from #2080) does not disable the init-container usage shrink.
-func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices PodDevices) (oldDevices PodDevices, ok bool) {
+func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices, rawDevices PodDevices) (oldDevices PodDevices, ok bool) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
@@ -213,6 +213,7 @@ func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices PodDevices) (
 	}
 	oldDevices = pi.Devices
 	pi.Devices = newDevices
+	pi.RawDevices = rawDevices
 	return oldDevices, true
 }
 
