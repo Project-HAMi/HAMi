@@ -17,6 +17,7 @@ limitations under the License.
 package kunlun
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -128,7 +129,7 @@ func Test_KunlunDevices_GenerateResourceRequests(t *testing.T) {
 			want: device.ContainerDeviceRequest{},
 		},
 		{
-			name: "max int64 count is accepted",
+			name: "count no topology can place is rejected",
 			args: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
@@ -136,13 +137,7 @@ func Test_KunlunDevices_GenerateResourceRequests(t *testing.T) {
 					},
 				},
 			},
-			want: device.ContainerDeviceRequest{
-				Nums:             int64(2147483647),
-				Type:             KunlunGPUDevice,
-				Memreq:           0,
-				MemPercentagereq: 100,
-				Coresreq:         0,
-			},
+			want: device.ContainerDeviceRequest{},
 		},
 	}
 	for _, test := range tests {
@@ -1020,6 +1015,54 @@ func TestKunlunDevices_MutateAdmission(t *testing.T) {
 			assert.Equal(t, got, tt.want)
 		})
 	}
+}
+
+// The topology selection only allocates 1, 2, 4 or 8 whole cards, so any other
+// count is refused when the pod is admitted and when its request is read,
+// instead of staying pending with a NumaNotFit reason.
+func TestKunlunDevices_RejectsUnsupportedXPUCount(t *testing.T) {
+	prev := KunlunResourceCount
+	t.Cleanup(func() { KunlunResourceCount = prev })
+	dev := InitKunlunDevice(KunlunConfig{ResourceCountName: "kunlunxin.com/xpu"})
+
+	for count, supported := range map[int64]bool{
+		1: true, 2: true, 3: false, 4: true, 5: false, 6: false, 7: false, 8: true, 9: false, 16: false,
+	} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "train",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceName(KunlunResourceCount): *resource.NewQuantity(count, resource.DecimalSI),
+					},
+				},
+			}
+
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			assert.Assert(t, found)
+			req, reqErr := dev.GenerateResourceRequests(ctr)
+			if supported {
+				assert.NilError(t, err)
+				assert.NilError(t, reqErr)
+				assert.Equal(t, req.Nums, count)
+				return
+			}
+			assert.ErrorContains(t, err, "must be 1, 2, 4 or 8")
+			var invalid *device.ErrInvalidDeviceRequest
+			assert.Assert(t, errors.As(reqErr, &invalid), "got %v", reqErr)
+			assert.Equal(t, req.Nums, int64(0))
+		})
+	}
+
+	// A zero count still asks for no card.
+	zero := &corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+		corev1.ResourceName(KunlunResourceCount): resource.MustParse("0"),
+	}}}
+	_, err := dev.MutateAdmission(zero, &corev1.Pod{})
+	assert.NilError(t, err)
+	req, err := dev.GenerateResourceRequests(zero)
+	assert.NilError(t, err)
+	assert.Equal(t, req.Nums, int64(0))
 }
 
 func TestKunlunDevices_CheckType(t *testing.T) {
