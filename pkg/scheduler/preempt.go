@@ -49,7 +49,10 @@ type preemptionPlan struct {
 
 // plannedDevices are the planned devices and MIG placements on one node.
 type plannedDevices struct {
-	devices       device.PodDevices
+	devices device.PodDevices
+	// rawDevices are the planned devices of each container. MPS v3 reads its
+	// GPU sets from them, as from the allocation of a placed pod.
+	rawDevices    device.PodDevices
 	migPlacements string
 }
 
@@ -149,6 +152,7 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (_ *extender
 			migPlacements, _ := nvidia.EncodeMigAllocations(planned[nvidia.NvidiaGPUDevice])
 			plan.nodes[nodeName] = plannedDevices{
 				devices:       device.CollapseInitContainerUsage(pod, planned),
+				rawDevices:    planned,
 				migPlacements: migPlacements,
 			}
 		}
@@ -403,7 +407,7 @@ func reservationFor(pod *corev1.Pod, nodeName string, planned plannedDevices) *d
 		}
 		holder.Annotations[nvidia.MigAllocationsAnnotation] = planned.migPlacements
 	}
-	return &device.PodInfo{Pod: holder, NodeID: nodeName, Devices: planned.devices}
+	return &device.PodInfo{Pod: holder, NodeID: nodeName, Devices: planned.devices, RawDevices: planned.rawDevices}
 }
 
 // nominatedReservations returns pod cache entries that hold the planned

@@ -658,7 +658,7 @@ func TestMPSV3StaticSMsFitUsesRecordedCharge(t *testing.T) {
 func TestMPSV3StaticSMsFitCountsNominatedPods(t *testing.T) {
 	// A preemption holds the planned devices of a nominated Pod back from Pods
 	// of the same or a lower priority. The Pod has no allocation yet, so the
-	// GPU lists it with its planned usage only.
+	// GPU lists it with its planned devices, as reservationFor builds it.
 	geometry := MPSV3Geometry{SMs: 72, Chunk: 2}
 	for _, tc := range []struct {
 		name string
@@ -674,12 +674,60 @@ func TestMPSV3StaticSMsFitCountsNominatedPods(t *testing.T) {
 			require.NoError(t, err)
 			nominated := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "nominated", Annotations: map[string]string{MPSV3SMCountAnnotation: "64"}}}
 			planned := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: charge}}}}
-			dev.PodInfos = []*device.PodInfo{{Pod: nominated, Devices: planned}}
+			dev.PodInfos = []*device.PodInfo{{Pod: nominated, Devices: device.CollapseInitContainerUsage(nominated, planned), RawDevices: planned}}
 			dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, charge
 
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "lower", Annotations: map[string]string{MPSV3SMCountAnnotation: strconv.FormatInt(tc.sms, 10)}}}
 			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
 			ok, _, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, nil)
+			require.Equal(t, tc.want, ok, reason)
+		})
+	}
+}
+
+func TestMPSV3FitKeepsNominatedGPUSet(t *testing.T) {
+	// A Pod nominated by a preemption holds 64 SMs on each of two GPUs, with one
+	// container on both GPUs or one container on each.
+	geometry := MPSV3Geometry{SMs: 72, Chunk: 2}
+	for _, tc := range []struct {
+		name  string
+		split bool
+		sms   int64
+		nums  int64
+		want  bool
+	}{
+		{name: "8 SMs on one GPU of its set", sms: 8, nums: 1},
+		{name: "4 SMs on one GPU of its set", sms: 4, nums: 1},
+		{name: "4 SMs on both GPUs of its set", sms: 4, nums: 2, want: true},
+		{name: "4 SMs on one GPU of one container", split: true, sms: 4, nums: 1, want: true},
+		{name: "4 SMs on the GPUs of two containers", split: true, sms: 4, nums: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			devs := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a", "GPU-b")
+			charge, err := geometry.Percent(64)
+			require.NoError(t, err)
+			nominated := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "nominated", Annotations: map[string]string{MPSV3SMCountAnnotation: "64"}}}
+			planned := device.PodDevices{NvidiaGPUDevice: {{}}}
+			for i, dev := range devs {
+				d := device.ContainerDevice{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: charge}
+				if tc.split {
+					nominated.Spec.Containers = append(nominated.Spec.Containers, corev1.Container{})
+					if i > 0 {
+						planned[NvidiaGPUDevice] = append(planned[NvidiaGPUDevice], device.ContainerDevices{})
+					}
+				}
+				last := len(planned[NvidiaGPUDevice]) - 1
+				planned[NvidiaGPUDevice][last] = append(planned[NvidiaGPUDevice][last], d)
+			}
+			info := &device.PodInfo{Pod: nominated, Devices: device.CollapseInitContainerUsage(nominated, planned), RawDevices: planned}
+			for _, dev := range devs {
+				dev.PodInfos = []*device.PodInfo{info}
+				dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, charge
+			}
+
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "lower", Annotations: map[string]string{MPSV3SMCountAnnotation: strconv.FormatInt(tc.sms, 10)}}}
+			req := device.ContainerDeviceRequest{Nums: tc.nums, Type: NvidiaGPUDevice, Memreq: 1024}
+			ok, _, reason := (&NvidiaGPUDevices{}).Fit(devs, req, pod, &device.NodeInfo{}, nil)
 			require.Equal(t, tc.want, ok, reason)
 		})
 	}

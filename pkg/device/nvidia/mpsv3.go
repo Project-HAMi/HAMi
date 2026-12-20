@@ -356,10 +356,6 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 		if err != nil {
 			return false, true
 		}
-		if !mpsV3GPUSetsContain(sets, dev.ID) {
-			// A nominated Pod has no allocation yet, only its planned usage.
-			sets = p.Devices[NvidiaGPUDevice]
-		}
 		add(sets)
 	}
 	return used <= g.SMs, true
