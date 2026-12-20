@@ -48,10 +48,9 @@ type preemptionPlan struct {
 }
 
 // plannedDevices are the planned devices and MIG placements on one node.
+// rawDevices hold each container's devices; MPS v3 reads GPU sets from them.
 type plannedDevices struct {
-	devices device.PodDevices
-	// rawDevices are the planned devices of each container. MPS v3 reads its
-	// GPU sets from them, as from the allocation of a placed pod.
+	devices       device.PodDevices
 	rawDevices    device.PodDevices
 	migPlacements string
 }

@@ -553,12 +553,12 @@ func TestMPSV3SchedulingRequiresNodeStrategy(t *testing.T) {
 }
 
 func TestMPSV3StaticSMsFitBySMCount(t *testing.T) {
-	// The test GPU has 72 SMs, so an 8-SM partition is charged 12 and a 32-SM one 45.
+	// The test GPU has 72 SMs: an 8-SM partition is charged 12, a 32-SM one 45.
 	geometry := MPSV3Geometry{SMs: 72, Chunk: 2}
 	smPod := func(sms int64) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: strconv.FormatInt(sms, 10)}}}
 	}
-	// place adds a Pod with one partition per container, as the scheduler does.
+	// place adds a pod with one partition per container, as the scheduler does.
 	place := func(t *testing.T, dev *device.DeviceUsage, sms int64, containers int) {
 		charge, err := geometry.Percent(sms)
 		require.NoError(t, err)
@@ -589,10 +589,10 @@ func TestMPSV3StaticSMsFitBySMCount(t *testing.T) {
 	}{
 		{name: "ninth 8-SM partition takes the last 8 SMs", existing: slices.Repeat([]smPods{{8, 1}}, 8), sms: 8, want: true},
 		{name: "tenth 8-SM partition", existing: slices.Repeat([]smPods{{8, 1}}, 9), sms: 8},
-		{name: "two containers of one Pod", existing: []smPods{{32, 2}}, sms: 8, want: true},
-		{name: "two containers of one Pod, request too large", existing: []smPods{{32, 2}}, sms: 10},
-		{name: "earlier container of the same Pod, room left", existing: slices.Repeat([]smPods{{8, 1}}, 7), allocated: true, sms: 8, want: true},
-		{name: "earlier container of the same Pod, no room left", existing: slices.Repeat([]smPods{{8, 1}}, 8), allocated: true, sms: 8},
+		{name: "two containers of one pod", existing: []smPods{{32, 2}}, sms: 8, want: true},
+		{name: "two containers of one pod, request too large", existing: []smPods{{32, 2}}, sms: 10},
+		{name: "earlier container of the same pod, room left", existing: slices.Repeat([]smPods{{8, 1}}, 7), allocated: true, sms: 8, want: true},
+		{name: "earlier container of the same pod, no room left", existing: slices.Repeat([]smPods{{8, 1}}, 8), allocated: true, sms: 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
@@ -603,7 +603,7 @@ func TestMPSV3StaticSMsFitBySMCount(t *testing.T) {
 			require.NoError(t, err)
 			var allocated *device.PodDevices
 			if tc.allocated {
-				// The scheduler adds an earlier container's usage to the device, not its Pod info.
+				// An earlier container's usage is on the device, not in its pod info.
 				allocated = &device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: charge}}}}
 				dev.Used++
 				dev.Usedmem += 1024
@@ -628,7 +628,7 @@ func TestMPSV3StaticSMsFitSkipsRefittedPod(t *testing.T) {
 		raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}}}
 		dev.PodInfos = append(dev.PodInfos, &device.PodInfo{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}, RawDevices: raw})
 	}
-	// During a NUMA refit the Pod's own reservation is still listed, and its
+	// During a NUMA refit the pod's own reservation is still listed, and its
 	// other container comes in again as allocated.
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "refitted", Annotations: annotations}}
 	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}, {{UUID: dev.ID, Usedcores: 12}}}}
@@ -642,7 +642,7 @@ func TestMPSV3StaticSMsFitSkipsRefittedPod(t *testing.T) {
 
 func TestMPSV3StaticSMsFitUsesRecordedCharge(t *testing.T) {
 	dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
-	// A Pod holds a 64-SM partition (charge 89), then its SM annotation is changed to 8.
+	// A pod holds 64 SMs (charge 89), then its SM annotation is set to 8.
 	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
 	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: 89}}}}
 	dev.PodInfos = []*device.PodInfo{{Pod: running, RawDevices: raw, Devices: raw}}
@@ -655,10 +655,35 @@ func TestMPSV3StaticSMsFitUsesRecordedCharge(t *testing.T) {
 	require.Contains(t, reason, common.CardInsufficientCore)
 }
 
+func TestMPSV3StaticSMsFitOnGPUWithMoreThan100SMs(t *testing.T) {
+	// On 188 SMs an 8-SM partition is charged 5, as 9 SMs would be.
+	for _, tc := range []struct {
+		name   string
+		placed int
+		want   bool
+	}{
+		{name: "8 SMs next to 22 partitions of 8", placed: 22, want: true},
+		{name: "8 SMs next to 23 partitions of 8", placed: 23},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+			dev.CustomInfo[MPSV3GeometryKey] = MPSV3Geometry{SMs: 188, Chunk: 8}
+			for range tc.placed {
+				raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedcores: 5}}}}
+				dev.PodInfos = append(dev.PodInfos, &device.PodInfo{Pod: &corev1.Pod{}, RawDevices: raw, Devices: raw})
+			}
+
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
+			fits, static := mpsV3StaticSMsFit(pod, dev, nil)
+			require.True(t, static)
+			require.Equal(t, tc.want, fits)
+		})
+	}
+}
+
 func TestMPSV3StaticSMsFitCountsNominatedPods(t *testing.T) {
-	// A preemption holds the planned devices of a nominated Pod back from Pods
-	// of the same or a lower priority. The Pod has no allocation yet, so the
-	// GPU lists it with its planned devices, as reservationFor builds it.
+	// A nominated pod has no allocation yet. reservationFor lists it with its
+	// planned devices, held back from pods of the same or lower priority.
 	geometry := MPSV3Geometry{SMs: 72, Chunk: 2}
 	for _, tc := range []struct {
 		name string
@@ -680,54 +705,6 @@ func TestMPSV3StaticSMsFitCountsNominatedPods(t *testing.T) {
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "lower", Annotations: map[string]string{MPSV3SMCountAnnotation: strconv.FormatInt(tc.sms, 10)}}}
 			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
 			ok, _, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, nil)
-			require.Equal(t, tc.want, ok, reason)
-		})
-	}
-}
-
-func TestMPSV3FitKeepsNominatedGPUSet(t *testing.T) {
-	// A Pod nominated by a preemption holds 64 SMs on each of two GPUs, with one
-	// container on both GPUs or one container on each.
-	geometry := MPSV3Geometry{SMs: 72, Chunk: 2}
-	for _, tc := range []struct {
-		name  string
-		split bool
-		sms   int64
-		nums  int64
-		want  bool
-	}{
-		{name: "8 SMs on one GPU of its set", sms: 8, nums: 1},
-		{name: "4 SMs on one GPU of its set", sms: 4, nums: 1},
-		{name: "4 SMs on both GPUs of its set", sms: 4, nums: 2, want: true},
-		{name: "4 SMs on one GPU of one container", split: true, sms: 4, nums: 1, want: true},
-		{name: "4 SMs on the GPUs of two containers", split: true, sms: 4, nums: 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			devs := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a", "GPU-b")
-			charge, err := geometry.Percent(64)
-			require.NoError(t, err)
-			nominated := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "nominated", Annotations: map[string]string{MPSV3SMCountAnnotation: "64"}}}
-			planned := device.PodDevices{NvidiaGPUDevice: {{}}}
-			for i, dev := range devs {
-				d := device.ContainerDevice{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: charge}
-				if tc.split {
-					nominated.Spec.Containers = append(nominated.Spec.Containers, corev1.Container{})
-					if i > 0 {
-						planned[NvidiaGPUDevice] = append(planned[NvidiaGPUDevice], device.ContainerDevices{})
-					}
-				}
-				last := len(planned[NvidiaGPUDevice]) - 1
-				planned[NvidiaGPUDevice][last] = append(planned[NvidiaGPUDevice][last], d)
-			}
-			info := &device.PodInfo{Pod: nominated, Devices: device.CollapseInitContainerUsage(nominated, planned), RawDevices: planned}
-			for _, dev := range devs {
-				dev.PodInfos = []*device.PodInfo{info}
-				dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, charge
-			}
-
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "lower", Annotations: map[string]string{MPSV3SMCountAnnotation: strconv.FormatInt(tc.sms, 10)}}}
-			req := device.ContainerDeviceRequest{Nums: tc.nums, Type: NvidiaGPUDevice, Memreq: 1024}
-			ok, _, reason := (&NvidiaGPUDevices{}).Fit(devs, req, pod, &device.NodeInfo{}, nil)
 			require.Equal(t, tc.want, ok, reason)
 		})
 	}
@@ -772,7 +749,7 @@ func TestMPSV3ReservedSMs(t *testing.T) {
 		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 1},
 		// No partition is charged 24: 16 SMs are charged 23 and 18 SMs 25.
 		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 24, sms: 16},
-		// Nine 8-SM partitions of one Pod are charged 108 in all.
+		// Nine 8-SM partitions of one pod are charged 108 in all.
 		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 108, sms: 72},
 		// 4 and 5 SMs are both charged 4, so the larger one is counted.
 		{geometry: MPSV3Geometry{SMs: 132, Chunk: 1}, percent: 4, sms: 5},

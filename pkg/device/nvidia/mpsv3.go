@@ -315,8 +315,8 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 }
 
 // mpsV3StaticSMsFit reports whether a static SM partition fits next to those
-// already on dev, which mpsV3Fits accepted. Charges are rounded up per partition
-// and can pass 100 while the SMs still fit. static is false for other requests.
+// already on dev, which mpsV3Fits accepted. Charges round up per partition and
+// can pass 100 while the SMs still fit. static is false for other requests.
 func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *device.PodDevices) (fits, static bool) {
 	sms, err := MPSV3RequestedSMs(pod.Annotations)
 	if err != nil || sms == 0 {
@@ -329,8 +329,7 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 	if err != nil {
 		return false, true
 	}
-	// Placed partitions are counted from their recorded charge, because the SM
-	// annotation of a running Pod can still be changed.
+	// Count partitions by their charge: a placed pod's SM annotation can change.
 	used := sms
 	add := func(sets device.PodSingleDevice) {
 		for _, set := range sets {
@@ -348,7 +347,7 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 		if p == nil || p.Pod == nil {
 			return false, true
 		}
-		// A NUMA refit lists the Pod itself, whose other containers are in allocated.
+		// A NUMA refit lists the pod itself, whose other containers are in allocated.
 		if pod.UID != "" && p.UID == pod.UID {
 			continue
 		}
