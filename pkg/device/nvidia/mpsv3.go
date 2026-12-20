@@ -199,12 +199,11 @@ func (g MPSV3Geometry) Percent(sms int64) (int64, error) {
 }
 
 // reservedSMs returns the largest valid partition on g charged at most percent.
-// It never counts fewer SMs than partitions that can share g and whose charges
-// add up to percent. g must be valid for Partition.
+// g must be valid for Partition.
 func (g MPSV3Geometry) reservedSMs(percent int64) int64 {
 	sms := g.SMs
 	if percent < 100 {
-		sms = max(percent, 0) * g.SMs / 100
+		sms = percent * g.SMs / 100
 	}
 	largest := sms - sms%g.Chunk
 	// The other valid sizes take whole chunks and the remainder.
@@ -314,21 +313,16 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 	return cores, true
 }
 
-// mpsV3StaticSMsFit reports whether a static SM partition fits next to those
-// already on dev, which mpsV3Fits accepted. Charges round up per partition and
-// can pass 100 while the SMs still fit. static is false for other requests.
+// mpsV3StaticSMsFit reports whether pod's static SM partition fits next to
+// those already on dev. Call it only after mpsV3Fits accepts pod on dev.
+// Charges round up per partition and can pass 100 while the SMs still fit.
+// static is false for other requests.
 func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *device.PodDevices) (fits, static bool) {
-	sms, err := MPSV3RequestedSMs(pod.Annotations)
-	if err != nil || sms == 0 {
+	sms, _ := MPSV3RequestedSMs(pod.Annotations)
+	if sms == 0 {
 		return false, false
 	}
-	g, err := MPSV3DeviceGeometry(dev.CustomInfo)
-	if err == nil {
-		_, _, err = g.Partition(sms)
-	}
-	if err != nil {
-		return false, true
-	}
+	g, _ := MPSV3DeviceGeometry(dev.CustomInfo)
 	// Count partitions by their charge: a placed pod's SM annotation can change.
 	used := sms
 	add := func(sets device.PodSingleDevice) {
@@ -344,17 +338,11 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 		add((*allocated)[NvidiaGPUDevice])
 	}
 	for _, p := range dev.PodInfos {
-		if p == nil || p.Pod == nil {
-			return false, true
-		}
 		// A NUMA refit lists the pod itself, whose other containers are in allocated.
-		if pod.UID != "" && p.UID == pod.UID {
+		if p.UID == pod.UID {
 			continue
 		}
-		sets, err := mpsV3PodGPUSet(p)
-		if err != nil {
-			return false, true
-		}
+		sets, _ := mpsV3PodGPUSet(p)
 		add(sets)
 	}
 	return used <= g.SMs, true

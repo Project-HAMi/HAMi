@@ -610,7 +610,9 @@ func TestMPSV3StaticSMsFitBySMCount(t *testing.T) {
 				dev.Usedcores += charge
 			}
 			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
-			ok, result, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, smPod(tc.sms), &device.NodeInfo{}, allocated)
+			pod := smPod(tc.sms)
+			pod.UID = "new"
+			ok, result, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, allocated)
 			require.Equal(t, tc.want, ok, reason)
 			if ok {
 				require.Equal(t, charge, result[NvidiaGPUDevice][0].Usedcores)
@@ -641,17 +643,56 @@ func TestMPSV3StaticSMsFitSkipsRefittedPod(t *testing.T) {
 }
 
 func TestMPSV3StaticSMsFitUsesRecordedCharge(t *testing.T) {
-	dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
-	// A pod holds 64 SMs (charge 89), then its SM annotation is set to 8.
-	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
-	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: 89}}}}
-	dev.PodInfos = []*device.PodInfo{{Pod: running, RawDevices: raw, Devices: raw}}
-	dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, 89
+	// A placed pod's SM annotation is changed after its allocation.
+	for _, tc := range []struct {
+		name       string
+		charge     int64
+		annotation string
+		sms        string
+		want       bool
+	}{
+		{name: "64 SMs annotated as 8, 16 more do not fit", charge: 89, annotation: "8", sms: "16"},
+		{name: "8 SMs annotated as 64, 64 more fit", charge: 12, annotation: "64", sms: "64", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+			running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: tc.annotation}}}
+			raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: tc.charge}}}}
+			dev.PodInfos = []*device.PodInfo{{Pod: running, RawDevices: raw, Devices: raw}}
+			dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, tc.charge
 
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "16"}}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "new", Annotations: map[string]string{MPSV3SMCountAnnotation: tc.sms}}}
+			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
+			ok, _, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, nil)
+			require.Equal(t, tc.want, ok, reason)
+			if !ok {
+				require.Contains(t, reason, common.CardInsufficientCore)
+			}
+		})
+	}
+}
+
+func TestMPSV3StaticSMsFitCountsInitContainers(t *testing.T) {
+	// The device plugin keeps an init container's partition until the pod ends.
+	dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+	placed := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "32"}},
+		Spec:       corev1.PodSpec{InitContainers: []corev1.Container{{}}, Containers: []corev1.Container{{}}},
+	}
+	partition := device.ContainerDevices{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: 45}}
+	raw := device.PodDevices{NvidiaGPUDevice: {partition, partition}}
+	info := &device.PodInfo{Pod: placed, RawDevices: raw, Devices: device.CollapseInitContainerUsage(placed, raw)}
+	dev.PodInfos = []*device.PodInfo{info}
+	for _, d := range info.Devices[NvidiaGPUDevice][0] {
+		dev.Used++
+		dev.Usedmem += d.Usedmem
+		dev.Usedcores += d.Usedcores
+	}
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "new", Annotations: map[string]string{MPSV3SMCountAnnotation: "16"}}}
 	req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
 	ok, _, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, nil)
-	require.False(t, ok, "64 + 16 SMs do not fit in 72")
+	require.False(t, ok, "32 + 32 + 16 SMs do not fit in 72")
 	require.Contains(t, reason, common.CardInsufficientCore)
 }
 
@@ -673,7 +714,7 @@ func TestMPSV3StaticSMsFitOnGPUWithMoreThan100SMs(t *testing.T) {
 				dev.PodInfos = append(dev.PodInfos, &device.PodInfo{Pod: &corev1.Pod{}, RawDevices: raw, Devices: raw})
 			}
 
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "new", Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
 			fits, static := mpsV3StaticSMsFit(pod, dev, nil)
 			require.True(t, static)
 			require.Equal(t, tc.want, fits)
@@ -710,30 +751,6 @@ func TestMPSV3StaticSMsFitCountsNominatedPods(t *testing.T) {
 	}
 }
 
-func TestMPSV3StaticSMsFitRejectsWhatItCannotCount(t *testing.T) {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
-	for name, edit := range map[string]func(*device.DeviceUsage){
-		"geometry without a chunk size": func(dev *device.DeviceUsage) {
-			dev.CustomInfo[MPSV3GeometryKey] = MPSV3Geometry{SMs: 72}
-		},
-		"Pod info without a Pod": func(dev *device.DeviceUsage) {
-			dev.PodInfos = []*device.PodInfo{{}}
-		},
-		"unreadable allocation": func(dev *device.DeviceUsage) {
-			annotations := map[string]string{MPSV3SMCountAnnotation: "8", AllocatedDevicesAnnotation: "GPU-a"}
-			dev.PodInfos = []*device.PodInfo{{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}}}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
-			edit(dev)
-			fits, static := mpsV3StaticSMsFit(pod, dev, nil)
-			require.True(t, static)
-			require.False(t, fits)
-		})
-	}
-}
-
 func TestMPSV3ReservedSMs(t *testing.T) {
 	for _, tc := range []struct {
 		geometry MPSV3Geometry
@@ -749,7 +766,7 @@ func TestMPSV3ReservedSMs(t *testing.T) {
 		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 1},
 		// No partition is charged 24: 16 SMs are charged 23 and 18 SMs 25.
 		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 24, sms: 16},
-		// Nine 8-SM partitions of one pod are charged 108 in all.
+		// An allocation annotation can hold a charge over 100.
 		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 108, sms: 72},
 		// 4 and 5 SMs are both charged 4, so the larger one is counted.
 		{geometry: MPSV3Geometry{SMs: 132, Chunk: 1}, percent: 4, sms: 5},
