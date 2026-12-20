@@ -823,6 +823,79 @@ func TestHostResourceFitLimits(t *testing.T) {
 	assert.Equal(t, int64(3), limits["n1"])
 }
 
+func TestHostResourceFitLimitsPendingDownsize(t *testing.T) {
+	current := makeGPUPod("new", "default", "task-1", 1)
+	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	existing := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "default"},
+		Spec: corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{
+			Name: "worker", Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			},
+		}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "worker", AllocatedResources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
+		}}},
+	}
+	node := makeNodeWithLabels("n1", nil)
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	s := &Scheduler{podLister: newTestPodLister(t, existing)}
+	limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+	assert.NilError(t, err)
+	assert.Equal(t, int64(1), limits["n1"])
+}
+
+func TestHostResourceFitLimitsPodLevelResize(t *testing.T) {
+	cpu := func(value string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(value)}
+	}
+	current := makeGPUPod("new", "default", "task-1", 1)
+	current.Spec.Containers[0].Resources.Requests = cpu("1")
+	node := makeNodeWithLabels("n1", nil)
+	node.Status.Allocatable = cpu("4")
+
+	for _, tc := range []struct {
+		name       string
+		request    string
+		overhead   corev1.ResourceList
+		allocated  string
+		infeasible bool
+		wantSlots  int64
+	}{
+		{name: "pending downsize", request: "1", allocated: "3", wantSlots: 1},
+		{name: "allocation includes overhead", request: "1", overhead: cpu("1"), allocated: "2", wantSlots: 2},
+		{name: "downsize with overhead", request: "1", overhead: cpu("1"), allocated: "3", wantSlots: 1},
+		{name: "upscale with overhead", request: "3", overhead: cpu("1"), allocated: "2", wantSlots: 0},
+		{name: "infeasible upscale", request: "3", overhead: cpu("1"), allocated: "2", infeasible: true, wantSlots: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			existing := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "default"},
+				Spec: corev1.PodSpec{
+					NodeName:   "n1",
+					Containers: []corev1.Container{{Name: "worker"}},
+					Resources:  &corev1.ResourceRequirements{Requests: cpu(tc.request)},
+					Overhead:   tc.overhead,
+				},
+				Status: corev1.PodStatus{
+					Phase:              corev1.PodRunning,
+					AllocatedResources: cpu(tc.allocated),
+					Resources:          &corev1.ResourceRequirements{Requests: cpu(tc.allocated)},
+				},
+			}
+			if tc.infeasible {
+				existing.Status.Conditions = []corev1.PodCondition{{
+					Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: corev1.PodReasonInfeasible,
+				}}
+			}
+			s := &Scheduler{podLister: newTestPodLister(t, existing)}
+			limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+			assert.NilError(t, err)
+			assert.DeepEqual(t, limits, map[string]int64{"n1": tc.wantSlots})
+		})
+	}
+}
+
 func TestHostResourceFitLimitsPodLifecycle(t *testing.T) {
 	now := metav1.Now()
 	for _, tc := range []struct {
