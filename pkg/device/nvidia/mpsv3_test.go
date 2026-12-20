@@ -625,17 +625,130 @@ func TestMPSV3StaticSMsFitSkipsRefittedPod(t *testing.T) {
 	dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
 	annotations := map[string]string{MPSV3SMCountAnnotation: "8"}
 	for range 7 {
-		raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID}}}}
+		raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}}}
 		dev.PodInfos = append(dev.PodInfos, &device.PodInfo{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}, RawDevices: raw})
 	}
 	// During a NUMA refit the Pod's own reservation is still listed, and its
 	// other container comes in again as allocated.
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "refitted", Annotations: annotations}}
-	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID}}, {{UUID: dev.ID}}}}
+	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}, {{UUID: dev.ID, Usedcores: 12}}}}
 	dev.PodInfos = append(dev.PodInfos, &device.PodInfo{Pod: pod, RawDevices: raw})
-	allocated := &device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID}}}}
+	allocated := &device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Usedcores: 12}}}}
 
 	fits, static := mpsV3StaticSMsFit(pod, dev, allocated)
 	require.True(t, static)
 	require.True(t, fits, "7 other Pods use 56 SMs and the refitted Pod 16 of the 72")
+}
+
+func TestMPSV3StaticSMsFitUsesRecordedCharge(t *testing.T) {
+	dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+	// A Pod holds a 64-SM partition (charge 89), then its SM annotation is changed to 8.
+	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
+	raw := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: 89}}}}
+	dev.PodInfos = []*device.PodInfo{{Pod: running, RawDevices: raw, Devices: raw}}
+	dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, 89
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "16"}}}
+	req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
+	ok, _, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, nil)
+	require.False(t, ok, "64 + 16 SMs do not fit in 72")
+	require.Contains(t, reason, common.CardInsufficientCore)
+}
+
+func TestMPSV3StaticSMsFitCountsNominatedPods(t *testing.T) {
+	// A preemption holds the planned devices of a nominated Pod back from Pods
+	// of the same or a lower priority. The Pod has no allocation yet, so the
+	// GPU lists it with its planned usage only.
+	geometry := MPSV3Geometry{SMs: 72, Chunk: 2}
+	for _, tc := range []struct {
+		name string
+		sms  int64
+		want bool
+	}{
+		{name: "16 SMs next to the 64 held back", sms: 16},
+		{name: "8 SMs next to the 64 held back", sms: 8, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+			charge, err := geometry.Percent(64)
+			require.NoError(t, err)
+			nominated := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "nominated", Annotations: map[string]string{MPSV3SMCountAnnotation: "64"}}}
+			planned := device.PodDevices{NvidiaGPUDevice: {{{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: 1024, Usedcores: charge}}}}
+			dev.PodInfos = []*device.PodInfo{{Pod: nominated, Devices: planned}}
+			dev.Used, dev.Usedmem, dev.Usedcores = 1, 1024, charge
+
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "lower", Annotations: map[string]string{MPSV3SMCountAnnotation: strconv.FormatInt(tc.sms, 10)}}}
+			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
+			ok, _, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, pod, &device.NodeInfo{}, nil)
+			require.Equal(t, tc.want, ok, reason)
+		})
+	}
+}
+
+func TestMPSV3StaticSMsFitRejectsWhatItCannotCount(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "8"}}}
+	for name, edit := range map[string]func(*device.DeviceUsage){
+		"geometry without a chunk size": func(dev *device.DeviceUsage) {
+			dev.CustomInfo[MPSV3GeometryKey] = MPSV3Geometry{SMs: 72}
+		},
+		"Pod info without a Pod": func(dev *device.DeviceUsage) {
+			dev.PodInfos = []*device.PodInfo{{}}
+		},
+		"unreadable allocation": func(dev *device.DeviceUsage) {
+			annotations := map[string]string{MPSV3SMCountAnnotation: "8", AllocatedDevicesAnnotation: "GPU-a"}
+			dev.PodInfos = []*device.PodInfo{{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+			edit(dev)
+			fits, static := mpsV3StaticSMsFit(pod, dev, nil)
+			require.True(t, static)
+			require.False(t, fits)
+		})
+	}
+}
+
+func TestMPSV3ReservedSMs(t *testing.T) {
+	for _, tc := range []struct {
+		geometry MPSV3Geometry
+		percent  int64
+		sms      int64
+	}{
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 12, sms: 8},
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 89, sms: 64},
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 100, sms: 72},
+		{geometry: MPSV3Geometry{SMs: 34, Chunk: 2}, percent: 6, sms: 2},
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 0},
+		// No partition on this GPU is charged 1.
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 1},
+		// No partition is charged 24: 16 SMs are charged 23 and 18 SMs 25.
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 24, sms: 16},
+		// Nine 8-SM partitions of one Pod are charged 108 in all.
+		{geometry: MPSV3Geometry{SMs: 72, Chunk: 2}, percent: 108, sms: 72},
+		// 4 and 5 SMs are both charged 4, so the larger one is counted.
+		{geometry: MPSV3Geometry{SMs: 132, Chunk: 1}, percent: 4, sms: 5},
+		// 8 and 9 SMs are both charged 5, but 9 is not a valid size.
+		{geometry: MPSV3Geometry{SMs: 188, Chunk: 8}, percent: 5, sms: 8},
+		// 12 SMs take one chunk and the 4-SM remainder.
+		{geometry: MPSV3Geometry{SMs: 188, Chunk: 8}, percent: 7, sms: 12},
+	} {
+		require.Equal(t, tc.sms, tc.geometry.reservedSMs(tc.percent), "%+v charged %d", tc.geometry, tc.percent)
+	}
+}
+
+func TestMPSV3ReservedSMsIsLargestPartitionWithCharge(t *testing.T) {
+	for _, g := range []MPSV3Geometry{{SMs: 34, Chunk: 2}, {SMs: 72, Chunk: 2}, {SMs: 132, Chunk: 1}, {SMs: 188, Chunk: 8}, {SMs: 205, Chunk: 2}} {
+		for sms := int64(1); sms <= g.SMs; sms++ {
+			charge, err := g.Percent(sms)
+			if err != nil {
+				continue
+			}
+			reserved := g.reservedSMs(charge)
+			require.GreaterOrEqual(t, reserved, sms, "%+v charged %d", g, charge)
+			got, err := g.Percent(reserved)
+			require.NoError(t, err, "%+v charged %d", g, charge)
+			require.Equal(t, charge, got, "%+v charged %d", g, charge)
+		}
+	}
 }

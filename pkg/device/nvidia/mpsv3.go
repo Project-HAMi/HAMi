@@ -198,6 +198,22 @@ func (g MPSV3Geometry) Percent(sms int64) (int64, error) {
 	return (sms*100 + g.SMs - 1) / g.SMs, nil
 }
 
+// reservedSMs returns the largest valid partition on g charged at most percent.
+// It never counts fewer SMs than partitions that can share g and whose charges
+// add up to percent. g must be valid for Partition.
+func (g MPSV3Geometry) reservedSMs(percent int64) int64 {
+	sms := g.SMs
+	if percent < 100 {
+		sms = max(percent, 0) * g.SMs / 100
+	}
+	largest := sms - sms%g.Chunk
+	// The other valid sizes take whole chunks and the remainder.
+	if rem := g.SMs % g.Chunk; rem != 0 && sms >= g.Chunk+rem {
+		largest = max(largest, sms-(sms-rem)%g.Chunk)
+	}
+	return largest
+}
+
 func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	var g MPSV3Geometry
 	data, err := json.Marshal(info[MPSV3GeometryKey])
@@ -307,19 +323,26 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 		return false, false
 	}
 	g, err := MPSV3DeviceGeometry(dev.CustomInfo)
+	if err == nil {
+		_, _, err = g.Partition(sms)
+	}
 	if err != nil {
 		return false, true
 	}
+	// Placed partitions are counted from their recorded charge, because the SM
+	// annotation of a running Pod can still be changed.
 	used := sms
-	count := func(sets device.PodSingleDevice, each int64) {
+	add := func(sets device.PodSingleDevice) {
 		for _, set := range sets {
-			if slices.ContainsFunc(set, func(d device.ContainerDevice) bool { return d.UUID == dev.ID }) {
-				used += each
+			for _, d := range set {
+				if d.UUID == dev.ID {
+					used += g.reservedSMs(d.Usedcores)
+				}
 			}
 		}
 	}
 	if allocated != nil {
-		count((*allocated)[NvidiaGPUDevice], sms)
+		add((*allocated)[NvidiaGPUDevice])
 	}
 	for _, p := range dev.PodInfos {
 		if p == nil || p.Pod == nil {
@@ -329,15 +352,15 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 		if pod.UID != "" && p.UID == pod.UID {
 			continue
 		}
-		other, err := MPSV3RequestedSMs(p.Annotations)
-		if err != nil {
-			return false, true
-		}
 		sets, err := mpsV3PodGPUSet(p)
 		if err != nil {
 			return false, true
 		}
-		count(sets, other)
+		if !mpsV3GPUSetsContain(sets, dev.ID) {
+			// A nominated Pod has no allocation yet, only its planned usage.
+			sets = p.Devices[NvidiaGPUDevice]
+		}
+		add(sets)
 	}
 	return used <= g.SMs, true
 }
