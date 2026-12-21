@@ -266,11 +266,12 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 			return admission.Denied(fmt.Sprintf("label %s cannot be %s a pod carrying %s", remotegpu.WebhookSkipLabel, verb, guarded))
 		}
 	}
-	// The scheduler and the device plugin read the MPS v3 request of a placed pod, one with hami.io/vgpu-node.
+	// Backends read the request of a placed pod, one with hami.io/vgpu-node, such
+	// as its MPS v3 request or sharing mode.
 	// Known gap: an update through pods/status does not reach this webhook and can still change it.
-	placed := oldPod.Annotations[util.AssignedNodeAnnotations] != ""
-	if key, changed := changedMPSV3Request(oldPod, pod); changed && placed && !usesOtherScheduler(oldPod) && requestsNvidiaGPU(oldPod) {
-		return admission.Denied(fmt.Sprintf("annotation %s cannot be changed after %s is set", key, util.AssignedNodeAnnotations))
+	if key, changed := changedPlacedRequest(oldPod, pod); changed {
+		klog.Warningf(template+" - Denying update as %s changes %s on a placed pod", pod.Namespace, pod.Name, pod.UID, req.UserInfo.Username, key)
+		return admission.Denied(fmt.Sprintf("%s cannot be changed after %s is set", key, util.AssignedNodeAnnotations))
 	}
 	annotation, changed := changedSchedulerOwnedAnnotation(oldPod, pod)
 	if !changed {
@@ -392,35 +393,6 @@ func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) 
 		return tracing.TraceparentAnnotation, true
 	}
 	return "", false
-}
-
-// changedMPSV3Request reports an MPS v3 request annotation that an update
-// adds, removes or changes.
-func changedMPSV3Request(oldPod, newPod *corev1.Pod) (string, bool) {
-	for _, key := range nvidia.MPSV3RequestAnnotations {
-		oldValue, oldFound := oldPod.Annotations[key]
-		value, found := newPod.Annotations[key]
-		if oldFound != found || oldValue != value {
-			return key, true
-		}
-	}
-	return "", false
-}
-
-// requestsNvidiaGPU reports whether a container of the pod asks for an NVIDIA GPU.
-func requestsNvidiaGPU(pod *corev1.Pod) bool {
-	dev, ok := device.GetDevices()[nvidia.NvidiaGPUDevice]
-	if !ok {
-		return false
-	}
-	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
-		for i := range containers {
-			if containerUsesDevice(dev, &containers[i]) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func privilegedContainerName(pod *corev1.Pod) (string, bool) {

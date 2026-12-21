@@ -1404,6 +1404,16 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	return false, tmpDevs, common.GenReason(reason, len(devices))
 }
 
+// PlacedRequestAnnotations are the MPS v3 request, which mpsV3Fits checks new
+// pods against and the device plugin allocates from.
+func (dev *NvidiaGPUDevices) PlacedRequestAnnotations() []string {
+	return MPSV3RequestAnnotations
+}
+
+func (dev *NvidiaGPUDevices) PlacedRequestLabels() []string {
+	return nil
+}
+
 func (dev *NvidiaGPUDevices) GetResourceNames() device.ResourceNames {
 	return device.ResourceNames{
 		ResourceCountName:  dev.config.ResourceCountName,
