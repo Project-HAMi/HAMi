@@ -43,8 +43,8 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
-func TestMain(m *testing.M) {
-	sConfig := &config.Config{
+func defaultTestDevicesConfig() *config.Config {
+	return &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
 			ResourceMemoryName:           "hami.io/gpumem",
@@ -55,23 +55,42 @@ func TestMain(m *testing.M) {
 			DefaultGPUNum:                1,
 		},
 	}
+}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+func restoreDefaultTestDevices(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := config.InitDevicesWithConfig(defaultTestDevicesConfig()); err != nil {
+			t.Errorf("restore default test devices: %v", err)
+		}
+	})
+}
+
+func resetTestQuotaManager(t *testing.T) *device.QuotaManager {
+	t.Helper()
+	qm := device.NewQuotaManager()
+	qm.Reset()
+	t.Cleanup(func() { qm.Reset() })
+	return qm
+}
+
+func TestMain(m *testing.M) {
+	if err := config.InitDevicesWithConfig(defaultTestDevicesConfig()); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	m.Run()
 }
 
 func TestAWSNeuronWholeDeviceNodeQuota(t *testing.T) {
+	restoreDefaultTestDevices(t)
 	if err := config.InitDevicesWithConfig(&config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
 		ResourceCountName: "aws.amazon.com/neuron",
 		ResourceCoreName:  "aws.amazon.com/neuroncore",
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	quota := device.NewQuotaManager()
+	quota := resetTestQuotaManager(t)
 	const namespace = "neuron-whole-device-quota"
-	t.Cleanup(func() { delete(quota.Quotas, namespace) })
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace},

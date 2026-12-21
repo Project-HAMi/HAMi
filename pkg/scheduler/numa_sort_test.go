@@ -59,6 +59,7 @@ func numaTestNvidia() *nvidia.NvidiaGPUDevices {
 // sort decides the outcome: score-primary interleaves NUMA 1 and fails;
 // NumaBind grouping keeps NUMA 0 together and fits.
 func TestNumaBindSortPreservesAffinity(t *testing.T) {
+	restoreDefaultTestDevices(t)
 	nv := numaTestNvidia()
 	mk := func(id string, numa int) *device.DeviceUsage {
 		return &device.DeviceUsage{

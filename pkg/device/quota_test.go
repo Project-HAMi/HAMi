@@ -951,3 +951,54 @@ func TestBinaryMemoryQuotaOptIn(t *testing.T) {
 		t.Fatalf("unexpected memory limits: %v", limits)
 	}
 }
+
+func TestQuotaManagerReset(t *testing.T) {
+	initTest()
+	qm := NewQuotaManager()
+	t.Cleanup(qm.Reset)
+
+	const ns = "reset-test"
+	const memName = "nvidia.com/gpumem"
+
+	qm.AddQuota(&corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "unscoped", Namespace: ns},
+		Spec: corev1.ResourceQuotaSpec{
+			Hard: corev1.ResourceList{
+				corev1.ResourceName("limits." + memName): *resource.NewQuantity(1000, resource.DecimalSI),
+			},
+		},
+	})
+	qm.AddQuota(&corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "scoped", Namespace: ns},
+		Spec: corev1.ResourceQuotaSpec{
+			Scopes: []corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeBestEffort},
+			Hard: corev1.ResourceList{
+				corev1.ResourceName("limits." + memName): *resource.NewQuantity(500, resource.DecimalSI),
+			},
+		},
+	})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "reset-pod", Name: "reset-pod", Namespace: ns}}
+	qm.AddUsage(pod, PodDevices{"NVIDIA": {{{UUID: "gpu-0", Type: "NVIDIA", Usedmem: 800}}}})
+
+	if qm.FitQuotaForPod(pod, 500, 0, "NVIDIA") {
+		t.Fatal("expected quota check to reject before Reset")
+	}
+
+	qm.Reset()
+
+	if len(qm.Quotas) != 0 {
+		t.Fatalf("expected Quotas to be empty after Reset, got %d entries", len(qm.Quotas))
+	}
+	if len(qm.objectLimits) != 0 {
+		t.Fatalf("expected objectLimits to be empty after Reset, got %d entries", len(qm.objectLimits))
+	}
+	if len(qm.scoped) != 0 {
+		t.Fatalf("expected scoped to be empty after Reset, got %d entries", len(qm.scoped))
+	}
+	if len(qm.podUsages) != 0 {
+		t.Fatalf("expected podUsages to be empty after Reset, got %d entries", len(qm.podUsages))
+	}
+	if !qm.FitQuotaForPod(pod, 5000, 0, "NVIDIA") {
+		t.Fatal("expected quota check to fit after Reset")
+	}
+}

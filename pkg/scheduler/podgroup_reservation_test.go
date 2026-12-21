@@ -69,9 +69,10 @@ func gangPod(group string, i int) *corev1.Pod {
 // given pods stored in a fake API server.
 func gangScheduler(t *testing.T, gpus int, pods ...*corev1.Pod) (*Scheduler, *fake.Clientset) {
 	t.Helper()
+	resetTestQuotaManager(t)
 	initMoveDevices(t)
 	s := NewScheduler()
-	s.quotaManager = &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}
+	s.quotaManager = device.NewQuotaManager()
 	kubeClient := fake.NewClientset()
 	oldClient := client.KubeClient
 	client.KubeClient = kubeClient

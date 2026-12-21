@@ -35,6 +35,8 @@ import (
 )
 
 func TestFilterNeuronInitReservationPreservesCoreMasks(t *testing.T) {
+	resetTestQuotaManager(t)
+	restoreDefaultTestDevices(t)
 	oldDevices, oldSupport, oldClient := device.DevicesMap, maps.Clone(device.SupportDevices), client.KubeClient
 	t.Cleanup(func() {
 		device.DevicesMap, device.SupportDevices, client.KubeClient = oldDevices, oldSupport, oldClient
@@ -139,14 +141,14 @@ func TestFilterNeuronInitReservationPreservesCoreMasks(t *testing.T) {
 }
 
 func TestNeuronInitReservationQuota(t *testing.T) {
+	restoreDefaultTestDevices(t)
 	oldDevices, oldSupport := device.DevicesMap, maps.Clone(device.SupportDevices)
 	t.Cleanup(func() { device.DevicesMap, device.SupportDevices = oldDevices, oldSupport })
 	device.DevicesMap = map[string]device.Devices{awsneuron.AWSNeuronDevice: awsneuron.InitAWSNeuronDevice(awsneuron.AWSNeuronConfig{
 		ResourceCountName: "aws.amazon.com/neuron", ResourceCoreName: "aws.amazon.com/neuroncore",
 	})}
-	quota := device.NewQuotaManager()
+	quota := resetTestQuotaManager(t)
 	const namespace = "neuron-init-reservation-quota"
-	t.Cleanup(func() { delete(quota.Quotas, namespace) })
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace},
 		Spec:       corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init"}}, Containers: []corev1.Container{{Name: "app"}}},

@@ -44,15 +44,9 @@ import (
 
 func initReplayDevices(t *testing.T) {
 	t.Helper()
-	sConfig := &config.Config{
-		NvidiaConfig: nvidia.NvidiaConfig{
-			ResourceCountName:            "hami.io/gpu",
-			ResourceMemoryName:           "hami.io/gpumem",
-			ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
-			ResourceCoreName:             "hami.io/gpucores",
-			DefaultGPUNum:                1,
-		},
-	}
+	resetTestQuotaManager(t)
+	restoreDefaultTestDevices(t)
+	sConfig := defaultTestDevicesConfig()
 	assert.NilError(t, config.InitDevicesWithConfig(sConfig))
 }
 

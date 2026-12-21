@@ -190,6 +190,7 @@ func TestBindGoogleTPUAllocationPhase(t *testing.T) {
 // HAMi enforces nothing inside a TPU container, so a privileged TPU pod is
 // admitted. Adding a device that HAMi does isolate brings the denial back.
 func TestWebhook_PrivilegedGoogleTPU(t *testing.T) {
+	restoreDefaultTestDevices(t)
 	oldDevices, oldSupport, oldName := device.DevicesMap, maps.Clone(device.SupportDevices), config.SchedulerName
 	t.Cleanup(func() {
 		device.DevicesMap, device.SupportDevices, config.SchedulerName = oldDevices, oldSupport, oldName

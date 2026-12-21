@@ -471,6 +471,7 @@ func Test_Filter(t *testing.T) {
 		},
 	}
 
+	restoreDefaultTestDevices(t)
 	if err := config.InitDevicesWithConfig(sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
@@ -887,6 +888,7 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 }
 
 func TestSchedulerOnDelQuotaClearsLimitFromTombstone(t *testing.T) {
+	resetTestQuotaManager(t)
 	const namespace = "quota-tombstone-test"
 
 	s := NewScheduler()
@@ -931,6 +933,7 @@ func TestSchedulerOnDelQuotaClearsLimitFromTombstone(t *testing.T) {
 }
 
 func TestSchedulerOnDelQuotaIgnoresInvalidObjects(t *testing.T) {
+	resetTestQuotaManager(t)
 	const namespace = "invalid-quota-delete-test"
 
 	s := NewScheduler()
@@ -1067,6 +1070,7 @@ func TestSchedulerOnDelNodeIgnoresNonNodeObjects(t *testing.T) {
 // handshake annotations an older scheduler left behind, including on a node
 // that has none of the device in question.
 func Test_register_RemovesObsoleteHandshake(t *testing.T) {
+	restoreDefaultTestDevices(t)
 	previousDevices := device.DevicesMap
 	previousHygon := [3]string{hygon.HygonResourceCount, hygon.HygonResourceMemory, hygon.HygonResourceCores}
 	t.Cleanup(func() {
@@ -1114,6 +1118,7 @@ func Test_register_RegistersTecoriginNode(t *testing.T) {
 	// "node unregistered" for every pod requesting tecorigin.com/gpucore.
 	previousDevices := device.DevicesMap
 	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	restoreDefaultTestDevices(t)
 	device.DevicesMap = map[string]device.Devices{
 		tecorigin.TecoDevice: tecorigin.InitTecoDevice(tecorigin.TecoConfig{ResourceCountName: "tecorigin.com/gpucore"}),
 	}
@@ -1157,6 +1162,7 @@ func Test_register_RegistersTecoriginNode(t *testing.T) {
 func Test_register_InitsOutcomeMetricsForNodeDevices(t *testing.T) {
 	previousDevices := device.DevicesMap
 	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	restoreDefaultTestDevices(t)
 	device.DevicesMap = map[string]device.Devices{
 		nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{}),
 		tecorigin.TecoDevice:   tecorigin.InitTecoDevice(tecorigin.TecoConfig{ResourceCountName: "tecorigin.com/gpucore"}),
@@ -2024,6 +2030,7 @@ func Test_register_StaleDeviceVendorRemoval(t *testing.T) {
 }
 
 func Test_ResourceQuota(t *testing.T) {
+	resetTestQuotaManager(t)
 	s := NewScheduler()
 	t.Cleanup(func() { close(s.stopCh) })
 	client.KubeClient = fake.NewClientset()
@@ -2051,6 +2058,7 @@ func Test_ResourceQuota(t *testing.T) {
 		},
 	}
 
+	restoreDefaultTestDevices(t)
 	if err := config.InitDevicesWithConfig(sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
@@ -2377,6 +2385,8 @@ func Test_ListNodes_Concurrent(t *testing.T) {
 }
 
 func Test_Filter_EvictsStaleEntry(t *testing.T) {
+	resetTestQuotaManager(t)
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
@@ -2430,6 +2440,7 @@ func TestFilterUsesTemplateNodesWithoutSideEffects(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(sConfig))
 	config.NodeSchedulerPolicy = "binpack"
 
@@ -2490,7 +2501,7 @@ func TestFilterTemplateNodesDoesNotTouchSchedulingCaches(t *testing.T) {
 	client.KubeClient = fake.NewSimpleClientset()
 	s.kubeClient = client.KubeClient
 	s.podLister = informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour).Core().V1().Pods().Lister()
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	resetTestQuotaManager(t)
 
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -2501,6 +2512,7 @@ func TestFilterTemplateNodesDoesNotTouchSchedulingCaches(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(sConfig))
 
 	quota := &corev1.ResourceQuota{
@@ -2580,6 +2592,7 @@ func TestFilterTemplateNodesReturnsDetailedFailureReason(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(sConfig))
 
 	pod := &corev1.Pod{
@@ -2637,6 +2650,7 @@ func TestFilterTemplateNodesMissingRegisterAnnotation(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(sConfig))
 
 	pod := &corev1.Pod{
@@ -2717,6 +2731,7 @@ func Test_SchedulerTerminatingPodRetainsCache(t *testing.T) {
 	assert.Equal(t, false, ok, "Pod should be removed from cache after reaching a terminal phase (Succeeded/Failed)")
 }
 func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
+	resetTestQuotaManager(t)
 	s := NewScheduler()
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -2729,6 +2744,7 @@ func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
+	restoreDefaultTestDevices(t)
 	if err := config.InitDevicesWithConfig(sConfig); err != nil {
 		t.Fatalf("Failed to initialize devices with config: %v", err)
 	}
@@ -4014,6 +4030,7 @@ func Test_register_OverviewIncludesCachedNodesOutsideSelector(t *testing.T) {
 // declares a HAMi device resource with an invalid value is rejected by the
 // filter instead of being treated as device-less and bound without any GPU.
 func TestFilterInvalidDeviceRequestFailsClosed(t *testing.T) {
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",

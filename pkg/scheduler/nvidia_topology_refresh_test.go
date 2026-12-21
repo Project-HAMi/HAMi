@@ -36,6 +36,7 @@ import (
 
 func TestRegisterRefreshesNvidiaTopologyScores(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "")
+	restoreDefaultTestDevices(t)
 	oldDevices, oldClient := device.DevicesMap, client.KubeClient
 	t.Cleanup(func() { device.DevicesMap, client.KubeClient = oldDevices, oldClient })
 	device.DevicesMap = map[string]device.Devices{nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{ResourceCountName: "nvidia.com/gpu"})}
@@ -95,6 +96,7 @@ func TestRegisterRefreshesNvidiaTopologyScores(t *testing.T) {
 // topology selection against the cached inventory.
 func TestRegisterTopologyRefreshAffectsPlacement(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "")
+	restoreDefaultTestDevices(t)
 	oldDevices, oldClient := device.DevicesMap, client.KubeClient
 	t.Cleanup(func() { device.DevicesMap, client.KubeClient = oldDevices, oldClient })
 	nv := nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{ResourceCountName: "nvidia.com/gpu"})

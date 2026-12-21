@@ -230,8 +230,7 @@ func refitFixture(t *testing.T, gpuBDevmem int64) (*Scheduler, *corev1.Pod) {
 	pods := device.NewPodManager()
 	pods.AddPod(pod, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: reserved})
 
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
 	return s, pod
@@ -276,8 +275,7 @@ func phaseAwareRefitFixture(t *testing.T, initContainers, containers []corev1.Co
 		}}}})
 	}
 
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
 	return s, pod
@@ -756,8 +754,7 @@ func TestRefitNumaAllocationSeedsExistingAllocations(t *testing.T) {
 	}
 	pods := device.NewPodManager()
 	pods.AddPod(pod, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: {first, second}})
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
 	captured, _ := stubRefitPatch(t, nil)
@@ -821,8 +818,7 @@ func TestRefitNumaAllocationMultiContainerSequential(t *testing.T) {
 	}
 	pods := device.NewPodManager()
 	pods.AddPod(pod, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: {first, second}})
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
 
@@ -973,8 +969,7 @@ func TestRefitNumaAllocationCompetingRefits(t *testing.T) {
 		}},
 	})
 	pods := device.NewPodManager()
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	stubRefitPatch(t, nil)
 
@@ -1059,8 +1054,7 @@ func TestRefitNumaAllocationRejectsMigDevice(t *testing.T) {
 	}
 	pods := device.NewPodManager()
 	pods.AddPod(pod, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: reserved})
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
 	stubRefitPatch(t, nil)
@@ -1102,8 +1096,7 @@ func TestRefitNumaAllocationHeterogeneousReservation(t *testing.T) {
 	}
 	pods := device.NewPodManager()
 	pods.AddPod(pod, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: reserved})
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
 	_, calls := stubRefitPatch(t, nil)
@@ -1150,8 +1143,7 @@ func TestRefitNumaAllocationKeepsShrunkAccounting(t *testing.T) {
 	steady := device.SteadyStateDeviceUsage(pod, device.PodDevices{nvidia.NvidiaGPUDevice: reserved})
 	pods.UpdatePodDevice(pod, steady)
 
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
 	stubRefitPatch(t, nil)
@@ -1426,10 +1418,7 @@ func testRefitNumaAllocationSerializesInitRelease(t *testing.T, replay bool) {
 	collapsed := device.CollapseInitContainerUsage(pod, raw)
 	pods := device.NewPodManager()
 	pods.AddPod(pod, refitNode, collapsed)
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	oldQuotas := s.quotaManager.Quotas
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
-	t.Cleanup(func() { s.quotaManager.Quotas = oldQuotas })
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 	s.quotaManager.AddUsage(pod, collapsed)
 	setupRefitAuth(t, s)
 	registerStubServerPod(pod)
@@ -1639,10 +1628,7 @@ func initRefitFixture(t *testing.T, gpumemLimit int64) (*Scheduler, *corev1.Pod,
 	pods := device.NewPodManager()
 	pods.AddPod(pod, refitNode, collapsed)
 
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	oldQuotas := s.quotaManager.Quotas
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
-	t.Cleanup(func() { s.quotaManager.Quotas = oldQuotas })
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: resetTestQuotaManager(t)}
 
 	resourceNames := device.GetDevices()[nvidia.NvidiaGPUDevice].GetResourceNames()
 	s.quotaManager.AddQuota(&corev1.ResourceQuota{

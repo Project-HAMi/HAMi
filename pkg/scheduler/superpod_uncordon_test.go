@@ -36,6 +36,7 @@ import (
 func TestFilterSuperpodAfterNodeUncordon(t *testing.T) {
 	t.Setenv("ENABLE_TOPOLOGY_SCORE", "false")
 	t.Setenv("POD_NAMESPACE", "")
+	restoreDefaultTestDevices(t)
 	oldDevices, oldClient := device.DevicesMap, client.KubeClient
 	t.Cleanup(func() { device.DevicesMap, client.KubeClient = oldDevices, oldClient })
 	device.DevicesMap = map[string]device.Devices{nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem", ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1})}

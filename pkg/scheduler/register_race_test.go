@@ -69,6 +69,7 @@ func Test_register_NodeCacheConcurrency(t *testing.T) {
 	t.Cleanup(func() { client.KubeClient = nil })
 	previousDevices := device.DevicesMap
 	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	restoreDefaultTestDevices(t)
 	// The test intentionally performs thousands of registrations and deletes.
 	// Keep that race coverage without flooding the unit-test log.
 	klog.LogToStderr(false)
@@ -162,6 +163,7 @@ func newLeaderTestScheduler(t *testing.T) (*Scheduler, listerscorev1.NodeLister)
 	t.Cleanup(func() { client.KubeClient = nil })
 	previousDevices := device.DevicesMap
 	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	restoreDefaultTestDevices(t)
 
 	s := NewScheduler()
 	s.kubeClient = client.KubeClient

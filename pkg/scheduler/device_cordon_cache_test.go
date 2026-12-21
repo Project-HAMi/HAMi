@@ -84,6 +84,7 @@ func newCordonTestScheduler(t *testing.T) (*Scheduler, cache.Indexer) {
 	t.Cleanup(func() { client.KubeClient = previousClient })
 	previousDevices := device.DevicesMap
 	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	restoreDefaultTestDevices(t)
 
 	s := NewScheduler()
 	s.kubeClient = client.KubeClient

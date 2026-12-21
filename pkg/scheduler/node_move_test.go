@@ -49,6 +49,7 @@ const (
 // move tests use.
 func initMoveDevices(t *testing.T) {
 	t.Helper()
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(&config.Config{NvidiaConfig: nvidia.NvidiaConfig{
 		ResourceCountName: "hami.io/gpu", ResourceMemoryName: moveMem,
 		ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,

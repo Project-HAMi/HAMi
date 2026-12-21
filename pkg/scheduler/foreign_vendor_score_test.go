@@ -39,6 +39,7 @@ import (
 
 func TestNodeScoringIgnoresUnrequestedVendor(t *testing.T) {
 	t.Setenv("ENABLE_TOPOLOGY_SCORE", "false")
+	restoreDefaultTestDevices(t)
 	oldDevices, oldInRequest, oldSupport := device.DevicesMap, device.InRequestDevices, device.SupportDevices
 	oldHandshake, oldResource := util.HandshakeAnnos, metax.MetaxResourceCount
 	t.Cleanup(func() {

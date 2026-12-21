@@ -46,6 +46,7 @@ func TestFilterKunlunMixedScore(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			vendor := tt.vendor
+			restoreDefaultTestDevices(t)
 			oldName, oldDevices, oldTypes := config.SchedulerName, device.DevicesMap, device.DevicesToHandle
 			oldRequests, oldSupport, oldHandshake := maps.Clone(device.InRequestDevices), maps.Clone(device.SupportDevices), maps.Clone(util.HandshakeAnnos)
 			oldKunlunCount := kunlun.KunlunResourceCount

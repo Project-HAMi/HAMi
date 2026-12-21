@@ -36,6 +36,8 @@ import (
 )
 
 func TestFilter_HygonResourceQuotaWholeCardRequest(t *testing.T) {
+	resetTestQuotaManager(t)
+	restoreDefaultTestDevices(t)
 	oldDevices, oldClient := device.DevicesMap, client.KubeClient
 	oldCount, oldMemory, oldCore, oldFactor := hygon.HygonResourceCount, hygon.HygonResourceMemory, hygon.HygonResourceCores, hygon.MemoryFactor
 	oldRequests, oldSupport, oldHandshake := maps.Clone(device.InRequestDevices), maps.Clone(device.SupportDevices), maps.Clone(util.HandshakeAnnos)

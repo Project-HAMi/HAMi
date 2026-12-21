@@ -51,17 +51,9 @@ import (
 
 func resetSuperpodTestDevices(t *testing.T) {
 	t.Helper()
-	err := config.InitDevicesWithConfig(&config.Config{
-		NvidiaConfig: nvidia.NvidiaConfig{
-			ResourceCountName:            "hami.io/gpu",
-			ResourceMemoryName:           "hami.io/gpumem",
-			ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
-			ResourceCoreName:             "hami.io/gpucores",
-			DefaultMemory:                0,
-			DefaultCores:                 0,
-			DefaultGPUNum:                1,
-		},
-	})
+	resetTestQuotaManager(t)
+	restoreDefaultTestDevices(t)
+	err := config.InitDevicesWithConfig(defaultTestDevicesConfig())
 	assert.NilError(t, err)
 }
 

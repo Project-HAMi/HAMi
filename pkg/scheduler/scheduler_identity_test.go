@@ -76,6 +76,7 @@ func gpuPod(namespace, name string, uid types.UID) *corev1.Pod {
 
 func initNvidiaDevices(t *testing.T) {
 	t.Helper()
+	restoreDefaultTestDevices(t)
 	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:  "hami.io/gpu",
