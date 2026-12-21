@@ -1589,6 +1589,14 @@ func TestFit_CoresValidation(t *testing.T) {
 }
 
 func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
+	prevCount, prevCores := HygonResourceCount, HygonResourceCores
+	t.Cleanup(func() {
+		HygonResourceCount = prevCount
+		HygonResourceCores = prevCores
+	})
+	HygonResourceCount = "hygon.com/hcunum"
+	HygonResourceCores = "hygon.com/hcucores"
+
 	dev := &HCUDevices{}
 	for _, tt := range []struct {
 		name    string

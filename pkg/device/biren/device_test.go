@@ -321,6 +321,10 @@ func Test_PatchAnnotations(t *testing.T) {
 }
 
 func Test_GenerateResourceRequests(t *testing.T) {
+	previous := BirenResourceCount
+	t.Cleanup(func() { BirenResourceCount = previous })
+	BirenResourceCount = "birentech.com/gpu"
+
 	tests := []struct {
 		name string
 		args *corev1.Container
