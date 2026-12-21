@@ -297,6 +297,17 @@ func (sdev *MetaxSDevices) ScoreNode(node *corev1.Node, podDevices device.PodSin
 // and Spread-policy sign inversion.
 func (sdev *MetaxSDevices) PolicyNeutralScore() {}
 
+// PlacedRequestAnnotations are read from the pods already on a device: the
+// app class decides which pods may share it, and the QoS policy sets the
+// policy a new pod has to match.
+func (sdev *MetaxSDevices) PlacedRequestAnnotations() []string {
+	return []string{MetaxSGPUAppClass, MetaxSGPUQosPolicy}
+}
+
+func (sdev *MetaxSDevices) PlacedRequestLabels() []string {
+	return nil
+}
+
 func (sdev *MetaxSDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
 	n.Usedcores += ctr.Usedcores
