@@ -743,32 +743,44 @@ func Test_GenerateResourceRequests_InvalidDRSAndMemoryFailClosed(t *testing.T) {
 	})
 
 	tests := []struct {
-		name   string
-		limits corev1.ResourceList
+		name    string
+		limits  corev1.ResourceList
+		wantQty string
 	}{
 		{
 			name: "negative drs-gcu count",
 			limits: corev1.ResourceList{
 				"enflame.com/drs-gcu": resource.MustParse("-1"),
 			},
+			wantQty: "-1",
+		},
+		{
+			name: "zero gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("0"),
+			},
+			wantQty: "0",
 		},
 		{
 			name: "negative gcu-memory",
 			limits: corev1.ResourceList{
 				"enflame.com/gcu-memory": resource.MustParse("-1"),
 			},
+			wantQty: "-1",
 		},
 		{
 			name: "fractional gcu-memory",
 			limits: corev1.ResourceList{
 				"enflame.com/gcu-memory": resource.MustParse("500m"),
 			},
+			wantQty: "500m",
 		},
 		{
 			name: "int64-overflow gcu-memory",
 			limits: corev1.ResourceList{
-				"enflame.com/gcu-memory": resource.MustParse("10Ei"),
+				"enflame.com/gcu-memory": resource.MustParse("1e19"),
 			},
+			wantQty: "10e18",
 		},
 	}
 
@@ -783,6 +795,7 @@ func Test_GenerateResourceRequests_InvalidDRSAndMemoryFailClosed(t *testing.T) {
 			req, err := dev.GenerateResourceRequests(ctr)
 			var invalidErr *device.ErrInvalidDeviceRequest
 			assert.Assert(t, errors.As(err, &invalidErr), "expected ErrInvalidDeviceRequest, got %v", err)
+			assert.Assert(t, strings.Contains(invalidErr.Reason, tt.wantQty), "expected %q in reason %q", tt.wantQty, invalidErr.Reason)
 			assert.Equal(t, req.Nums, int64(0))
 		})
 	}

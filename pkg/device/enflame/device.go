@@ -397,9 +397,13 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	if !hasMem && !hasCore {
 		return device.ContainerDeviceRequest{}, nil
 	}
-	if hasMem && memReq < 0 {
-		klog.ErrorS(nil, "gcu memory request is out of range", "container", ctr.Name, "request", memReq)
-		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("gcu memory request %d is out of range", memReq)}
+	if hasMem && memReq <= 0 {
+		memQty, ok := ctr.Resources.Limits[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		if !ok {
+			memQty = ctr.Resources.Requests[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		}
+		klog.ErrorS(nil, "gcu memory request is out of range", "container", ctr.Name, "request", memQty.String())
+		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("gcu memory request %s is out of range", memQty.String())}
 	}
 	if hasCore && (coreReq < 0 || coreReq > 100) {
 		klog.ErrorS(nil, "gcu core request is out of range (must be 0-100)", "container", ctr.Name, "request", coreReq)
