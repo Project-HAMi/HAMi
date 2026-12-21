@@ -158,7 +158,7 @@ func TestPlacedRequestAnnotationUpdateAllowed(t *testing.T) {
 	}{
 		{name: "not placed yet", resource: "huawei.com/Ascend910B", scheduler: "hami-scheduler",
 			annotations: map[string]string{mode: ascend.VNPUModeHamiCore}, key: mode, value: ascend.VNPUModeENPU},
-		{name: "other scheduler", resource: "huawei.com/Ascend910B", scheduler: "default-scheduler",
+		{name: "other scheduler", resource: "huawei.com/Ascend910B", scheduler: "different-scheduler",
 			annotations: map[string]string{util.AssignedNodeAnnotations: "node-1", mode: ascend.VNPUModeHamiCore}, key: mode, value: ascend.VNPUModeENPU},
 		{name: "pod without an Ascend request", resource: "hami.io/gpu", scheduler: "hami-scheduler",
 			annotations: map[string]string{util.AssignedNodeAnnotations: "node-1", mode: ascend.VNPUModeHamiCore}, key: mode, value: ascend.VNPUModeENPU},

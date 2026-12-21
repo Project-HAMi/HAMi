@@ -35,7 +35,7 @@ func changedPlacedRequest(oldPod, newPod *corev1.Pod) (string, bool) {
 	}
 	for _, dev := range device.GetDevices() {
 		reader, ok := dev.(device.PlacedRequestReader)
-		if !ok || !podUsesDevice(oldPod, dev) {
+		if !ok || !device.PodRequiresDevice(dev, oldPod) {
 			continue
 		}
 		for _, key := range reader.PlacedRequestAnnotations() {
@@ -50,18 +50,6 @@ func changedPlacedRequest(oldPod, newPod *corev1.Pod) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// podUsesDevice reports whether a container of the pod asks dev for a device.
-func podUsesDevice(pod *corev1.Pod, dev device.Devices) bool {
-	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
-		for i := range containers {
-			if containerUsesDevice(dev, &containers[i]) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func valueChanged(oldValues, newValues map[string]string, key string) bool {
