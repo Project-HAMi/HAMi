@@ -1396,6 +1396,29 @@ func TestMetaxSDevices_Fit(t *testing.T) {
 			wantDevIDs: []string{},
 			wantReason: "1/1 ExclusiveDeviceAllocateConflict",
 		},
+		{
+			name: "mutex policy still reports a used card the pod excludes by uuid as a uuid mismatch",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-0", Index: 0, Used: 1, Count: 100, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true,
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+				MetaxNoUseUUID:                 "dev-0",
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardUuidMismatch",
+		},
 	}
 
 	for _, test := range tests {
