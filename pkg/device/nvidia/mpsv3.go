@@ -39,11 +39,14 @@ const (
 	MPSV3SMMaxChunksAnnotation = "hami.io/mps-sm-max-chunks"
 )
 
+// MPSV3RequestAnnotations are the annotations MPSV3Request reads.
+var MPSV3RequestAnnotations = []string{MPSV3ComputeModeAnnotation, MPSV3SMCountAnnotation, MPSV3SMShareableAnnotation, MPSV3SMMaxChunksAnnotation}
+
 func requestsMPSV3(annotations map[string]string) bool {
 	if MatchesOperatingMode(annotations[AllocateMode], MpsV3Mode) {
 		return true
 	}
-	for _, key := range []string{MPSV3ComputeModeAnnotation, MPSV3SMCountAnnotation, MPSV3SMShareableAnnotation, MPSV3SMMaxChunksAnnotation} {
+	for _, key := range MPSV3RequestAnnotations {
 		if _, ok := annotations[key]; ok {
 			return true
 		}

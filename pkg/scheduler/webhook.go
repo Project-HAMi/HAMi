@@ -87,9 +87,7 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 		klog.Warningf(template+" - Denying admission as pod presets %s", pod.Namespace, pod.Name, pod.UID, annotation)
 		return admission.Denied(fmt.Sprintf("annotation %s is written by the scheduler and cannot be set when creating a pod", annotation))
 	}
-	if pod.Spec.SchedulerName != "" &&
-		(pod.Spec.SchedulerName != corev1.DefaultSchedulerName || !config.ForceOverwriteDefaultScheduler) &&
-		(len(config.SchedulerName) == 0 || pod.Spec.SchedulerName != config.SchedulerName) {
+	if usesOtherScheduler(pod) {
 		klog.V(3).Infof(template+" - Pod already has different scheduler assigned", req.Namespace, req.Name, req.UID)
 		return admission.Allowed("pod already has different scheduler assigned")
 	}
@@ -268,6 +266,12 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 			return admission.Denied(fmt.Sprintf("label %s cannot be %s a pod carrying %s", remotegpu.WebhookSkipLabel, verb, guarded))
 		}
 	}
+	// The scheduler and the device plugin read the MPS v3 request of a placed pod, one with hami.io/vgpu-node.
+	// Known gap: an update through pods/status does not reach this webhook and can still change it.
+	placed := oldPod.Annotations[util.AssignedNodeAnnotations] != ""
+	if key, changed := changedMPSV3Request(oldPod, pod); changed && placed && !usesOtherScheduler(oldPod) && requestsNvidiaGPU(oldPod) {
+		return admission.Denied(fmt.Sprintf("annotation %s cannot be changed after %s is set", key, util.AssignedNodeAnnotations))
+	}
 	annotation, changed := changedSchedulerOwnedAnnotation(oldPod, pod)
 	if !changed {
 		return admission.Allowed("no scheduler-owned annotation changed")
@@ -284,6 +288,13 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 		return denySchedulerOwnedAnnotation(pod, req.UserInfo.Username, annotation)
 	}
 	return admission.Allowed("scheduler-owned annotation changed by a HAMi component")
+}
+
+// usesOtherScheduler reports whether the webhook leaves the pod to another scheduler.
+func usesOtherScheduler(pod *corev1.Pod) bool {
+	return pod.Spec.SchedulerName != "" &&
+		(pod.Spec.SchedulerName != corev1.DefaultSchedulerName || !config.ForceOverwriteDefaultScheduler) &&
+		(len(config.SchedulerName) == 0 || pod.Spec.SchedulerName != config.SchedulerName)
 }
 
 func remoteGPUSelectorChanged(oldPod, pod *corev1.Pod) bool {
@@ -381,6 +392,35 @@ func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) 
 		return tracing.TraceparentAnnotation, true
 	}
 	return "", false
+}
+
+// changedMPSV3Request reports an MPS v3 request annotation that an update
+// adds, removes or changes.
+func changedMPSV3Request(oldPod, newPod *corev1.Pod) (string, bool) {
+	for _, key := range nvidia.MPSV3RequestAnnotations {
+		oldValue, oldFound := oldPod.Annotations[key]
+		value, found := newPod.Annotations[key]
+		if oldFound != found || oldValue != value {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// requestsNvidiaGPU reports whether a container of the pod asks for an NVIDIA GPU.
+func requestsNvidiaGPU(pod *corev1.Pod) bool {
+	dev, ok := device.GetDevices()[nvidia.NvidiaGPUDevice]
+	if !ok {
+		return false
+	}
+	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range containers {
+			if containerUsesDevice(dev, &containers[i]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func privilegedContainerName(pod *corev1.Pod) (string, bool) {
