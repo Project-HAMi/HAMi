@@ -271,7 +271,7 @@ func (dev *KunlunVDevices) Fit(devices []*device.DeviceUsage, request device.Con
 				klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", d.ID, "health", d.Health)
 				continue
 			}
-			if isMutex && d.Used > 0 && FitVXPU(d, request) {
+			if isMutex && d.Used > 0 {
 				failures[common.ExclusiveDeviceAllocateConflict]++
 				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
 				continue

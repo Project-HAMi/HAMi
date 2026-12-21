@@ -265,6 +265,26 @@ func TestKunlunFitFailureReasons(t *testing.T) {
 			}}},
 			wantReason: "1/8 " + common.CardUUIDMismatch + ", 7/8 " + common.ExclusiveDeviceAllocateConflict,
 		},
+		{
+			name: "VXPU mutex all cards full reports conflict",
+			dev:  &KunlunVDevices{},
+			devs: eight(true, 4, KunlunMaxMemory),
+			req:  device.ContainerDeviceRequest{Nums: 1, Memreq: 24576},
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+			}}},
+			wantReason: "8/8 " + common.ExclusiveDeviceAllocateConflict,
+		},
+		{
+			name: "VXPU mutex different sharing profile reports conflict",
+			dev:  &KunlunVDevices{},
+			devs: single(true, 1, 24576),
+			req:  device.ContainerDeviceRequest{Nums: 1, Memreq: 49152},
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+			}}},
+			wantReason: "1/1 " + common.ExclusiveDeviceAllocateConflict,
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			pod := c.pod
