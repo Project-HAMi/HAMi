@@ -1419,6 +1419,28 @@ func TestMetaxSDevices_Fit(t *testing.T) {
 			wantDevIDs: []string{},
 			wantReason: "1/1 CardUuidMismatch",
 		},
+		{
+			name: "mutex policy reports a used card with no free slices as exhausted slices",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-0", Index: 0, Used: 2, Count: 2, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true,
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardTimeSlicingExhausted",
+		},
 	}
 
 	for _, test := range tests {
