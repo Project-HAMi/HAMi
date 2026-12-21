@@ -383,6 +383,11 @@ func TestGenerateResourceRequests(t *testing.T) {
 }
 
 func TestFit(t *testing.T) {
+	used := func(d *device.DeviceUsage) *device.DeviceUsage {
+		d.Used = 1
+		return d
+	}
+	mutex := map[string]string{"hami.io/gpu-scheduler-policy": "mutex"}
 	tests := []struct {
 		name        string
 		devices     []*device.DeviceUsage
@@ -550,6 +555,22 @@ func TestFit(t *testing.T) {
 			want:      0,
 			fit:       false,
 			reasonKey: common.CardInsufficientCore,
+		},
+		{
+			name:        "mutex rejects a card another pod uses",
+			devices:     []*device.DeviceUsage{used(tecoUsage("g0", 4, 0b0001))},
+			want:        2,
+			annotations: mutex,
+			fit:         false,
+			reasonKey:   common.ExclusiveDeviceAllocateConflict,
+		},
+		{
+			name:        "mutex picks the idle card",
+			devices:     []*device.DeviceUsage{used(tecoUsage("g0", 4, 0b0001)), tecoUsage("g1", 4, 0)},
+			want:        2,
+			annotations: mutex,
+			fit:         true,
+			wantCores:   map[string]int64{"g1": 0b0011},
 		},
 	}
 
