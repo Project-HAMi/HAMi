@@ -40,3 +40,9 @@ tests:
             apiGroups: [""]
             resources: ["pods"]
             verbs: ["create", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["configmaps"]
+            verbs: ["create", "update", "list", "delete"]

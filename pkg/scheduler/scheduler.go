@@ -594,7 +594,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 	}
 
 	effective := effectivePodDeviceUsage(newPod, rawDevices, pi.InitContainerResourceReleased)
-	if oldDevices, ok := s.podManager.ReplacePodDevices(newPod, effective); ok {
+	if oldDevices, ok := s.podManager.ReplacePodDevices(newPod, effective, rawDevices); ok {
 		s.quotaManager.ReplaceUsage(newPod, oldDevices, effective)
 		klog.InfoS("Pod allocation rewritten, rebuilt devices from annotations",
 			"pod", klog.KObj(newPod),
@@ -1461,7 +1461,7 @@ func migAllocationUsage(allocation nvidia.MigAllocation) device.MigAllocation {
 // With nil candidates it builds a full snapshot of the scheduler's registered
 // node cache for the metrics overview.
 func (s *Scheduler) getNodesUsage(nodes *[]string, task *corev1.Pod) (*map[string]*NodeUsage, *map[string]*NodeUsage, map[string]string, error) {
-	return s.nodesUsageFrom(nodes, task, s.podManager.ListPodsInfo(), nil)
+	return s.nodesUsageFrom(nodes, task, s.podManager.ListPodsInfoForNodes(nodes), nil)
 }
 
 // nodesUsageFrom builds the snapshot of getNodesUsage from podsInfo, as if
@@ -2024,7 +2024,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		delete(s.filterWrites, pod.UID)
 	}
 	// Devices held back for nominated pods count as taken.
-	podsInfo := append(s.podManager.ListPodsInfo(), s.nominatedReservations(pod)...)
+	podsInfo := append(s.podManager.ListPodsInfoForNodes(args.NodeNames), s.nominatedReservations(pod)...)
 	nodeUsage, _, failedNodes, err := s.nodesUsageFrom(args.NodeNames, pod, podsInfo, nil)
 	if err != nil {
 		s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonInternal)

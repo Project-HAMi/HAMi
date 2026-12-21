@@ -1194,7 +1194,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
 			continue
 		}
-		if dev.Totalcore-dev.Usedcores < coresreq {
+		insufficientCore := dev.Totalcore-dev.Usedcores < coresreq
+		if fits, static := mpsV3StaticSMsFit(pod, dev, allocated); static {
+			insufficientCore = !fits
+		}
+		if insufficientCore {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coresreq)
 			continue
@@ -1398,6 +1402,16 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
+}
+
+// PlacedRequestAnnotations are the MPS v3 request, which mpsV3Fits checks new
+// pods against and the device plugin allocates from.
+func (dev *NvidiaGPUDevices) PlacedRequestAnnotations() []string {
+	return MPSV3RequestAnnotations
+}
+
+func (dev *NvidiaGPUDevices) PlacedRequestLabels() []string {
+	return nil
 }
 
 func (dev *NvidiaGPUDevices) GetResourceNames() device.ResourceNames {

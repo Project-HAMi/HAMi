@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"strconv"
@@ -216,6 +217,10 @@ type pool struct {
 	// binding holds the pod keys whose Bind is running. Their bookings do not
 	// age out, since Bind can wait on node locks for longer than heldTTL.
 	binding map[string]bool
+	// placements holds, by pod key, the annotations Filter wrote for the
+	// pod's server, so Bind starts the server from those and not from
+	// whatever the pod carries by then.
+	placements map[string]placement
 }
 
 // heldEndpoint is an endpoint booked for a pod's server.
@@ -282,6 +287,7 @@ func newPool(defaultPort int) *pool {
 		taken:         map[string]bool{},
 		heldEndpoints: map[string]heldEndpoint{},
 		binding:       map[string]bool{},
+		placements:    map[string]placement{},
 	}
 }
 
@@ -930,6 +936,7 @@ func (p *pool) dropBookingLocked(pod string) {
 		return
 	}
 	delete(p.heldEndpoints, pod)
+	delete(p.placements, pod)
 	for id, pods := range p.held {
 		delete(pods, pod)
 		if len(pods) == 0 {
@@ -1177,4 +1184,50 @@ func (p *pool) matchingServers(selector labels.Selector, servers []string) []str
 func isLupineNode(n *corev1.Node) bool {
 	_, ok := n.Labels[LupineServerLabel]
 	return ok
+}
+
+// placement is what Filter wrote for a pod's server: its allocation, endpoint
+// and card list.
+type placement struct {
+	allocation, endpoint, cards string
+	at                          time.Time
+}
+
+// place records what Filter wrote for pod, and forgets placements whose Bind
+// never came.
+func (p *pool) place(pod string, pl placement) {
+	if pod == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k, old := range p.placements {
+		if time.Since(old.at) > heldTTL && !p.binding[k] {
+			delete(p.placements, k)
+		}
+	}
+	pl.at = time.Now()
+	p.placements[pod] = pl
+}
+
+// matchesPlacement reports an error unless pod carries the annotations Filter
+// wrote for its server. A pod that skipped admission can rewrite them between
+// Filter and Bind, so the scheduler's own record decides what a server gets.
+func (p *pool) matchesPlacement(pod *corev1.Pod) error {
+	p.mu.Lock()
+	pl, ok := p.placements[podKey(pod)]
+	p.mu.Unlock()
+	if !ok {
+		return errors.New("no RemoteGPU placement was recorded for the pod")
+	}
+	for _, a := range []struct{ anno, want string }{
+		{AllocatedAnnos, pl.allocation},
+		{LupineServerAnno, pl.endpoint},
+		{ServerDevicesAnno, pl.cards},
+	} {
+		if pod.Annotations[a.anno] != a.want {
+			return fmt.Errorf("%s no longer holds what the scheduler wrote", a.anno)
+		}
+	}
+	return nil
 }

@@ -85,7 +85,7 @@ func Test_register_NodeCacheConcurrency(t *testing.T) {
 	s.podLister = informerFactory.Core().V1().Pods().Lister()
 	indexer := informerFactory.Core().V1().Nodes().Informer().GetIndexer()
 
-	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
+	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
 			ResourceMemoryName:           "hami.io/gpumem",
@@ -170,7 +170,7 @@ func newLeaderTestScheduler(t *testing.T) (*Scheduler, listerscorev1.NodeLister)
 	nodeLister := informerFactory.Core().V1().Nodes().Lister()
 	s.nodeLister = nodeLister
 
-	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
+	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
 			ResourceMemoryName:           "hami.io/gpumem",

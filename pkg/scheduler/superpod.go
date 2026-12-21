@@ -352,13 +352,13 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
+		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
+			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
+			continue
+		}
 		var cordoned map[string]struct{}
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
-		}
-		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok && demand.cores > 0 {
-			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
-			continue
 		}
 		var availableSlots int64
 		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
@@ -422,11 +422,14 @@ func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDe
 	}
 	var limit int64
 	for _, entry := range node.Devices.DeviceLists {
-		if entry == nil || entry.Device == nil || !entry.Device.Health || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
+		if entry == nil || entry.Device == nil || entry.Device.DeviceVendor != deviceType || !deviceTypeMatches(entry.Device.Type, deviceType) {
 			continue
 		}
-		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: entry.Device.DeepCopy()})
-		limit = saturatingAdd(limit, max(entry.Device.Count-entry.Device.Used, 0))
+		dev := entry.Device.DeepCopy()
+		if dev.Health {
+			limit = saturatingAdd(limit, max(dev.Count-dev.Used, 0))
+		}
+		copyNode.Devices.DeviceLists = append(copyNode.Devices.DeviceLists, &schedulerpolicy.DeviceListsScore{Device: dev})
 	}
 	limit = min(limit, max(hostFitLimit, 0))
 	if limit == 0 {
@@ -585,6 +588,30 @@ func saturatingMultiply(a, b int64) int64 {
 	return a * b
 }
 
+// existingPodRequests accounts for resources still allocated during an in-place resize.
+func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
+	// Pod-level status totals already include overhead, unlike container requests.
+	statusIncludesOverhead := len(pod.Spec.Overhead) > 0 && pod.Status.Resources != nil &&
+		len(pod.Status.AllocatedResources) > 0 && resourcehelper.IsPodLevelRequestsSet(pod)
+	used := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{
+		UseStatusResources: true,
+		InPlacePodLevelResourcesVerticalScalingEnabled: true,
+		ExcludeOverhead: statusIncludesOverhead,
+	})
+	if !statusIncludesOverhead || resourcehelper.IsPodResizeInfeasible(pod) {
+		return used
+	}
+
+	// Compare the full desired request (including overhead) with the status
+	// total for each resource. CPU and memory can resize in opposite directions.
+	for name, desired := range resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}) {
+		if desired.Cmp(used[name]) > 0 {
+			used[name] = desired
+		}
+	}
+	return used
+}
+
 func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage) (map[string]int64, error) {
 	limits := make(map[string]int64, len(nodes))
 	if pod == nil {
@@ -643,7 +670,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	usedStorageByNode := make(map[string]int64)
 	for _, assignment := range podsByKey {
 		usedPodsByNode[assignment.nodeName]++
-		used := resourcehelper.PodRequests(assignment.pod, resourcehelper.PodResourcesOptions{})
+		used := existingPodRequests(assignment.pod)
 		if storageRequest > 0 {
 			usedStorageByNode[assignment.nodeName] = saturatingAdd(
 				usedStorageByNode[assignment.nodeName], used.StorageEphemeral().Value())

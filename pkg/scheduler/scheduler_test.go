@@ -444,21 +444,6 @@ func Test_getNodesUsage_StalePodDeviceAllocation(t *testing.T) {
 test case matrix.
 */
 func Test_Filter(t *testing.T) {
-	s := NewScheduler()
-	t.Cleanup(func() { close(s.stopCh) })
-	client.KubeClient = fake.NewClientset()
-	s.kubeClient = client.KubeClient
-	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
-	s.podLister = informerFactory.Core().V1().Pods().Lister()
-	informer := informerFactory.Core().V1().Pods().Informer()
-	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    s.onAddPod,
-		UpdateFunc: s.onUpdatePod,
-		DeleteFunc: s.onDelPod,
-	})
-	informerFactory.Start(s.stopCh)
-	informerFactory.WaitForCacheSync(s.stopCh)
-	s.addAllEventHandlers()
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
@@ -470,10 +455,29 @@ func Test_Filter(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	// Set up the devices before the informers start, so that their cleanup,
+	// which restores the default devices, runs after the informers stopped.
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
+	s := NewScheduler()
+	client.KubeClient = fake.NewClientset()
+	s.kubeClient = client.KubeClient
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
+	t.Cleanup(func() {
+		close(s.stopCh)
+		informerFactory.Shutdown()
+	})
+	s.podLister = informerFactory.Core().V1().Pods().Lister()
+	informer := informerFactory.Core().V1().Pods().Informer()
+	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    s.onAddPod,
+		UpdateFunc: s.onUpdatePod,
+		DeleteFunc: s.onDelPod,
+	})
+	informerFactory.Start(s.stopCh)
+	informerFactory.WaitForCacheSync(s.stopCh)
+	s.addAllEventHandlers()
 	pod1 := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -887,6 +891,7 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 }
 
 func TestSchedulerOnDelQuotaClearsLimitFromTombstone(t *testing.T) {
+	resetQuotaManager(t)
 	const namespace = "quota-tombstone-test"
 
 	s := NewScheduler()
@@ -931,6 +936,7 @@ func TestSchedulerOnDelQuotaClearsLimitFromTombstone(t *testing.T) {
 }
 
 func TestSchedulerOnDelQuotaIgnoresInvalidObjects(t *testing.T) {
+	resetQuotaManager(t)
 	const namespace = "invalid-quota-delete-test"
 
 	s := NewScheduler()
@@ -2024,21 +2030,7 @@ func Test_register_StaleDeviceVendorRemoval(t *testing.T) {
 }
 
 func Test_ResourceQuota(t *testing.T) {
-	s := NewScheduler()
-	t.Cleanup(func() { close(s.stopCh) })
-	client.KubeClient = fake.NewClientset()
-	s.kubeClient = client.KubeClient
-	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
-	s.podLister = informerFactory.Core().V1().Pods().Lister()
-	informer := informerFactory.Core().V1().Pods().Informer()
-	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    s.onAddPod,
-		UpdateFunc: s.onUpdatePod,
-		DeleteFunc: s.onDelPod,
-	})
-	informerFactory.Start(s.stopCh)
-	informerFactory.WaitForCacheSync(s.stopCh)
-	s.addAllEventHandlers()
+	resetQuotaManager(t)
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
@@ -2050,10 +2042,29 @@ func Test_ResourceQuota(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	// Set up the devices before the informers start, so that their cleanup,
+	// which restores the default devices, runs after the informers stopped.
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
+	s := NewScheduler()
+	client.KubeClient = fake.NewClientset()
+	s.kubeClient = client.KubeClient
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
+	t.Cleanup(func() {
+		close(s.stopCh)
+		informerFactory.Shutdown()
+	})
+	s.podLister = informerFactory.Core().V1().Pods().Lister()
+	informer := informerFactory.Core().V1().Pods().Informer()
+	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    s.onAddPod,
+		UpdateFunc: s.onUpdatePod,
+		DeleteFunc: s.onDelPod,
+	})
+	informerFactory.Start(s.stopCh)
+	informerFactory.WaitForCacheSync(s.stopCh)
+	s.addAllEventHandlers()
 
 	initNode := func() {
 		nodes, _ := s.ListNodes()
@@ -2377,7 +2388,8 @@ func Test_ListNodes_Concurrent(t *testing.T) {
 }
 
 func Test_Filter_EvictsStaleEntry(t *testing.T) {
-	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
+	resetQuotaManager(t)
+	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -2430,7 +2442,7 @@ func TestFilterUsesTemplateNodesWithoutSideEffects(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 	config.NodeSchedulerPolicy = "binpack"
 
 	pod := &corev1.Pod{
@@ -2486,6 +2498,7 @@ func TestFilterUsesTemplateNodesWithoutSideEffects(t *testing.T) {
 }
 
 func TestFilterTemplateNodesDoesNotTouchSchedulingCaches(t *testing.T) {
+	resetQuotaManager(t)
 	s := NewScheduler()
 	client.KubeClient = fake.NewSimpleClientset()
 	s.kubeClient = client.KubeClient
@@ -2501,7 +2514,7 @@ func TestFilterTemplateNodesDoesNotTouchSchedulingCaches(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 
 	quota := &corev1.ResourceQuota{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2580,7 +2593,7 @@ func TestFilterTemplateNodesReturnsDetailedFailureReason(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2637,7 +2650,7 @@ func TestFilterTemplateNodesMissingRegisterAnnotation(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2717,6 +2730,7 @@ func Test_SchedulerTerminatingPodRetainsCache(t *testing.T) {
 	assert.Equal(t, false, ok, "Pod should be removed from cache after reaching a terminal phase (Succeeded/Failed)")
 }
 func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
+	resetQuotaManager(t)
 	s := NewScheduler()
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -2729,7 +2743,7 @@ func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	client.KubeClient = fake.NewClientset()
@@ -4014,7 +4028,7 @@ func Test_register_OverviewIncludesCachedNodesOutsideSelector(t *testing.T) {
 // declares a HAMi device resource with an invalid value is rejected by the
 // filter instead of being treated as device-less and bound without any GPU.
 func TestFilterInvalidDeviceRequestFailsClosed(t *testing.T) {
-	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
+	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,

@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 )
 
@@ -67,6 +68,18 @@ func NewQuotaManager() *QuotaManager {
 		}
 	})
 	return &localCache
+}
+
+// Reset drops every quota and all recorded usage. The manager is shared by
+// the whole process, so tests use it to start from, and leave behind, an
+// empty manager.
+func (q *QuotaManager) Reset() {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	q.Quotas = make(map[string]*DeviceQuota)
+	q.objectLimits = make(map[string]map[string]map[string]int64)
+	q.scoped = nil
+	q.podUsages = nil
 }
 
 // FitPodQuota reports whether the pod still fits the namespace quota of
@@ -259,14 +272,21 @@ func IsManagedQuota(quotaName string) bool {
 	return false
 }
 
+type memoryQuotaConverter interface {
+	MemoryQuotaMiB(quantity resource.Quantity) (int64, bool)
+}
+
 // scaledQuotaLimit converts a ResourceQuota limit into the unit Used is
-// recorded in, using the memoryFactor of the backend that owns resourceName.
+// recorded in. Opted-in backends interpret quantities as their pod path does.
 // It reports false when the scaled limit overflows int64.
-func scaledQuotaLimit(resourceName string, limit int64) (int64, bool) {
+func scaledQuotaLimit(resourceName string, limit int64, quantity resource.Quantity) (int64, bool) {
 	for _, val := range GetDevices() {
 		names := val.GetResourceNames()
 		if names.ResourceMemoryName != resourceName || names.MemoryFactor <= 1 {
 			continue
+		}
+		if converter, ok := val.(memoryQuotaConverter); ok {
+			return converter.MemoryQuotaMiB(quantity)
 		}
 		if limit > math.MaxInt64/names.MemoryFactor {
 			return 0, false
@@ -375,7 +395,7 @@ func managedLimits(quota *corev1.ResourceQuota, logOverflow bool) map[string]int
 			if !ok {
 				continue
 			}
-			scaled, ok := scaledQuotaLimit(dn, value)
+			scaled, ok := scaledQuotaLimit(dn, value, val)
 			if !ok {
 				if logOverflow {
 					klog.ErrorS(nil, "quota limit overflows int64 after applying memory factor",

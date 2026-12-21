@@ -377,6 +377,10 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 			klog.ErrorS(nil, "enflame drs request is not a plain integer", "container", ctr.Name, "request", v.String())
 			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("drs request %s is not a plain integer", v.String())}
 		}
+		if n < 0 {
+			klog.ErrorS(nil, "enflame drs request is out of range", "container", ctr.Name, "request", n)
+			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("drs request %d is out of range", n)}
+		}
 		if n > 0 {
 			klog.Info("Found enflame devices")
 			return device.ContainerDeviceRequest{
@@ -392,6 +396,14 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	coreReq, hasCore := getContainerResourceRequest(ctr, corev1.ResourceName(EnflameResourceNameGCUCore))
 	if !hasMem && !hasCore {
 		return device.ContainerDeviceRequest{}, nil
+	}
+	if hasMem && memReq <= 0 {
+		memQty, ok := ctr.Resources.Limits[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		if !ok {
+			memQty = ctr.Resources.Requests[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		}
+		klog.ErrorS(nil, "gcu memory request is out of range", "container", ctr.Name, "request", memQty.String())
+		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("gcu memory request %s is out of range", memQty.String())}
 	}
 	if hasCore && (coreReq < 0 || coreReq > 100) {
 		klog.ErrorS(nil, "gcu core request is out of range (must be 0-100)", "container", ctr.Name, "request", coreReq)

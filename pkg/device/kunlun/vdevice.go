@@ -256,17 +256,46 @@ func (dev *KunlunVDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	}
 	alloc := graghSelect(devices, request, fitFn)
 	if len(alloc) == 0 {
-		if isMutex {
-			for _, dev := range devices {
-				if dev.Used > 0 && FitVXPU(dev, request) {
-					reason[common.ExclusiveDeviceAllocateConflict]++
-					klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "used", dev.Used)
-				}
+		eligible := 0
+		failures := make(map[string]int)
+		for _, d := range devices {
+			if _, bad := uuidMismatches[d.ID]; bad {
+				continue
 			}
+			if base(d, request) {
+				eligible++
+				continue
+			}
+			if !d.Health {
+				failures[common.CardNotHealth]++
+				klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", d.ID, "health", d.Health)
+				continue
+			}
+			if isMutex && d.Used > 0 {
+				failures[common.ExclusiveDeviceAllocateConflict]++
+				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
+				continue
+			}
+			if request.Memreq+d.Usedmem > d.Totalmem {
+				failures[common.CardInsufficientMemory]++
+				klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", d.ID, "device total memory", d.Totalmem, "device used memory", d.Usedmem, "request memory", request.Memreq)
+				continue
+			}
+			// A used card only accepts slices of the memory size already on it.
+			failures[common.CardMemoryProfileMismatch]++
+			klog.V(5).InfoS(common.CardMemoryProfileMismatch, "pod", klog.KObj(pod), "device", d.ID, "device used memory", d.Usedmem, "device used", d.Used, "request memory", request.Memreq)
 		}
-		uuidMismatch := len(uuidMismatches)
-		if len(reason) == 0 && uuidMismatch > 0 {
+		if uuidMismatch := len(uuidMismatches); uuidMismatch > 0 {
 			reason[common.CardUUIDMismatch] += uuidMismatch
+		}
+		if eligible >= int(request.Nums) {
+			// Enough cards fit on their own, so the failure is the topology.
+			reason[common.NumaNotFit]++
+			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", request.Nums)
+		} else {
+			for r, n := range failures {
+				reason[r] += n
+			}
 		}
 		if len(reason) == 0 {
 			reason[common.NumaNotFit]++

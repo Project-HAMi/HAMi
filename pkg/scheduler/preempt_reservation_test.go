@@ -116,6 +116,31 @@ func Test_Preempt_HoldsDevicesForNominatedPod(t *testing.T) {
 		assert.Assert(t, !filterOn(t, s, other, moveNodeX))
 	})
 
+	t.Run("the held entry keeps the planned devices of each container", func(t *testing.T) {
+		// Two containers on the one GPU: two raw rows, one collapsed row.
+		high := asking("high", 1000, 2250)
+		second := *high.Spec.Containers[0].DeepCopy()
+		second.Name = "second"
+		high.Spec.Containers = append(high.Spec.Containers, second)
+		s := nominationScheduler(t, high)
+		low := holding(trackedOn(moveNodeX, "low", 10), 8000)
+		track(t, s, low)
+		preemptOn(t, s, high, moveNodeX, "low")
+		s.podManager.DelPod(low.Pod)
+		high.Status.NominatedNodeName = moveNodeX
+
+		held := s.nominatedReservations(asking("other", 10, 1))
+		assert.Equal(t, len(held), 1)
+		raw := held[0].RawDevices[nvidia.NvidiaGPUDevice]
+		assert.Equal(t, len(raw), 2)
+		for _, row := range raw {
+			assert.Equal(t, len(row), 1)
+			assert.Equal(t, row[0].UUID, moveNodeX+"-gpu-0")
+			assert.Equal(t, row[0].Usedmem, int64(2250))
+		}
+		assert.Equal(t, len(held[0].Devices[nvidia.NvidiaGPUDevice]), 1)
+	})
+
 	t.Run("a pod that fits next to it is not turned away", func(t *testing.T) {
 		other := asking("other", 10, 3500)
 		s, high := evicted(t, other)
@@ -210,16 +235,23 @@ func Test_reservationFor(t *testing.T) {
 		nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-mig","profile":"1g.6gb","placement":{"start":0,"size":1}}]`,
 		"example.com/kept":              "yes",
 	}
-	planned := plannedDevices{devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{
-		UUID: moveNodeX + "-gpu-0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000,
-	}}}}}
+	gpu := moveNodeX + "-gpu-0"
+	planned := plannedDevices{
+		devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{
+			{UUID: gpu, Type: nvidia.NvidiaGPUDevice, Usedmem: 1000},
+		}}},
+		rawDevices: device.PodDevices{nvidia.NvidiaGPUDevice: {
+			{{UUID: gpu, Type: nvidia.NvidiaGPUDevice, Usedmem: 400}},
+			{{UUID: gpu, Type: nvidia.NvidiaGPUDevice, Usedmem: 600}},
+		}},
+	}
 
 	held := reservationFor(pod, moveNodeX, planned)
 
 	assert.Equal(t, held.UID, pod.UID)
 	assert.Equal(t, held.NodeID, moveNodeX)
-	assert.Equal(t, held.Devices[nvidia.NvidiaGPUDevice][0][0].UUID, moveNodeX+"-gpu-0")
-	assert.Equal(t, held.Devices[nvidia.NvidiaGPUDevice][0][0].Usedmem, int64(1000))
+	assert.DeepEqual(t, held.Devices, planned.devices)
+	assert.DeepEqual(t, held.RawDevices, planned.rawDevices)
 	_, stale := held.Annotations[nvidia.MigAllocationsAnnotation]
 	assert.Assert(t, !stale, "the placement of an earlier attempt must not be held back")
 	assert.Equal(t, held.Annotations["example.com/kept"], "yes")
