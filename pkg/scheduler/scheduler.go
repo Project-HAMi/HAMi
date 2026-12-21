@@ -1261,51 +1261,52 @@ func (s *Scheduler) updateSchedulerLabel() {
 		return
 	}
 
+	// The scheduler Service sends webhook calls to the pod labeled leader.
+	// Label this pod first and only then demote the others, so the old leader
+	// keeps getting traffic until this one can take it. If the patch fails,
+	// leave the others alone and try again on the next round.
+	if self.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueLeader {
+		err := util.PatchPodLabels(
+			namespace,
+			podName,
+			map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueLeader},
+		)
+		if err != nil {
+			klog.ErrorS(err, "Failed to patch the leader label to hami scheduler pod",
+				"namespace", namespace,
+				"pod", podName,
+			)
+			return
+		}
+		klog.V(4).InfoS("Successfully patched leader label to hami scheduler pod",
+			"namespace", namespace,
+			"pod", podName,
+		)
+	}
+
 	for idx := range schedulerPods {
 		pod := schedulerPods[idx]
-		if pod.Labels[instanceLabel] != instance {
+		if pod.Name == podName || pod.Labels[instanceLabel] != instance {
 			continue
 		}
-		if pod.Name == podName {
-			// The pod is leader, apply the leader role label to it.
-			if pod.Labels == nil || pod.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueLeader {
-				err := util.PatchPodLabels(
-					pod.Namespace,
-					pod.Name,
-					map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueLeader},
-				)
-				if err != nil {
-					klog.ErrorS(err, "Failed to patch the leader label to hami scheduler pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				} else {
-					klog.V(4).InfoS("Successfully patched leader label to hami scheduler pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				}
-			}
+		if pod.Labels[util.HAMiRoleLabel] == util.HAMiRoleLabelValueFollower {
+			continue
+		}
+		err := util.PatchPodLabels(
+			pod.Namespace,
+			pod.Name,
+			map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueFollower},
+		)
+		if err != nil {
+			klog.ErrorS(err, "Failed to patch leader label from pod",
+				"namespace", pod.Namespace,
+				"pod", pod.Name,
+			)
 		} else {
-			// The pod is not the leader, apply the follower role label to it.
-			if pod.Labels == nil || pod.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueFollower {
-				err := util.PatchPodLabels(
-					pod.Namespace,
-					pod.Name,
-					map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueFollower},
-				)
-				if err != nil {
-					klog.ErrorS(err, "Failed to patch leader label from pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				} else {
-					klog.V(4).InfoS("Successfully patched follower label to hami scheduler pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				}
-			}
+			klog.V(4).InfoS("Successfully patched follower label to hami scheduler pod",
+				"namespace", pod.Namespace,
+				"pod", pod.Name,
+			)
 		}
 	}
 }
