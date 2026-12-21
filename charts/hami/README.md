@@ -191,7 +191,7 @@ Values are listed in the same order as in [values.yaml](values.yaml).
 | mockDevicePlugin.enabled | bool | `false` | Deploy the mock device plugin as a DaemonSet on all eligible nodes without node selectors. |
 | mockDevicePlugin.image.registry | string | `"docker.io"` | Image registry, overridden by `global.imageRegistry`. |
 | mockDevicePlugin.image.repository | string | `"projecthami/mock-device-plugin"` | Image repository for the mock-device-plugin. |
-| mockDevicePlugin.image.tag | string | `"1.0.1@sha256:61d08a5641251ed776e4701c0dcf05c2c2bed5a58b39b8a11ec85ca5e57e674a"` | Image tag (required), pinned by digest; does not inherit `global.imageTag`. |
+| mockDevicePlugin.image.tag | string | `"latest@sha256:c0247d984d0c80425a9237a4a7712311efaf03d4c8c894c4548d17c94e302221"` | Image tag (required), pinned by digest; does not inherit `global.imageTag`. |
 | mockDevicePlugin.image.pullPolicy | string | `"IfNotPresent"` | Image pull policy: `Always`, `IfNotPresent`, or `Never`. |
 | devices.metax.resourceCountName | string | `"metax-tech.com/gpu"` | Resource name for non-negative integer whole-GPU counts. Must match the vendor device plugin; `0` requests no device. |
 | devices.metax.resourceVCountName | string | `"metax-tech.com/sgpu"` | Resource name for non-negative integer sGPU counts in container limits. Required for sGPU memory or core requests; `0` requests no device. See [MetaX workload examples](https://project-hami.io/docs/next/userguide/metax-device/metax-sgpu/enable-metax-gpu-sharing#running-metax-jobs). |
