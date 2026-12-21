@@ -42,7 +42,7 @@ go test ./pkg/device/nvidia/... -run TestName -short --race -count=1
 
 ### Main Components
 
-1. **Scheduler Extender** (`cmd/scheduler/`): HTTP server that extends kube-scheduler with device-aware filter/score/bind logic. Entry point calls `config.InitDevices()` to register all device backends.
+1. **Scheduler Extender** (`cmd/scheduler/`): HTTP server that extends kube-scheduler with device-aware filter/score/bind logic. Entry point calls `config.InitDevicesWithConfig()` to register all device backends.
 
 2. **Device Plugin** (`cmd/device-plugin/nvidia/`): Implements the Kubernetes device plugin API for NVIDIA GPUs. Registers vGPU resources with the kubelet.
 
