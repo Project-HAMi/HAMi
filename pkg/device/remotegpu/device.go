@@ -361,6 +361,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod)); ok {
 			(*annoinput)[LupineServerAnno] = ep
 			(*annoinput)[ServerDevicesAnno] = strings.Join(physical, ",")
+			dev.pool.place(podKey(pod), placement{allocation: deviceStr, endpoint: ep, cards: (*annoinput)[ServerDevicesAnno]})
 			return *annoinput
 		}
 	}
