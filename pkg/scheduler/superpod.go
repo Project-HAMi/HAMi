@@ -406,7 +406,10 @@ func (s *Scheduler) countFittingPods(
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
 			coresPerSlot := ceilDiv(demand.cores, demand.slots)
-			if coresPerSlot > 0 {
+			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
+			// MPS v3 still charges cores, so keep the core constraint there.
+			timeSlicing := usage.Mode == nvidia.CgroupMode && !nvidia.UsesMPSV3Compute(usage)
+			if coresPerSlot > 0 && !timeSlicing {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalcore-usage.Usedcores, 0)/coresPerSlot)
 			}

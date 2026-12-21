@@ -494,6 +494,7 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 	plugin.initialize()
 	defer func() {
 		if resultErr != nil {
+			plugin.clearCgroupComputeLabel()
 			resultErr = errors.Join(resultErr, plugin.stopLocked())
 		}
 	}()
@@ -595,6 +596,9 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 	if plugin.cgroupUsesMPS() {
 		plugin.workers.Add(1)
 		go func() { defer plugin.workers.Done(); plugin.runMPSV3Reconciler() }()
+	}
+	if plugin.operatingMode == nvidia.CgroupMode {
+		plugin.publishCgroupStatus(nvidia.CgroupStartup{Mode: nvidia.CgroupMode, Compute: plugin.cgroupCompute})
 	}
 	return nil
 }
@@ -1479,6 +1483,12 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 		return &responses, err
 	}
 	klog.Infof("Allocate pod name is %s/%s, annotation is %+v", current.Namespace, current.Name, current.Annotations)
+	if plugin.operatingMode == nvidia.CgroupMode && !plugin.cgroupUsesMPS() {
+		if err := rejectMPSV3OnTimeSlicing(current); err != nil {
+			PodAllocationFailed(nodename, current, NodeLockNvidia)
+			return &responses, err
+		}
+	}
 	ctx, span := startAllocateSpan(ctx, current, nodename)
 	defer func() {
 		if err != nil {

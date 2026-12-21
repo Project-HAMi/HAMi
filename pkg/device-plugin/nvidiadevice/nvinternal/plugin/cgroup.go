@@ -77,10 +77,27 @@ func (plugin *NvidiaDevicePlugin) prepareCgroup() error {
 		plugin.publishCgroupStatus(nvidia.CgroupStartup{Err: err})
 		return err
 	}
-	plugin.publishCgroupStatus(decision)
+	// Publish hami.io/cgroup-compute only after Start finishes. A later
+	// failure must not leave a compute label from this or an earlier run.
 	plugin.cgroupCompute = decision.Compute
 	plugin.operatingMode = decision.Mode
 	klog.InfoS("cgroup backend selected", "mode", decision.Mode, "compute", decision.Compute, "driver", version)
+	return nil
+}
+
+// rejectMPSV3OnTimeSlicing refuses a pod that still asks for MPS compute
+// isolation after the node has switched to cgroup time-slicing.
+func rejectMPSV3OnTimeSlicing(pod *corev1.Pod) error {
+	if pod == nil {
+		return nil
+	}
+	_, sms, _, err := nvidia.MPSV3Request(pod.Annotations)
+	if err != nil {
+		return fmt.Errorf("cgroup time-slicing cannot allocate pod with invalid MPS request: %w", err)
+	}
+	if _, optedIn := pod.Annotations[nvidia.MPSV3ComputeModeAnnotation]; optedIn || sms > 0 {
+		return fmt.Errorf("cgroup time-slicing cannot allocate a pod that requires MPS compute isolation")
+	}
 	return nil
 }
 
@@ -125,6 +142,26 @@ func (plugin *NvidiaDevicePlugin) publishCgroupStatus(decision nvidia.CgroupStar
 		return
 	}
 	util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "CgroupBackendUnavailable", decision.Err.Error(), time.Minute)
+}
+
+// clearCgroupComputeLabel removes hami.io/cgroup-compute after a failed
+// start. The fallback label stays so the last driver or runtime rejection
+// remains visible.
+func (plugin *NvidiaDevicePlugin) clearCgroupComputeLabel() {
+	// Use a fresh context: Start cancels runCtx while stopping a failed cycle.
+	ctx, cancel := context.WithTimeout(context.Background(), cgroupStatusTimeout)
+	defer cancel()
+	node, err := util.GetNodeWithContext(ctx, util.NodeName)
+	if err != nil {
+		klog.ErrorS(err, "cgroup compute label was not cleared")
+		return
+	}
+	if _, ok := node.Labels[nvidia.CgroupComputeLabel]; !ok {
+		return
+	}
+	if err := util.RemoveNodeLabelsWithContext(ctx, node, nvidia.CgroupComputeLabel); err != nil {
+		klog.ErrorS(err, "cgroup compute label removal failed")
+	}
 }
 
 // clearCgroupStatusLabels removes status left by an earlier cgroup run once

@@ -1729,6 +1729,13 @@ func TestCgroupStatusLabels(t *testing.T) {
 		(&NvidiaDevicePlugin{}).publishCgroupStatus(nvidia.CgroupStartup{Err: fmt.Errorf("driver before r620")})
 		require.Empty(t, labelsOf(t, "gpu-e"))
 	})
+
+	t.Run("failed start clears compute and keeps fallback", func(t *testing.T) {
+		util.NodeName = "gpu-f"
+		client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-f", Labels: maps.Clone(stale)}})
+		(&NvidiaDevicePlugin{}).clearCgroupComputeLabel()
+		require.Equal(t, map[string]string{nvidia.CgroupFallbackLabel: "driver-before-620"}, labelsOf(t, "gpu-f"))
+	})
 }
 
 // The chart always passes --report-node-capacity explicitly (true or

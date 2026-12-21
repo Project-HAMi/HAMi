@@ -588,6 +588,38 @@ func TestCountFittingPods(t *testing.T) {
 		assert.Equal(t, int64(0), count(t, node, pod))
 	})
 
+	t.Run("cgroup time-slicing ignores gpucores when estimating capacity", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{
+				ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+				Count: 10, Totalmem: 8192, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode,
+				CustomInfo: map[string]any{nvidia.CgroupComputeModeKey: nvidia.CgroupComputeTimeSlicing},
+			},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		limits["hami.io/gpumem"] = resource.MustParse("1024")
+		limits["hami.io/gpucores"] = resource.MustParse("100")
+
+		assert.Equal(t, int64(8), count(t, node, pod))
+	})
+
+	t.Run("cgroup mps-v3 still counts gpucores when estimating capacity", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{
+				ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+				Count: 10, Totalmem: 8192, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode,
+				CustomInfo: map[string]any{nvidia.CgroupComputeModeKey: nvidia.CgroupComputeMPSV3},
+			},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		limits["hami.io/gpumem"] = resource.MustParse("1024")
+		limits["hami.io/gpucores"] = resource.MustParse("100")
+
+		assert.Equal(t, int64(1), count(t, node, pod))
+	})
+
 	t.Run("cgroup multi-GPU pods only count equal memory cards", func(t *testing.T) {
 		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
 			{ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Count: 1, Totalmem: 24 * 1024, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode},

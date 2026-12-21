@@ -74,3 +74,57 @@ func TestAllocateCgroupTimeSlicingRejectsReservedEnvironment(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "reserved")
 }
+
+func TestAllocateCgroupTimeSlicingRejectsMPSV3Pod(t *testing.T) {
+	setupInRequestDevices(t)
+	plugin := newTestPlugin(t)
+	plugin.operatingMode = nvidia.CgroupMode
+	plugin.cgroupCompute = nvidia.CgroupComputeTimeSlicing
+	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
+	*plugin.config.Flags.Plugin.DeviceIDStrategy = "uuid"
+	plugin.cdiHandler = &cdi.InterfaceMock{QualifiedNameFunc: func(class, id string) string { return "nvidia.com/" + class + "=" + id }}
+	plugin.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+		return rm.Devices{"GPU-a": {Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-a"}, TotalMemory: 8 << 30}}
+	}}
+	plugin.prepareCache = func(string, string) (string, error) {
+		t.Fatal("cgroup time-slicing must not prepare libvgpu cache")
+		return "", nil
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "mps", Namespace: "default", UID: "pod",
+			Annotations: map[string]string{
+				device.InRequestDevices[nvidia.NvidiaGPUDevice]: "GPU-a,NVIDIA,2048,25:;",
+				nvidia.MPSV3ComputeModeAnnotation:               nvidia.MPSV3NamespaceCap,
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}},
+	}
+	setupFakeClient(t, pod)
+	mockAllocateGlobals(t, pod)
+
+	_, err := plugin.Allocate(context.Background(), &kubeletdevicepluginv1beta1.AllocateRequest{
+		ContainerRequests: []*kubeletdevicepluginv1beta1.ContainerAllocateRequest{{DevicesIds: []string{"GPU-a-0"}}},
+	})
+	require.ErrorContains(t, err, "MPS compute isolation")
+
+	pod.Annotations = map[string]string{
+		device.InRequestDevices[nvidia.NvidiaGPUDevice]: "GPU-a,NVIDIA,2048,25:;",
+		nvidia.MPSV3SMCountAnnotation:                   "8",
+	}
+	_, err = plugin.Allocate(context.Background(), &kubeletdevicepluginv1beta1.AllocateRequest{
+		ContainerRequests: []*kubeletdevicepluginv1beta1.ContainerAllocateRequest{{DevicesIds: []string{"GPU-a-0"}}},
+	})
+	require.ErrorContains(t, err, "MPS compute isolation")
+}
+
+func TestRejectMPSV3OnTimeSlicing(t *testing.T) {
+	require.NoError(t, rejectMPSV3OnTimeSlicing(&corev1.Pod{}))
+	require.ErrorContains(t, rejectMPSV3OnTimeSlicing(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{nvidia.MPSV3ComputeModeAnnotation: nvidia.MPSV3ServerTimeslice}},
+	}), "MPS compute isolation")
+	require.ErrorContains(t, rejectMPSV3OnTimeSlicing(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{nvidia.MPSV3SMCountAnnotation: "bad"}},
+	}), "invalid MPS request")
+}
