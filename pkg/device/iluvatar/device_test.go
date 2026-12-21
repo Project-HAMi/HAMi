@@ -315,6 +315,31 @@ func Test_MutateAdmission(t *testing.T) {
 	}
 }
 
+func Test_MutateAdmissionZeroCountSkipsEnv(t *testing.T) {
+	dev := IluvatarDevices{
+		config: IluvatarConfig{
+			CommonWord:         "MR-V100",
+			ChipName:           "MR-V100",
+			ResourceCountName:  "iluvatar.ai/MR-V100-vgpu",
+			ResourceMemoryName: "iluvatar.ai/MR-V100.vMem",
+			ResourceCoreName:   "iluvatar.ai/MR-V100.vCore",
+		},
+	}
+	ctr := &corev1.Container{
+		Name: "worker",
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				"iluvatar.ai/MR-V100-vgpu": *resource.NewQuantity(0, resource.DecimalSI),
+			},
+		},
+	}
+
+	got, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, got, true)
+	assert.Equal(t, len(ctr.Env), 0)
+}
+
 func Test_checkType(t *testing.T) {
 	dev := IluvatarDevices{
 		config: IluvatarConfig{

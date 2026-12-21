@@ -92,6 +92,9 @@ func ParseConfig(fs *flag.FlagSet) {
 func (dev *IluvatarDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]
 	if ok {
+		if count.IsZero() {
+			return true, nil
+		}
 		if count.Value() > 1 {
 			coreName := corev1.ResourceName(dev.config.ResourceCoreName)
 			cores := *resource.NewQuantity(count.Value()*int64(100), resource.DecimalSI)
