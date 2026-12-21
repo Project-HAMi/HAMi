@@ -17,20 +17,23 @@ limitations under the License.
 package metax
 
 import (
+	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"reflect"
 	"strconv"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func TestMutateAdmission(t *testing.T) {
@@ -288,8 +291,7 @@ func TestMutateAdmission(t *testing.T) {
 	} {
 		t.Run(ts.name, func(t *testing.T) {
 			metaxSDevice := &MetaxSDevices{}
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 
 			resFound, resErr := metaxSDevice.MutateAdmission(ts.container, ts.pod)
 
@@ -586,8 +588,7 @@ func TestGenerateResourceRequests(t *testing.T) {
 	} {
 		t.Run(ts.name, func(t *testing.T) {
 			metaxSDevice := &MetaxSDevices{}
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 
 			result, _ := metaxSDevice.GenerateResourceRequests(ts.container)
 
@@ -3607,4 +3608,212 @@ func TestMetaxSDevicesCheckHealth(t *testing.T) {
 	assert.Assert(t, !healthy && !needUpdate, "losing all sGPUs makes the node unhealthy")
 	healthy, needUpdate = dev.CheckHealth(MetaxSGPUDevice, node("sgpu-health-up", twoCards, 32))
 	assert.Assert(t, healthy && needUpdate, "recovered sGPUs are read again")
+}
+
+func TestMetaxSDevices_GetNodeDevices(t *testing.T) {
+	newSDev := func() *MetaxSDevices {
+		return InitMetaxSDevice(MetaxConfig{
+			ResourceVCountName:  "metax-tech.com/sgpu",
+			ResourceVCoreName:   "metax-tech.com/vcore",
+			ResourceVMemoryName: "metax-tech.com/vmemory",
+		})
+	}
+
+	t.Run("missing annotation returns error", func(t *testing.T) {
+		sdev := newSDev()
+		got, err := sdev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-no-anno"}})
+		assert.ErrorContains(t, err, "annos not found")
+		assert.Equal(t, len(got), 0)
+	})
+
+	t.Run("invalid JSON returns error", func(t *testing.T) {
+		sdev := newSDev()
+		node := corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "node-bad-json",
+				Annotations: map[string]string{MetaxSDeviceAnno: "not-json"},
+			},
+		}
+		got, err := sdev.GetNodeDevices(node)
+		assert.Assert(t, err != nil)
+		assert.Equal(t, len(got), 0)
+	})
+
+	t.Run("empty device list returns error", func(t *testing.T) {
+		sdev := newSDev()
+		node := corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "node-empty",
+				Annotations: map[string]string{MetaxSDeviceAnno: "[]"},
+			},
+		}
+		got, err := sdev.GetNodeDevices(node)
+		assert.ErrorContains(t, err, "no sdevice found on node")
+		assert.Equal(t, len(got), 0)
+	})
+
+	t.Run("valid annotation returns devices and syncs jqCache", func(t *testing.T) {
+		sdev := newSDev()
+		sdev.jqCache.Add("GPU-0", FixedShare)
+
+		raw := `[{"uuid":"GPU-0","totalDevCount":16,"totalCompute":100,"totalVRam":32768,"numa":1,"healthy":true,"qosPolicy":"fixed-share"}]`
+		node := corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "node-ok",
+				Annotations: map[string]string{MetaxSDeviceAnno: raw},
+			},
+		}
+		got, err := sdev.GetNodeDevices(node)
+		assert.NilError(t, err)
+		assert.Equal(t, len(got), 1)
+		assert.Equal(t, got[0].ID, "GPU-0")
+		assert.Equal(t, got[0].Count, int64(16))
+		assert.Equal(t, got[0].Devcore, int64(100))
+		assert.Equal(t, got[0].Devmem, int64(32768))
+		assert.Equal(t, got[0].Numa, 1)
+		assert.Equal(t, got[0].Health, true)
+
+		_, cached := sdev.jqCache.Get("GPU-0")
+		assert.Equal(t, cached, false)
+	})
+}
+
+func TestMetaxSDevices_LockAndReleaseNodeLock(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	sdev := InitMetaxSDevice(MetaxConfig{
+		ResourceVCountName:  "metax-tech.com/sgpu",
+		ResourceVCoreName:   "metax-tech.com/vcore",
+		ResourceVMemoryName: "metax-tech.com/vmemory",
+	})
+
+	podWithoutDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "default"},
+	}
+	podWithDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "sgpu-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"metax-tech.com/sgpu": resource.MustParse("1"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("pod without device skips lock and release", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "metax-node-skip",
+				Annotations: map[string]string{},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, sdev.LockNode(node, podWithoutDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[MetaxNodeLock]
+		assert.Equal(t, locked, false)
+
+		got.Annotations = map[string]string{MetaxNodeLock: "ts,default,plain-pod"}
+		_, err = client.KubeClient.CoreV1().Nodes().Update(context.Background(), got, metav1.UpdateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, sdev.ReleaseNodeLock(got, podWithoutDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked = got.Annotations[MetaxNodeLock]
+		assert.Equal(t, locked, true)
+	})
+
+	t.Run("pod with device acquires and releases node lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "metax-node-lock",
+				Annotations: map[string]string{},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, sdev.LockNode(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[MetaxNodeLock]
+		assert.Equal(t, locked, true)
+
+		assert.NilError(t, sdev.ReleaseNodeLock(got, podWithDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked = got.Annotations[MetaxNodeLock]
+		assert.Equal(t, locked, false)
+	})
+
+	t.Run("another pod owns the lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		otherLock := time.Now().Format(time.RFC3339) + ",default,other-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "metax-node-other-owner",
+				Annotations: map[string]string{MetaxNodeLock: otherLock},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		otherPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: node.Name},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		_, err = client.KubeClient.CoreV1().Pods("default").Create(context.Background(), otherPod, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		err = sdev.LockNode(node, podWithDevice)
+		assert.Assert(t, err != nil)
+
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[MetaxNodeLock], otherLock)
+
+		assert.NilError(t, sdev.ReleaseNodeLock(got, podWithDevice))
+		got, err = client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[MetaxNodeLock], otherLock)
+	})
+}
+
+func TestAppClassIgnoresZeroSGPUSidecar(t *testing.T) {
+	oldCount := MetaxResourceNameVCount
+	t.Cleanup(func() { MetaxResourceNameVCount = oldCount })
+	MetaxResourceNameVCount = "metax-tech.com/sgpu"
+	dev := &MetaxSDevices{}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MetaxSGPUAppClass: Online}}}
+	for name, count := range map[string]string{"worker": "1", "metrics": "0"} {
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+			Name: name, Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse(count)},
+			},
+		})
+	}
+	var total int64
+	for i := range pod.Spec.Containers {
+		ctr := &pod.Spec.Containers[i]
+		found, err := dev.MutateAdmission(ctr, pod)
+		assert.NilError(t, err)
+		assert.Assert(t, found)
+		req, err := dev.GenerateResourceRequests(ctr)
+		assert.NilError(t, err)
+		total += req.Nums
+	}
+	assert.Equal(t, total, int64(1))
 }

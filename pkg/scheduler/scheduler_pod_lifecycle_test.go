@@ -53,7 +53,7 @@ func initReplayDevices(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	assert.NilError(t, config.InitDevicesWithConfig(sConfig))
+	assert.NilError(t, initTestDevices(t, sConfig))
 }
 
 func replayQuotaUsage(s *Scheduler, namespace, resourceName string) int64 {
@@ -96,6 +96,7 @@ func newTerminatingAllocatedPod(uid, name, namespace string) *corev1.Pod {
 // holds its devices, so it must land in the cache; dropping it made its GPU
 // look free and allowed overcommit.
 func Test_onAddPod_TerminatingPodReplayedIntoEmptyCache(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod("replay-add-uid", "long-graceful-add", "replay-add-ns")
@@ -114,6 +115,7 @@ func Test_onAddPod_TerminatingPodReplayedIntoEmptyCache(t *testing.T) {
 
 // The periodic resync delivers the same situation as an update.
 func Test_onUpdatePod_TerminatingPodMissingFromCache(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod("replay-update-uid", "long-graceful-update", "replay-update-ns")
@@ -129,6 +131,7 @@ func Test_onUpdatePod_TerminatingPodMissingFromCache(t *testing.T) {
 }
 
 func TestTerminatingPodScopeChangeUpdatesQuota(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	for _, event := range []string{"add", "update"} {
 		t.Run(event, func(t *testing.T) {
@@ -186,6 +189,7 @@ func TestTerminatingPodScopeChangeUpdatesQuota(t *testing.T) {
 // its allocation was cached, so cleanup must use the UID-keyed PodManager
 // entry instead of depending on the delete object's annotations.
 func Test_onDelPod_CleansCachedAllocationWithoutAnnotations(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod(
@@ -213,6 +217,7 @@ func Test_onDelPod_CleansCachedAllocationWithoutAnnotations(t *testing.T) {
 }
 
 func Test_onDelPod_CleansAnnotationlessTombstoneAndIsIdempotent(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod(
@@ -240,6 +245,7 @@ func Test_onDelPod_CleansAnnotationlessTombstoneAndIsIdempotent(t *testing.T) {
 }
 
 func Test_onDelPod_AnnotationlessOldUIDDoesNotDeleteReplacement(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	oldPod := newTerminatingAllocatedPod(
@@ -368,6 +374,7 @@ func Test_onAddPod_ReportsUndecodableAllocationWithMismatchedAssignment(t *testi
 }
 
 func Test_onUpdatePod_ReportsUndecodableInitShrink(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	recorder := record.NewFakeRecorder(1)
 	s := NewScheduler()
@@ -482,6 +489,7 @@ func TestPodWithoutAssignmentDoesNotWaitForAllocLock(t *testing.T) {
 
 // Terminal events must remove cached reservations even if annotations are gone.
 func TestPodTerminatedWithoutAssignmentRemovesCachedUsage(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	for _, event := range []string{"add", "update"} {
 		for _, phase := range []corev1.PodPhase{corev1.PodSucceeded, corev1.PodFailed} {
@@ -522,6 +530,7 @@ func TestPodTerminatedWithoutAssignmentRemovesCachedUsage(t *testing.T) {
 }
 
 func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	always := corev1.ContainerRestartPolicyAlways
 	allocation := func(uuid string, memory, cores int64) device.ContainerDevices {
@@ -690,7 +699,7 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 					refitted := device.PodDevices{nvidia.NvidiaGPUDevice: {
 						{{UUID: "GPU1", Type: nvidia.NvidiaGPUDevice, Usedmem: 8000, Usedcores: 20, Slots: 1}},
 					}}
-					oldDevices, ok := s.podManager.ReplacePodDevices(pod, refitted)
+					oldDevices, ok := s.podManager.ReplacePodDevices(pod, refitted, refitted)
 					require.True(t, ok)
 					s.quotaManager.ReplaceUsage(pod, oldDevices, refitted)
 					s.onAddPod(pod)
@@ -706,6 +715,7 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 }
 
 func TestInformerReplayRestoresSchedulingCapacity(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := &corev1.Pod{

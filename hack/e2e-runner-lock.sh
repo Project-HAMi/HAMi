@@ -12,116 +12,116 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Serialize e2e jobs from hami and hami-commercial on a shared self-hosted runner.
-# GitHub Actions steps run in separate shells, so flock file descriptors cannot
-# span steps. mkdir is atomic and the lock directory persists across steps.
+# The directory persists across Actions steps. A separate, stable flock guards
+# changes to its owner and stays held throughout e2e-cleanup.sh.
+set -euo pipefail
 
-set -o errexit
-set -o nounset
-set -o pipefail
+LOCK_DIR=${HAMI_E2E_LOCK_DIR:-/tmp/hami-e2e-runner.lock.d}
+WAIT_INTERVAL=${HAMI_E2E_LOCK_WAIT_INTERVAL:-30}
+TIMEOUT=${HAMI_E2E_LOCK_TIMEOUT:-7200}
+STALE_AFTER=${HAMI_E2E_LOCK_STALE_AFTER:-14400}
+run=${HAMI_E2E_RUN:?missing E2E job identity}
+exec 9>>"$LOCK_DIR.guard"
 
-LOCK_DIR="${HAMI_E2E_LOCK_DIR:-/tmp/hami-e2e-runner.lock.d}"
-WAIT_INTERVAL="${HAMI_E2E_LOCK_WAIT_INTERVAL:-30}"
-TIMEOUT="${HAMI_E2E_LOCK_TIMEOUT:-7200}"
-STALE_AFTER="${HAMI_E2E_LOCK_STALE_AFTER:-14400}"
-
-lock_info_mtime() {
-  if [[ ! -d "${LOCK_DIR}" ]]; then
-    echo 0
+# The step shell exits after acquire. Runner.Worker lives for the whole job.
+worker_pid() {
+  local pid=$PPID parent name
+  if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+    echo "$pid"
     return
   fi
-  local mtime
-  mtime=$(stat -c %Y "${LOCK_DIR}" 2>/dev/null || stat -f %m "${LOCK_DIR}" 2>/dev/null)
-  echo "${mtime:-0}"
-}
-
-remove_stale_lock() {
-  if [[ ! -d "${LOCK_DIR}" ]]; then
-    return 1
-  fi
-
-  local now lock_mtime
-  now="$(date +%s)"
-  lock_mtime="$(lock_info_mtime)"
-  if (( now - lock_mtime > STALE_AFTER )); then
-    echo "Removing stale e2e runner lock (older than ${STALE_AFTER}s): ${LOCK_DIR}"
-    rm -rf "${LOCK_DIR}"
-    return 0
-  fi
-
+  while (( pid > 1 )); do
+    read -r parent name < <(ps -o ppid=,comm= -p "$pid")
+    if [[ $name == Runner.Worker ]]; then
+      echo "$pid"
+      return
+    fi
+    pid=$parent
+  done
+  echo "Cannot identify the Actions worker for $run" >&2
   return 1
 }
 
-acquire_lock() {
-  local start now elapsed
-  start="$(date +%s)"
+# Rename before unlinking so interruption cannot leave an empty lock.
+retire_lock() {
+  local retired
+  retired=$(mktemp -d "$LOCK_DIR.XXXXXX")
+  mv -T "$LOCK_DIR" "$retired"
+  rm "$retired/info"
+  rmdir "$retired"
+}
 
+acquire_lock() {
+  local worker started=$SECONDS mtime holder pending
+  worker=$(worker_pid)
   while true; do
-    if mkdir "${LOCK_DIR}" 2>/dev/null; then
-      cat > "${LOCK_DIR}/info" <<EOF
+    local remaining=$(( TIMEOUT - (SECONDS - started) ))
+    if (( remaining < 0 )) || ! flock -w "$remaining" 9; then
+      echo "Timed out waiting for shared E2E runner lock: $LOCK_DIR" >&2
+      exit 1
+    fi
+    if [[ -d $LOCK_DIR ]]; then
+      mtime=$(stat -c %Y "$LOCK_DIR")
+      if (( $(date +%s) - mtime > STALE_AFTER )); then
+        holder=$(sed -n 's/^worker_pid=//p' "$LOCK_DIR/info")
+        if ! [[ $holder =~ ^[1-9][0-9]*$ ]]; then
+          echo "Cannot verify expired lock owner. Inspect $LOCK_DIR/info manually." >&2
+          exit 1
+        fi
+        if [[ ! -d /proc/$holder ]]; then
+          echo "Removing expired E2E lock after worker $holder exited"
+          retire_lock
+        else
+          echo "Expired E2E lock still has live worker $holder, waiting"
+        fi
+      fi
+    fi
+    if [[ ! -d $LOCK_DIR ]]; then
+      # Publish the complete record atomically, even if acquire is cancelled.
+      pending=$(mktemp -d "$LOCK_DIR.XXXXXX")
+      cat > "$pending/info" <<INFO
 repository=${GITHUB_REPOSITORY:-unknown}
 run_id=${GITHUB_RUN_ID:-unknown}
+e2e_run=$run
 run_attempt=${GITHUB_RUN_ATTEMPT:-unknown}
 workflow=${GITHUB_WORKFLOW:-unknown}
 job=${GITHUB_JOB:-unknown}
 actor=${GITHUB_ACTOR:-unknown}
-pid=$$
+worker_pid=$worker
 started_at=$(date +"%Y-%m-%dT%H:%M:%S%z")
-EOF
-      echo "Acquired shared e2e runner lock: ${LOCK_DIR}"
-      return 0
+INFO
+      mv -T "$pending" "$LOCK_DIR"
+      echo "Acquired shared E2E runner lock for $run"
+      return
     fi
-
-    if remove_stale_lock; then
-      continue
-    fi
-
-    if [[ -f "${LOCK_DIR}/info" ]]; then
-      echo "Shared e2e runner is busy:"
-      sed 's/^/  /' "${LOCK_DIR}/info"
-    else
-      echo "Shared e2e runner lock exists but info file is missing, waiting..."
-    fi
-
-    now="$(date +%s)"
-    elapsed=$(( now - start ))
-    if (( elapsed > TIMEOUT )); then
-      echo "Timed out waiting for shared e2e runner lock after ${TIMEOUT}s"
+    sed 's/^/  /' "$LOCK_DIR/info"
+    flock -u 9
+    if (( remaining == 0 )); then
+      echo "Timed out waiting for shared E2E runner lock: $LOCK_DIR" >&2
       exit 1
     fi
-
-    echo "Waiting for shared e2e runner lock... (${elapsed}s elapsed)"
-    sleep "${WAIT_INTERVAL}"
+    sleep "$(( WAIT_INTERVAL < remaining ? WAIT_INTERVAL : remaining ))"
   done
 }
 
 release_lock() {
-  if [[ ! -d "${LOCK_DIR}" ]]; then
-    echo "Shared e2e runner lock already released: ${LOCK_DIR}"
+  flock 9
+  [[ -d $LOCK_DIR ]] || return 0
+  # Cancellation can occur either before or after publishing our record.
+  if [[ ! -r "$LOCK_DIR/info" ]]; then
+    echo "Cannot verify owner of $LOCK_DIR" >&2
+    return 1
+  fi
+  if ! grep -Fxq "e2e_run=$run" "$LOCK_DIR/info"; then
+    echo "Skipping release of another job's lock"
     return 0
   fi
-
-  if [[ -f "${LOCK_DIR}/info" ]]; then
-    local holder_run_id holder_repository
-    holder_run_id="$(grep -E '^run_id=' "${LOCK_DIR}/info" | cut -d= -f2- || true)"
-    holder_repository="$(grep -E '^repository=' "${LOCK_DIR}/info" | cut -d= -f2- || true)"
-    if [[ -n "${GITHUB_RUN_ID:-}" && "${holder_run_id}" != "${GITHUB_RUN_ID}" ]]; then
-      echo "Skip releasing lock owned by ${holder_repository} run ${holder_run_id}"
-      return 0
-    fi
-  fi
-
-  rm -rf "${LOCK_DIR}"
-  echo "Released shared e2e runner lock: ${LOCK_DIR}"
-}
-
-usage() {
-  echo "Usage: $0 acquire|release"
-  exit 1
+  retire_lock
+  echo "Released shared E2E runner lock for $run"
 }
 
 case "${1:-}" in
   acquire) acquire_lock ;;
   release) release_lock ;;
-  *) usage ;;
+  *) echo "Usage: $0 acquire|release" >&2; exit 2 ;;
 esac

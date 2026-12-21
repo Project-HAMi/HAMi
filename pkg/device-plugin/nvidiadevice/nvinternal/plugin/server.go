@@ -131,6 +131,7 @@ type NvidiaDevicePlugin struct {
 	pendingMIGOwnershipRemovals map[string]struct{}
 	migOwnership                dynamicMIGOwnershipStore
 	deviceCache                 string
+	topologyScoreCache          string // the hami.io/node-nvidia-score value last patched
 	listNodePods                func() ([]*corev1.Pod, error)
 	listLiveNodePods            func() ([]*corev1.Pod, error)
 	prepareCache                func(string, string) (string, error)
@@ -307,7 +308,10 @@ func LoadNvidiaDevicePluginConfig() (*config.Config, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("load node configuration %s: %w", ConfigFilePath, err)
 	}
-	if os.Getenv("REPORT_NODE_CAPACITY") == "true" || os.Getenv("REPORT_NODE_CAPACITY") == "1" {
+	// The env is only a default: a reportnodecapacity read from the config
+	// files decides, as it does over the flag in resolveReportNodeCapacity.
+	if sConfig.NvidiaConfig.ReportNodeCapacity == nil &&
+		(os.Getenv("REPORT_NODE_CAPACITY") == "true" || os.Getenv("REPORT_NODE_CAPACITY") == "1") {
 		t := true
 		sConfig.NvidiaConfig.ReportNodeCapacity = &t
 	}
@@ -456,6 +460,7 @@ func (plugin *NvidiaDevicePlugin) initialize() {
 	}
 	plugin.runCtx, plugin.cancelRun = context.WithCancel(parent)
 	plugin.deviceCache = ""
+	plugin.topologyScoreCache = ""
 	plugin.health = make(chan *rm.Device)
 	plugin.stop = make(chan any)
 	plugin.disableHealthChecks = make(chan bool, 1)
@@ -1632,7 +1637,7 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 				}
 			} else if plugin.operatingMode == nvidia.CgroupMode {
 				// time-slicing: hard memory limit only. Do not start MPS and do not mount libvgpu.
-				if err := plugin.allocateCgroup(devreq, response); err != nil {
+				if err := plugin.allocateCgroup(&currentCtr, devreq, response); err != nil {
 					PodAllocationFailed(nodename, current, NodeLockNvidia)
 					return nil, err
 				}

@@ -23,6 +23,7 @@ import (
 
 	"k8s.io/klog/v2"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/topology"
 	"github.com/Project-HAMi/HAMi/pkg/util"
@@ -38,7 +39,31 @@ func validateSchedulerOptions() error {
 	if err := validateTopologyConfig(); err != nil {
 		return err
 	}
+	// A lock older than the timeout counts as expired, so a timeout of zero or
+	// less lets another pod take a lock the moment it is set. HAMI_NODELOCK_EXPIRE
+	// already refuses such a value for the same reason.
+	if config.NodeLockTimeout <= 0 {
+		return fmt.Errorf("--node-lock-timeout must be positive, got %v", config.NodeLockTimeout)
+	}
+	if err := validateSchedulerPolicies(config.NodeSchedulerPolicy, device.GPUSchedulerPolicy); err != nil {
+		return err
+	}
 	return validateDevicePluginIdentity(config.DevicePluginNamespace, config.DevicePluginServiceAccount)
+}
+
+// validateSchedulerPolicies refuses default policies the scheduler would not
+// recognize. Scheduling reads an unknown node policy as binpack and an unknown
+// GPU policy as spread, so a typo would otherwise apply the wrong policy to
+// every pod without a word. The pod annotations are checked the same way at
+// admission.
+func validateSchedulerPolicies(nodePolicy, gpuPolicy string) error {
+	if !util.IsValidNodeSchedulerPolicy(nodePolicy) {
+		return fmt.Errorf("--node-scheduler-policy must be binpack or spread, optionally combined with superpod (binpack and spread cannot be combined), got %q", nodePolicy)
+	}
+	if !util.IsValidGPUSchedulerPolicy(gpuPolicy) {
+		return fmt.Errorf("--gpu-scheduler-policy must be binpack, spread, numa, mutex, topology-aware, or a comma-separated chain of them, got %q", gpuPolicy)
+	}
+	return nil
 }
 
 func validateTopologyConfig() error {

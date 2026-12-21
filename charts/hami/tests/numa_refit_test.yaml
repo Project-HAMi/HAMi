@@ -1,0 +1,153 @@
+suite: NUMA refit TLS validation
+templates:
+  - validate-values.yaml
+tests:
+  - it: rejects removed tlsInsecure field
+    set:
+      devicePlugin.numaRefit.enabled: true
+      devicePlugin.numaRefit.tlsInsecure: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "devicePlugin.numaRefit.tlsInsecure has been removed; use caFile or caSecret instead"
+  - it: accepts numaRefit with default scheduler TLS secret
+    set:
+      devicePlugin.numaRefit.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: rejects default endpoint without CA when admissionWebhook is disabled
+    set:
+      devicePlugin.numaRefit.enabled: true
+      scheduler.admissionWebhook.enabled: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "devicePlugin.numaRefit.enabled requires caFile, caSecret, schedulerEndpoint, or chart-managed scheduler TLS"
+  - it: rejects default endpoint without CA in manual TLS mode
+    set:
+      devicePlugin.numaRefit.enabled: true
+      scheduler.patch.enabled: false
+      scheduler.certManager.enabled: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "devicePlugin.numaRefit.enabled requires caFile, caSecret, schedulerEndpoint, or chart-managed scheduler TLS"
+  - it: skips validation when devicePlugin is disabled
+    set:
+      devicePlugin.enabled: false
+      devicePlugin.numaRefit.enabled: true
+      scheduler.admissionWebhook.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: accepts numaRefit with explicit schedulerEndpoint when admissionWebhook is disabled
+    set:
+      devicePlugin.numaRefit.enabled: true
+      scheduler.admissionWebhook.enabled: false
+      devicePlugin.numaRefit.schedulerEndpoint: https://scheduler.example.com:443
+    asserts:
+      - hasDocuments:
+          count: 0
+---
+suite: NUMA refit DaemonSet rendering
+templates:
+  - device-plugin/daemonsetnvidia.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+  - validate-values.yaml
+tests:
+  - it: defaults to certgen scheduler TLS secret with ca key
+    set:
+      devicePlugin.numaRefit.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HAMI_SCHEDULER_ENDPOINT
+            value: "https://RELEASE-NAME-hami-scheduler.NAMESPACE.svc:443"
+        template: device-plugin/daemonsetnvidia.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HAMI_SCHEDULER_CA_FILE
+            value: "/etc/hami/numa-refit-ca/ca"
+        template: device-plugin/daemonsetnvidia.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: numa-refit-ca
+            secret:
+              secretName: RELEASE-NAME-hami-scheduler-tls
+              items:
+                - key: ca
+                  path: ca
+        template: device-plugin/daemonsetnvidia.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: HAMI_SCHEDULER_TLS_INSECURE
+        template: device-plugin/daemonsetnvidia.yaml
+  - it: uses ca.crt key when certManager is enabled
+    set:
+      devicePlugin.numaRefit.enabled: true
+      scheduler.certManager.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HAMI_SCHEDULER_CA_FILE
+            value: "/etc/hami/numa-refit-ca/ca.crt"
+        template: device-plugin/daemonsetnvidia.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: numa-refit-ca
+            secret:
+              secretName: RELEASE-NAME-hami-scheduler-tls
+              items:
+                - key: ca.crt
+                  path: ca.crt
+        template: device-plugin/daemonsetnvidia.yaml
+  - it: uses ca.crt key when custom caSecret is set
+    set:
+      devicePlugin.numaRefit.enabled: true
+      devicePlugin.numaRefit.caSecret: scheduler-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HAMI_SCHEDULER_CA_FILE
+            value: "/etc/hami/numa-refit-ca/ca.crt"
+        template: device-plugin/daemonsetnvidia.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: numa-refit-ca
+            secret:
+              secretName: scheduler-ca
+              items:
+                - key: ca.crt
+                  path: ca.crt
+        template: device-plugin/daemonsetnvidia.yaml
+  - it: preserves system trust when explicit schedulerEndpoint is set without CA
+    set:
+      devicePlugin.numaRefit.enabled: true
+      devicePlugin.numaRefit.schedulerEndpoint: https://scheduler.example.com:443
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: HAMI_SCHEDULER_ENDPOINT
+            value: "https://scheduler.example.com:443"
+        template: device-plugin/daemonsetnvidia.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          any: true
+          content:
+            name: HAMI_SCHEDULER_CA_FILE
+        template: device-plugin/daemonsetnvidia.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content:
+            name: numa-refit-ca
+        template: device-plugin/daemonsetnvidia.yaml

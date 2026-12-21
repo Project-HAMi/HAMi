@@ -82,6 +82,14 @@ func (dev *AWSNeuronDevices) CommonWord() string {
 func (dev *AWSNeuronDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	count, countRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCountName))
 	if countRequested {
+		// An explicit zero count with no NeuronCore request asks for no
+		// device, which is how GenerateResourceRequests reads it too. Denying
+		// it would reject every pod that templates its count down to 0.
+		if n, isInt := count.AsInt64(); isInt && n == 0 {
+			if _, coreRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCoreName)); !coreRequested {
+				return true, nil
+			}
+		}
 		_, err := validateResourceRequest(count, dev.resourceCountName)
 		return err == nil, err
 	}

@@ -18,6 +18,7 @@ package policy
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -118,6 +119,9 @@ func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string
 	devScore := float32(0)
 	scorePolicy := nodeScorePolicy(policy)
 	for idx, val := range ns.Devices {
+		if !slices.ContainsFunc(val, func(container device.ContainerDevices) bool { return len(container) > 0 }) {
+			continue
+		}
 		dev, ok := device.GetDevices()[idx]
 		if !ok || dev == nil {
 			klog.V(4).Infof("Skip scoring for device type %s: not registered", idx)

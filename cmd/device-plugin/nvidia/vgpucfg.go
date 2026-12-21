@@ -18,13 +18,11 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/plugin"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
-	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	spec "github.com/NVIDIA/k8s-device-plugin/api/config/v1"
 	cli "github.com/urfave/cli/v2"
@@ -33,40 +31,11 @@ import (
 
 func addFlags() []cli.Flag {
 	addition := []cli.Flag{
-		&cli.StringFlag{
-			Name:    "node-name",
-			Value:   os.Getenv(util.NodeNameEnvName),
-			Usage:   "node name",
-			EnvVars: []string{"NodeName"},
-		},
-		&cli.UintFlag{
-			Name:    "device-split-count",
-			Value:   2,
-			Usage:   "the number for NVIDIA device split",
-			EnvVars: []string{"DEVICE_SPLIT_COUNT"},
-		},
-		&cli.Float64Flag{
-			Name:    "device-memory-scaling",
-			Value:   1.0,
-			Usage:   "the ratio for NVIDIA device memory scaling",
-			EnvVars: []string{"DEVICE_MEMORY_SCALING"},
-		},
-		&cli.Float64Flag{
-			Name:    "device-cores-scaling",
-			Value:   1.0,
-			Usage:   "the ratio for NVIDIA device cores scaling",
-			EnvVars: []string{"DEVICE_CORES_SCALING"},
-		},
 		&cli.BoolFlag{
 			Name:    "disable-core-limit",
 			Value:   false,
 			Usage:   "If set, the core utilization limit will be ignored",
 			EnvVars: []string{"DISABLE_CORE_LIMIT"},
-		},
-		&cli.StringFlag{
-			Name:  "resource-name",
-			Value: "nvidia.com/gpu",
-			Usage: "the name of field for number GPU visible in container",
 		},
 		&cli.BoolFlag{
 			Name:    "report-node-capacity",
@@ -116,7 +85,7 @@ func generateDeviceConfigFromNvidia(cfg *spec.Config, c *cli.Context, flags []cl
 
 	config, err := config.LoadConfig(*plugin.ConfigFile)
 	if err != nil {
-		klog.Fatalf("failed to load ascend vnpu config file %s: %v", *plugin.ConfigFile, err)
+		return devcfg, fmt.Errorf("failed to load device config file %s: %w", *plugin.ConfigFile, err)
 	}
 	if c.IsSet("report-node-capacity") || c.Bool("report-node-capacity") {
 		reportCap := c.Bool("report-node-capacity")

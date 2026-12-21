@@ -472,6 +472,161 @@ func TestRegisterInAnnotationReconcilesInventory(t *testing.T) {
 	}
 }
 
+// fakeT4Handle stands in for NVML: every UUID is an 8 GiB Tesla T4, indexed
+// by the digit at the end of its UUID.
+func fakeT4Handle(uuid string) (nvml.Device, nvml.Return) {
+	index := int(uuid[len(uuid)-1] - '0')
+	return &nvmlmock.Device{
+		GetIndexFunc:      func() (int, nvml.Return) { return index, nvml.SUCCESS },
+		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
+		GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
+		GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
+	}, nvml.SUCCESS
+}
+
+// TestRegisterInAnnotationReconcilesTopologyScore verifies that with topology
+// scoring on, a deleted or overwritten hami.io/node-nvidia-score is patched
+// back even though the GPU inventory did not change, and that an unchanged
+// score is not recomputed.
+func TestRegisterInAnnotationReconcilesTopologyScore(t *testing.T) {
+	originalInit, originalShutdown, originalScore := nvmlInit, nvml.Shutdown, calculateGPUScore
+	originalGetHandle := nvml.DeviceGetHandleByUUID
+	nvml.DeviceGetHandleByUUID = fakeT4Handle
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	scoreCalls := 0
+	calculateGPUScore = func([]string) (nvidia.ListDeviceScore, bool, error) {
+		scoreCalls++
+		return nvidia.ListDeviceScore{
+			{UUID: "GPU-0", Score: map[string]int{"GPU-1": 200}},
+			{UUID: "GPU-1", Score: map[string]int{"GPU-0": 200}},
+		}, false, nil
+	}
+	defer func() {
+		nvmlInit, nvml.Shutdown, calculateGPUScore = originalInit, originalShutdown, originalScore
+		nvml.DeviceGetHandleByUUID = originalGetHandle
+	}()
+
+	previousClient, previousNodeName := client.KubeClient, util.NodeName
+	defer func() { client.KubeClient, util.NodeName = previousClient, previousNodeName }()
+	util.NodeName = "test-node"
+
+	for _, tc := range []struct {
+		name      string
+		topology  string
+		modify    func(*corev1.Node)
+		wantPatch bool
+	}{
+		{name: "deleted", topology: "true", modify: func(n *corev1.Node) { delete(n.Annotations, nvidia.RegisterGPUPairScore) }, wantPatch: true},
+		{name: "overwritten", topology: "true", modify: func(n *corev1.Node) {
+			n.Annotations[nvidia.RegisterGPUPairScore] = `[{"uuid":"GPU-0","score":{"GPU-1":0}}]`
+		}, wantPatch: true},
+		{name: "emptied", topology: "true", modify: func(n *corev1.Node) { n.Annotations[nvidia.RegisterGPUPairScore] = "" }, wantPatch: true},
+		{name: "unchanged", topology: "true"},
+		{name: "scoring off leaves the score alone", topology: "false", modify: func(n *corev1.Node) { delete(n.Annotations, nvidia.RegisterGPUPairScore) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ENABLE_TOPOLOGY_SCORE", "true")
+			clientset := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: util.NodeName}})
+			client.KubeClient = clientset
+			plugin := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+				return rm.Devices{
+					"GPU-0": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}},
+					"GPU-1": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-1", Health: "Healthy"}},
+				}
+			}}}
+
+			changed, err := plugin.RegisterInAnnotation()
+			require.NoError(t, err)
+			require.True(t, changed)
+			node, err := clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			inventory, score := node.Annotations[nvidia.RegisterAnnos], node.Annotations[nvidia.RegisterGPUPairScore]
+			require.Contains(t, score, "GPU-1")
+			if tc.modify != nil {
+				tc.modify(node)
+				_, err = clientset.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			t.Setenv("ENABLE_TOPOLOGY_SCORE", tc.topology)
+			clientset.ClearActions()
+			scoreCalls = 0
+
+			changed, err = plugin.RegisterInAnnotation()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPatch, changed)
+			patches := 0
+			for _, action := range clientset.Actions() {
+				if action.GetVerb() == "patch" && action.GetResource().Resource == "nodes" {
+					patches++
+				}
+			}
+			node, err = clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, inventory, node.Annotations[nvidia.RegisterAnnos])
+			if tc.wantPatch {
+				require.Equal(t, 1, patches)
+				require.Equal(t, 1, scoreCalls)
+				require.Equal(t, score, node.Annotations[nvidia.RegisterGPUPairScore])
+			} else {
+				require.Zero(t, patches)
+				require.Zero(t, scoreCalls, "an unchanged node must not recompute the topology score")
+			}
+		})
+	}
+}
+
+// TestRegisterInAnnotationRetriesTopologyScoreAfterFailedPatch verifies that a
+// score patch that fails is not remembered as applied, so the next call
+// patches it again.
+func TestRegisterInAnnotationRetriesTopologyScoreAfterFailedPatch(t *testing.T) {
+	originalInit, originalShutdown, originalScore := nvmlInit, nvml.Shutdown, calculateGPUScore
+	originalGetHandle := nvml.DeviceGetHandleByUUID
+	nvml.DeviceGetHandleByUUID = fakeT4Handle
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	calculateGPUScore = func([]string) (nvidia.ListDeviceScore, bool, error) {
+		return nvidia.ListDeviceScore{{UUID: "GPU-0", Score: map[string]int{}}}, false, nil
+	}
+	defer func() {
+		nvmlInit, nvml.Shutdown, calculateGPUScore = originalInit, originalShutdown, originalScore
+		nvml.DeviceGetHandleByUUID = originalGetHandle
+	}()
+	t.Setenv("ENABLE_TOPOLOGY_SCORE", "true")
+
+	previousClient, previousNodeName := client.KubeClient, util.NodeName
+	defer func() { client.KubeClient, util.NodeName = previousClient, previousNodeName }()
+	util.NodeName = "test-node"
+	clientset := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: util.NodeName}})
+	client.KubeClient = clientset
+	plugin := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+		return rm.Devices{"GPU-0": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}}
+	}}}
+
+	_, err := plugin.RegisterInAnnotation()
+	require.NoError(t, err)
+	node, err := clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	score := node.Annotations[nvidia.RegisterGPUPairScore]
+	delete(node.Annotations, nvidia.RegisterGPUPairScore)
+	_, err = clientset.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	clientset.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("simulated patch failure")
+	})
+	_, err = plugin.RegisterInAnnotation()
+	require.Error(t, err)
+	clientset.ReactionChain = clientset.ReactionChain[1:]
+
+	changed, err := plugin.RegisterInAnnotation()
+	require.NoError(t, err)
+	require.True(t, changed, "the score must be patched again after a failed patch")
+	node, err = clientset.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, score, node.Annotations[nvidia.RegisterGPUPairScore])
+}
+
 // TestRegisterInAnnotationSkipsUnchangedMultiGPUNode verifies that an
 // unchanged set of several GPUs is patched once. rm.Devices is a map, so the
 // registered devices must come out in a stable order for deviceCache to match

@@ -16,23 +16,17 @@ limitations under the License.
 
 package kunlun
 
-import "flag"
-
+// The resource names come from the device configuration; InitKunlunDevice and
+// InitKunlunVDevice set them.
 var (
-	KunlunResourceCount string
+	KunlunResourceCount = "kunlunxin.com/xpu"
 
-	KunlunResourceVCount  string
-	KunlunResourceVMemory string
+	KunlunResourceVCount  = "kunlunxin.com/vxpu"
+	KunlunResourceVMemory = "kunlunxin.com/vxpu-memory"
 )
 
 type KunlunConfig struct {
 	ResourceCountName   string `yaml:"resourceCountName"`
 	ResourceVCountName  string `yaml:"resourceVCountName"`
 	ResourceVMemoryName string `yaml:"resourceVMemoryName"`
-}
-
-func ParseConfig(fs *flag.FlagSet) {
-	fs.StringVar(&KunlunResourceCount, "kunlun-name", "kunlunxin.com/xpu", "kunlunxin resource count")
-	fs.StringVar(&KunlunResourceVCount, "kunlun-vcount", "kunlunxin.com/vxpu", "kunlunxin resource vcount")
-	fs.StringVar(&KunlunResourceVMemory, "kunlun-vmemory", "kunlunxin.com/vxpu-memory", "kunlunxin resource vmemory")
 }

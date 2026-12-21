@@ -214,6 +214,12 @@ func (ds *DeviceListsScore) ComputeScore(requests device.ContainerDeviceRequests
 		}
 
 		request += 1
+		if resolver, ok := device.GetDevices()[container.Type].(device.ScoringResourceRequests); ok {
+			requestedMemory, requestedCores := resolver.ScoringResources(ds.Device, container)
+			mem += requestedMemory
+			core += requestedCores
+			continue
+		}
 		core += container.Coresreq
 		// Size the request from Memreq first and fall back to the percentage
 		// only when Memreq is unset, matching how the backends that carry a

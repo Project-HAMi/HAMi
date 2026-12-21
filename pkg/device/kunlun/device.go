@@ -56,8 +56,28 @@ func (dev *KunlunDevices) CommonWord() string {
 }
 
 func (dev *KunlunDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
-	_, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceCount)]
-	return ok, nil
+	count, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceCount)]
+	if !ok {
+		return false, nil
+	}
+	// Other malformed counts are rejected when the request is read.
+	if n, isInt := count.AsInt64(); isInt && n > 0 {
+		if err := checkXPUCount(n); err != nil {
+			return true, fmt.Errorf("container %q: %w", ctr.Name, err)
+		}
+	}
+	return true, nil
+}
+
+// checkXPUCount rejects a whole-card request that the topology selection can
+// never place. graghSelect only allocates 1, 2, 4 or 8 cards, so any other
+// count would stay pending forever with a NumaNotFit reason.
+func checkXPUCount(n int64) error {
+	switch n {
+	case 1, 2, 4, 8:
+		return nil
+	}
+	return fmt.Errorf("%s request must be 1, 2, 4 or 8, got %d", KunlunResourceCount, n)
 }
 
 func (dev *KunlunDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) {
@@ -153,6 +173,10 @@ func (dev *KunlunDevices) GenerateResourceRequests(ctr *corev1.Container) (devic
 				klog.ErrorS(nil, "kunlun device count request is out of range", "container", ctr.Name, "request", n)
 				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: fmt.Sprintf("device count %d is out of range", n)}
 			}
+			if err := checkXPUCount(n); err != nil {
+				klog.ErrorS(err, "kunlun device count request is not supported", "container", ctr.Name, "request", n)
+				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: err.Error()}
+			}
 			klog.Info("Found kunlunxin devices")
 
 			return device.ContainerDeviceRequest{
@@ -178,7 +202,7 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 	prev := []int{}
 	for _, dev := range previous {
 		if !strings.Contains(dev.Type, KunlunGPUDevice) {
-			return 0
+			continue
 		}
 		if dev.Used > 0 {
 			prev = addidx(prev, int(dev.Index))
@@ -222,10 +246,37 @@ func (kl *KunlunDevices) Fit(devices []*device.DeviceUsage, request device.Conta
 
 	alloc := graghSelect(devices, request, fitFn)
 	if len(alloc) == 0 {
-		uuidMismatch := len(uuidMismatches)
-		if uuidMismatch > 0 {
+		eligible := 0
+		failures := make(map[string]int)
+		for _, d := range devices {
+			if _, bad := uuidMismatches[d.ID]; bad {
+				continue
+			}
+			if FitXPU(d, request) {
+				eligible++
+				continue
+			}
+			if !d.Health {
+				failures[common.CardNotHealth]++
+				klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", d.ID, "health", d.Health)
+				continue
+			}
+			failures[common.CardTimeSlicingExhausted]++
+			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
+		}
+		if uuidMismatch := len(uuidMismatches); uuidMismatch > 0 {
 			reason[common.CardUUIDMismatch] += uuidMismatch
+		}
+		if eligible >= int(request.Nums) {
+			// Enough cards fit on their own, so the failure is the topology.
+			reason[common.NumaNotFit]++
+			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", request.Nums, "numa")
 		} else {
+			for r, n := range failures {
+				reason[r] += n
+			}
+		}
+		if len(reason) == 0 {
 			reason[common.NumaNotFit]++
 			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", request.Nums, "numa")
 		}

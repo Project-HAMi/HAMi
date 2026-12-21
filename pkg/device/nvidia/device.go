@@ -473,7 +473,9 @@ func (dev *NvidiaGPUDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		}
 	}
 
-	if hasResource {
+	// A count of 0 asks for no GPU, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if hasResource && dev.requestsGPU(ctr) {
 		// Set runtime class name if it is not set by user and the runtime class name is configured
 		if p.Spec.RuntimeClassName == nil && dev.config.RuntimeClassName != "" {
 			p.Spec.RuntimeClassName = &dev.config.RuntimeClassName
@@ -612,6 +614,12 @@ func resourceQuantity(ctr *corev1.Container, name corev1.ResourceName) (resource
 	}
 	qty, ok := ctr.Resources.Requests[name]
 	return qty, ok
+}
+
+// requestsGPU reports whether the container's GPU count is above zero.
+func (dev *NvidiaGPUDevices) requestsGPU(ctr *corev1.Container) bool {
+	count, present := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceCountName))
+	return present && count.Sign() > 0
 }
 
 func resourcePresent(ctr *corev1.Container, name corev1.ResourceName) bool {
@@ -996,6 +1004,11 @@ func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated
 	return true
 }
 
+// CordonedDevices returns devices excluded from placement on this node.
+func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
+}
+
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	fit, result, reason := nv.fit(devices, request, pod, nodeInfo, allocated)
 	if fit || request.Nums < 2 || util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyTopology) {
@@ -1066,7 +1079,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	isMutex := util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyMutex)
 	var cordoned map[string]struct{}
 	if nodeInfo != nil && nodeInfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
+		cordoned = nv.CordonedDevices(nodeInfo.Node.Annotations)
 	}
 	var idle map[string]bool
 	if needTopology && request.Nums > 1 {
@@ -1199,7 +1212,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
 			continue
 		}
-		if dev.Totalcore-dev.Usedcores < coresreq {
+		insufficientCore := dev.Totalcore-dev.Usedcores < coresreq
+		if fits, static := mpsV3StaticSMsFit(pod, dev, allocated); static {
+			insufficientCore = !fits
+		}
+		if insufficientCore {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coresreq)
 			continue
@@ -1275,7 +1292,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 	}
 	if needTopology {
-		cgroupCombinationFits := func(combo device.ContainerDevices) bool {
+		cgroupCombinationMismatch := func(combo device.ContainerDevices) string {
 			for i, chosen := range combo {
 				dev := byID[chosen.UUID]
 				if dev == nil || dev.Mode != CgroupMode {
@@ -1283,16 +1300,41 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				}
 				first := combo[0]
 				if first.Usedmem != chosen.Usedmem || first.Usedcores != chosen.Usedcores {
-					return false
+					if UsesMPSV3Compute(dev) {
+						return common.CardMPSV3Incompatible
+					}
+					return common.CardCgroupMemoryMismatch
 				}
 				if !UsesMPSV3Compute(dev) {
 					continue
 				}
 				if _, ok := mpsV3Fits(pod, dev, originReq, combo[:i], k.Coresreq, allocated); !ok {
-					return false
+					return common.CardMPSV3Incompatible
 				}
 			}
-			return true
+			return ""
+		}
+		cgroupCombinationFits := func(combo device.ContainerDevices) bool {
+			return cgroupCombinationMismatch(combo) == ""
+		}
+		recordTopologyComboFailure := func(combos []device.ContainerDevices) {
+			mismatch := ""
+			quotaFailed := false
+			for _, combo := range combos {
+				if why := cgroupCombinationMismatch(combo); why != "" {
+					mismatch = why
+					continue
+				}
+				if !fitQuotaForDevices(pod, combo, allocated, k.Type) {
+					quotaFailed = true
+				}
+			}
+			if mismatch != "" {
+				reason[mismatch]++
+			}
+			if quotaFailed || mismatch == "" {
+				reason[common.ResourceQuotaNotFit]++
+			}
 		}
 		if assertNuma(pod.GetAnnotations()) {
 			numaGroups := make(map[int]device.ContainerDevices)
@@ -1340,7 +1382,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 						}
 					}
 					if len(quotaFit) == 0 {
-						reason[common.ResourceQuotaNotFit]++
+						recordTopologyComboFailure(combinations)
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
 					combination := computeBestCombination(nodeInfo, quotaFit, idle)
@@ -1360,7 +1402,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				candidates = map[string]device.ContainerDevices{k.Type: distinct}
 			}
 			if len(candidates[k.Type]) == int(originReq) {
-				if !cgroupCombinationFits(candidates[k.Type]) || !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
+				if mismatch := cgroupCombinationMismatch(candidates[k.Type]); mismatch != "" {
+					reason[mismatch]++
+					return false, tmpDevs, common.GenReason(reason, len(devices))
+				}
+				if !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
 					reason[common.ResourceQuotaNotFit]++
 					return false, tmpDevs, common.GenReason(reason, len(devices))
 				}
@@ -1389,7 +1435,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 						}
 					}
 					if len(validCombinations) == 0 {
-						reason[common.ResourceQuotaNotFit]++
+						recordTopologyComboFailure(combinations)
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
 					combination := computeBestCombination(nodeInfo, validCombinations, idle)

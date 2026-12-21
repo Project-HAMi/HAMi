@@ -1414,6 +1414,72 @@ func TestLoadNvidiaDevicePluginConfigReportNodeCapacityFromEnv(t *testing.T) {
 	require.True(t, *sConfig.NvidiaConfig.ReportNodeCapacity)
 }
 
+// TestLoadNvidiaDevicePluginConfigReportNodeCapacityPerNodeOverEnv verifies
+// that a nodeconfig entry's reportnodecapacity decides for its node even when
+// REPORT_NODE_CAPACITY is set, the same precedence it has over the
+// --report-node-capacity flag.
+func TestLoadNvidiaDevicePluginConfigReportNodeCapacityPerNodeOverEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		global  string
+		entry   string
+		env     string
+		want    *bool
+		chart   *bool
+		resolve bool
+	}{
+		{name: "per-node false wins over env true", entry: `"reportnodecapacity": false`, env: "true", want: ptr(false), chart: ptr(true), resolve: false},
+		{name: "per-node false wins over env 1", entry: `"reportnodecapacity": false`, env: "1", want: ptr(false), chart: ptr(true), resolve: false},
+		{name: "per-node true without env", entry: `"reportnodecapacity": true`, want: ptr(true), chart: ptr(false), resolve: true},
+		{name: "per-node null keeps env true", entry: `"reportnodecapacity": null`, env: "true", want: ptr(true), chart: ptr(true), resolve: true},
+		{name: "entry without the field keeps env true", entry: `"devicesplitcount": 10`, env: "true", want: ptr(true), chart: ptr(true), resolve: true},
+		{name: "env false sets nothing", entry: `"devicesplitcount": 10`, env: "false", want: nil, chart: ptr(false), resolve: false},
+		{name: "device config false wins over env true", global: "nvidia:\n  reportNodeCapacity: false\n", entry: `"devicesplitcount": 10`, env: "true", want: ptr(false), chart: ptr(true), resolve: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeName := "node-report-capacity-override"
+			previous := client.KubeClient
+			client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}})
+			t.Cleanup(func() { client.KubeClient = previous })
+			t.Setenv(util.NodeNameEnvName, nodeName)
+			previousNodeName := util.NodeName
+			util.NodeName = nodeName
+			t.Cleanup(func() { util.NodeName = previousNodeName })
+
+			dir := t.TempDir()
+			pluginConfig := filepath.Join(dir, "plugin.yaml")
+			global := tc.global
+			if global == "" {
+				global = "{}\n"
+			}
+			require.NoError(t, os.WriteFile(pluginConfig, []byte(global), 0o600))
+			previousFile := ConfigFile
+			ConfigFile = &pluginConfig
+			t.Cleanup(func() { ConfigFile = previousFile })
+			previousPath := ConfigFilePath
+			ConfigFilePath = filepath.Join(dir, "config.json")
+			require.NoError(t, os.WriteFile(ConfigFilePath, []byte(`{"nodeconfig":[{"name":"`+nodeName+`",`+tc.entry+`}]}`), 0o600))
+			t.Cleanup(func() { ConfigFilePath = previousPath })
+			t.Setenv("REPORT_NODE_CAPACITY", tc.env)
+
+			sConfig, _, err := LoadNvidiaDevicePluginConfig()
+			require.NoError(t, err)
+			got := sConfig.NvidiaConfig.ReportNodeCapacity
+			if tc.want == nil {
+				require.Nil(t, got)
+			} else {
+				require.NotNil(t, got)
+				require.Equal(t, *tc.want, *got)
+			}
+			// tc.chart is what the CLI flag, which REPORT_NODE_CAPACITY also
+			// sets, hands to devicePluginForResource.
+			resolved := resolveReportNodeCapacity(got, tc.chart)
+			require.NotNil(t, resolved)
+			require.Equal(t, tc.resolve, *resolved)
+		})
+	}
+}
+
 // remote is a peer of hami-core and mig in the per-node ConfigMap; the device
 // plugin then mirrors it onto the lupine-server label used for discovery.
 func TestResolveOperatingMode(t *testing.T) {
@@ -1655,6 +1721,13 @@ func TestCgroupStatusLabels(t *testing.T) {
 		client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-d", Labels: maps.Clone(stale)}})
 		(&NvidiaDevicePlugin{}).publishCgroupStatus(nvidia.CgroupStartup{Mode: nvidia.CgroupMode, Compute: nvidia.CgroupComputeMPSV3})
 		require.Equal(t, map[string]string{nvidia.CgroupComputeLabel: nvidia.CgroupComputeMPSV3}, labelsOf(t, "gpu-d"))
+	})
+
+	t.Run("rejected startup without fallback clears the fallback label", func(t *testing.T) {
+		util.NodeName = "gpu-e"
+		client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-e", Labels: maps.Clone(stale)}})
+		(&NvidiaDevicePlugin{}).publishCgroupStatus(nvidia.CgroupStartup{Err: fmt.Errorf("driver before r620")})
+		require.Empty(t, labelsOf(t, "gpu-e"))
 	})
 }
 

@@ -594,7 +594,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 	}
 
 	effective := effectivePodDeviceUsage(newPod, rawDevices, pi.InitContainerResourceReleased)
-	if oldDevices, ok := s.podManager.ReplacePodDevices(newPod, effective); ok {
+	if oldDevices, ok := s.podManager.ReplacePodDevices(newPod, effective, rawDevices); ok {
 		s.quotaManager.ReplaceUsage(newPod, oldDevices, effective)
 		klog.InfoS("Pod allocation rewritten, rebuilt devices from annotations",
 			"pod", klog.KObj(newPod),
@@ -1380,8 +1380,12 @@ func buildNodeUsage(node *device.NodeInfo, task *corev1.Pod) *NodeUsage {
 			DeviceLists: make([]*policy.DeviceListsScore, 0),
 		},
 	}
-	for _, vendorDevices := range node.Devices {
+	for vendor, vendorDevices := range node.Devices {
 		for _, d := range vendorDevices {
+			deviceVendor := d.DeviceVendor
+			if deviceVendor == "" {
+				deviceVendor = vendor
+			}
 			nodeUsage.Devices.DeviceLists = append(nodeUsage.Devices.DeviceLists, &policy.DeviceListsScore{
 				Score: 0,
 				Device: &device.DeviceUsage{
@@ -1396,7 +1400,7 @@ func buildNodeUsage(node *device.NodeInfo, task *corev1.Pod) *NodeUsage {
 					MigProfiles:  d.MIGProfiles,
 					Mode:         d.Mode,
 					Type:         d.Type,
-					DeviceVendor: d.DeviceVendor,
+					DeviceVendor: deviceVendor,
 					Numa:         d.Numa,
 					Health:       d.Health,
 					// PodInfos is left nil: every consumer ranges over it or
@@ -1457,7 +1461,7 @@ func migAllocationUsage(allocation nvidia.MigAllocation) device.MigAllocation {
 // With nil candidates it builds a full snapshot of the scheduler's registered
 // node cache for the metrics overview.
 func (s *Scheduler) getNodesUsage(nodes *[]string, task *corev1.Pod) (*map[string]*NodeUsage, *map[string]*NodeUsage, map[string]string, error) {
-	return s.nodesUsageFrom(nodes, task, s.podManager.ListPodsInfo(), nil)
+	return s.nodesUsageFrom(nodes, task, s.podManager.ListPodsInfoForNodes(nodes), nil)
 }
 
 // nodesUsageFrom builds the snapshot of getNodesUsage from podsInfo, as if
@@ -1529,13 +1533,13 @@ func (s *Scheduler) nodesUsageFrom(nodes *[]string, task *corev1.Pod, podsInfo [
 				}
 			}
 		}
-		for _, podsingleds := range p.Devices {
+		for devType, podsingleds := range p.Devices {
 			for _, ctrdevs := range podsingleds {
 				for _, udevice := range ctrdevs {
 					matched := false
 					for _, d := range node.Devices.DeviceLists {
 						deviceID := udevice.UUID
-						if d.Device.ID == deviceID {
+						if matchesDevice(d.Device, devType, deviceID) {
 							matched = true
 							// Raw entries carry no slot count; clamp to at least one.
 							slots := max(udevice.Slots, 1)
@@ -1548,7 +1552,7 @@ func (s *Scheduler) nodesUsageFrom(nodes *[]string, task *corev1.Pod, podsInfo [
 							}
 							d.Device.PodInfos = append(d.Device.PodInfos, p)
 
-							if allocations := allocationsByGPU[udevice.UUID]; len(allocations) > 0 {
+							if allocations := allocationsByGPU[udevice.UUID]; devType == nvidia.NvidiaGPUDevice && len(allocations) > 0 {
 								if strings.Compare(d.Device.Mode, "hami-core") == 0 {
 									klog.Errorf("found a mig task running on a hami-core GPU\n")
 									d.Device.Health = false
@@ -1577,7 +1581,7 @@ func (s *Scheduler) nodesUsageFrom(nodes *[]string, task *corev1.Pod, podsInfo [
 			}
 			matched := false
 			for _, d := range node.Devices.DeviceLists {
-				if d.Device.ID != gpuUUID {
+				if !matchesDevice(d.Device, nvidia.NvidiaGPUDevice, gpuUUID) {
 					continue
 				}
 				matched = true
@@ -1595,7 +1599,7 @@ func (s *Scheduler) nodesUsageFrom(nodes *[]string, task *corev1.Pod, podsInfo [
 			if !matched {
 				klog.ErrorS(nil, "unconsumed MIG reservations reference an unknown device", "pod", klog.KRef(p.Namespace, p.Name), "gpuUUID", gpuUUID, "reservations", len(allocations))
 				for _, d := range node.Devices.DeviceLists {
-					if d.Device.Mode == nvidia.MigMode {
+					if d.Device.DeviceVendor == nvidia.NvidiaGPUDevice && d.Device.Mode == nvidia.MigMode {
 						d.Device.Health = false
 					}
 				}
@@ -2020,7 +2024,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		delete(s.filterWrites, pod.UID)
 	}
 	// Devices held back for nominated pods count as taken.
-	podsInfo := append(s.podManager.ListPodsInfo(), s.nominatedReservations(pod)...)
+	podsInfo := append(s.podManager.ListPodsInfoForNodes(args.NodeNames), s.nominatedReservations(pod)...)
 	nodeUsage, _, failedNodes, err := s.nodesUsageFrom(args.NodeNames, pod, podsInfo, nil)
 	if err != nil {
 		s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonInternal)

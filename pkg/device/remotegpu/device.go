@@ -150,13 +150,16 @@ func (dev *RemoteGPUDevices) GetResourceNames() device.ResourceNames {
 	}
 }
 
-// CheckHealth always reports healthy and always asks for an update.
+// CheckHealth always reports healthy.
 //
 // The shared device.CheckHealth judges a node by the device resource in its
 // Allocatable. A client node runs no device plugin and so advertises none, and
 // the lupine fleet's own liveness is already covered by the pool refresh, so
 // using the shared check here would evict the whole pool.
-// CheckHealth reports an update only once the fleet has actually moved.
+//
+// It reports an update only once the fleet has moved since the node last took
+// a copy. A lupine server node forgets its copy, so it registers again when it
+// turns back into a client.
 //
 // Every client node is handed the same cluster-wide pool, so answering "yes"
 // unconditionally made register deep copy every card for every node in the
@@ -168,6 +171,10 @@ func (dev *RemoteGPUDevices) CheckHealth(_ string, n *corev1.Node) (bool, bool) 
 	rev := dev.pool.revision()
 	dev.seenMu.Lock()
 	defer dev.seenMu.Unlock()
+	if isLupineNode(n) {
+		delete(dev.seenRev, n.Name)
+		return true, false
+	}
 	if last, seen := dev.seenRev[n.Name]; seen && last == rev {
 		return true, false
 	}
@@ -354,6 +361,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod)); ok {
 			(*annoinput)[LupineServerAnno] = ep
 			(*annoinput)[ServerDevicesAnno] = strings.Join(physical, ",")
+			dev.pool.place(podKey(pod), placement{allocation: deviceStr, endpoint: ep, cards: (*annoinput)[ServerDevicesAnno]})
 			return *annoinput
 		}
 	}
@@ -477,7 +485,7 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		requirements = podRequests
 	}
 
-	fit, tmpDevs, reason, contended := dev.tryFit(byServer, servers, request, requirements, pod, own)
+	fit, tmpDevs, reason, contended := dev.tryFit(byServer, servers, request, requirements, pod, own, allocated)
 	if !fit && contended {
 		// Only other pods stood in the way, and what they hold comes from a
 		// snapshot up to poolTTL old: a card freed moments ago still reads as
@@ -491,14 +499,10 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		// still needs a reason for it.
 		cards, _ := dev.pool.allocationSnapshot("")
 		if intact := dev.pool.matchingServers(selector, dev.serversStillWhole(byServer, servers, cards)); len(intact) > 0 {
-			fit, tmpDevs, reason, _ = dev.tryFit(byServer, intact, request, requirements, pod, own)
+			fit, tmpDevs, reason, _ = dev.tryFit(byServer, intact, request, requirements, pod, own, allocated)
 		}
 	}
 	if fit {
-		if !device.FitPodQuota(pod, allocated, RemoteGPUDevice, tmpDevs[request.Type]) {
-			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "devices", tmpDevs[request.Type])
-			return false, map[string]device.ContainerDevices{}, common.GenReason(map[string]int{common.ResourceQuotaNotFit: len(devices)}, len(devices))
-		}
 		return true, tmpDevs, ""
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
@@ -807,7 +811,7 @@ func pick(cards []cardState, request device.ContainerDeviceRequest, reason map[s
 // tryFit picks the server and cards the request should come from. It reads
 // pool reservations, so the same call can answer differently before and after
 // a refresh.
-func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, servers []string, request device.ContainerDeviceRequest, requirements []phasedRequest, pod *corev1.Pod, own map[string]share) (bool, map[string]device.ContainerDevices, map[string]int, bool) {
+func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, servers []string, request device.ContainerDeviceRequest, requirements []phasedRequest, pod *corev1.Pod, own map[string]share, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, map[string]int, bool) {
 	tmpDevs := map[string]device.ContainerDevices{}
 	reason := map[string]int{}
 	contended := false
@@ -871,16 +875,22 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].usable < candidates[j].usable
 	})
-	if len(candidates) == 0 {
-		return false, tmpDevs, reason, contended
+	for _, c := range candidates {
+		// Whole-card grants charge the server's actual card memory.
+		grants := make(device.ContainerDevices, 0, len(c.picked))
+		for _, i := range c.picked {
+			grants = append(grants, grant(c.cards[i], request))
+		}
+		if !device.FitPodQuota(pod, allocated, RemoteGPUDevice, grants) {
+			reason[common.ResourceQuotaNotFit] += len(c.picked)
+			continue
+		}
+		tmpDevs[request.Type] = grants
+		klog.V(4).InfoS("remotegpu: allocated from a lupine server",
+			"pod", klog.KObj(pod), "server", c.server, "cards", request.Nums, "shared", shareable(request))
+		return true, tmpDevs, reason, contended
 	}
-	c := candidates[0]
-	for _, i := range c.picked {
-		tmpDevs[request.Type] = append(tmpDevs[request.Type], grant(c.cards[i], request))
-	}
-	klog.V(4).InfoS("remotegpu: allocated from a lupine server",
-		"pod", klog.KObj(pod), "server", c.server, "cards", request.Nums, "shared", shareable(request))
-	return true, tmpDevs, reason, contended
+	return false, tmpDevs, reason, contended
 }
 
 // podFits reports whether the server can serve every container request of the

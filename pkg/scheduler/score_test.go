@@ -44,26 +44,15 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	sConfig := &config.Config{
-		NvidiaConfig: nvidia.NvidiaConfig{
-			ResourceCountName:            "hami.io/gpu",
-			ResourceMemoryName:           "hami.io/gpumem",
-			ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
-			ResourceCoreName:             "hami.io/gpucores",
-			DefaultMemory:                0,
-			DefaultCores:                 0,
-			DefaultGPUNum:                1,
-		},
-	}
-
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := config.InitDevicesWithConfig(defaultTestDeviceConfig()); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	m.Run()
 }
 
 func TestAWSNeuronWholeDeviceNodeQuota(t *testing.T) {
-	if err := config.InitDevicesWithConfig(&config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
 		ResourceCountName: "aws.amazon.com/neuron",
 		ResourceCoreName:  "aws.amazon.com/neuroncore",
 	}}); err != nil {
@@ -4735,7 +4724,7 @@ func Test_calcScore_AscendHamiCoreOversellConcurrency(t *testing.T) {
 			}},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 	if _, ok := device.GetDevices()["Ascend910B3"]; !ok {
@@ -4948,7 +4937,7 @@ func Test_calcScore_AllocationRowsStayInLockstep(t *testing.T) {
 			},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -5067,4 +5056,44 @@ func TestBinpackPacksSmallerCardOnMixedCapacityNode(t *testing.T) {
 	assert.Equal(t, len(containers[0]), 1)
 	assert.Equal(t, containers[0][0].UUID, "gpu-40g",
 		"binpack placed the pod by current usage instead of usage after placement")
+}
+
+func TestGetNodesUsageCandidateAndAll(t *testing.T) {
+	s := newBenchmarkScheduler(2, 1, 2)
+	task := newBenchmarkPod(0)
+	candidates := []string{"node-0"}
+	selected, _, failed, err := s.getNodesUsage(&candidates, task)
+	assert.NilError(t, err)
+	assert.Equal(t, len(failed), 0)
+	assert.Equal(t, len(*selected), 1)
+	assert.Equal(t, (*selected)["node-0"].Devices.DeviceLists[0].Device.Used, int64(1))
+
+	_, all, _, err := s.getNodesUsage(nil, task)
+	assert.NilError(t, err)
+	assert.Equal(t, len(*all), 2)
+	assert.Equal(t, (*all)["node-0"].Devices.DeviceLists[0].Device.Used, int64(1))
+	assert.Equal(t, (*all)["node-1"].Devices.DeviceLists[0].Device.Used, int64(1))
+
+	// Adding unrelated pods must not cause additional per-pod snapshots.
+	allocations := func() float64 {
+		return testing.AllocsPerRun(5, func() {
+			_, _, _, err := s.getNodesUsage(&candidates, task)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	before := allocations()
+	for i := range 1000 {
+		id := "unrelated-" + strconv.Itoa(i)
+		s.podManager.AddPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: id, UID: types.UID(id),
+		}}, "node-1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{
+			UUID: "node-1-gpu-0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1,
+		}}}})
+	}
+	after := allocations()
+	if after > before+20 {
+		t.Fatalf("unrelated pods increased candidate allocations: before %.0f, after %.0f", before, after)
+	}
 }

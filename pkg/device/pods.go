@@ -199,11 +199,11 @@ func (m *PodManager) TakeAndDeletePod(pod *corev1.Pod) (*PodInfo, bool) {
 	return pi, true
 }
 
-// ReplacePodDevices swaps the tracked devices for pod and returns the
-// previous set. Unlike UpdatePodDevice it leaves
+// ReplacePodDevices swaps the tracked and raw devices for pod and returns the
+// previous tracked set. Unlike UpdatePodDevice it leaves
 // InitContainerResourceReleased untouched, so a device swap (for example the
 // NUMA refit from #2080) does not disable the init-container usage shrink.
-func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices PodDevices) (oldDevices PodDevices, ok bool) {
+func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices, rawDevices PodDevices) (oldDevices PodDevices, ok bool) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
@@ -213,6 +213,7 @@ func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices PodDevices) (
 	}
 	oldDevices = pi.Devices
 	pi.Devices = newDevices
+	pi.RawDevices = rawDevices
 	return oldDevices, true
 }
 
@@ -252,11 +253,32 @@ func (m *PodManager) ListPodsUID() ([]*corev1.Pod, error) {
 }
 
 func (m *PodManager) ListPodsInfo() []*PodInfo {
+	return m.ListPodsInfoForNodes(nil)
+}
+
+// ListPodsInfoForNodes snapshots only pods on the requested nodes. Nil selects
+// all nodes; a non-nil empty list selects none.
+func (m *PodManager) ListPodsInfoForNodes(nodes *[]string) []*PodInfo {
+	var selected map[string]struct{}
+	if nodes != nil {
+		selected = make(map[string]struct{}, len(*nodes))
+		for _, node := range *nodes {
+			selected[node] = struct{}{}
+		}
+	}
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
-	pods := make([]*PodInfo, 0, len(m.pods))
+	var pods []*PodInfo
+	if nodes == nil {
+		pods = make([]*PodInfo, 0, len(m.pods))
+	}
 	for _, pod := range m.pods {
+		if nodes != nil {
+			if _, ok := selected[pod.NodeID]; !ok {
+				continue
+			}
+		}
 		pods = append(pods, pod.Snapshot())
 		klog.V(5).InfoS("Pod info",
 			"pod", klog.KRef(pod.Namespace, pod.Name),

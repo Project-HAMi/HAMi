@@ -183,7 +183,14 @@ func (plugin *NvidiaDevicePlugin) validateCgroupRuntime() error {
 
 // allocateCgroup applies the CDI hard memory limit and nothing else.
 // No MPS server is created and libvgpu is not mounted.
-func (plugin *NvidiaDevicePlugin) allocateCgroup(devreq device.ContainerDevices, response *kubeletdevicepluginv1beta1.ContainerAllocateResponse) error {
+func (plugin *NvidiaDevicePlugin) allocateCgroup(ctr *corev1.Container, devreq device.ContainerDevices, response *kubeletdevicepluginv1beta1.ContainerAllocateResponse) error {
+	if ctr == nil {
+		return fmt.Errorf("cgroup allocation requires a container")
+	}
+	// Also validate Pods that bypassed admission or did not explicitly opt in to cgroup.
+	if err := nvidia.ValidateMPSV3Environment(ctr); err != nil {
+		return err
+	}
 	limits := make([]int64, 0, len(devreq))
 	for _, dev := range devreq {
 		limits = append(limits, dev.Usedmem)

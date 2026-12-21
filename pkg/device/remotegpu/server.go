@@ -18,9 +18,11 @@ package remotegpu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -57,6 +59,12 @@ const (
 	// serverBindGrace is how long a server may wait for its client to be
 	// bound. Bind starts the server just before it binds the client.
 	serverBindGrace = heldTTL
+
+	// WebhookSkipLabel set to WebhookSkipValue keeps a pod out of HAMi's
+	// admission webhook, which is what guards the annotations a server is
+	// built from.
+	WebhookSkipLabel = "hami.io/webhook"
+	WebhookSkipValue = "ignore"
 )
 
 var errNoServerNamespace = errors.New("no namespace to run Lupine servers in: " + podNamespaceEnv + " is unset")
@@ -88,6 +96,22 @@ func serverPod(namespace string, clientPod *corev1.Pod, cfg ServerConfig) (*core
 	cards := strings.Split(clientPod.Annotations[ServerDevicesAnno], ",")
 	if node == "" || len(cards) == 0 || cards[0] == "" {
 		return nil, errors.New("pod has no RemoteGPU allocation")
+	}
+	// The server is given exactly the cards of the pod's allocation. The card
+	// list only orders them, so a list naming any other card is refused
+	// rather than handed to the server.
+	listed := make(map[string]bool, len(cards))
+	for _, uuid := range cards {
+		if listed[uuid] {
+			return nil, fmt.Errorf("card %q is listed twice in %s", uuid, ServerDevicesAnno)
+		}
+		if _, ok := shares[deviceID(node, uuid)]; !ok {
+			return nil, fmt.Errorf("card %q in %s is not allocated to the pod", uuid, ServerDevicesAnno)
+		}
+		listed[uuid] = true
+	}
+	if len(listed) != len(shares) {
+		return nil, fmt.Errorf("%s does not list every card allocated to the pod", ServerDevicesAnno)
 	}
 	env := []corev1.EnvVar{
 		{Name: "NVIDIA_VISIBLE_DEVICES", Value: strings.Join(cards, ",")},
@@ -165,7 +189,7 @@ func serverPod(namespace string, clientPod *corev1.Pod, cfg ServerConfig) (*core
 				ServerClientLabel:              string(clientPod.UID),
 				"app.kubernetes.io/component":  "hami-lupine-server",
 				"app.kubernetes.io/managed-by": "hami-scheduler",
-				"hami.io/webhook":              "ignore",
+				WebhookSkipLabel:               WebhookSkipValue,
 			},
 			Annotations: map[string]string{
 				LupineServerAnno: endpoint,
@@ -211,9 +235,20 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 	if fresh.UID != clientPod.UID {
 		return fmt.Errorf("pod %s/%s was replaced", clientPod.Namespace, clientPod.Name)
 	}
+	// The server is started only from what Filter wrote. A pod that skipped
+	// admission, through an excluded namespace or a webhook outage, can
+	// rewrite its annotations before Bind.
+	if err := dev.pool.matchesPlacement(fresh); err != nil {
+		return fmt.Errorf("pod %s/%s: %w", fresh.Namespace, fresh.Name, err)
+	}
 	server, err := serverPod(namespace, fresh, dev.server)
 	if err != nil {
 		return err
+	}
+	// The record goes first: a server without one could not be brought back
+	// if it were deleted.
+	if err := recordServer(ctx, c, server); err != nil {
+		return fmt.Errorf("record Lupine server %s: %w", server.Name, err)
 	}
 	if _, err := c.CoreV1().Pods(namespace).Create(ctx, server, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
@@ -224,13 +259,28 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 
 // StopServer removes the Lupine servers of a client pod whose bind failed,
 // so they give their port back now rather than at the next reconcile.
+//
+// A failed Bind call does not prove the pod is unbound: the binding may have
+// been stored and only the response lost. Unless a fresh read shows the pod
+// gone, replaced or still unbound, the server and its record are left to
+// ReconcileServers, which keeps them for a bound pod.
 func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.Pod) {
 	c := client.GetClient()
 	namespace := os.Getenv(podNamespaceEnv)
 	if c == nil || namespace == "" || clientPod == nil || clientPod.UID == "" {
 		return
 	}
-	servers, err := c.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: ServerClientLabel + "=" + string(clientPod.UID)})
+	fresh, err := c.CoreV1().Pods(clientPod.Namespace).Get(ctx, clientPod.Name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		klog.ErrorS(err, "remotegpu: cannot tell whether the pod was bound, keeping its Lupine server", "pod", klog.KObj(clientPod))
+		return
+	}
+	if err == nil && fresh.UID == clientPod.UID && fresh.Spec.NodeName != "" {
+		klog.InfoS("remotegpu: pod was bound despite the error, keeping its Lupine server", "pod", klog.KObj(clientPod))
+		return
+	}
+	selector := metav1.ListOptions{LabelSelector: ServerClientLabel + "=" + string(clientPod.UID)}
+	servers, err := c.CoreV1().Pods(namespace).List(ctx, selector)
 	if err != nil {
 		klog.ErrorS(err, "remotegpu: failed to list Lupine servers", "pod", klog.KObj(clientPod))
 		return
@@ -238,12 +288,73 @@ func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.P
 	for i := range servers.Items {
 		deleteServer(ctx, c, &servers.Items[i])
 	}
+	records, err := c.CoreV1().ConfigMaps(namespace).List(ctx, selector)
+	if err != nil {
+		klog.ErrorS(err, "remotegpu: failed to list Lupine server records", "pod", klog.KObj(clientPod))
+		return
+	}
+	for i := range records.Items {
+		forgetServer(ctx, c, &records.Items[i])
+	}
 }
 
-// ReconcileServers keeps one Lupine server running for each placed client
-// pod, and removes servers whose client is gone, finished, or was placed
-// again. Kubernetes cannot do the removal through an owner reference: the
-// servers run in the scheduler's namespace, the clients in their own.
+// serverRecordKey is the ConfigMap key that holds a server's manifest.
+const serverRecordKey = "server.json"
+
+// recordServer keeps the manifest of a server Bind built in a ConfigMap of
+// the same name in the scheduler's namespace. Tenants cannot write there, and
+// it outlives a scheduler restart, so a server deleted at any time can be
+// created again from what Bind built rather than from the client's
+// annotations.
+func recordServer(ctx context.Context, c kubernetes.Interface, server *corev1.Pod) error {
+	manifest, err := json.Marshal(serverManifest(server))
+	if err != nil {
+		return err
+	}
+	record := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        server.Name,
+			Namespace:   server.Namespace,
+			Labels:      map[string]string{ServerClientLabel: server.Labels[ServerClientLabel]},
+			Annotations: map[string]string{serverClientAnno: server.Annotations[serverClientAnno]},
+		},
+		Data: map[string]string{serverRecordKey: string(manifest)},
+	}
+	_, err = c.CoreV1().ConfigMaps(server.Namespace).Create(ctx, record, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		_, err = c.CoreV1().ConfigMaps(server.Namespace).Update(ctx, record, metav1.UpdateOptions{})
+	}
+	return err
+}
+
+// recordedServer returns the manifest a record holds.
+func recordedServer(record *corev1.ConfigMap) (*corev1.Pod, error) {
+	server := &corev1.Pod{}
+	if err := json.Unmarshal([]byte(record.Data[serverRecordKey]), server); err != nil {
+		return nil, fmt.Errorf("record %s: %w", record.Name, err)
+	}
+	return server, nil
+}
+
+// forgetServer removes the record that was listed and no other.
+func forgetServer(ctx context.Context, c kubernetes.Interface, record *corev1.ConfigMap) {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &record.UID}}
+	if err := c.CoreV1().ConfigMaps(record.Namespace).Delete(ctx, record.Name, opts); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		klog.ErrorS(err, "remotegpu: failed to remove Lupine server record", "record", record.Name)
+	}
+}
+
+// ReconcileServers keeps the Lupine server Bind started for each placed client
+// pod, removes servers whose client is gone, finished, or was placed again,
+// and creates a failed or deleted server again. Kubernetes cannot do the
+// removal through an owner reference: the servers run in the scheduler's
+// namespace, the clients in their own.
+//
+// It never builds a server from a client's annotations alone. Only Bind does,
+// for a pod this scheduler placed; a pod stored with its own allocation
+// annotations, say while the admission webhook was down, and placed through
+// spec.nodeName never reaches Bind, so it gets no server. A failed or deleted
+// server comes back from the record Bind kept of it.
 //
 // Only the leader should call this.
 func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
@@ -264,6 +375,22 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		klog.ErrorS(err, "remotegpu: failed to list RemoteGPU pods")
 		return
 	}
+	// Without the records nothing can be recreated or forgotten this pass,
+	// but servers are still kept and removed.
+	recorded := map[string]*corev1.ConfigMap{}
+	recordList, err := c.CoreV1().ConfigMaps(namespace).List(ctx, metav1.ListOptions{LabelSelector: ServerClientLabel})
+	recordsListed := err == nil
+	if err != nil {
+		klog.ErrorS(err, "remotegpu: failed to list Lupine server records")
+	} else {
+		for i := range recordList.Items {
+			recorded[recordList.Items[i].Name] = &recordList.Items[i]
+		}
+	}
+
+	// wanted holds, by name, the server each placed client's annotations call
+	// for. A server under any other name no longer matches its client and
+	// goes.
 	wanted := map[string]*corev1.Pod{}
 	pending := map[types.UID]bool{}
 	for i := range clients.Items {
@@ -282,14 +409,36 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		}
 		wanted[server.Name] = server
 	}
+
+	listed := map[string]bool{}
 	for i := range servers.Items {
 		server := &servers.Items[i]
+		listed[server.Name] = true
 		if server.DeletionTimestamp != nil {
-			delete(wanted, server.Name)
 			continue
 		}
-		if _, ok := wanted[server.Name]; ok && server.Status.Phase != corev1.PodFailed && server.Status.Phase != corev1.PodSucceeded {
-			delete(wanted, server.Name)
+		if _, ok := wanted[server.Name]; ok {
+			// A server listed here was started by Bind, and its name hashes
+			// the annotations it was built from. A server running from
+			// before records were kept is recorded from itself, never rebuilt
+			// from annotations a pod could have chosen to hash to its name.
+			_, saved := recorded[server.Name]
+			if !saved && recordsListed {
+				if err := recordServer(ctx, c, server); err != nil {
+					klog.ErrorS(err, "remotegpu: failed to record Lupine server", "server", server.Name)
+				} else {
+					saved = true
+				}
+			}
+			if server.Status.Phase == corev1.PodFailed || server.Status.Phase == corev1.PodSucceeded {
+				// The live server is the only copy of an unrecorded server:
+				// it is kept until a later pass has saved it.
+				if !saved {
+					continue
+				}
+				deleteServer(ctx, c, server)
+				dev.recreateServer(ctx, c, server.Name, recorded[server.Name], server)
+			}
 			continue
 		}
 		// Bind starts a server before it binds the client.
@@ -298,10 +447,123 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		}
 		deleteServer(ctx, c, server)
 	}
-	for _, server := range wanted {
-		if _, err := c.CoreV1().Pods(namespace).Create(ctx, server, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-			klog.ErrorS(err, "remotegpu: failed to start Lupine server", "server", server.Name)
+
+	// A server deleted while its client still runs comes back from its
+	// record, never from the client's annotations: a client with no record,
+	// or whose annotations no longer name it, gets none.
+	for name := range wanted {
+		if record, ok := recorded[name]; ok && !listed[name] {
+			dev.recreateServer(ctx, c, name, record, nil)
 		}
+	}
+
+	// A record is forgotten only once a fresh read of its client agrees: the
+	// client list may be served from a cache that is behind.
+	for name, record := range recorded {
+		if _, ok := wanted[name]; ok || pending[types.UID(record.Labels[ServerClientLabel])] {
+			continue
+		}
+		if dev.stillWanted(ctx, c, namespace, record) {
+			continue
+		}
+		forgetServer(ctx, c, record)
+	}
+}
+
+// recreateServer creates the named server again from its record, or from
+// the server itself when it has none yet.
+func (dev *RemoteGPUDevices) recreateServer(ctx context.Context, c kubernetes.Interface, name string, record *corev1.ConfigMap, live *corev1.Pod) {
+	server := live
+	if record != nil {
+		var err error
+		if server, err = recordedServer(record); err != nil {
+			klog.ErrorS(err, "remotegpu: cannot recreate Lupine server", "server", name)
+			return
+		}
+	}
+	if server == nil {
+		return
+	}
+	klog.InfoS("remotegpu: recreating Lupine server", "server", name)
+	restartServer(ctx, c, dev.withCurrentImages(server))
+}
+
+// withCurrentImages keeps everything that places a recreated server (node,
+// cards, port, environment) but takes the images and pull secrets from the
+// current configuration, so a server is not brought back on an image or
+// secret the operator has since replaced.
+func (dev *RemoteGPUDevices) withCurrentImages(server *corev1.Pod) *corev1.Pod {
+	out := serverManifest(server)
+	if dev.server.Image == "" {
+		return out
+	}
+	for i := range out.Spec.Containers {
+		if out.Spec.Containers[i].Name == serverContainer {
+			out.Spec.Containers[i].Image = dev.server.Image
+			out.Spec.Containers[i].ImagePullPolicy = dev.server.ImagePullPolicy
+		}
+	}
+	if RemoteGPULibImage != "" {
+		for i := range out.Spec.InitContainers {
+			if out.Spec.InitContainers[i].Name == libVolumeName {
+				out.Spec.InitContainers[i].Image = RemoteGPULibImage
+			}
+		}
+	}
+	out.Spec.ImagePullSecrets = nil
+	for _, name := range dev.server.ImagePullSecrets {
+		out.Spec.ImagePullSecrets = append(out.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: name})
+	}
+	return out
+}
+
+// stillWanted reports whether a fresh read of the record's client still calls
+// for the recorded server. Anything it cannot read counts as wanted.
+func (dev *RemoteGPUDevices) stillWanted(ctx context.Context, c kubernetes.Interface, namespace string, record *corev1.ConfigMap) bool {
+	ns, name, ok := strings.Cut(record.Annotations[serverClientAnno], "/")
+	if !ok {
+		return false
+	}
+	pod, err := c.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	if err != nil {
+		klog.ErrorS(err, "remotegpu: cannot read the client of a Lupine server record", "record", record.Name)
+		return true
+	}
+	if string(pod.UID) != record.Labels[ServerClientLabel] || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if pod.Spec.NodeName == "" {
+		return true
+	}
+	server, err := serverPod(namespace, pod, dev.server)
+	return err == nil && server.Name == record.Name
+}
+
+// serverManifest is the part of a server that creates it again: its name,
+// labels, annotations and spec. Fields Kubernetes fills in on a live pod are
+// left out, and ephemeral containers, which create refuses, are dropped.
+func serverManifest(server *corev1.Pod) *corev1.Pod {
+	spec := server.Spec.DeepCopy()
+	spec.EphemeralContainers = nil
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        server.Name,
+			Namespace:   server.Namespace,
+			Labels:      maps.Clone(server.Labels),
+			Annotations: maps.Clone(server.Annotations),
+		},
+		Spec: *spec,
+	}
+}
+
+// restartServer creates a server under its name from its manifest.
+func restartServer(ctx context.Context, c kubernetes.Interface, server *corev1.Pod) {
+	again := serverManifest(server)
+	if _, err := c.CoreV1().Pods(server.Namespace).Create(ctx, again, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		klog.ErrorS(err, "remotegpu: failed to restart Lupine server", "server", server.Name)
 	}
 }
 

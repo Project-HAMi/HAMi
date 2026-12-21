@@ -54,7 +54,6 @@ func TestResolveCgroupStartup(t *testing.T) {
 			major:    614,
 			compute:  CgroupComputeTimeSlicing,
 			fallback: false,
-			wantWhy:  "driver-before-620",
 			wantErr:  "got r614",
 		},
 		{
@@ -103,7 +102,6 @@ func TestResolveCgroupStartup(t *testing.T) {
 			major:    616,
 			compute:  CgroupComputeMPSV3,
 			fallback: false,
-			wantWhy:  "driver-before-620",
 			wantErr:  "got r616",
 		},
 		{
@@ -257,6 +255,20 @@ func TestFitCgroupTimeSlicingRequiresEqualMemory(t *testing.T) {
 			ids = append(ids, selected.UUID)
 		}
 		assert.ElementsMatch(t, []string{"GPU-a", "GPU-b"}, ids)
+	})
+
+	t.Run("topology reports unequal memory", func(t *testing.T) {
+		node := &device.NodeInfo{Devices: map[string][]device.DeviceInfo{NvidiaGPUDevice: {
+			{ID: "GPU-a", DevicePairScore: device.DevicePairScore{Scores: map[string]int{"GPU-c": 100}}},
+			{ID: "GPU-c", DevicePairScore: device.DevicePairScore{Scores: map[string]int{"GPU-a": 100}}},
+		}}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyTopology.String(),
+		}}}
+		ok, _, reason := (&NvidiaGPUDevices{}).Fit(gpus("GPU-a", "GPU-c"), request, pod, node, nil)
+		assert.False(t, ok)
+		assert.Contains(t, reason, "CardCgroupMemoryMismatch")
+		assert.NotContains(t, reason, "ResourceQuotaNotFit")
 	})
 }
 

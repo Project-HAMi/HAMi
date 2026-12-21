@@ -84,10 +84,11 @@ func ResolveCgroupStartup(driverMajor int, compute string, fallback bool) Cgroup
 	}
 	if driverMajor < CgroupMinDriverMajor {
 		err = fmt.Errorf("cgroup backend requires NVIDIA driver r%d or newer, got r%d", CgroupMinDriverMajor, driverMajor)
-		decision := CgroupStartup{FallbackReason: cgroupFallbackDriver, Err: err}
+		decision := CgroupStartup{Err: err}
 		if fallback {
 			decision.Mode = HamiCoreMode
 			decision.Compute = HamiCoreMode
+			decision.FallbackReason = cgroupFallbackDriver
 		}
 		return decision
 	}

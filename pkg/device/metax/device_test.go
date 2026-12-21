@@ -17,7 +17,6 @@ limitations under the License.
 package metax
 
 import (
-	"flag"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -143,6 +142,16 @@ func TestParseMetaxAnnos(t *testing.T) {
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 8,
 			value: 1240,
+		},
+		{
+			name:  "{\"1\":10}",
+			index: 9,
+			value: 0,
+		},
+		{
+			name:  "not-json",
+			index: 1,
+			value: 0,
 		},
 	}
 	for _, tt := range tests {
@@ -346,8 +355,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 			dev := MetaxDevices{}
 			result, _ := dev.GenerateResourceRequests(test.args)
 			assert.DeepEqual(t, result, test.want)
@@ -1072,4 +1080,45 @@ func TestCheckHealthAllocatable(t *testing.T) {
 	healthy, needUpdate = dev.CheckHealth(MetaxGPUCommonWord, topology)
 	assert.Equal(t, true, healthy)
 	assert.Equal(t, true, needUpdate)
+}
+
+func TestMetaxDevices_PatchAnnotations(t *testing.T) {
+	dev := InitMetaxDevice(MetaxConfig{ResourceCountName: "metax-tech.com/gpu"})
+
+	t.Run("no metax entry leaves annotations unchanged", func(t *testing.T) {
+		annos := map[string]string{"existing": "val"}
+		got := dev.PatchAnnotations(&corev1.Pod{}, &annos, device.PodDevices{})
+		assert.DeepEqual(t, got, map[string]string{"existing": "val"})
+	})
+
+	t.Run("empty metax slice leaves annotations unchanged", func(t *testing.T) {
+		annos := map[string]string{"existing": "val"}
+		pd := device.PodDevices{MetaxGPUDevice: device.PodSingleDevice{}}
+		got := dev.PatchAnnotations(&corev1.Pod{}, &annos, pd)
+		assert.DeepEqual(t, got, map[string]string{"existing": "val"})
+	})
+
+	t.Run("patches request and support annotations", func(t *testing.T) {
+		devlist := device.PodSingleDevice{
+			{
+				{Idx: 0, UUID: "node-metax-0", Type: MetaxGPUDevice, Usedmem: 65536, Usedcores: 100},
+			},
+		}
+		annos := map[string]string{}
+		got := dev.PatchAnnotations(&corev1.Pod{}, &annos, device.PodDevices{MetaxGPUDevice: devlist})
+
+		wantEncoded := device.EncodePodSingleDevice(devlist)
+		assert.Equal(t, got[device.InRequestDevices[MetaxGPUDevice]], wantEncoded)
+		assert.Equal(t, got[device.SupportDevices[MetaxGPUDevice]], wantEncoded)
+	})
+}
+
+// resetResourceNames restores the default resource names and topology setting
+// another test may have changed through InitMetaxDevice or InitMetaxSDevice.
+func resetResourceNames() {
+	MetaxResourceCount = "metax-tech.com/gpu"
+	MetaxResourceNameVCount = "metax-tech.com/sgpu"
+	MetaxResourceNameVCore = "metax-tech.com/vcore"
+	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
+	MetaxTopologyAware = false
 }

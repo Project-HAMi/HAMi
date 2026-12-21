@@ -17,6 +17,7 @@ limitations under the License.
 package kunlun
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -128,7 +129,7 @@ func Test_KunlunDevices_GenerateResourceRequests(t *testing.T) {
 			want: device.ContainerDeviceRequest{},
 		},
 		{
-			name: "max int64 count is accepted",
+			name: "count no topology can place is rejected",
 			args: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
@@ -136,13 +137,7 @@ func Test_KunlunDevices_GenerateResourceRequests(t *testing.T) {
 					},
 				},
 			},
-			want: device.ContainerDeviceRequest{
-				Nums:             int64(2147483647),
-				Type:             KunlunGPUDevice,
-				Memreq:           0,
-				MemPercentagereq: 100,
-				Coresreq:         0,
-			},
+			want: device.ContainerDeviceRequest{},
 		},
 	}
 	for _, test := range tests {
@@ -179,30 +174,128 @@ func TestKunlunVDevices_Fit_Mutex(t *testing.T) {
 	assert.Equal(t, reason, "8/8 "+common.ExclusiveDeviceAllocateConflict)
 }
 
-func TestKunlunVDevices_Fit_NumaNotFit(t *testing.T) {
-	dev := &KunlunVDevices{}
-	devices := make([]*device.DeviceUsage, 8)
-	for i := range devices {
-		devices[i] = &device.DeviceUsage{Index: uint(i), Used: 0, Usedmem: 0, Totalmem: 1024}
+func TestKunlunFitFailureReasons(t *testing.T) {
+	eight := func(health bool, used, usedmem int64, free ...int) []*device.DeviceUsage {
+		ds := make([]*device.DeviceUsage, 8)
+		for i := range ds {
+			ds[i] = &device.DeviceUsage{ID: fmt.Sprintf("xpu-%d", i), Index: uint(i), Health: health, Used: used, Usedmem: usedmem, Totalmem: KunlunMaxMemory}
+		}
+		for _, i := range free {
+			ds[i].Used, ds[i].Usedmem = 0, 0
+		}
+		return ds
 	}
-	req := device.ContainerDeviceRequest{Nums: 1, Memreq: 2048}
-
-	fit, _, reason := dev.Fit(devices, req, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
-	assert.Equal(t, fit, false)
-	assert.Equal(t, reason, "1/8 "+common.NumaNotFit)
-}
-
-func TestKunlunDevices_Fit_NumaNotFit(t *testing.T) {
-	dev := &KunlunDevices{}
-	devices := make([]*device.DeviceUsage, 8)
-	for i := range devices {
-		devices[i] = &device.DeviceUsage{Index: uint(i), Used: 1}
+	single := func(health bool, used, usedmem int64) []*device.DeviceUsage {
+		return []*device.DeviceUsage{{ID: "xpu-0", Index: 0, Health: health, Used: used, Usedmem: usedmem, Totalmem: KunlunMaxMemory}}
 	}
-	req := device.ContainerDeviceRequest{Nums: 1, Type: KunlunGPUDevice}
 
-	fit, _, reason := dev.Fit(devices, req, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
-	assert.Equal(t, fit, false)
-	assert.Equal(t, reason, "1/8 "+common.NumaNotFit)
+	for _, c := range []struct {
+		name       string
+		dev        device.Devices
+		devs       []*device.DeviceUsage
+		req        device.ContainerDeviceRequest
+		pod        *corev1.Pod
+		wantFit    bool
+		wantReason string
+	}{
+		{
+			name:       "VXPU all cards unhealthy",
+			dev:        &KunlunVDevices{},
+			devs:       eight(false, 0, 0),
+			req:        device.ContainerDeviceRequest{Nums: 1, Memreq: 24576},
+			wantReason: "8/8 " + common.CardNotHealth,
+		},
+		{
+			name:       "VXPU unhealthy card that is also used reports health",
+			dev:        &KunlunVDevices{},
+			devs:       single(false, 1, 24576),
+			req:        device.ContainerDeviceRequest{Nums: 1, Memreq: 24576},
+			wantReason: "1/1 " + common.CardNotHealth,
+		},
+		{
+			name:       "XPU all cards in use",
+			dev:        &KunlunDevices{},
+			devs:       eight(true, 1, 0),
+			req:        device.ContainerDeviceRequest{Nums: 1, Type: KunlunGPUDevice},
+			wantReason: "8/8 " + common.CardTimeSlicingExhausted,
+		},
+		{
+			name:       "VXPU card memory full",
+			dev:        &KunlunVDevices{},
+			devs:       eight(true, 4, KunlunMaxMemory),
+			req:        device.ContainerDeviceRequest{Nums: 1, Memreq: 24576},
+			wantReason: "8/8 " + common.CardInsufficientMemory,
+		},
+		{
+			name:       "VXPU free memory but a different sharing profile",
+			dev:        &KunlunVDevices{},
+			devs:       single(true, 1, 24576),
+			req:        device.ContainerDeviceRequest{Nums: 1, Memreq: 49152},
+			wantReason: "1/1 " + common.CardMemoryProfileMismatch,
+		},
+		{
+			name:       "XPU enough free cards split across wings is a NUMA failure",
+			dev:        &KunlunDevices{},
+			devs:       eight(true, 1, 0, 0, 5),
+			req:        device.ContainerDeviceRequest{Nums: 2, Type: KunlunGPUDevice},
+			wantReason: "1/8 " + common.NumaNotFit,
+		},
+		{
+			name:       "VXPU enough free cards split across wings is a NUMA failure",
+			dev:        &KunlunVDevices{},
+			devs:       eight(true, 4, KunlunMaxMemory, 0, 5),
+			req:        device.ContainerDeviceRequest{Nums: 2, Memreq: 24576},
+			wantReason: "1/8 " + common.NumaNotFit,
+		},
+		{
+			name:    "XPU free cards in one wing fit",
+			dev:     &KunlunDevices{},
+			devs:    eight(true, 1, 0, 0, 4),
+			req:     device.ContainerDeviceRequest{Nums: 2, Type: KunlunGPUDevice},
+			wantFit: true,
+		},
+		{
+			name: "VXPU mutex policy with no-use uuid",
+			dev:  &KunlunVDevices{},
+			devs: eight(true, 1, 24576),
+			req:  device.ContainerDeviceRequest{Nums: 1, Memreq: 24576},
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+				NoUseUUIDAnno:                  "xpu-0",
+			}}},
+			wantReason: "1/8 " + common.CardUUIDMismatch + ", 7/8 " + common.ExclusiveDeviceAllocateConflict,
+		},
+		{
+			name: "VXPU mutex all cards full reports conflict",
+			dev:  &KunlunVDevices{},
+			devs: eight(true, 4, KunlunMaxMemory),
+			req:  device.ContainerDeviceRequest{Nums: 1, Memreq: 24576},
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+			}}},
+			wantReason: "8/8 " + common.ExclusiveDeviceAllocateConflict,
+		},
+		{
+			name: "VXPU mutex different sharing profile reports conflict",
+			dev:  &KunlunVDevices{},
+			devs: single(true, 1, 24576),
+			req:  device.ContainerDeviceRequest{Nums: 1, Memreq: 49152},
+			pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+			}}},
+			wantReason: "1/1 " + common.ExclusiveDeviceAllocateConflict,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pod := c.pod
+			if pod == nil {
+				pod = &corev1.Pod{}
+			}
+			fit, _, reason := c.dev.Fit(c.devs, c.req, pod, &device.NodeInfo{}, &device.PodDevices{})
+			assert.Equal(t, fit, c.wantFit)
+			assert.Equal(t, reason, c.wantReason)
+		})
+	}
 }
 
 func Test_graphSelect(t *testing.T) {
@@ -944,6 +1037,54 @@ func TestKunlunDevices_MutateAdmission(t *testing.T) {
 	}
 }
 
+// The topology selection only allocates 1, 2, 4 or 8 whole cards, so any other
+// count is refused when the pod is admitted and when its request is read,
+// instead of staying pending with a NumaNotFit reason.
+func TestKunlunDevices_RejectsUnsupportedXPUCount(t *testing.T) {
+	prev := KunlunResourceCount
+	t.Cleanup(func() { KunlunResourceCount = prev })
+	dev := InitKunlunDevice(KunlunConfig{ResourceCountName: "kunlunxin.com/xpu"})
+
+	for count, supported := range map[int64]bool{
+		1: true, 2: true, 3: false, 4: true, 5: false, 6: false, 7: false, 8: true, 9: false, 16: false,
+	} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "train",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceName(KunlunResourceCount): *resource.NewQuantity(count, resource.DecimalSI),
+					},
+				},
+			}
+
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			assert.Assert(t, found)
+			req, reqErr := dev.GenerateResourceRequests(ctr)
+			if supported {
+				assert.NilError(t, err)
+				assert.NilError(t, reqErr)
+				assert.Equal(t, req.Nums, count)
+				return
+			}
+			assert.ErrorContains(t, err, "must be 1, 2, 4 or 8")
+			var invalid *device.ErrInvalidDeviceRequest
+			assert.Assert(t, errors.As(reqErr, &invalid), "got %v", reqErr)
+			assert.Equal(t, req.Nums, int64(0))
+		})
+	}
+
+	// A zero count still asks for no card.
+	zero := &corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+		corev1.ResourceName(KunlunResourceCount): resource.MustParse("0"),
+	}}}
+	_, err := dev.MutateAdmission(zero, &corev1.Pod{})
+	assert.NilError(t, err)
+	req, err := dev.GenerateResourceRequests(zero)
+	assert.NilError(t, err)
+	assert.Equal(t, req.Nums, int64(0))
+}
+
 func TestKunlunDevices_CheckType(t *testing.T) {
 	dev := &KunlunDevices{}
 
@@ -963,4 +1104,22 @@ func TestKunlunDevices_AddResourceUsage(t *testing.T) {
 	err := dev.AddResourceUsage(&corev1.Pod{}, usage, &device.ContainerDevice{UUID: "node-kunlun-0"})
 	assert.NilError(t, err)
 	assert.Equal(t, usage.Used, int64(3))
+}
+
+func TestKunlunScoreIgnoresUnrelatedInventory(t *testing.T) {
+	dev := &KunlunDevices{}
+	node := &corev1.Node{}
+	var previous []*device.DeviceUsage
+	for i := range 8 {
+		card := &device.DeviceUsage{Index: uint(i), Type: KunlunGPUDevice, DeviceVendor: KunlunGPUCommonWord, Health: true}
+		if i < 2 {
+			card.Used = 1
+		}
+		previous = append(previous, card)
+	}
+	allocated := device.PodSingleDevice{{{Idx: 2, Type: KunlunGPUDevice}, {Idx: 3, Type: KunlunGPUDevice}}}
+	want := dev.ScoreNode(node, allocated, previous, "binpack")
+	assert.Assert(t, want > 0)
+	previous = append(previous, &device.DeviceUsage{Type: "NVIDIA-A100", DeviceVendor: "NVIDIA", Health: true})
+	assert.Equal(t, dev.ScoreNode(node, allocated, previous, "binpack"), want)
 }

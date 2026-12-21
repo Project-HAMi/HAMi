@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"math"
 	"slices"
@@ -65,10 +64,11 @@ const (
 	MemoryFactor = 256
 )
 
+// The resource names come from the device configuration; InitMLUDevice sets them.
 var (
-	MLUResourceCount  string
-	MLUResourceMemory string
-	MLUResourceCores  string
+	MLUResourceCount  = "cambricon.com/mlu"
+	MLUResourceMemory = "cambricon.com/mlu.smlu.vmemory"
+	MLUResourceCores  = "cambricon.com/mlu.smlu.vcore"
 )
 
 type CambriconConfig struct {
@@ -78,12 +78,6 @@ type CambriconConfig struct {
 }
 
 type CambriconDevices struct {
-}
-
-func ParseConfig(fs *flag.FlagSet) {
-	fs.StringVar(&MLUResourceCount, "cambricon-mlu-name", "cambricon.com/mlu", "cambricon mlu resource count")
-	fs.StringVar(&MLUResourceMemory, "cambricon-mlu-memory", "cambricon.com/mlu.smlu.vmemory", "cambricon mlu memory resource")
-	fs.StringVar(&MLUResourceCores, "cambricon-mlu-cores", "cambricon.com/mlu.smlu.vcore", "cambricon mlu core resource")
 }
 
 func InitMLUDevice(config CambriconConfig) *CambriconDevices {
@@ -155,7 +149,6 @@ func (dev *CambriconDevices) LockNode(n *corev1.Node, p *corev1.Pod) error {
 	defer st.mu.Unlock()
 
 	ctx := context.Background()
-	var value string
 	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
 		return !errors.Is(err, errNodeLocked)
 	}, func() error {
@@ -173,7 +166,7 @@ func (dev *CambriconDevices) LockNode(n *corev1.Node, p *corev1.Pod) error {
 			}
 			klog.InfoS("Node lock expired", "node", n.Name, "lockTime", lockTime)
 		}
-		value = time.Now().Format(time.RFC3339)
+		value := time.Now().Format(time.RFC3339)
 		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 			"annotations":     map[string]string{DsmluLockTime: value},
 			"resourceVersion": node.ResourceVersion,
@@ -181,13 +174,14 @@ func (dev *CambriconDevices) LockNode(n *corev1.Node, p *corev1.Pod) error {
 		if err != nil {
 			return fmt.Errorf("marshal node lock patch: %w", err)
 		}
+		// Record the lock before the patch: a lost response can still leave it applied.
+		st.owner, st.value = lockOwner(p), value
 		_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	st.owner, st.value = lockOwner(p), value
 	klog.InfoS("Node lock set", "node", n.Name, "pod", klog.KObj(p))
 	return nil
 }

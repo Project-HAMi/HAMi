@@ -755,3 +755,61 @@ func TestTakeAndDeletePodRejectsMismatchedIdentity(t *testing.T) {
 	_, stillCached := pm.GetPod(victim)
 	assert.True(t, stillCached, "the victim's reservation was dropped by a request naming another pod")
 }
+
+func TestUpdatePodDevice(t *testing.T) {
+	pm := NewPodManager()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "update-uid", Name: "update-pod", Namespace: "default"},
+	}
+	initialDevs := PodDevices{
+		"NVIDIA": PodSingleDevice{{{UUID: "gpu-0", Usedmem: 4096, Usedcores: 50}}},
+	}
+	updatedDevs := PodDevices{
+		"NVIDIA": PodSingleDevice{{{UUID: "gpu-0", Usedmem: 2048, Usedcores: 25}}},
+	}
+
+	old, ok := pm.UpdatePodDevice(pod, updatedDevs)
+	assert.False(t, ok)
+	assert.Nil(t, old)
+
+	pm.AddPod(pod, "node1", initialDevs)
+
+	old, ok = pm.UpdatePodDevice(pod, updatedDevs)
+	assert.True(t, ok)
+	assert.Equal(t, int64(4096), old["NVIDIA"][0][0].Usedmem)
+
+	pi, exists := pm.GetPod(pod)
+	assert.True(t, exists)
+	assert.True(t, pi.InitContainerResourceReleased)
+	assert.Equal(t, int64(2048), pi.Devices["NVIDIA"][0][0].Usedmem)
+	assert.Equal(t, int64(25), pi.Devices["NVIDIA"][0][0].Usedcores)
+}
+
+func TestListPodsInfoForNodes(t *testing.T) {
+	manager := NewPodManager()
+	podA := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", UID: "a"}}
+	podB := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", UID: "b"}}
+	alloc := PodDevices{"gpu": {{{UUID: "gpu-1", Usedmem: 10}}}}
+	require.True(t, manager.AddPodWithRawDevices(podA, "node-a", alloc, alloc))
+	require.True(t, manager.AddPod(podB, "node-b", alloc))
+
+	selected := []string{"node-a", "node-a"}
+	got := manager.ListPodsInfoForNodes(&selected)
+	require.Len(t, got, 1)
+	require.Equal(t, podA.UID, got[0].UID)
+	got[0].Devices["gpu"][0][0].Usedmem = 99
+	got[0].RawDevices["gpu"][0][0].Usedmem = 99
+	stored, ok := manager.GetPod(podA)
+	require.True(t, ok)
+	require.EqualValues(t, 10, stored.Devices["gpu"][0][0].Usedmem)
+	require.EqualValues(t, 10, stored.RawDevices["gpu"][0][0].Usedmem)
+	require.Len(t, manager.ListPodsInfoForNodes(nil), 2)
+	require.Empty(t, manager.ListPodsInfoForNodes(&[]string{}))
+	require.Empty(t, manager.ListPodsInfoForNodes(&[]string{"missing"}))
+
+	manager.AddPod(podA, "node-b", alloc)
+	require.Empty(t, manager.ListPodsInfoForNodes(&selected))
+	require.Len(t, manager.ListPodsInfoForNodes(&[]string{"node-b"}), 2)
+	manager.DelPod(podB)
+	require.Len(t, manager.ListPodsInfo(), 1)
+}

@@ -17,7 +17,6 @@ limitations under the License.
 package mthreads
 
 import (
-	"flag"
 	"fmt"
 	"math"
 	"slices"
@@ -64,10 +63,11 @@ const (
 	MemoryFactor = 512
 )
 
+// The resource names come from the device configuration; InitMthreadsDevice sets them.
 var (
-	MthreadsResourceCount  string
-	MthreadsResourceMemory string
-	MthreadsResourceCores  string
+	MthreadsResourceCount  = "mthreads.com/vgpu"
+	MthreadsResourceMemory = "mthreads.com/sgpu-memory"
+	MthreadsResourceCores  = "mthreads.com/sgpu-core"
 	legalMemoryslices      = buildLegalMemorySlices(defaultMemoryPerMthreadsGPU)
 )
 
@@ -153,12 +153,6 @@ func (dev *MthreadsDevices) CommonWord() string {
 	return MthreadsGPUCommonWord
 }
 
-func ParseConfig(fs *flag.FlagSet) {
-	fs.StringVar(&MthreadsResourceCount, "mthreads-name", "mthreads.com/vgpu", "mthreads resource count")
-	fs.StringVar(&MthreadsResourceMemory, "mthreads-memory", "mthreads.com/sgpu-memory", "mthreads memory resource")
-	fs.StringVar(&MthreadsResourceCores, "mthreads-cores", "mthreads.com/sgpu-core", "mthreads core resource")
-}
-
 func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	// Reject pods that mix whole-card and slice delivery: the whole-card
 	// resource is allocated by the vendor device plugin outside HAMi's
@@ -197,6 +191,12 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		count, ok = ctr.Resources.Requests[corev1.ResourceName(MthreadsResourceCount)]
 	}
 	if ok {
+		// An explicit zero count with no slice memory or cores asks for no
+		// device, which is how GenerateResourceRequests reads it too. Denying
+		// it would reject every pod that templates its count down to 0.
+		if count.Sign() == 0 && !hasSlice {
+			return true, nil
+		}
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", MthreadsResourceCount)
 		}
