@@ -30,6 +30,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
@@ -142,7 +143,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit(nil, 0),
 			"gang-c": gangNodeFit([]int{1}, 1),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil, nil)
 		assert.Empty(t, feasible, "each tier 1 domain only has room for one member")
 	})
 
@@ -152,7 +153,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit([]int{0, 1}, 2),
 			"gang-c": gangNodeFit([]int{0}, 1),
 		}
-		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil, nil)
 		assert.Contains(t, feasible, "gang-a")
 		assert.Contains(t, feasible, "gang-b")
 		assert.NotContains(t, feasible, "gang-c")
@@ -165,7 +166,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit([]int{0}, 1),
 			"gang-c": gangNodeFit(nil, 0),
 		}
-		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil, nil)
 		assert.Equal(t, map[string]struct{}{"gang-b": {}}, feasible,
 			"only the anchor that leaves member 1 a node can be feasible")
 		assert.Len(t, domains, 1)
@@ -177,7 +178,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit([]int{0}, 1),
 			"gang-c": gangNodeFit(nil, 0),
 		}
-		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil, nil)
 		assert.Empty(t, feasible, "member 0 cannot stand in for member 1 on both nodes")
 		assert.Empty(t, domains)
 	})
@@ -188,7 +189,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit([]int{1}, 1),
 			"gang-c": gangNodeFit(nil, 0),
 		}
-		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+		feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil, nil)
 		assert.Equal(t, map[string]struct{}{"gang-a": {}}, feasible)
 		assert.Len(t, domains, 1)
 	})
@@ -199,7 +200,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit(nil, 0),
 			"gang-c": gangNodeFit([]int{0, 1}, 2),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 2, 2, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 2, 2, nil, nil)
 		assert.Equal(t, map[string]struct{}{"gang-c": {}}, feasible)
 	})
 
@@ -209,7 +210,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit([]int{0, 1}, 2),
 			"gang-c": gangNodeFit([]int{0, 1}, 2),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 3, 2, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 3, 2, nil, nil)
 		assert.Len(t, feasible, 3)
 	})
 
@@ -219,7 +220,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit([]int{0}, 1),
 			"gang-c": gangNodeFit([]int{0}, 1),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, []string{"gang-a"}, 1, 1, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, []string{"gang-a"}, 1, 1, nil, nil)
 		assert.Equal(t, map[string]struct{}{"gang-b": {}}, feasible)
 	})
 
@@ -229,7 +230,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit(nil, 0),
 			"gang-c": gangNodeFit([]int{0}, 1),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, []string{"gang-a"}, 2, 1, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, []string{"gang-a"}, 2, 1, nil, nil)
 		assert.Empty(t, feasible, "gang-c is in another rack and the cap is rack level")
 	})
 
@@ -239,7 +240,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit(nil, 0),
 			"gang-c": gangNodeFit([]int{0}, 1),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, []string{"gang-a"}, 3, 1, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, []string{"gang-a"}, 3, 1, nil, nil)
 		assert.Equal(t, map[string]struct{}{"gang-c": {}}, feasible)
 	})
 
@@ -249,7 +250,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit(nil, 0),
 			"gang-c": gangNodeFit(nil, 0),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidateNodes("gang-a"), assignments, nil, 1, 2, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidateNodes("gang-a"), assignments, nil, 1, 2, nil, nil)
 		assert.Empty(t, feasible, "the node admits both members alone but has only one shared slot")
 	})
 
@@ -259,7 +260,7 @@ func TestTopologyGangFeasibleNodes(t *testing.T) {
 			"gang-b": gangNodeFit(nil, 0),
 			"gang-c": gangNodeFit(nil, 0),
 		}
-		feasible, _ := topologyGangFeasibleNodes(tree, candidateNodes("gang-a"), assignments, nil, 1, 2, nil)
+		feasible, _ := topologyGangFeasibleNodes(tree, candidateNodes("gang-a"), assignments, nil, 1, 2, nil, nil)
 		assert.Equal(t, map[string]struct{}{"gang-a": {}}, feasible,
 			"the pinned member occupies one of the node's two shared slots, not two")
 	})
@@ -442,7 +443,7 @@ func TestTopologyGangFeasibleNodesRetainsDomainAnchors(t *testing.T) {
 		"gang-a": gangNodeFit([]int{0}, 1),
 		"gang-b": gangNodeFit([]int{0, 1}, 1),
 	}
-	feasible, domainAnchors := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+	feasible, domainAnchors := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil, nil)
 	parent := tree.Chain("gang-a")[1].String()
 	assert.Equal(t, map[string]struct{}{"gang-a": {}}, feasible)
 	assert.Equal(t, []string{"gang-a"}, domainAnchors[parent])
@@ -666,6 +667,58 @@ func TestTopologyGangFilterRejectsInvalidSibling(t *testing.T) {
 	for _, nodeName := range []string{"node0", "node1"} {
 		assert.Equal(t, 1, common.ParseReason(failedNodes[nodeName])[common.GangTopologyNotFit])
 	}
+}
+
+func TestTopologyGangRemapDomainUsesSortedKeys(t *testing.T) {
+	index := map[string][]string{
+		"tier1/b": {"n1"},
+		"tier0/a": {"n1"},
+	}
+	got := topologyGangRemapDomain(index, []string{"n1"})
+	assert.Equal(t, "tier0/a", got)
+	assert.Equal(t, got, topologyGangRemapDomain(index, []string{"n1"}))
+}
+
+func TestTopologyGangNodeSetFitsRejectsInsufficientCPU(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("100m"),
+		}},
+	}
+	usage := &NodeUsage{Node: node}
+	cpuPod := func(name string) *corev1.Pod {
+		pod := topologyPod(nil, nil)
+		pod.Name = name
+		pod.UID = types.UID(name)
+		pod.Spec.Containers = []corev1.Container{{
+			Name: "c",
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("100m"),
+			}},
+		}}
+		return pod
+	}
+	members := []topologyGangMember{{pod: cpuPod("a")}, {pod: cpuPod("b")}}
+	scheduler := NewScheduler()
+	assert.True(t, scheduler.topologyGangNodeSetFits("n1", usage, members, []int{0}, nil))
+	assert.False(t, scheduler.topologyGangNodeSetFits("n1", usage, members, []int{0, 1}, nil))
+}
+
+func TestApplyRemoteFleetCarriesUsageOntoMatchingCard(t *testing.T) {
+	usage := &NodeUsage{Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+		{Device: &device.DeviceUsage{ID: "gpu-a/GPU-a", Type: "RemoteGPU", Totalmem: 80000}},
+		{Device: &device.DeviceUsage{ID: "local-0", Type: "NVIDIA"}},
+	}}}
+	fleet := map[string]remoteFleetUse{}
+	recordRemoteFleet(fleet, device.PodDevices{
+		"RemoteGPU": {[]device.ContainerDevice{{UUID: "gpu-a/GPU-a", Type: "RemoteGPU", Usedmem: 40000, Usedcores: 50}}},
+	})
+	applyRemoteFleet(usage, fleet)
+	assert.Equal(t, int64(40000), usage.Devices.DeviceLists[0].Device.Usedmem)
+	assert.Equal(t, int64(50), usage.Devices.DeviceLists[0].Device.Usedcores)
+	assert.Equal(t, int64(1), usage.Devices.DeviceLists[0].Device.Used)
+	assert.Equal(t, int64(0), usage.Devices.DeviceLists[1].Device.Usedmem)
 }
 
 // TestTopologyGangSearchNodesIncludesNominatedReservations ensures expanded

@@ -745,19 +745,20 @@ func (s *Scheduler) onDelPod(obj any) {
 
 	// Delete notifications can contain incomplete Pod objects. The cached
 	// allocation, keyed by the immutable UID, is the cleanup source of truth.
-	_, tracked := s.podManager.GetPod(pod)
 	s.clearAllocateTimeout(pod)
 	s.clearFilterFailure(pod)
-	s.removePodAllocation(pod)
-	// Pending gang siblings may never have entered podManager. Skip the lock
-	// unless this Pod is actually a hard-gang member.
-	if !tracked {
+	// A pending gang sibling may never have entered podManager. Reconcile
+	// that case before taking allocLock, and skip the lock entirely when the
+	// deleted Pod is not a hard gang.
+	if _, tracked := s.podManager.GetPod(pod); !tracked {
 		if _, _, hard := topologyHardGangLease(pod); hard {
 			s.allocLock.Lock()
 			s.reconcileTopologyGangLease(pod)
 			s.allocLock.Unlock()
 		}
+		return
 	}
+	s.removePodAllocation(pod)
 }
 
 // removePodAllocation drops a pod's cached allocation and its quota usage.
@@ -785,6 +786,31 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 		}
 		s.reconcileTopologyGangLease(cached)
 	}
+}
+
+// rollbackTopologyGangAdmission drops the Domain Lease admission recorded for
+// pod when Filter fails after claiming, for example when the annotation patch
+// fails. The podManager reservation is removed by the caller first. A shared
+// unconfirmed claim stays while another admitted sibling still has to bind,
+// and a sticky claim from an earlier bind is left in place.
+// Caller must hold allocLock.
+func (s *Scheduler) rollbackTopologyGangAdmission(pod *corev1.Pod) {
+	if s == nil || pod == nil || s.topologyDomainLease == nil {
+		return
+	}
+	group, _, hard := topologyHardGangLease(pod)
+	if !hard || s.topologyGangLeaseAdmitted[pod.UID] != group {
+		return
+	}
+	delete(s.topologyGangLeaseAdmitted, pod.UID)
+	if s.topologyGangHasOutstandingAdmission(pod, group) {
+		return
+	}
+	bound, reserved, _ := s.topologyGangMemberCounts(pod, group)
+	if bound > 0 || reserved > 0 {
+		return
+	}
+	s.topologyDomainLease.ReleaseUnconfirmed(group)
 }
 
 // reconcileTopologyGangLease drops Domain Lease claims when a gang can no
@@ -2269,13 +2295,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	}
 	if len((*nodeScores).NodeList) == 0 {
 		klog.V(4).InfoS("No available nodes meet the required scores", "pod", pod.Name)
-		if group, _, hard := topologyHardGangLease(pod); hard {
-			delete(s.topologyGangLeaseAdmitted, pod.UID)
-			if !s.topologyGangHasOutstandingAdmission(pod, group) {
-				s.topologyDomainLease.ReleaseUnconfirmed(group)
-				s.clearTopologyGangLeaseAdmitted(group)
-			}
-		}
+		s.rollbackTopologyGangAdmission(pod)
 		if hasRGPU && requestsDevice(resourceReqs, remotegpu.RemoteGPUCommonWord) {
 			rgpu.WaitForFleet(pod, fleetRev)
 		}
@@ -2330,18 +2350,10 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 				s.quotaManager.RmUsage(pod, effectiveDevices)
 			}
 			s.podManager.DelPod(pod)
-			// Filter claimed a Domain Lease before patching; roll the admission
-			// back so a failed patch does not block peer gangs for the TTL.
-			if group, _, hard := topologyHardGangLease(pod); hard {
-				delete(s.topologyGangLeaseAdmitted, pod.UID)
-				if !s.topologyGangHasOutstandingAdmission(pod, group) {
-					s.topologyDomainLease.ReleaseUnconfirmed(group)
-					s.clearTopologyGangLeaseAdmitted(group)
-				}
-			}
 			if hasRGPU {
 				_ = rgpu.ReleaseNodeLock(nil, pod)
 			}
+			s.rollbackTopologyGangAdmission(pod)
 			return nil, err
 		}
 		s.recordFilterWrite(pod.UID, annotations)

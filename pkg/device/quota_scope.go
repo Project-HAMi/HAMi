@@ -353,7 +353,9 @@ func (q *QuotaManager) fitScopedLocked(pod *corev1.Pod, memName, coreName string
 		if !sq.matches(scopes) {
 			continue
 		}
-		if (memName != "" && !sq.fits(memName, memreq)) || (coreName != "" && !sq.fits(coreName, coresreq)) {
+		extraMem := q.hypotheticalScoped(pod.Namespace, sq, memName)
+		extraCore := q.hypotheticalScoped(pod.Namespace, sq, coreName)
+		if (memName != "" && !sq.fits(memName, extraMem+memreq)) || (coreName != "" && !sq.fits(coreName, extraCore+coresreq)) {
 			klog.V(4).InfoS("scoped quota not fitted", "namespace", pod.Namespace, "quotaName", name,
 				"limits", sq.limits, "used", sq.used, "memreq", memreq, "coresreq", coresreq)
 			return false

@@ -22,6 +22,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -407,7 +409,7 @@ func TestTopologyGangFeasibleNodesHonorsReservedCapacity(t *testing.T) {
 		"gang-c": gangNodeFit([]int{0, 1}, 2),
 	}
 
-	feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil)
+	feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, nil, nil)
 	require.NotEmpty(t, feasible)
 	require.NotEmpty(t, domains)
 
@@ -417,16 +419,16 @@ func TestTopologyGangFeasibleNodesHonorsReservedCapacity(t *testing.T) {
 	for domain := range domains {
 		reserved[domain] = 2
 	}
-	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, reserved)
+	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 2, reserved, nil)
 	assert.Empty(t, feasible, "foreign reserved slots must make the domain look full")
 
 	t.Run("exact-key tier0 reservation", func(t *testing.T) {
 		tier0 := candidateNodes("gang-a")
 		fit := map[string]topologyGangNodeFit{"gang-a": gangNodeFit([]int{0, 1}, 2)}
-		ok, domains := topologyGangFeasibleNodes(tree, tier0, fit, nil, 0, 2, nil)
+		ok, domains := topologyGangFeasibleNodes(tree, tier0, fit, nil, 0, 2, nil, nil)
 		require.NotEmpty(t, ok)
 		require.Contains(t, domains, tree.Chain("gang-a")[0].String())
-		blocked, _ := topologyGangFeasibleNodes(tree, tier0, fit, nil, 0, 2, map[string]int{tree.Chain("gang-a")[0].String(): 2})
+		blocked, _ := topologyGangFeasibleNodes(tree, tier0, fit, nil, 0, 2, map[string]int{tree.Chain("gang-a")[0].String(): 2}, nil)
 		assert.Empty(t, blocked, "exact-key reservation on the node domain must reject")
 	})
 }
@@ -442,7 +444,7 @@ func TestTopologyGangFeasibleNodesBlocksRelatedForeignClaim(t *testing.T) {
 		"gang-b": gangNodeFit([]int{0, 1, 2}, 2),
 	}
 	reserved := map[string]int{tree.Chain("gang-a")[0].String(): 1}
-	feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 3, reserved)
+	feasible, domains := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 3, reserved, nil)
 	assert.Empty(t, feasible, "parent domain must not admit over a child reservation")
 	assert.Empty(t, domains)
 }
@@ -470,13 +472,68 @@ func TestTopologyGangFeasibleNodesUsesAdmitUpperBound(t *testing.T) {
 		return used <= 100
 	}
 
-	feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 5, nil, verify)
+	feasible, _ := topologyGangFeasibleNodes(tree, candidates, assignments, nil, 1, 5, nil, nil, verify)
 	assert.Len(t, feasible, 2, "greedy capacity 4 must not drop a domain the search can place")
 
 	assignmentsReject := map[string]topologyGangNodeFit{
 		"gang-a": gangNodeFit([]int{0, 1, 2, 3}, 2),
 		"gang-b": gangNodeFit([]int{0, 1, 2, 3}, 2),
 	}
-	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignmentsReject, nil, 1, 5, nil, verify)
+	feasible, _ = topologyGangFeasibleNodes(tree, candidates, assignmentsReject, nil, 1, 5, nil, nil, verify)
 	assert.Empty(t, feasible, "a member admitted nowhere must still reject the domain")
+}
+
+func hardGangPod(name string) *corev1.Pod {
+	pod := topologyPod(map[string]string{
+		util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+		util.TopologyHighestTierAnnotationKey: "1",
+		util.TopologyGangSizeAnnotationKey:    "2",
+	}, map[string]string{"job-name": "train"})
+	pod.Name = name
+	pod.UID = types.UID(name)
+	return pod
+}
+
+func TestOnDelPodReleasesUntrackedHardGang(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	pending := hardGangPod("pending")
+	group := topologyGroupKey(pending)
+	domain := scheduler.topologySnapshot().tree.Chain("gang-a")[1].String()
+	require.True(t, scheduler.topologyDomainLease.TryClaim(domain, group, 2, nil, []string{"gang-a", "gang-b"}))
+	scheduler.topologyDomainLease.Confirm(group)
+	scheduler.recordTopologyGangBound("bound-uid", group)
+
+	scheduler.onDelPod(pending)
+
+	assert.Empty(t, scheduler.topologyDomainLease.OwnedDomains(group),
+		"deleting the untracked pending member must drop the claim the bound sibling can no longer complete")
+}
+
+func TestRollbackTopologyGangAdmission(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	task := hardGangPod("task")
+	group := topologyGroupKey(task)
+	domain := scheduler.topologySnapshot().tree.Chain("gang-a")[1].String()
+	require.True(t, scheduler.topologyDomainLease.TryClaim(domain, group, 2, nil, []string{"gang-a", "gang-b"}))
+	scheduler.markTopologyGangLeaseAdmitted(task.UID, group)
+
+	t.Run("lone unconfirmed claim is released", func(t *testing.T) {
+		scheduler.allocLock.Lock()
+		scheduler.rollbackTopologyGangAdmission(task)
+		scheduler.allocLock.Unlock()
+		assert.Empty(t, scheduler.topologyDomainLease.OwnedDomains(group))
+		_, still := scheduler.topologyGangLeaseAdmitted[task.UID]
+		assert.False(t, still)
+	})
+
+	t.Run("admitted sibling keeps the shared claim", func(t *testing.T) {
+		require.True(t, scheduler.topologyDomainLease.TryClaim(domain, group, 2, nil, []string{"gang-a", "gang-b"}))
+		sibling := hardGangPod("sibling")
+		require.True(t, scheduler.podManager.AddPod(sibling, "gang-a", nil))
+		scheduler.markTopologyGangLeaseAdmitted(task.UID, group)
+		scheduler.allocLock.Lock()
+		scheduler.rollbackTopologyGangAdmission(task)
+		scheduler.allocLock.Unlock()
+		assert.Equal(t, []string{domain}, scheduler.topologyDomainLease.OwnedDomains(group))
+	})
 }

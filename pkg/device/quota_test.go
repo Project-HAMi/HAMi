@@ -134,6 +134,37 @@ func TestNewQuotaManagerSingleton(t *testing.T) {
 	}
 }
 
+func TestHypotheticalQuotaIsIsolatedToTheCaller(t *testing.T) {
+	initTest()
+	qm := NewQuotaManager()
+	ns := "hypo-ns"
+	memName := "nvidia.com/gpumem"
+	qm.Quotas[ns] = &DeviceQuota{
+		memName: &Quota{Used: 0, Limit: 100, LimitSet: true},
+	}
+	t.Cleanup(func() { delete(qm.Quotas, ns) })
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, UID: "hypo-pod"}}
+
+	qm.OpenHypothetical()
+	t.Cleanup(qm.CloseHypothetical)
+	qm.AddHypothetical(pod, PodDevices{"NVIDIA": {{{Usedmem: 60}}}})
+
+	if qm.FitQuota(ns, 50, 0, "NVIDIA") {
+		t.Fatal("caller must see hypothetical usage")
+	}
+	seen := make(chan bool, 1)
+	go func() {
+		seen <- qm.FitQuota(ns, 50, 0, "NVIDIA")
+	}()
+	if !<-seen {
+		t.Fatal("another goroutine must keep reading live usage")
+	}
+	qm.CloseHypothetical()
+	if !qm.FitQuota(ns, 50, 0, "NVIDIA") {
+		t.Fatal("closing the session must drop hypothetical usage")
+	}
+}
+
 func TestFitQuota(t *testing.T) {
 	initTest()
 	qm := NewQuotaManager()
