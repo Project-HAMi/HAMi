@@ -213,6 +213,7 @@ These come from `cmd/vGPUmonitor/metrics.go` and should be treated separately:
 - `hami_vgpu_memory_context_bytes` — memory context size
 - `hami_vgpu_memory_module_bytes` — memory module size
 - `hami_vgpu_memory_buffer_bytes` — memory buffer size
+- `hami_vgpu_memory_limit_refusals_total` — allocations refused by the vGPU memory limit (HAMi-core 1.3 and later)
 
 **MIG runtime identity**
 - `hami_mig_device_info` — MIG runtime identity per container
@@ -788,6 +789,7 @@ If the user asks in English, answer in English.
 | `hami_vgpu_memory_context_bytes` | Memory context size from vGPU monitor | runtime/container |
 | `hami_vgpu_memory_module_bytes` | Memory module size from vGPU monitor | runtime/container |
 | `hami_vgpu_memory_buffer_bytes` | Memory buffer size from vGPU monitor | runtime/container |
+| `hami_vgpu_memory_limit_refusals_total` | Allocations refused by the vGPU memory limit, from vGPU monitor (HAMi-core 1.3 and later) | runtime/container |
 | `hami_mig_device_info` / `MigInfo` | MIG runtime identity per container from vGPU monitor | runtime/container |
 | `hami_scheduler_is_leader` | 1 when this scheduler instance is the active leader, 0 otherwise | scheduler |
 | `hami_scheduler_cache_synced` | 1 when the internal node/device cache is fully synced, 0 otherwise | scheduler |
