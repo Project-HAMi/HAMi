@@ -8,7 +8,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[?(@.name == "vgpu-scheduler-extender")].lifecycle.preStop.exec.command
-          value: ["sleep", "10"]
+          value: ["sleep", "20"]
         template: scheduler/deployment.yaml
 
   - it: waits with leader election off
@@ -17,7 +17,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[?(@.name == "vgpu-scheduler-extender")].lifecycle.preStop.exec.command
-          value: ["sleep", "10"]
+          value: ["sleep", "20"]
         template: scheduler/deployment.yaml
 
   - it: waits with the admission webhook off
@@ -26,7 +26,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[?(@.name == "vgpu-scheduler-extender")].lifecycle.preStop.exec.command
-          value: ["sleep", "10"]
+          value: ["sleep", "20"]
         template: scheduler/deployment.yaml
 
   - it: leaves the kube-scheduler container without a preStop hook

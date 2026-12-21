@@ -107,7 +107,7 @@ spec:
           lifecycle:
             preStop:
               exec:
-                command: ["sleep", "10"]
+                command: ["sleep", "20"]
           env:
             - name: POD_NAME
               valueFrom:
