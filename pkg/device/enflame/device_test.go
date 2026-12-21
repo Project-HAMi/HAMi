@@ -18,6 +18,7 @@ package enflame
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"math"
 	"strings"
@@ -730,6 +731,59 @@ func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
 			} else {
 				assert.Equal(t, req.Nums, int64(0))
 			}
+		})
+	}
+}
+
+func Test_GenerateResourceRequests_InvalidDRSAndMemoryFailClosed(t *testing.T) {
+	dev := InitEnflameDevice(EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu",
+		ResourceNameMemory: "enflame.com/gcu-memory",
+		ResourceNameCore:   "enflame.com/gcu-core",
+	})
+
+	tests := []struct {
+		name   string
+		limits corev1.ResourceList
+	}{
+		{
+			name: "negative drs-gcu count",
+			limits: corev1.ResourceList{
+				"enflame.com/drs-gcu": resource.MustParse("-1"),
+			},
+		},
+		{
+			name: "negative gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("-1"),
+			},
+		},
+		{
+			name: "fractional gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("500m"),
+			},
+		},
+		{
+			name: "int64-overflow gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("10Ei"),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "worker",
+				Resources: corev1.ResourceRequirements{
+					Limits: tt.limits,
+				},
+			}
+			req, err := dev.GenerateResourceRequests(ctr)
+			var invalidErr *device.ErrInvalidDeviceRequest
+			assert.Assert(t, errors.As(err, &invalidErr), "expected ErrInvalidDeviceRequest, got %v", err)
+			assert.Equal(t, req.Nums, int64(0))
 		})
 	}
 }
