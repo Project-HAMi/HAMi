@@ -247,7 +247,7 @@ func TestMPSV3SMRemainderCanOnlyBeClaimedOnce(t *testing.T) {
 	dev := &device.DeviceUsage{ID: "GPU-a", Mode: MpsV3Mode, CustomInfo: map[string]any{
 		MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{SMs: 188, Chunk: 8},
 	}}
-	set := device.PodSingleDevice{{{UUID: dev.ID}}}
+	set := device.PodSingleDevice{{{UUID: dev.ID, Usedcores: 7}}}
 	prior := device.PodDevices{NvidiaGPUDevice: set}
 
 	_, ok := mpsV3Fits(request, dev, 1, nil, 0, &prior)
@@ -257,9 +257,57 @@ func TestMPSV3SMRemainderCanOnlyBeClaimedOnce(t *testing.T) {
 	require.False(t, ok, "an existing Pod already claims the remainder")
 
 	previous.Annotations[MPSV3SMCountAnnotation] = "16"
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.False(t, ok, "the recorded 12-SM partition still uses the remainder")
+
+	set[0][0].Usedcores = 9 // A 16-SM partition.
+	previous.Annotations[MPSV3SMCountAnnotation] = "12"
 	charge, ok := mpsV3Fits(request, dev, 1, nil, 0, nil)
-	require.True(t, ok, "the existing partition uses whole chunks")
+	require.True(t, ok, "the recorded 16-SM partition uses whole chunks")
 	require.EqualValues(t, 7, charge)
+
+	set[0][0] = device.ContainerDevice{UUID: "GPU-b", Usedcores: 7}
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.True(t, ok, "the 12-SM partition is on another GPU")
+}
+
+// On 218 SMs in 8-SM chunks, 24 and 26 SMs are both charged 12.
+func TestMPSV3SMRemainderWithSharedCharge(t *testing.T) {
+	request := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "26"}}}
+	previous := request.DeepCopy()
+	dev := &device.DeviceUsage{ID: "GPU-a", Mode: MpsV3Mode, CustomInfo: map[string]any{
+		MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{SMs: 218, Chunk: 8},
+	}}
+	set := device.PodDevices{NvidiaGPUDevice: device.PodSingleDevice{{{UUID: dev.ID, Usedcores: 12}}}}
+	dev.PodInfos = []*device.PodInfo{{Pod: previous, Devices: set, RawDevices: set}}
+
+	previous.Annotations[MPSV3SMCountAnnotation] = "24"
+	_, ok := mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.True(t, ok, "the annotation matches the charge of a 24-SM partition")
+
+	previous.Annotations[MPSV3SMCountAnnotation] = "26"
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.False(t, ok, "the annotation matches the charge of a 26-SM partition")
+
+	previous.Annotations[MPSV3SMCountAnnotation] = "16"
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.False(t, ok, "the charge alone cannot rule out the remainder")
+}
+
+// wholeChunksOnly must agree with a search over every partition size.
+func TestMPSV3WholeChunksOnly(t *testing.T) {
+	for _, g := range []MPSV3Geometry{{SMs: 34, Chunk: 2}, {SMs: 72, Chunk: 2}, {SMs: 188, Chunk: 8}, {SMs: 205, Chunk: 2}, {SMs: 218, Chunk: 8}} {
+		whole := map[int64]bool{}
+		for sms := int64(1); sms <= g.SMs; sms++ {
+			if charge, err := g.Percent(sms); err == nil {
+				w, seen := whole[charge]
+				whole[charge] = (w || !seen) && sms%g.Chunk == 0
+			}
+		}
+		for charge := int64(-1); charge <= 101; charge++ {
+			require.Equal(t, whole[charge], g.wholeChunksOnly(charge), "%+v charged %d", g, charge)
+		}
+	}
 }
 
 func TestMPSV3RegistrationPreservesSchedulingMetadata(t *testing.T) {

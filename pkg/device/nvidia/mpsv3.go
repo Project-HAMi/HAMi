@@ -213,6 +213,32 @@ func (g MPSV3Geometry) reservedSMs(percent int64) int64 {
 	return largest
 }
 
+// wholeChunksOnly reports whether some partition is charged percent and every
+// such partition uses whole chunks. One charge can match a whole-chunk size and
+// a size that takes the remainder. g must be valid for Partition.
+func (g MPSV3Geometry) wholeChunksOnly(percent int64) bool {
+	sms := g.reservedSMs(percent)
+	if p, err := g.Percent(sms); err != nil || p != percent || sms%g.Chunk != 0 {
+		return false
+	}
+	if rem := g.SMs % g.Chunk; rem != 0 {
+		p, err := g.Percent(sms - g.Chunk + rem)
+		return err != nil || p != percent
+	}
+	return true
+}
+
+// takesRemainder reports whether a partition charged percent may take the
+// remainder. A placed pod's SM annotation can change, so sms is used only when
+// its charge is percent. g must be valid for Partition.
+func (g MPSV3Geometry) takesRemainder(sms, percent int64) bool {
+	if p, err := g.Percent(sms); err == nil && p == percent {
+		_, remainder, _ := g.Partition(sms)
+		return remainder
+	}
+	return !g.wholeChunksOnly(percent)
+}
+
 func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	var g MPSV3Geometry
 	data, err := json.Marshal(info[MPSV3GeometryKey])
@@ -272,10 +298,13 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 			}
 			for _, p := range dev.PodInfos {
 				otherSMs, _ := MPSV3RequestedSMs(p.Annotations)
-				_, otherRemainder, _ := g.Partition(otherSMs)
-				sets, err := mpsV3PodGPUSet(p)
-				if err != nil || (otherRemainder && mpsV3GPUSetsContain(sets, dev.ID)) {
-					return 0, false
+				sets, _ := mpsV3PodGPUSet(p)
+				for _, set := range sets {
+					for _, d := range set {
+						if d.UUID == dev.ID && g.takesRemainder(otherSMs, d.Usedcores) {
+							return 0, false
+						}
+					}
 				}
 			}
 		}
