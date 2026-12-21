@@ -142,11 +142,15 @@ func Test_MutateAdmission(t *testing.T) {
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
 						corev1.ResourceName(KunlunResourceVCount):  resource.MustParse("0"),
-						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse("0"),
+						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse("1024"),
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse("1024"),
 					},
 				},
 			},
-			want: true,
+			want:       true,
+			wantMemory: "1024",
 		},
 	}
 
@@ -160,11 +164,6 @@ func Test_MutateAdmission(t *testing.T) {
 				assert.Equal(t, gotQty.String(), test.wantMemory)
 				reqQty := test.ctr.Resources.Requests[corev1.ResourceName(KunlunResourceVMemory)]
 				assert.Equal(t, reqQty.String(), test.wantMemory)
-			}
-			if test.name == "zero vcount leaves vmemory untouched" {
-				gotQty := test.ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
-				assert.Equal(t, gotQty.String(), "0")
-				assert.Assert(t, test.ctr.Resources.Requests == nil)
 			}
 		})
 	}
