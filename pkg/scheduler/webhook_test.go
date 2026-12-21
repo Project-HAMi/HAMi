@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -2062,6 +2063,115 @@ func TestUnrelatedUpdateAllowed(t *testing.T) {
 	if len(resp.Patches) > 0 {
 		t.Errorf("the update was patched: %v", resp.Patches)
 	}
+}
+
+// mpsV3Fits checks new pods against the MPS v3 request of the pods on a GPU,
+// and the device plugin allocates from it, so it cannot change once a pod is placed.
+func TestMPSV3RequestUpdateDenied(t *testing.T) {
+	initHAMiScheduler(t)
+	request := map[string]string{
+		nvidia.MPSV3ComputeModeAnnotation: nvidia.MPSV3NamespaceCap,
+		nvidia.MPSV3SMCountAnnotation:     "16",
+		nvidia.MPSV3SMShareableAnnotation: "true",
+		nvidia.MPSV3SMMaxChunksAnnotation: "4",
+	}
+	placed := func(annotations map[string]string) *corev1.Pod {
+		pod := scheduledGPUPod("hami-scheduler", maps.Clone(annotations))
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		pod.Annotations[util.AssignedNodeAnnotations] = "node-1"
+		return pod
+	}
+	withoutRequest := func(pod *corev1.Pod) *corev1.Pod {
+		pod = pod.DeepCopy()
+		for _, key := range nvidia.MPSV3RequestAnnotations {
+			delete(pod.Annotations, key)
+		}
+		return pod
+	}
+	for key := range request {
+		changed := maps.Clone(request)
+		changed[key] = "other"
+		removed := maps.Clone(request)
+		delete(removed, key)
+		for name, update := range map[string]struct{ before, after map[string]string }{
+			"added":       {nil, map[string]string{key: request[key]}},
+			"added empty": {nil, map[string]string{key: ""}},
+			"changed":     {request, changed},
+			"removed":     {request, removed},
+		} {
+			t.Run(key+"/"+name, func(t *testing.T) {
+				resp := updatePod(t, placed(update.before), placed(update.after), "kubernetes-admin")
+				if resp.Allowed {
+					t.Fatal("the MPS v3 request changed after the pod was placed")
+				}
+				if !strings.Contains(resp.Result.Message, key) {
+					t.Errorf("denial %q does not name %s", resp.Result.Message, key)
+				}
+			})
+		}
+	}
+
+	t.Run("the SM count of a pending pod may be fixed", func(t *testing.T) {
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{nvidia.MPSV3SMCountAnnotation: "abc"})
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{nvidia.MPSV3SMCountAnnotation: "16"})
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("fixing the SM count of a pending pod denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("other annotations may change", func(t *testing.T) {
+		after := maps.Clone(request)
+		after["team.example.com/owner"] = "team-c"
+		if resp := updatePod(t, placed(request), placed(after), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("an unrelated annotation change was denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("a pod without a GPU may change them", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.Containers[0].Resources.Limits = nil
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update of a pod without a GPU denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("a pod of another scheduler may change them", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.SchedulerName = "different-scheduler"
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update of a pod of another scheduler denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("a GPU in an init container", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.InitContainers = []corev1.Container{*oldPod.Spec.Containers[0].DeepCopy()}
+		oldPod.Spec.InitContainers[0].Name = "init"
+		oldPod.Spec.Containers[0].Resources.Limits = nil
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); resp.Allowed {
+			t.Fatal("the MPS v3 request of a pod with a GPU in an init container changed")
+		}
+	})
+
+	t.Run("a pod with a zero GPU count may change them", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"hami.io/gpu": resource.MustParse("0")}
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update of a pod with a zero GPU count denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("without the NVIDIA backend they may change", func(t *testing.T) {
+		previous := device.DevicesMap
+		device.DevicesMap = map[string]device.Devices{}
+		t.Cleanup(func() { device.DevicesMap = previous })
+		oldPod := placed(request)
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update without the NVIDIA backend denied: %v", resp.Result)
+		}
+	})
 }
 
 func TestRemoteGPUInvalidServerSelectorDeniedAtAdmission(t *testing.T) {
