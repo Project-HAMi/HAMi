@@ -452,12 +452,12 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	s.podManager.UpdatePod(newPod)
 	// Scope fields such as activeDeadlineSeconds can change on a running pod.
 	s.quotaManager.RefreshPodScopes(newPod)
 	if s.syncNodeLocked(newPod, pi, assignedNodeName) {
 		return
 	}
+	s.podManager.UpdatePod(newPod)
 
 	s.syncAllocationLocked(oldObj, newPod)
 }
@@ -2430,12 +2430,24 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	rawDevices := m.Devices
 	effectiveDevices := device.CollapseInitContainerUsage(pod, rawDevices)
 	if args.Nodes == nil {
-		added := s.podManager.AddPodWithRawDevices(pod, m.NodeID, effectiveDevices, rawDevices)
+		// Cache a copy with the newly written annotations so usage checks run
+		// before the informer catches up see the pod's current reservations.
+		cachedPod := pod.DeepCopy()
+		if cachedPod.Annotations == nil {
+			cachedPod.Annotations = make(map[string]string, len(annotations))
+		}
+		delete(cachedPod.Annotations, nvidia.MigAllocationsAnnotation)
+		maps.Copy(cachedPod.Annotations, annotations)
+		added := s.podManager.AddPodWithRawDevices(cachedPod, m.NodeID, effectiveDevices, rawDevices)
 		if added {
 			s.quotaManager.AddUsage(pod, effectiveDevices) // use collapsed
 		}
 		s.podManager.SetTraceparent(pod, annotations[tracing.TraceparentAnnotation])
-		err = util.PatchPodAnnotations(pod, annotations)
+		var deleteAnnotations []string
+		if _, hasMig := annotations[nvidia.MigAllocationsAnnotation]; !hasMig {
+			deleteAnnotations = append(deleteAnnotations, nvidia.MigAllocationsAnnotation)
+		}
+		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
 		if err != nil {
 			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonAnnotationPatch)
 			tracing.SetFailure(span, string(metrics.FailureReasonAnnotationPatch), err.Error())
