@@ -27,10 +27,9 @@ import (
 )
 
 const (
-	// defaultTopologyDomainLeaseTTL is how long an unconfirmed domain claim
-	// lasts when a gang has filtered but has not yet bound a member. Claims
-	// that survive at least one Bind become sticky and are only cleared by
-	// Release once the gang is fully placed or abandoned.
+	// defaultTopologyDomainLeaseTTL is how long a domain claim lasts after the
+	// gang last made progress. Every Filter that fits and every Bind renews it,
+	// so a gang that cannot be completed stops blocking the domain.
 	defaultTopologyDomainLeaseTTL = 5 * time.Minute
 )
 
@@ -44,8 +43,7 @@ type topologyDomainClaim struct {
 	remaining int
 	expireAt  time.Time
 	// sticky marks a claim that has survived at least one successful Bind.
-	// Sticky claims are not dropped by TTL GC so an unfinished admitted gang
-	// cannot lose its reserved slots to another gang.
+	// ReleaseUnconfirmed keeps sticky claims for the members still to come.
 	sticky bool
 	// nodes are the nodes this claim protected when it was created. They keep
 	// overlap checks correct across topology rebuilds that rename domain keys.
@@ -156,9 +154,7 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 		if len(storedNodes) > 0 {
 			existing.nodes = storedNodes
 		}
-		if !existing.sticky {
-			existing.expireAt = s.now().Add(s.ttl)
-		}
+		existing.expireAt = s.now().Add(s.ttl)
 		return true
 	}
 	s.claims[domainKey] = &topologyDomainClaim{
@@ -172,8 +168,8 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 	return true
 }
 
-// ProtectBind verifies gangKey still owns a live claim and extends unconfirmed
-// TTLs so Bind cannot race with garbage collection. Stale admissions must
+// ProtectBind verifies gangKey still owns a live claim and extends its TTL
+// so Bind cannot race with garbage collection. Stale admissions must
 // re-Filter.
 func (s *topologyDomainLeaseStore) ProtectBind(gangKey string) bool {
 	if s == nil || gangKey == "" {
@@ -188,9 +184,7 @@ func (s *topologyDomainLeaseStore) ProtectBind(gangKey string) bool {
 			continue
 		}
 		found = true
-		if !claim.sticky {
-			claim.expireAt = s.now().Add(s.ttl)
-		}
+		claim.expireAt = s.now().Add(s.ttl)
 	}
 	return found
 }
@@ -226,6 +220,7 @@ func (s *topologyDomainLeaseStore) Confirm(gangKey string) {
 			continue
 		}
 		claim.sticky = true
+		claim.expireAt = s.now().Add(s.ttl)
 		klog.V(4).InfoS("Topology domain lease confirmed", "domain", domain, "group", gangKey, "remaining", claim.remaining)
 	}
 }
@@ -318,10 +313,10 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 				claim.nodes = append([]string(nil), currentNodes...)
 				continue
 			}
-			if !topologyGangSameNodes(claim.nodes, currentNodes) {
-				// Key survived but membership changed (for example one node
-				// moved to another switch). Keep only admissions whose domain
-				// still covers the same nodes.
+			if !topologyGangCoversNodes(currentNodes, claim.nodes) {
+				// Key survived but lost a node (for example one node moved
+				// to another switch). A node that only joined keeps the
+				// claim, or another gang could take its slots.
 				delete(s.claims, domain)
 				klog.V(4).InfoS("Topology domain lease dropped after membership change",
 					"domain", domain, "group", claim.gangKey)
@@ -357,9 +352,6 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 func (s *topologyDomainLeaseStore) gcLocked() {
 	now := s.now()
 	for domain, claim := range s.claims {
-		if claim.sticky {
-			continue
-		}
 		if !claim.expireAt.After(now) {
 			delete(s.claims, domain)
 			klog.V(4).InfoS("Topology domain lease expired", "domain", domain, "group", claim.gangKey)

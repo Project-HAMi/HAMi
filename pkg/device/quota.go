@@ -18,7 +18,6 @@ package device
 
 import (
 	"math"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,20 +51,19 @@ type QuotaManager struct {
 	// count the pods it matches: namespace -> pod -> usage.
 	podUsages map[string]map[string]*podUsage
 	mutex     sync.RWMutex
-	// hypoMu guards hypothetical gang-simulation usage. hypoN is non-zero
-	// only while some goroutine has a session open, so Fit skips the
-	// goroutine lookup on the live scheduling path.
-	hypoMu    sync.Mutex
-	hypoN     atomic.Int32
-	hypoByGID map[int64]*hypotheticalSession
+	// hypothetical maps a simulated Pod to the usage its gang has booked so
+	// far. hypoN keeps the lookup off the live scheduling path.
+	hypothetical sync.Map
+	hypoN        atomic.Int32
 }
 
-// hypotheticalSession is one goroutine's gang-simulation quota. Other
-// goroutines keep reading live usage, so a simulation cannot make a
-// concurrent admission fail a quota check it would otherwise pass.
-type hypotheticalSession struct {
+// HypotheticalUsage is the quota one gang simulation has booked. Only the Pods
+// it was opened for see it, so a concurrent admission keeps reading live usage.
+type HypotheticalUsage struct {
+	quota  *QuotaManager
+	pods   []*corev1.Pod
 	nsUsed map[string]map[string]int64
-	pods   map[string]map[string]*podUsage
+	usages map[string]map[string]*podUsage
 }
 
 var localCache QuotaManager
@@ -143,159 +141,103 @@ func (q *QuotaManager) FitQuotaForPod(pod *corev1.Pod, memreq int64, coresreq in
 	resourceNames := devs.GetResourceNames()
 	q.mutex.RLock()
 	defer q.mutex.RUnlock()
-	return q.fitQuotaLocked(pod.Namespace, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq) &&
+	return q.fitQuotaLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq) &&
 		q.fitScopedLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq)
 }
 
 // fitQuotaLocked requires q.mutex to be held for reading.
-func (q *QuotaManager) fitQuotaLocked(ns, memResourceName, coreResourceName string, memreq, coresreq int64) bool {
-	extraMem := q.hypotheticalUsage(ns, memResourceName)
-	extraCore := q.hypotheticalUsage(ns, coreResourceName)
-	dq := q.Quotas[ns]
+func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreResourceName string, memreq, coresreq int64) bool {
+	dq := q.Quotas[pod.Namespace]
 	if dq == nil {
 		return true
 	}
+	hypo := q.hypotheticalFor(pod)
+	memreq += hypo.used(pod.Namespace, memResourceName)
+	coresreq += hypo.used(pod.Namespace, coreResourceName)
 	memQuota, ok := (*dq)[memResourceName]
 	if ok {
 		klog.V(4).InfoS("resourceMem quota judging", "quota limit", memQuota.Limit, "used", memQuota.Used, "alloc", memreq)
-		if memQuota.LimitSet && memQuota.Used+extraMem+memreq > memQuota.Limit {
+		if memQuota.LimitSet && memQuota.Used+memreq > memQuota.Limit {
 			klog.V(4).InfoS("resourceMem quota not fitted", "limit", memQuota.Limit, "used", memQuota.Used, "alloc", memreq)
 			return false
 		}
 	}
 	coreQuota, ok := (*dq)[coreResourceName]
-	if ok && coreQuota.LimitSet && coreQuota.Used+extraCore+coresreq > coreQuota.Limit {
+	if ok && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
 		klog.V(4).InfoS("resourceCores quota not fitted", "limit", coreQuota.Limit, "used", coreQuota.Used, "alloc", coresreq)
 		return false
 	}
 	return true
 }
 
-// OpenHypothetical starts an isolated quota session for this goroutine.
-// Gang simulation adds hypothetical member usage here so the next member is
-// checked against the whole assignment, without publishing that usage.
-func (q *QuotaManager) OpenHypothetical() {
-	if q == nil {
-		return
-	}
-	q.hypoMu.Lock()
-	defer q.hypoMu.Unlock()
-	if q.hypoByGID == nil {
-		q.hypoByGID = make(map[int64]*hypotheticalSession)
-	}
-	gid := currentGID()
-	if _, exists := q.hypoByGID[gid]; !exists {
-		q.hypoN.Add(1)
-	}
-	q.hypoByGID[gid] = &hypotheticalSession{
+// OpenHypothetical starts a simulation for pods. The Pods are matched by
+// pointer, so callers pass private copies and score those same copies.
+func (q *QuotaManager) OpenHypothetical(pods ...*corev1.Pod) *HypotheticalUsage {
+	h := &HypotheticalUsage{
+		quota:  q,
+		pods:   pods,
 		nsUsed: make(map[string]map[string]int64),
-		pods:   make(map[string]map[string]*podUsage),
+		usages: make(map[string]map[string]*podUsage),
 	}
+	q.hypoN.Add(1)
+	for _, pod := range pods {
+		q.hypothetical.Store(pod, h)
+	}
+	return h
 }
 
-// CloseHypothetical drops this goroutine's simulation session.
-func (q *QuotaManager) CloseHypothetical() {
-	if q == nil {
-		return
+// Close ends the simulation and drops its usage.
+func (h *HypotheticalUsage) Close() {
+	for _, pod := range h.pods {
+		h.quota.hypothetical.Delete(pod)
 	}
-	q.hypoMu.Lock()
-	defer q.hypoMu.Unlock()
-	gid := currentGID()
-	if _, ok := q.hypoByGID[gid]; !ok {
-		return
-	}
-	delete(q.hypoByGID, gid)
-	q.hypoN.Add(-1)
+	h.quota.hypoN.Add(-1)
 }
 
-// AddHypothetical records dev as usage of pod inside the open simulation
-// session. Live quota is unchanged. A call with no open session does nothing.
-func (q *QuotaManager) AddHypothetical(pod *corev1.Pod, dev PodDevices) {
-	if q == nil || pod == nil || q.hypoN.Load() == 0 {
-		return
-	}
+// Add books dev as usage of pod in the simulation. Live quota is unchanged.
+func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 	usage := countPodDevices(CollapseInitContainerUsage(pod, dev))
 	if len(usage) == 0 {
 		return
 	}
-	q.hypoMu.Lock()
-	defer q.hypoMu.Unlock()
-	session := q.hypoByGID[currentGID()]
-	if session == nil {
-		return
-	}
-	nsUsed := session.nsUsed[pod.Namespace]
-	if nsUsed == nil {
-		nsUsed = make(map[string]int64, len(usage))
-		session.nsUsed[pod.Namespace] = nsUsed
+	if h.nsUsed[pod.Namespace] == nil {
+		h.nsUsed[pod.Namespace] = make(map[string]int64, len(usage))
+		h.usages[pod.Namespace] = make(map[string]*podUsage)
 	}
 	for name, val := range usage {
-		nsUsed[name] += val
+		h.nsUsed[pod.Namespace][name] += val
 	}
-	nsPods := session.pods[pod.Namespace]
-	if nsPods == nil {
-		nsPods = make(map[string]*podUsage)
-		session.pods[pod.Namespace] = nsPods
-	}
-	key := podKey(pod)
-	entry := nsPods[key]
-	if entry == nil {
-		entry = &podUsage{scopes: scopesOf(pod), usage: make(map[string]int64, len(usage))}
-		nsPods[key] = entry
-	}
-	for name, val := range usage {
-		entry.usage[name] += val
-	}
+	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopesOf(pod), usage: usage}
 }
 
-func (q *QuotaManager) hypotheticalUsage(ns, res string) int64 {
-	if q == nil || res == "" || q.hypoN.Load() == 0 {
+func (h *HypotheticalUsage) used(ns, res string) int64 {
+	if h == nil {
 		return 0
 	}
-	q.hypoMu.Lock()
-	defer q.hypoMu.Unlock()
-	session := q.hypoByGID[currentGID()]
-	if session == nil {
-		return 0
-	}
-	return session.nsUsed[ns][res]
+	return h.nsUsed[ns][res]
 }
 
-func (q *QuotaManager) hypotheticalScoped(ns string, sq *scopedQuota, res string) int64 {
-	if q == nil || sq == nil || res == "" || q.hypoN.Load() == 0 {
-		return 0
-	}
-	q.hypoMu.Lock()
-	defer q.hypoMu.Unlock()
-	session := q.hypoByGID[currentGID()]
-	if session == nil {
+func (h *HypotheticalUsage) scoped(ns string, sq *scopedQuota, res string) int64 {
+	if h == nil {
 		return 0
 	}
 	var total int64
-	for _, entry := range session.pods[ns] {
-		if entry != nil && sq.matches(entry.scopes) {
+	for _, entry := range h.usages[ns] {
+		if sq.matches(entry.scopes) {
 			total += entry.usage[res]
 		}
 	}
 	return total
 }
 
-func currentGID() int64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	line := buf[:n]
-	const prefix = "goroutine "
-	if len(line) < len(prefix) || string(line[:len(prefix)]) != prefix {
-		return 0
+// hypotheticalFor returns the simulation pod belongs to, or nil.
+func (q *QuotaManager) hypotheticalFor(pod *corev1.Pod) *HypotheticalUsage {
+	if q.hypoN.Load() == 0 {
+		return nil
 	}
-	var id int64
-	for _, c := range line[len(prefix):] {
-		if c < '0' || c > '9' {
-			break
-		}
-		id = id*10 + int64(c-'0')
-	}
-	return id
+	value, _ := q.hypothetical.Load(pod)
+	h, _ := value.(*HypotheticalUsage)
+	return h
 }
 
 func countPodDevices(podDev PodDevices) map[string]int64 {

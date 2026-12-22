@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -63,8 +64,8 @@ type topologyPlan struct {
 	// unless the Pod opts in with the gang size annotation, in which case the
 	// hard filter proves that one allowed domain can hold the whole gang.
 	gangSize int
-	// placedMembers counts the members of the group already bound or reserved
-	// by this scheduler. A count rather than a node count matters when a node
+	// placedMembers counts the members of the group already bound, reserved
+	// by this scheduler, or finished while a sibling was recreated. A count rather than a node count matters when a node
 	// hosts more than one member of the group.
 	placedMembers int
 	// pending holds the group members that still wait for a node, in name
@@ -229,6 +230,34 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]st
 	return slices.Sorted(maps.Keys(placed)), len(active), pendingPods, placedPods
 }
 
+// topologyFinishedMembers returns how many of the gang's missing members already
+// succeeded, given the number of its other live members. A Pod recreated after a
+// failure must not wait for siblings that will never run again. Without a live
+// sibling only Pods of the same controller count, so leftovers of an earlier run
+// that reused the group name do not stand in for new members.
+func (s *Scheduler) topologyFinishedMembers(task *corev1.Pod, group string, size, bound, pending int) int {
+	missing := size - 1 - bound - pending
+	if missing <= 0 || s.podLister == nil {
+		return 0
+	}
+	pods, err := s.podLister.Pods(task.Namespace).List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list pods for finished topology gang members", "namespace", task.Namespace)
+		return 0
+	}
+	owner := metav1.GetControllerOf(task)
+	finished := 0
+	for _, pod := range pods {
+		if pod.UID == task.UID || pod.Status.Phase != corev1.PodSucceeded || topologyGroupKey(pod) != group {
+			continue
+		}
+		if bound > 0 || (owner != nil && metav1.IsControlledBy(pod, &metav1.ObjectMeta{UID: owner.UID})) {
+			finished++
+		}
+	}
+	return min(finished, missing)
+}
+
 // topologyGangSize reads the optional gang size. A missing or malformed value,
 // including one above maxTopologyGangSize, keeps the previous incremental
 // behavior instead of turning a typo into a cluster-wide scheduling outage or
@@ -276,12 +305,9 @@ func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
 }
 
 // topologyHardGangNeedsLease is true when Bind must ProtectBind for pod.
-// Filter only creates a Domain Lease when more than one member remains; the
-// last-member path returns without claiming. Bind therefore requires a lease
-// only when this replica already holds a claim for the group or Filter marked
-// this Pod as admitted. A live topology view alone is not enough: after a
-// restart, a size-two gang with one bound member takes the unclaimed path and
-// must still bind. Previously marked admissions keep the check even when the
+// Bind requires a lease only when this replica already holds a claim for the group or Filter marked
+// this Pod as admitted. A live topology view alone is not enough: a
+// Pod filtered before a restart has no claim here and must still bind. Previously marked admissions keep the check even when the
 // topology view is later cleared (for example leadership loss).
 func (s *Scheduler) topologyHardGangNeedsLease(pod *corev1.Pod) (group string, size int, ok bool) {
 	group, size, ok = topologyHardGangLease(pod)
@@ -318,13 +344,15 @@ func (s *Scheduler) topologyPlanFor(task *corev1.Pod) *topologyPlan {
 		return nil
 	}
 	placed, placedMembers, pending, placedPods := s.topologyGroupPlacement(task, group)
+	gangSize := topologyGangSize(task)
+	placedMembers += s.topologyFinishedMembers(task, group, gangSize, placedMembers, len(pending))
 	return &topologyPlan{
 		view:          view,
 		group:         group,
 		placed:        placed,
 		mode:          mode,
 		highest:       highest,
-		gangSize:      topologyGangSize(task),
+		gangSize:      gangSize,
 		placedMembers: placedMembers,
 		pending:       pending,
 		placedPods:    placedPods,

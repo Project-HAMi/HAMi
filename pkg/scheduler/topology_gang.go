@@ -51,6 +51,11 @@ const (
 	// rejects. The fast path handles the ordinary case; the fallback only
 	// explores alternative placements after a heterogeneous conflict.
 	maxTopologyGangSearchStates = 65536
+
+	// maxTopologyGangJointRejections bounds how many complete assignments of
+	// one Filter call may fail the joint check. A quota that is too small
+	// fails every assignment, and Filter holds allocLock while it searches.
+	maxTopologyGangJointRejections = 64
 )
 
 // errTopologyGangMembershipInvalid means a visible member cannot be scored,
@@ -158,7 +163,8 @@ func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.Po
 		if len(members) >= remaining {
 			break
 		}
-		if pod == nil || pod.UID == task.UID {
+		// A gated sibling cannot be scheduled yet, so it is still missing.
+		if pod == nil || pod.UID == task.UID || len(pod.Spec.SchedulingGates) > 0 {
 			continue
 		}
 		reqs, err := device.Resourcereqs(pod)
@@ -679,9 +685,14 @@ func (s *Scheduler) topologyGangJointFits(usages map[string]*NodeUsage, members 
 	if s == nil || len(assigned) == 0 {
 		return false
 	}
+	pods := make([]*corev1.Pod, len(members))
+	for i := range members {
+		pods[i] = members[i].pod.DeepCopy()
+	}
+	var quota *device.HypotheticalUsage
 	if s.quotaManager != nil {
-		s.quotaManager.OpenHypothetical()
-		defer s.quotaManager.CloseHypothetical()
+		quota = s.quotaManager.OpenHypothetical(pods...)
+		defer quota.Close()
 	}
 	fleet := make(map[string]remoteFleetUse)
 	for _, nodeID := range slices.Sorted(maps.Keys(assigned)) {
@@ -701,12 +712,12 @@ func (s *Scheduler) topologyGangJointFits(usages map[string]*NodeUsage, members 
 			if len(member.resourceReqs) == 0 {
 				continue
 			}
-			result := s.scoreNode(nodeID, simulated, member.resourceReqs, member.pod, member.nodePolicy, member.nodeAffinity, member.weights)
+			result := s.scoreNode(nodeID, simulated, member.resourceReqs, pods[index], member.nodePolicy, member.nodeAffinity, member.weights)
 			if result.err != nil || result.score == nil {
 				return false
 			}
-			if s.quotaManager != nil {
-				s.quotaManager.AddHypothetical(member.pod, result.score.Devices)
+			if quota != nil {
+				quota.Add(pods[index], result.score.Devices)
 			}
 			recordRemoteFleet(fleet, result.score.Devices)
 		}
@@ -736,9 +747,7 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 		return nil
 	}
 	remaining := plan.gangSize - plan.placedMembers
-	if remaining <= 1 {
-		// The incremental filter already checks the last member against the
-		// placed ones; a single member has no group-wide choice left to make.
+	if remaining <= 0 {
 		return nil
 	}
 	tree := plan.view.tree
@@ -1005,6 +1014,11 @@ func topologyGangSameNodes(a, b []string) bool {
 	slices.Sort(right)
 	right = slices.Compact(right)
 	return slices.Equal(left, right)
+}
+
+// topologyGangCoversNodes reports whether nodes contains every wanted node.
+func topologyGangCoversNodes(nodes, wanted []string) bool {
+	return !slices.ContainsFunc(wanted, func(nodeID string) bool { return !slices.Contains(nodes, nodeID) })
 }
 
 // topologyGangRemapDomain finds a domain key in index that covers the same
@@ -1500,7 +1514,11 @@ func topologyGangDomainSearch(nodes []string, fits map[string]topologyGangDomain
 	var search func(index int) bool
 	search = func(index int) bool {
 		if index == len(choices) {
-			return budget.joint == nil || budget.joint(assigned)
+			if budget.joint == nil || budget.joint(assigned) {
+				return true
+			}
+			budget.jointRejections++
+			return false
 		}
 		choice := choices[index]
 		for _, nodeID := range choice.nodes {
@@ -1541,7 +1559,8 @@ type topologyGangSearchBudget struct {
 	// joint rechecks a complete assignment for quota and fleet-wide devices.
 	// Per-node verification cannot see those, because each node is simulated
 	// from its own usage copy.
-	joint func(map[string][]int) bool
+	joint           func(map[string][]int) bool
+	jointRejections int
 }
 
 func topologyGangAssignmentAccepted(assigned map[string][]int, verify func(string, []int) bool, joint func(map[string][]int) bool) bool {
@@ -1553,7 +1572,7 @@ func topologyGangAssignmentAccepted(assigned map[string][]int, verify func(strin
 
 func (b *topologyGangSearchBudget) spend() bool {
 	b.attempts++
-	return b.attempts <= maxTopologyGangSearchStates
+	return b.attempts <= maxTopologyGangSearchStates && b.jointRejections < maxTopologyGangJointRejections
 }
 
 // topologyGangMemberSetKey builds a verifier cache key from a node and an

@@ -145,23 +145,18 @@ func TestHypotheticalQuotaIsIsolatedToTheCaller(t *testing.T) {
 	t.Cleanup(func() { delete(qm.Quotas, ns) })
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, UID: "hypo-pod"}}
 
-	qm.OpenHypothetical()
-	t.Cleanup(qm.CloseHypothetical)
-	qm.AddHypothetical(pod, PodDevices{"NVIDIA": {{{Usedmem: 60}}}})
+	hypo := qm.OpenHypothetical(pod)
+	hypo.Add(pod, PodDevices{"NVIDIA": {{{Usedmem: 60}}}})
 
 	if qm.FitQuotaForPod(pod, 50, 0, "NVIDIA") {
-		t.Fatal("caller must see hypothetical usage")
+		t.Fatal("a simulated pod must see the simulated usage")
 	}
-	seen := make(chan bool, 1)
-	go func() {
-		seen <- qm.FitQuotaForPod(pod, 50, 0, "NVIDIA")
-	}()
-	if !<-seen {
-		t.Fatal("another goroutine must keep reading live usage")
+	if !qm.FitQuotaForPod(pod.DeepCopy(), 50, 0, "NVIDIA") {
+		t.Fatal("any other pod object must keep reading live usage")
 	}
-	qm.CloseHypothetical()
+	hypo.Close()
 	if !qm.FitQuotaForPod(pod, 50, 0, "NVIDIA") {
-		t.Fatal("closing the session must drop hypothetical usage")
+		t.Fatal("closing the simulation must drop its usage")
 	}
 }
 

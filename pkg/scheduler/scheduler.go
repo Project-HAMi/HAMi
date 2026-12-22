@@ -946,8 +946,8 @@ func (s *Scheduler) completeTopologyGangBind(pod *corev1.Pod, group string, gang
 		return false
 	}
 	s.recordTopologyGangBound(pod.UID, group)
-	bound, _, _ := s.topologyGangMemberCounts(pod, group)
-	if bound+1 >= gangSize {
+	bound, reserved, pending := s.topologyGangMemberCounts(pod, group)
+	if bound+1+s.topologyFinishedMembers(pod, group, gangSize, bound, reserved+pending) >= gangSize {
 		s.topologyDomainLease.Release(group)
 		s.clearTopologyGangBound(group)
 		s.clearTopologyGangLeaseAdmitted(group)

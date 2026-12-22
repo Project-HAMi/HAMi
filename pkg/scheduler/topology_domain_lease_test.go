@@ -167,8 +167,8 @@ func TestTopologyHardGangLease(t *testing.T) {
 }
 
 // TestTopologyHardGangNeedsLeaseLastMemberAfterRestart covers a size-two gang
-// that already has one bound member when the scheduler restarts: Filter skips
-// Domain Lease for remaining==1, so Bind must not demand ProtectBind.
+// that already has one bound member when the scheduler restarts between Filter
+// and Bind of the last one: the claim is gone, so Bind must not demand it.
 func TestTopologyHardGangNeedsLeaseLastMemberAfterRestart(t *testing.T) {
 	scheduler := topologyTestScheduler(t, gangFabric())
 	bound := topologyPod(map[string]string{
@@ -301,8 +301,8 @@ func TestTopologyDomainLeaseConfirmAndRelease(t *testing.T) {
 	assert.Empty(t, store.ReservedByDomain("gang-a"))
 }
 
-// TestTopologyDomainLeaseTTLExpiry verifies that an unconfirmed claim expires,
-// while a sticky confirmed claim survives TTL GC.
+// TestTopologyDomainLeaseTTLExpiry verifies that a claim expires a TTL after the
+// gang last made progress, also when a member already bound.
 func TestTopologyDomainLeaseTTLExpiry(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	store := newTopologyDomainLeaseStore(time.Minute)
@@ -318,11 +318,14 @@ func TestTopologyDomainLeaseTTLExpiry(t *testing.T) {
 		"expired claims must be dropped before a new TryClaim")
 	assert.Equal(t, 0, store.ForeignRemaining("gang-b", "tier1/switch-1"))
 
+	now = now.Add(time.Minute - time.Nanosecond)
 	store.Confirm("gang-b")
-	now = now.Add(2 * time.Minute)
+	now = now.Add(time.Minute - time.Nanosecond)
 	require.False(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, nil),
-		"sticky confirmed claims must not expire while the gang is unfinished")
-	assert.Equal(t, 2, store.ForeignRemaining("gang-a", "tier1/switch-1"))
+		"Bind must renew the claim")
+	now = now.Add(time.Nanosecond)
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, nil),
+		"a gang that stopped making progress must not block the domain forever")
 }
 
 // TestTopologyDomainLeaseProtectBindRejectsExpiredAdmission covers Bind
