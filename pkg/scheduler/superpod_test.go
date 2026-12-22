@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -2493,4 +2494,142 @@ func TestFilterSuperpodRejectsUnhealthyCapacity(t *testing.T) {
 		assert.Assert(t, ok, "replica %s has no reservation", replica.Name)
 		assert.Equal(t, pi.NodeID, good.Name)
 	}
+}
+
+func TestSuperpodReleasedAllocationDoesNotAnchorOrReserve(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	resetQuotaManager(t)
+
+	newTaskPod := func(name, taskID string) *corev1.Pod {
+		pod := makeGPUPod(name, "default", taskID, 1)
+		pod.UID = types.UID(name + "-uid")
+		pod.Labels[util.TaskIDLabel] = taskID
+		pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+		pod.Annotations = map[string]string{
+			util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String(),
+		}
+		return pod
+	}
+
+	a0 := newTaskPod("a-0", "task-a")
+	a1 := newTaskPod("a-1", "task-a")
+	b0 := newTaskPod("b-0", "task-b")
+
+	s := schedulerWithPods(t, a0, b0)
+	t.Cleanup(s.Stop)
+	previousClient := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("110")}
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode("n1", &device.NodeInfo{
+		ID:   "n1",
+		Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {
+				makeGPUDeviceInfo("n1-gpu0", 0, 1),
+				makeGPUDeviceInfo("n1-gpu1", 1, 1),
+			},
+		},
+	})
+	names := []string{"n1"}
+
+	// a-0 passes Filter on n1, then kube-scheduler gives up the cycle.
+	got, err := s.Filter(extenderv1.ExtenderArgs{Pod: a0, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Assert(t, got.NodeNames != nil && len(*got.NodeNames) == 1)
+
+	filtered, err := s.kubeClient.CoreV1().Pods("default").Get(context.Background(), "a-0", metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(a0, filtered)
+	failed := withSchedulingFailure(filtered, "Permit timeout")
+	s.onUpdatePod(filtered, failed)
+
+	// Keep the stale assigned-node annotation in the pod lister, simulating the
+	// window before the cleanup patch reaches the informer.
+	s.podLister = newTestPodLister(t, failed, b0)
+
+	_, held := s.podManager.GetPod(failed)
+	assert.Assert(t, !held, "allocation of a-0 should be released")
+	assert.Assert(t, s.reservationReleased(failed))
+	assert.Equal(t, "n1", failed.Annotations[util.AssignedNodeAnnotations])
+
+	_, overall, _, err := s.getNodesUsage(nil, nil)
+	assert.NilError(t, err)
+	reservations, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, b0)
+	assert.NilError(t, err)
+	assert.Equal(t, int64(0), reservations["sp-1"])
+
+	got, err = s.Filter(extenderv1.ExtenderArgs{Pod: b0, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Assert(t, got.NodeNames != nil && len(*got.NodeNames) == 1, "b-0 should fit in sp-1 after a-0 was released, failed nodes: %v", got.FailedNodes)
+
+	ctx := s.prepareSuperpodContext(a1, util.NodeSchedulerPolicySuperpod.String())
+	assert.Assert(t, ctx != nil)
+	assert.Assert(t, !ctx.TaskAnchored, "task-a should not be anchored by a released allocation, got superpods %v", ctx.Superpods)
+}
+
+func TestSuperpodBoundPodStillAnchorsAfterReleaseMarker(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	resetQuotaManager(t)
+
+	bound := makeGPUPod("a-0", "default", "task-a", 1)
+	bound.UID = "a-0-uid"
+	bound.Labels[util.TaskIDLabel] = "task-a"
+	bound.Labels[util.SuperpodTotalRequestLabel] = "2"
+	bound.Annotations = map[string]string{
+		util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String(),
+		util.AssignedNodeAnnotations:          "n1",
+		util.AssignedTimeAnnotations:          "100",
+		util.AllocationIDAnnotation:           "alloc-1",
+	}
+
+	next := makeGPUPod("a-1", "default", "task-a", 1)
+	next.UID = "a-1-uid"
+	next.Labels[util.TaskIDLabel] = "task-a"
+	next.Labels[util.SuperpodTotalRequestLabel] = "2"
+	next.Annotations = map[string]string{
+		util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String(),
+	}
+
+	b0 := makeGPUPod("b-0", "default", "task-b", 1)
+	b0.UID = "b-0-uid"
+	b0.Labels[util.TaskIDLabel] = "task-b"
+	b0.Labels[util.SuperpodTotalRequestLabel] = "2"
+	b0.Annotations = map[string]string{
+		util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String(),
+	}
+
+	s := schedulerWithPods(t, bound, b0)
+	t.Cleanup(s.Stop)
+	// Simulate an earlier release marker, then the pod becoming bound to n1.
+	s.markReservationReleased(bound.UID, reservationKey(bound))
+	bound.Spec.NodeName = "n1"
+	s.podLister = newTestPodLister(t, bound, b0)
+
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode("n1", &device.NodeInfo{
+		ID:   "n1",
+		Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("n1-gpu0", 0, 1)},
+		},
+	})
+
+	ctx := s.prepareSuperpodContext(next, util.NodeSchedulerPolicySuperpod.String())
+	assert.Assert(t, ctx != nil)
+	assert.Assert(t, ctx.TaskAnchored, "bound pod should still anchor task-a")
+	_, ok := ctx.Superpods["sp-1"]
+	assert.Assert(t, ok)
+
+	_, overall, _, err := s.getNodesUsage(nil, nil)
+	assert.NilError(t, err)
+	reservations, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, b0)
+	assert.NilError(t, err)
+	assert.Equal(t, int64(2), reservations["sp-1"])
 }
