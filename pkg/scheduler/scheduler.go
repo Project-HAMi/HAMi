@@ -364,6 +364,13 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 	if pod.Spec.NodeName != "" {
 		s.forgetReleasedReservation(pod.UID)
 	}
+    if write, pending := s.filterWrites[pod.UID]; pending {
+        if !write.shownBy(pod) && time.Since(write.at) < filterWriteSettle {
+            klog.V(5).InfoS("Skipping stale pod add older than pending filter write", "pod", klog.KObj(pod))
+            return
+        }
+        delete(s.filterWrites, pod.UID)
+    }
 
 	rawDevices, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations)
 	if err != nil {
@@ -373,7 +380,16 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 		klog.ErrorS(err, "failed to decode pod devices", "pod", klog.KObj(pod), "assignedNode", assignedNodeName, "nodeName", pod.Spec.NodeName)
 		return
 	}
-	device.AlignLegacyInitSlots(pod, rawDevices)
+    if write, pending := s.refitWrites[pod.UID]; pending {
+        if write.predates(rawDevices) && time.Since(write.at) < refitWriteSettle {
+            klog.V(5).InfoS("Skipping stale pod add older than pending refit write", "pod", klog.KObj(pod))
+            return
+        }
+        delete(s.refitWrites, pod.UID)
+    }
+    // A refit records positions in the annotation as written, so align only
+    // after comparing with it.
+    device.AlignLegacyInitSlots(pod, rawDevices)
 
 	effectiveDevices := device.CollapseInitContainerUsage(pod, rawDevices)
 
@@ -740,7 +756,16 @@ func (s *Scheduler) releaseCompletedInitContainersLocked(pod *corev1.Pod, pi *de
 			klog.ErrorS(err, "failed to decode pod devices during shrink", "pod", klog.KObj(pod), "assignedNode", pod.Annotations[util.AssignedNodeAnnotations], "nodeName", pod.Spec.NodeName)
 			return
 		}
-		device.AlignLegacyInitSlots(pod, rawDevices)
+	    if write, pending := s.refitWrites[pod.UID]; pending {
+        if write.predates(rawDevices) && time.Since(write.at) < refitWriteSettle {
+            klog.V(5).InfoS("Skipping stale pod add older than pending refit write", "pod", klog.KObj(pod))
+            return
+        }
+        delete(s.refitWrites, pod.UID)
+    }
+    // A refit records positions in the annotation as written, so align only
+    // after comparing with it.
+    device.AlignLegacyInitSlots(pod, rawDevices)
 	}
 
 	steadyStateDevices := device.SteadyStateDeviceUsage(pod, rawDevices)
@@ -2115,6 +2140,13 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		delete(s.preemptionPlans, pod.UID)
 		s.forgetReleasedReservation(pod.UID)
 	}
+    if write, pending := s.filterWrites[pod.UID]; pending {
+        if !write.shownBy(pod) && time.Since(write.at) < filterWriteSettle {
+            klog.V(5).InfoS("Skipping stale pod add older than pending filter write", "pod", klog.KObj(pod))
+            return
+        }
+        delete(s.filterWrites, pod.UID)
+    }
 
 	s.GetAllocationMetrics().ObserveAllocation("filter", deviceTypeForRequests(resourceReqs))
 	successMsg := genSuccessMsg(len(*args.NodeNames), m.NodeID, nodeScores.NodeList)

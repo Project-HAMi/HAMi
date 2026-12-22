@@ -333,3 +333,23 @@ func TestRemovePodAllocationDropsPendingFilterWrite(t *testing.T) {
 	s.removePodAllocation(onX)
 	assert.Equal(t, len(s.filterWrites), 0)
 }
+
+// TestOnAddPodSkipsStalePendingFilterWrite checks that a replayed pod add
+// older than a pending Filter write on this replica does not overwrite it.
+func TestOnAddPodSkipsStalePendingFilterWrite(t *testing.T) {
+    pod := movePod()
+    s, kubeClient := filterLeader(t, pod, 1)
+    onX := filterTo(t, s, kubeClient, pod, moveNodeX)
+    assert.Equal(t, len(s.filterWrites), 1)
+
+    // Simulate a stale add replayed before the Filter patch landed.
+    stale := pod.DeepCopy()
+    stale.Annotations = nil
+    s.onAddPodLocked(stale, moveNodeY)
+    assert.Equal(t, trackedNode(s, pod), moveNodeX)
+    assert.Equal(t, len(s.filterWrites), 1)
+
+    // Once the Filter patch is shown, the guard clears.
+    s.onAddPodLocked(onX, moveNodeX)
+    assert.Equal(t, len(s.filterWrites), 0)
+}
