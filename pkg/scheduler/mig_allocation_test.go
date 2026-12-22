@@ -517,10 +517,8 @@ func TestFilterDeletesStaleMigAnnotationWhenListerLags(t *testing.T) {
 	}
 	listerPod := apiPod.DeepCopy()
 	delete(listerPod.Annotations, nvidia.MigAllocationsAnnotation)
-	seedPods(t, s, listerPod)
-	if _, err := kubeClient.CoreV1().Pods("default").Update(context.Background(), apiPod, metav1.UpdateOptions{}); err != nil {
-		t.Fatalf("Update() failed: %v", err)
-	}
+	s.podLister = newTestPodLister(t, listerPod)
+	seedPods(t, s, apiPod)
 
 	nodeNames := []string{"node-core"}
 	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: listerPod, NodeNames: &nodeNames})
