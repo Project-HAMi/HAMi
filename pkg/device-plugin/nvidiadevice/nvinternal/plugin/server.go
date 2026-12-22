@@ -732,7 +732,7 @@ func (plugin *NvidiaDevicePlugin) reconcileActiveMigAllocationsLocked() error {
 				return fmt.Errorf("load dynamic MIG ownership: %w", err)
 			}
 		}
-		if err := plugin.migMgr.RestoreAllocations(plugin.migResetDeviceCount, inUse, owned, plugin.schedulerConfig.AdoptExistingMIGInstances); err != nil {
+		if err := plugin.migMgr.RestoreAllocations(plugin.migResetDeviceCount, inUse, plugin.servedGPUIndices(), owned, plugin.schedulerConfig.AdoptExistingMIGInstances); err != nil {
 			return fmt.Errorf("restore MIG instances during initialization: %w", err)
 		}
 		if err := plugin.persistTrackedMIGOwnership(); err != nil {
@@ -977,7 +977,8 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 	}
 	// Already non-MIG hardware needs no Pod lookup or mode mutation. In
 	// particular, a delayed informer must not block ordinary HamiCore startup.
-	needsDisable, err := plugin.migMgr.needsMigDisable(deviceNumbers)
+	served := plugin.servedGPUIndices()
+	needsDisable, err := plugin.migMgr.needsMigDisable(deviceNumbers, served)
 	if err != nil {
 		return fmt.Errorf("inspect MIG state for %s: %w", plugin.operatingMode, err)
 	}
@@ -1004,7 +1005,7 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 			inUse[i] = struct{}{}
 		}
 	}
-	disabled, err := plugin.migMgr.DisableIdleGPUs(deviceNumbers, inUse)
+	disabled, err := plugin.migMgr.DisableIdleGPUs(deviceNumbers, inUse, served)
 	if err != nil {
 		if errors.Is(err, errMigModeNeedsReset) {
 			klog.ErrorS(err, "MIG disable needs manual operator action",
@@ -1017,6 +1018,19 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 		"inUseGPUs", sortedIntSetKeys(inUse),
 		"disabledGPUs", disabled)
 	return nil
+}
+
+// servedGPUIndices returns the NVML indices of the GPUs in the resource map,
+// which kubelet is told about. A MIG device index "gpu:mig" counts its parent.
+func (plugin *NvidiaDevicePlugin) servedGPUIndices() map[int]struct{} {
+	served := map[int]struct{}{}
+	for _, d := range plugin.rm.Devices() {
+		parent, _, _ := strings.Cut(d.Index, ":")
+		if i, err := strconv.Atoi(parent); err == nil {
+			served[i] = struct{}{}
+		}
+	}
+	return served
 }
 
 // operationContext belongs to one start cycle; ctx remains the parent.

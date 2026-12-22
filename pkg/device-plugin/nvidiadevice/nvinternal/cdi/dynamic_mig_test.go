@@ -8,18 +8,26 @@ package cdi
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi"
 	nvcdspec "github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi/spec"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdiparser "tags.cncf.io/container-device-interface/pkg/parser"
 	cdspec "tags.cncf.io/container-device-interface/specs-go"
+
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
 type fakeDynamicMIGLib struct {
@@ -297,5 +305,50 @@ func TestDynamicMIGCDIConcurrentIndependentFiles(t *testing.T) {
 		require.NoError(t, err)
 		_, err = cdiapi.ReadSpec(path, 0)
 		require.NoError(t, err)
+	}
+}
+
+type parentIDsLib struct {
+	fakeDynamicMIGLib
+	ids []string
+}
+
+func (l *parentIDsLib) GetSpec(ids ...string) (nvcdspec.Interface, error) {
+	l.ids = ids
+	return nil, errors.New("spec requested")
+}
+
+func TestDynamicMIGCDISpecSkipsUnusableParentGPU(t *testing.T) {
+	for name, fault := range map[string]struct{ handle, migMode nvml.Return }{
+		"handle lost":             {handle: nvml.ERROR_GPU_IS_LOST},
+		"mig mode reset required": {migMode: nvml.ERROR_RESET_REQUIRED},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lib := &nvmlmock.Interface{
+				DeviceGetCountFunc: func() (int, nvml.Return) { return 2, nvml.SUCCESS },
+				DeviceGetHandleByIndexFunc: func(i int) (nvml.Device, nvml.Return) {
+					if i == 1 && fault.handle != nvml.SUCCESS {
+						return nil, fault.handle
+					}
+					migMode := nvml.SUCCESS
+					if i == 1 {
+						migMode = fault.migMode
+					}
+					return &nvmlmock.Device{
+						GetNameFunc:    func() (string, nvml.Return) { return "NVIDIA A100-SXM4-80GB", nvml.SUCCESS },
+						GetMigModeFunc: func() (int, int, nvml.Return) { return 1, 1, migMode },
+						GetUUIDFunc:    func() (string, nvml.Return) { return fmt.Sprintf("GPU-%d", i), nvml.SUCCESS },
+					}, nvml.SUCCESS
+				},
+			}
+			gpuLib := &parentIDsLib{}
+			h := &cdiHandler{
+				logger: logrus.StandardLogger(), dynamicMIGMode: true, nvmllib: lib,
+				devicelib: nvidia.NewUsableDevices(lib, device.New(lib, device.WithVerifySymbols(false))),
+				cdilibs:   map[string]nvcdi.SpecGenerator{"gpu": gpuLib},
+			}
+			require.ErrorContains(t, h.CreateSpecFile(), "spec requested")
+			require.Equal(t, []string{"GPU-0"}, gpuLib.ids)
+		})
 	}
 }

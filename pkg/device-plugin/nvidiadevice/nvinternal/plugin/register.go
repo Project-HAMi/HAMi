@@ -163,6 +163,11 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 			klog.Errorf("skipping device uuid=%s: nvml GetName failed: %v", UUID, ret)
 			continue
 		}
+		// The topology score skips such a GPU, so registration must skip it too.
+		if _, _, ret := ndev.GetMigMode(); nvidia.IsUnusableGPU(ret) {
+			klog.Errorf("skipping device uuid=%s: nvml GetMigMode failed: %v", UUID, ret)
+			continue
+		}
 
 		registeredmem := int64(memoryTotal / 1024 / 1024)
 		if plugin.schedulerConfig.DeviceMemoryScaling != nil && *plugin.schedulerConfig.DeviceMemoryScaling != 1 && !isMigMode {
