@@ -244,6 +244,13 @@ func tecoAllocatableNode(name, cores, registerAnno string) corev1.Node {
 }
 
 func TestCheckHealth(t *testing.T) {
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"teco-first-sight", "teco-annotation-change", "teco-core-ids", "teco-mixed", "teco-all-unhealthy", "teco-malformed"} {
+		device.ForgetRegisteredDevices(TecoDevice, name)
+		t.Cleanup(func() { device.ForgetRegisteredDevices(TecoDevice, name) })
+	}
 	dev := newTeco()
 
 	t.Run("no resource on the node", func(t *testing.T) {

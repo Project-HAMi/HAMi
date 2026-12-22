@@ -1491,7 +1491,11 @@ func TestFitQuota(t *testing.T) {
 	device.DevicesMap = make(map[string]device.Devices)
 	device.DevicesMap[NvidiaGPUDevice] = dev
 
+	// The quota manager is shared by the whole package. Leave it empty, or
+	// later Fit calls in the default namespace hit this 2048 MiB quota.
 	qm := device.NewQuotaManager()
+	qm.Reset()
+	t.Cleanup(qm.Reset)
 	qm.AddQuota(&corev1.ResourceQuota{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",
@@ -1765,6 +1769,11 @@ func TestAssertNuma(t *testing.T) {
 
 func TestCheckHealth(t *testing.T) {
 	config := NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}
+
+	// InitNvidiaDevice sets the shared annotation maps only on its first call.
+	// Make that call before swapping util.HandshakeAnnos, or the nvidia key
+	// goes into the copy below and is lost when the test restores the map.
+	InitNvidiaDevice(config)
 
 	oldHandshakeAnnos := util.HandshakeAnnos
 	defer func() { util.HandshakeAnnos = oldHandshakeAnnos }()

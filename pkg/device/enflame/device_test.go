@@ -34,6 +34,13 @@ import (
 )
 
 func TestEnflameDevices_CheckHealth(t *testing.T) {
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"enflame-health-none", "enflame-health-count-only", "enflame-health-mem", "enflame-health-core"} {
+		device.ForgetRegisteredDevices(EnflameVGCUCommonWord, name)
+		t.Cleanup(func() { device.ForgetRegisteredDevices(EnflameVGCUCommonWord, name) })
+	}
 	InitEnflameDevice(EnflameConfig{
 		ResourceNameDRSGCU: "enflame.com/drs-gcu",
 		ResourceNameMemory: "enflame.com/gcu-memory",

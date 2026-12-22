@@ -1589,6 +1589,9 @@ func TestFit_CoresValidation(t *testing.T) {
 }
 
 func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
+	// Without the resource names the count and cores limits share the key "",
+	// and the cores value is read as the device count.
+	InitHCUDevice(HygonConfig{ResourceMemoryName: "hygon.com/hcumem", ResourceCountName: "hygon.com/hcunum", ResourceCoreName: "hygon.com/hcucores"})
 	dev := &HCUDevices{}
 	for _, tt := range []struct {
 		name    string
