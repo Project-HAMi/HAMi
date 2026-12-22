@@ -164,8 +164,7 @@ func (m *MigInstanceManager) restoreGPUAllocationsLocked(gpuIndex int, dev nvml.
 				return fmt.Errorf("recovered MIG allocation conflicts at gpu %d profile=%s placement=%+v", gpuIndex, profile, giInfo.Placement)
 			}
 			m.byAllocation[key] = &migInstance{
-				Profile: profile, Placement: giInfo.Placement, GIID: giInfo.Id, CIID: ciInfo.Id,
-				MigUUID: migUUID, State: migInstanceIdle, LastUsed: m.now(),
+				Profile: recoveredProfile, Placement: giInfo.Placement, GIID: giInfo.Id, CIID: ciInfo.Id, MigUUID: migUUID, State: migInstanceIdle, LastUsed: m.now(),
 			}
 			m.byAllocationMigUUID[migUUID] = key
 			m.mu.Unlock()
