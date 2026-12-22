@@ -661,6 +661,82 @@ func TestGCUDevices_Fit(t *testing.T) {
 			wantDevIDs: []string{},
 			wantReason: "1/1 CardNotHealth",
 		},
+		{
+			name: "fit success: use-gpuuuid selects a card the default order would skip",
+			devices: []*device.DeviceUsage{
+				{ID: "dev-0", Index: 0, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+				{ID: "dev-1", Index: 1, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:             1,
+				Memreq:           100,
+				MemPercentagereq: 100,
+				Coresreq:         100,
+				Type:             EnflameGCUDevice,
+			},
+			annos:      map[string]string{EnflameUseUUID: "dev-0"},
+			wantFit:    true,
+			wantLen:    1,
+			wantDevIDs: []string{"dev-0"},
+			wantReason: "",
+		},
+		{
+			name: "fit success: nouse-gpuuuid excludes the card the default order would pick",
+			devices: []*device.DeviceUsage{
+				{ID: "dev-0", Index: 0, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+				{ID: "dev-1", Index: 1, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:             1,
+				Memreq:           100,
+				MemPercentagereq: 100,
+				Coresreq:         100,
+				Type:             EnflameGCUDevice,
+			},
+			annos:      map[string]string{EnflameNoUseUUID: "dev-1"},
+			wantFit:    true,
+			wantLen:    1,
+			wantDevIDs: []string{"dev-0"},
+			wantReason: "",
+		},
+		{
+			name: "fit fail: use-gpuuuid matches no card",
+			devices: []*device.DeviceUsage{
+				{ID: "dev-0", Index: 0, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+				{ID: "dev-1", Index: 1, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:             1,
+				Memreq:           100,
+				MemPercentagereq: 100,
+				Coresreq:         100,
+				Type:             EnflameGCUDevice,
+			},
+			annos:      map[string]string{EnflameUseUUID: "no-such-card"},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "2/2 CardUuidMismatch",
+		},
+		{
+			name: "fit fail: nouse-gpuuuid excludes every card",
+			devices: []*device.DeviceUsage{
+				{ID: "dev-0", Index: 0, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+				{ID: "dev-1", Index: 1, Count: 1, Totalmem: 100, Totalcore: 100, Type: EnflameGCUDevice, Health: true},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:             1,
+				Memreq:           100,
+				MemPercentagereq: 100,
+				Coresreq:         100,
+				Type:             EnflameGCUDevice,
+			},
+			annos:      map[string]string{EnflameNoUseUUID: "dev-0, dev-1"},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "2/2 CardUuidMismatch",
+		},
 	}
 
 	for _, test := range tests {
