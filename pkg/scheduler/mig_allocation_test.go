@@ -486,3 +486,64 @@ func TestFilterDeletesStaleMigAnnotationWhenListerLags(t *testing.T) {
 		t.Fatalf("stale %s remained on API pod when lister lagged: %q", nvidia.MigAllocationsAnnotation, live.Annotations[nvidia.MigAllocationsAnnotation])
 	}
 }
+
+func TestOnUpdatePodSkipsStaleUpdateBeforeSyncNodeLocked(t *testing.T) {
+	s, _ := newTestMigFilterScheduler(t, "node1", device.DeviceInfo{
+		ID: "GPU-node1", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+		MIGProfiles: []device.MigProfile{{
+			Name: "1g.5gb", MemoryMB: 5120, Core: 14,
+			Placements: []device.MigPlacement{{Start: 5, Size: 1}, {Start: 6, Size: 1}},
+		}},
+	})
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "mig-late-update", Name: "mig-late-update", Namespace: "default"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	seedPods(t, s, pod)
+
+	nodeNames := []string{"node1"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node1" {
+		t.Fatalf("Filter() NodeNames = %v, want [node1]", res.NodeNames)
+	}
+
+	// Simulate a late informer update from before Filter's patch: it carries
+	// an assigned node so onUpdatePod reaches syncNodeLocked, but lacks the
+	// new AllocationID and MigAllocationsAnnotation. syncNodeLocked must reject
+	// it without overwriting the cached pod copy.
+	stalePod := pod.DeepCopy()
+	stalePod.Annotations = map[string]string{
+		util.AssignedNodeAnnotations: "node-old",
+	}
+	s.onUpdatePod(pod, stalePod)
+
+	pi, ok := s.podManager.GetPod(pod)
+	if !ok {
+		t.Fatalf("expected pod in podManager")
+	}
+	if pi.Annotations[nvidia.MigAllocationsAnnotation] == "" {
+		t.Fatalf("stale update overwrote cached %s annotation", nvidia.MigAllocationsAnnotation)
+	}
+
+	usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+	if err != nil {
+		t.Fatalf("getNodesUsage() failed: %v", err)
+	}
+	dev := (*usage)["node1"].Devices.DeviceLists[0].Device
+	if !dev.Health {
+		t.Fatalf("MIG GPU marked unhealthy after stale onUpdatePod")
+	}
+	if len(dev.MigAllocationsInUse) != 1 {
+		t.Fatalf("MigAllocationsInUse len = %d, want 1", len(dev.MigAllocationsInUse))
+	}
+}
