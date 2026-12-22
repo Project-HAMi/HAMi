@@ -501,7 +501,10 @@ func TestTopologyPlacedNodes(t *testing.T) {
 	// before the API server sees it as bound.
 	require.True(t, scheduler.podManager.AddPod(reserved, "node0", device.PodDevices{}))
 
-	require.Equal(t, []string{"node0", "node1"}, scheduler.topologyGroupPlacement(task, topologyGroupKey(task)))
+	nodes, members, _, placedPods := scheduler.topologyGroupPlacement(task, topologyGroupKey(task))
+	require.Equal(t, []string{"node0", "node1"}, nodes)
+	assert.Equal(t, 2, members)
+	assert.Len(t, placedPods, 2)
 
 	plan := scheduler.topologyPlanFor(task)
 	require.NotNil(t, plan)
@@ -515,8 +518,9 @@ func TestTopologyPlacedNodes(t *testing.T) {
 	terminating.DeletionTimestamp = &now
 	require.NoError(t, indexer.Add(terminating))
 	require.True(t, scheduler.podManager.AddPod(terminating, "node2", device.PodDevices{}))
-	require.Equal(t, []string{"node0", "node1"}, scheduler.topologyGroupPlacement(task, topologyGroupKey(task)),
-		"terminating siblings must not constrain the group")
+	nodes, members, _, _ = scheduler.topologyGroupPlacement(task, topologyGroupKey(task))
+	require.Equal(t, []string{"node0", "node1"}, nodes, "terminating siblings must not constrain the group")
+	assert.Equal(t, 2, members)
 }
 
 // TestTopologyPlanGating covers the cases where the plan must stay nil, which is

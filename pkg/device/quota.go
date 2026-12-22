@@ -20,6 +20,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -50,6 +51,19 @@ type QuotaManager struct {
 	// count the pods it matches: namespace -> pod -> usage.
 	podUsages map[string]map[string]*podUsage
 	mutex     sync.RWMutex
+	// hypothetical maps a simulated Pod to the usage its gang has booked so
+	// far. hypoN keeps the lookup off the live scheduling path.
+	hypothetical sync.Map
+	hypoN        atomic.Int32
+}
+
+// HypotheticalUsage is the quota one gang simulation has booked. Only the Pods
+// it was opened for see it, so a concurrent admission keeps reading live usage.
+type HypotheticalUsage struct {
+	quota  *QuotaManager
+	pods   []*corev1.Pod
+	nsUsed map[string]map[string]int64
+	usages map[string]map[string]*podUsage
 }
 
 var localCache QuotaManager
@@ -127,16 +141,19 @@ func (q *QuotaManager) FitQuotaForPod(pod *corev1.Pod, memreq int64, coresreq in
 	resourceNames := devs.GetResourceNames()
 	q.mutex.RLock()
 	defer q.mutex.RUnlock()
-	return q.fitQuotaLocked(pod.Namespace, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq) &&
+	return q.fitQuotaLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq) &&
 		q.fitScopedLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq)
 }
 
 // fitQuotaLocked requires q.mutex to be held for reading.
-func (q *QuotaManager) fitQuotaLocked(ns, memResourceName, coreResourceName string, memreq, coresreq int64) bool {
-	dq := q.Quotas[ns]
+func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreResourceName string, memreq, coresreq int64) bool {
+	dq := q.Quotas[pod.Namespace]
 	if dq == nil {
 		return true
 	}
+	hypo := q.hypotheticalFor(pod)
+	memreq += hypo.used(pod.Namespace, memResourceName)
+	coresreq += hypo.used(pod.Namespace, coreResourceName)
 	memQuota, ok := (*dq)[memResourceName]
 	if ok {
 		klog.V(4).InfoS("resourceMem quota judging", "quota limit", memQuota.Limit, "used", memQuota.Used, "alloc", memreq)
@@ -151,6 +168,76 @@ func (q *QuotaManager) fitQuotaLocked(ns, memResourceName, coreResourceName stri
 		return false
 	}
 	return true
+}
+
+// OpenHypothetical starts a simulation for pods. The Pods are matched by
+// pointer, so callers pass private copies and score those same copies.
+func (q *QuotaManager) OpenHypothetical(pods ...*corev1.Pod) *HypotheticalUsage {
+	h := &HypotheticalUsage{
+		quota:  q,
+		pods:   pods,
+		nsUsed: make(map[string]map[string]int64),
+		usages: make(map[string]map[string]*podUsage),
+	}
+	q.hypoN.Add(1)
+	for _, pod := range pods {
+		q.hypothetical.Store(pod, h)
+	}
+	return h
+}
+
+// Close ends the simulation and drops its usage.
+func (h *HypotheticalUsage) Close() {
+	for _, pod := range h.pods {
+		h.quota.hypothetical.Delete(pod)
+	}
+	h.quota.hypoN.Add(-1)
+}
+
+// Add books dev as usage of pod in the simulation. Live quota is unchanged.
+func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
+	usage := countPodDevices(CollapseInitContainerUsage(pod, dev))
+	if len(usage) == 0 {
+		return
+	}
+	if h.nsUsed[pod.Namespace] == nil {
+		h.nsUsed[pod.Namespace] = make(map[string]int64, len(usage))
+		h.usages[pod.Namespace] = make(map[string]*podUsage)
+	}
+	for name, val := range usage {
+		h.nsUsed[pod.Namespace][name] += val
+	}
+	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopesOf(pod), usage: usage}
+}
+
+func (h *HypotheticalUsage) used(ns, res string) int64 {
+	if h == nil {
+		return 0
+	}
+	return h.nsUsed[ns][res]
+}
+
+func (h *HypotheticalUsage) scoped(ns string, sq *scopedQuota, res string) int64 {
+	if h == nil {
+		return 0
+	}
+	var total int64
+	for _, entry := range h.usages[ns] {
+		if sq.matches(entry.scopes) {
+			total += entry.usage[res]
+		}
+	}
+	return total
+}
+
+// hypotheticalFor returns the simulation pod belongs to, or nil.
+func (q *QuotaManager) hypotheticalFor(pod *corev1.Pod) *HypotheticalUsage {
+	if q.hypoN.Load() == 0 {
+		return nil
+	}
+	value, _ := q.hypothetical.Load(pod)
+	h, _ := value.(*HypotheticalUsage)
+	return h
 }
 
 func countPodDevices(podDev PodDevices) map[string]int64 {

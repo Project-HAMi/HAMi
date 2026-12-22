@@ -112,6 +112,7 @@ func (s *Scheduler) releaseOnSchedulingFailureLocked(oldPod, newPod *corev1.Pod)
 		delete(s.filterWrites, newPod.UID)
 		klog.InfoS("Released device reservation of a pod that was not bound",
 			"pod", klog.KObj(newPod), "node", pi.NodeID, "reason", "SchedulingFailed")
+		s.rollbackTopologyGangAdmission(newPod)
 	}
 	// Also when not cached, as on a replica that started after the Filter:
 	// the allocation is just as dead, so do not add it.

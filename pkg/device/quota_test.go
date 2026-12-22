@@ -134,6 +134,32 @@ func TestNewQuotaManagerSingleton(t *testing.T) {
 	}
 }
 
+func TestHypotheticalQuotaIsIsolatedToTheCaller(t *testing.T) {
+	initTest()
+	qm := NewQuotaManager()
+	ns := "hypo-ns"
+	memName := "nvidia.com/gpumem"
+	qm.Quotas[ns] = &DeviceQuota{
+		memName: &Quota{Used: 0, Limit: 100, LimitSet: true},
+	}
+	t.Cleanup(func() { delete(qm.Quotas, ns) })
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, UID: "hypo-pod"}}
+
+	hypo := qm.OpenHypothetical(pod)
+	hypo.Add(pod, PodDevices{"NVIDIA": {{{Usedmem: 60}}}})
+
+	if qm.FitQuotaForPod(pod, 50, 0, "NVIDIA") {
+		t.Fatal("a simulated pod must see the simulated usage")
+	}
+	if !qm.FitQuotaForPod(pod.DeepCopy(), 50, 0, "NVIDIA") {
+		t.Fatal("any other pod object must keep reading live usage")
+	}
+	hypo.Close()
+	if !qm.FitQuotaForPod(pod, 50, 0, "NVIDIA") {
+		t.Fatal("closing the simulation must drop its usage")
+	}
+}
+
 // nsPod returns a pod in ns that no scoped quota matches by its fields alone.
 func nsPod(ns string) *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fit", Namespace: ns}}
