@@ -100,6 +100,14 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           {{- end }}
+          {{- /* The scheduler stops serving as soon as it gets SIGTERM, but the
+                 Service keeps sending admission requests to this Pod until the
+                 new leader Pod takes over. With failurePolicy Ignore those
+                 requests are admitted without HAMi, so wait before SIGTERM. */}}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "20"]
           env:
             - name: POD_NAME
               valueFrom:

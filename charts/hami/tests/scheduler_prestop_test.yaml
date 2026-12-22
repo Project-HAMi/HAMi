@@ -1,0 +1,37 @@
+suite: Scheduler preStop
+templates:
+  - scheduler/deployment.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+tests:
+  - it: waits before the extender gets SIGTERM
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "vgpu-scheduler-extender")].lifecycle.preStop.exec.command
+          value: ["sleep", "20"]
+        template: scheduler/deployment.yaml
+
+  - it: waits with leader election off
+    set:
+      scheduler.leaderElect: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "vgpu-scheduler-extender")].lifecycle.preStop.exec.command
+          value: ["sleep", "20"]
+        template: scheduler/deployment.yaml
+
+  - it: waits with the admission webhook off
+    set:
+      scheduler.admissionWebhook.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "vgpu-scheduler-extender")].lifecycle.preStop.exec.command
+          value: ["sleep", "20"]
+        template: scheduler/deployment.yaml
+
+  - it: leaves the kube-scheduler container without a preStop hook
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[?(@.name == "kube-scheduler")].lifecycle
+        template: scheduler/deployment.yaml
+
