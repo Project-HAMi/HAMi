@@ -95,11 +95,10 @@ func allocatedProcessOwners(pods []*corev1.Pod) (map[string]map[string]string, e
 		if pod.Annotations[nv.AllocatedDevicesAnnotation] == "" {
 			continue
 		}
-		allocations, err := device.DecodePodDevices(nvidiaDeviceChecklist, pod.Annotations)
+		allocations, err := decodeNvidiaAllocations(pod)
 		if err != nil {
 			return nil, fmt.Errorf("decode GPU allocation: %w", err)
 		}
-		device.AlignLegacyInitSlots(pod, allocations)
 		statuses := append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
 		for index, devices := range allocations[nv.NvidiaGPUDevice] {
 			if len(devices) == 0 {
