@@ -727,7 +727,7 @@ func TestFilterSuperpodPodLimit(t *testing.T) {
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
 }
 
-func TestSuperpodReleasedInitReservation(t *testing.T) {
+func TestSuperpodRetainsInitReservation(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	for _, tc := range []struct {
 		name, total string
@@ -763,10 +763,7 @@ func TestSuperpodReleasedInitReservation(t *testing.T) {
 				nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10)},
 			}})
 			raw := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "gpu0", Usedmem: 1000, Usedcores: 30}}, nil}}
-			s.podManager.AddPod(running, "n", raw)
-			s.releaseCompletedInitContainersLocked(running, nil, raw)
-			info, ok := s.podManager.GetPod(running)
-			assert.Assert(t, ok && info.InitContainerResourceReleased)
+			s.podManager.AddPod(running, "n", device.CollapseInitContainerUsage(running, raw))
 
 			incoming := makeGPUPod("incoming", "default", "b", 1)
 			incoming.Labels[util.TaskIDLabel] = "b"
@@ -776,7 +773,9 @@ func TestSuperpodReleasedInitReservation(t *testing.T) {
 			assert.Equal(t, tc.wantFree, capacity["sp"])
 
 			// A zero capacity alone could hide an extra reservation after clamping.
-			reserved, err := s.collectAnchoredTaskReservations(spids, map[string]*NodeUsage{"n": {Node: node}}, incoming)
+			_, overall, _, err := s.getNodesUsage(nil, nil)
+			assert.NilError(t, err)
+			reserved, err := s.collectAnchoredTaskReservations(spids, *overall, incoming)
 			assert.NilError(t, err)
 			assert.Equal(t, 1-tc.wantFree, reserved["sp"])
 		})

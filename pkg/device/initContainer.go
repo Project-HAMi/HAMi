@@ -144,8 +144,8 @@ func CollapseInitContainerUsage(pod *corev1.Pod, raw PodDevices) PodDevices {
 		for uuid, s := range states {
 			cores := max(s.peak.cores, s.sc.cores+s.app.cores)
 			if coresAreMasks {
-				// Different phases can select different core IDs. Reserve all
-				// of them until init completion releases the init-only cores.
+				// Different phases can select different core IDs. Reserve the
+				// union of all core IDs used across init and app phases.
 				cores = s.coreMask
 			}
 			containerDevs = append(containerDevs, ContainerDevice{
@@ -154,47 +154,6 @@ func CollapseInitContainerUsage(pod *corev1.Pod, raw PodDevices) PodDevices {
 				Usedmem:   max(s.peak.mem, s.sc.mem+s.app.mem),
 				Usedcores: cores,
 				Slots:     max(max(s.peak.slots, s.sc.slots+s.app.slots), 1),
-			})
-		}
-		sort.Slice(containerDevs, func(i, j int) bool {
-			return containerDevs[i].UUID < containerDevs[j].UUID
-		})
-		collapsedSingle[0] = containerDevs
-		collapsed[devType] = collapsedSingle
-	}
-	return collapsed
-}
-
-func SteadyStateDeviceUsage(pod *corev1.Pod, raw PodDevices) PodDevices {
-	if raw == nil {
-		return nil
-	}
-	numInit := len(pod.Spec.InitContainers)
-
-	collapsed := make(PodDevices)
-	for devType, podSingle := range raw {
-		sums := make(map[string]usage)
-		for cidx, ctrDevs := range podSingle {
-			if cidx < numInit && !isSidecarAt(pod, cidx) {
-				continue
-			}
-			for _, dev := range ctrDevs {
-				s := sums[dev.UUID]
-				s.mem += dev.Usedmem
-				s.cores += dev.Usedcores
-				s.slots += slotsOf(dev)
-				sums[dev.UUID] = s
-			}
-		}
-		collapsedSingle := make(PodSingleDevice, 1)
-		var containerDevs ContainerDevices
-		for uuid, s := range sums {
-			containerDevs = append(containerDevs, ContainerDevice{
-				UUID:      uuid,
-				Type:      devType,
-				Usedmem:   s.mem,
-				Usedcores: s.cores,
-				Slots:     s.slots,
 			})
 		}
 		sort.Slice(containerDevs, func(i, j int) bool {

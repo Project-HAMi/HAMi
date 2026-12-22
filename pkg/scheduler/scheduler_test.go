@@ -2729,7 +2729,7 @@ func Test_SchedulerTerminatingPodRetainsCache(t *testing.T) {
 	_, ok = s.podManager.GetPod(terminatedPod)
 	assert.Equal(t, false, ok, "Pod should be removed from cache after reaching a terminal phase (Succeeded/Failed)")
 }
-func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
+func Test_onUpdatePod_KeepsInitContainerPeak(t *testing.T) {
 	resetQuotaManager(t)
 	s := NewScheduler()
 	sConfig := &config.Config{
@@ -2764,8 +2764,8 @@ func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
 	// Effective = max(20,10)=20Gi mem, max(10,5)=10 cores.
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			UID:       "shrink-uid",
-			Name:      "test-shrink",
+			UID:       "keep-init-peak-uid",
+			Name:      "test-keep-init-peak",
 			Namespace: "default",
 			Annotations: map[string]string{
 				util.AssignedNodeAnnotations: "node1",
@@ -2824,9 +2824,8 @@ func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
 
 	piAfter, ok := s.podManager.GetPod(updatedPod)
 	require.True(t, ok)
-	assert.Assert(t, piAfter.InitContainerResourceReleased)
-	assert.Equal(t, int64(10000), piAfter.Devices[nvidia.NvidiaGPUDevice][0][0].Usedmem)
-	assert.Equal(t, int64(5), piAfter.Devices[nvidia.NvidiaGPUDevice][0][0].Usedcores)
+	assert.Equal(t, int64(20000), piAfter.Devices[nvidia.NvidiaGPUDevice][0][0].Usedmem)
+	assert.Equal(t, int64(10), piAfter.Devices[nvidia.NvidiaGPUDevice][0][0].Usedcores)
 
 	quotas := s.quotaManager.GetResourceQuota()
 	require.Contains(t, quotas, "default")
@@ -2834,8 +2833,145 @@ func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
 	coresQuota := (*quotas["default"])["hami.io/gpucores"]
 	require.NotNil(t, memQuota)
 	require.NotNil(t, coresQuota)
-	assert.Equal(t, int64(10000), memQuota.Used)
-	assert.Equal(t, int64(5), coresQuota.Used)
+	assert.Equal(t, int64(20000), memQuota.Used)
+	assert.Equal(t, int64(10), coresQuota.Used)
+}
+
+// TestInitContainerPeakRetainedAfterSandboxRestart reproduces Project-HAMi/HAMi#3828:
+// Pod A (1000 MiB sidecar + 3000 MiB init + 2000 MiB app) reserves 4000 MiB on an
+// 8000 MiB GPU. Even after the init container exits 0, Pod A keeps its 4000 MiB
+// peak reservation so Pod B (5000 MiB) is rejected and a subsequent sandbox
+// restart (RestartCount: 1) cannot overcommit the GPU.
+func TestInitContainerPeakRetainedAfterSandboxRestart(t *testing.T) {
+	resetQuotaManager(t)
+	initReplayDevices(t)
+	s := NewScheduler()
+	s.kubeClient = fake.NewClientset()
+	prevClient := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	s.addNode("node1", &device.NodeInfo{
+		ID: "node1",
+		Node: &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node1"},
+		},
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {
+				{
+					ID:           "GPU0",
+					Type:         nvidia.NvidiaGPUDevice,
+					DeviceVendor: nvidia.NvidiaGPUDevice,
+					Count:        10,
+					Devmem:       8000,
+					Devcore:      100,
+					Health:       true,
+				},
+			},
+		},
+	})
+
+	always := corev1.ContainerRestartPolicyAlways
+	gpuContainer := func(name, mem string, restartPolicy *corev1.ContainerRestartPolicy) corev1.Container {
+		return corev1.Container{
+			Name:          name,
+			Image:         "example/gpu",
+			RestartPolicy: restartPolicy,
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"hami.io/gpu":    resource.MustParse("1"),
+					"hami.io/gpumem": resource.MustParse(mem),
+				},
+			},
+		}
+	}
+
+	// Step 1: Pod A (1000 MiB sidecar, 3000 MiB init, 2000 MiB app) schedules on 8000 MiB GPU.
+	podA := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:       "pod-a-uid",
+			Name:      "pod-a",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				gpuContainer("sidecar", "1000", &always),
+				gpuContainer("init", "3000", nil),
+			},
+			Containers: []corev1.Container{
+				gpuContainer("app", "2000", nil),
+			},
+		},
+	}
+	_, err := s.kubeClient.CoreV1().Pods(podA.Namespace).Create(context.Background(), podA, metav1.CreateOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { s.onDelPod(podA) })
+
+	resA, err := s.Filter(extenderv1.ExtenderArgs{Pod: podA, NodeNames: &[]string{"node1"}})
+	require.NoError(t, err)
+	require.NotNil(t, resA.NodeNames)
+	require.Equal(t, []string{"node1"}, *resA.NodeNames)
+
+	storedA, err := s.kubeClient.CoreV1().Pods(podA.Namespace).Get(context.Background(), podA.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	storedA.Spec.NodeName = "node1"
+	piA, ok := s.podManager.GetPod(storedA)
+	require.True(t, ok)
+	require.Equal(t, int64(4000), piA.Devices[nvidia.NvidiaGPUDevice][0][0].Usedmem)
+
+	// Step 2: Init container terminates with exit code 0; peak 4000 MiB must stay reserved.
+	initDoneA := storedA.DeepCopy()
+	initDoneA.Status = corev1.PodStatus{
+		Phase: corev1.PodRunning,
+		InitContainerStatuses: []corev1.ContainerStatus{
+			{Name: "sidecar", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			{Name: "init", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
+		},
+	}
+	s.onUpdatePod(storedA, initDoneA)
+
+	piAfterInit, ok := s.podManager.GetPod(initDoneA)
+	require.True(t, ok)
+	require.Equal(t, int64(4000), piAfterInit.Devices[nvidia.NvidiaGPUDevice][0][0].Usedmem)
+
+	// Step 3: Pod B requests 5000 MiB on the same 8000 MiB GPU and must be rejected.
+	podB := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:       "pod-b-uid",
+			Name:      "pod-b",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				gpuContainer("app", "5000", nil),
+			},
+		},
+	}
+	_, err = s.kubeClient.CoreV1().Pods(podB.Namespace).Create(context.Background(), podB, metav1.CreateOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { s.onDelPod(podB) })
+
+	resB, err := s.Filter(extenderv1.ExtenderArgs{Pod: podB, NodeNames: &[]string{"node1"}})
+	require.NoError(t, err)
+	assert.Assert(t, resB.NodeNames == nil || len(*resB.NodeNames) == 0, "Pod B (5000 MiB) must be rejected when Pod A retains 4000 MiB peak on 8000 MiB GPU")
+	_, podBCached := s.podManager.GetPod(podB)
+	assert.Assert(t, !podBCached)
+
+	// Step 4: Pod A's sandbox restarts and kubelet re-runs the init container (RestartCount: 1).
+	restartedA := initDoneA.DeepCopy()
+	restartedA.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "sidecar", RestartCount: 1, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		{Name: "init", RestartCount: 1, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	s.onUpdatePod(initDoneA, restartedA)
+
+	piRestarted, ok := s.podManager.GetPod(restartedA)
+	require.True(t, ok)
+	require.Equal(t, int64(4000), piRestarted.Devices[nvidia.NvidiaGPUDevice][0][0].Usedmem)
+
+	resBAgain, err := s.Filter(extenderv1.ExtenderArgs{Pod: podB, NodeNames: &[]string{"node1"}})
+	require.NoError(t, err)
+	assert.Assert(t, resBAgain.NodeNames == nil || len(*resBAgain.NodeNames) == 0)
 }
 
 func Test_onUpdatePod_CountsAllocateResult(t *testing.T) {

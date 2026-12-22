@@ -193,7 +193,7 @@ func TestReleaseContainerUsageKeepsVendorLocalIDsSeparate(t *testing.T) {
 			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "first"}}}}
 			cached := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-shared", Type: nvidia.NvidiaGPUDevice, Usedmem: 2000, Usedcores: 20}}}}
 			raw := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-shared", Type: nvidia.NvidiaGPUDevice, Usedmem: 2000, Usedcores: 20}}}}
-			preparePhaseAwareRefitUsage(node, pod, cached, raw, nvidia.NvidiaGPUDevice, 0, 2000, 20, nil, false)
+			preparePhaseAwareRefitUsage(node, pod, cached, raw, nvidia.NvidiaGPUDevice, 0, 2000, 20, nil)
 			if other.Used != 2 || other.Usedmem != 3000 || other.Usedcores != 30 {
 				t.Errorf("unrelated vendor usage changed: slots=%d memory=%d cores=%d", other.Used, other.Usedmem, other.Usedcores)
 			}
@@ -216,7 +216,7 @@ func TestNumaRefitPreloadReleasesOnlyNvidiaReservations(t *testing.T) {
 		{{UUID: "GPU-shared", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000, Usedcores: 10}},
 		{{UUID: "GPU-new", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000, Usedcores: 10}},
 	}}
-	preparePhaseAwareRefitUsage(node, pod, raw, raw, nvidia.NvidiaGPUDevice, 0, 1000, 10, map[string]struct{}{"GPU-new": {}}, false)
+	preparePhaseAwareRefitUsage(node, pod, raw, raw, nvidia.NvidiaGPUDevice, 0, 1000, 10, map[string]struct{}{"GPU-new": {}})
 	if other.Used != 2 || other.Usedmem != 3000 || other.Usedcores != 30 {
 		t.Errorf("unrelated vendor usage changed: slots=%d memory=%d cores=%d", other.Used, other.Usedmem, other.Usedcores)
 	}

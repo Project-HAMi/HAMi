@@ -1076,7 +1076,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 			key.taskID == currentTask.Labels[util.TaskIDLabel] {
 			continue
 		}
-		for podKey, pod := range group {
+		for _, pod := range group {
 			nodeName := ""
 			podInfo, cached := s.podManager.GetPod(pod)
 			if cached {
@@ -1102,10 +1102,6 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 				accountedPodsByTask[key] = make(map[string]struct{})
 			}
 			anchoredSuperpods[key][spid] = struct{}{}
-			// An init-only replica still occupies its host slot after leaving device PodInfos.
-			if cached && podInfo.InitContainerResourceReleased {
-				accountedPodsByTask[key][podKey] = struct{}{}
-			}
 		}
 	}
 

@@ -28,10 +28,9 @@ import (
 
 type PodInfo struct {
 	*corev1.Pod
-	NodeID                        string
-	Devices                       PodDevices
-	RawDevices                    PodDevices
-	InitContainerResourceReleased bool
+	NodeID     string
+	Devices    PodDevices
+	RawDevices PodDevices
 	// Traceparent is the trace context Filter wrote to the pod, kept so Bind
 	// can read it before the informer shows Filter's patch.
 	Traceparent string
@@ -64,11 +63,10 @@ func (m *PodManager) AddPodWithRawDevices(pod *corev1.Pod, nodeID string, device
 	_, exists := m.pods[pod.UID]
 	if !exists {
 		pi := &PodInfo{
-			Pod:                           pod,
-			NodeID:                        nodeID,
-			Devices:                       devices,
-			RawDevices:                    rawDevices,
-			InitContainerResourceReleased: false,
+			Pod:        pod,
+			NodeID:     nodeID,
+			Devices:    devices,
+			RawDevices: rawDevices,
 		}
 		m.pods[pod.UID] = pi
 		klog.InfoS("Pod added",
@@ -83,21 +81,12 @@ func (m *PodManager) AddPodWithRawDevices(pod *corev1.Pod, nodeID string, device
 		if rawDevices != nil {
 			pi.RawDevices = rawDevices
 		}
-		if pi.InitContainerResourceReleased {
-			// Usage was already shrunk after init containers finished; a re-add
-			// (e.g. an informer resync decoding the full annotation) must not
-			// re-inflate it back to the peak value.
-			klog.V(5).InfoS("Pod already exists; keeping shrunk devices",
-				"pod", klog.KRef(pod.Namespace, pod.Name),
-			)
-		} else {
-			pi.Devices = devices
-			klog.V(5).InfoS("Pod already exists; devices updated",
-				"pod", klog.KRef(pod.Namespace, pod.Name),
-				"nodeID", nodeID,
-				"devices", devices,
-			)
-		}
+		pi.Devices = devices
+		klog.V(5).InfoS("Pod already exists; devices updated",
+			"pod", klog.KRef(pod.Namespace, pod.Name),
+			"nodeID", nodeID,
+			"devices", devices,
+		)
 	}
 
 	return !exists
@@ -133,12 +122,11 @@ func (p *PodInfo) Snapshot() *PodInfo {
 		return nil
 	}
 	return &PodInfo{
-		Pod:                           p.Pod,
-		NodeID:                        p.NodeID,
-		Devices:                       p.Devices.DeepCopy(),
-		RawDevices:                    p.RawDevices.DeepCopy(),
-		InitContainerResourceReleased: p.InitContainerResourceReleased,
-		Traceparent:                   p.Traceparent,
+		Pod:         p.Pod,
+		NodeID:      p.NodeID,
+		Devices:     p.Devices.DeepCopy(),
+		RawDevices:  p.RawDevices.DeepCopy(),
+		Traceparent: p.Traceparent,
 	}
 }
 
@@ -200,9 +188,7 @@ func (m *PodManager) TakeAndDeletePod(pod *corev1.Pod) (*PodInfo, bool) {
 }
 
 // ReplacePodDevices swaps the tracked and raw devices for pod and returns the
-// previous tracked set. Unlike UpdatePodDevice it leaves
-// InitContainerResourceReleased untouched, so a device swap (for example the
-// NUMA refit from #2080) does not disable the init-container usage shrink.
+// previous tracked set.
 func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices, rawDevices PodDevices) (oldDevices PodDevices, ok bool) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -214,23 +200,6 @@ func (m *PodManager) ReplacePodDevices(pod *corev1.Pod, newDevices, rawDevices P
 	oldDevices = pi.Devices
 	pi.Devices = newDevices
 	pi.RawDevices = rawDevices
-	return oldDevices, true
-}
-
-func (m *PodManager) UpdatePodDevice(pod *corev1.Pod, newDevices PodDevices) (oldDevices PodDevices, ok bool) {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-
-	pi, exists := m.pods[pod.UID]
-	if !exists {
-		return nil, false
-	}
-	oldDevices = pi.Devices
-	pi.Devices = newDevices
-	pi.InitContainerResourceReleased = true
-	klog.V(4).InfoS("Init container resources released",
-		"pod", klog.KRef(pod.Namespace, pod.Name),
-	)
 	return oldDevices, true
 }
 
