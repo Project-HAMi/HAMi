@@ -125,6 +125,11 @@ type NvidiaDevicePlugin struct {
 	// cgroupCompute is time-slicing or mps-v3 when operatingMode is cgroup.
 	// Empty for every other mode.
 	cgroupCompute string
+	// cgroupStartup is published only after Start registers with kubelet.
+	cgroupStartup nvidia.CgroupStartup
+	// cgroupCDIRoot is the directory that receives time-slicing CDI specs.
+	// Empty uses /var/run/cdi.
+	cgroupCDIRoot string
 	mpsV3         *mpsV3Manager
 	// Protected by applyMutex; only UUIDs of successfully destroyed instances.
 	pendingCDIRemovals          map[string]struct{}
@@ -461,6 +466,7 @@ func (plugin *NvidiaDevicePlugin) initialize() {
 	plugin.runCtx, plugin.cancelRun = context.WithCancel(parent)
 	plugin.deviceCache = ""
 	plugin.topologyScoreCache = ""
+	plugin.cgroupStartup = nvidia.CgroupStartup{}
 	plugin.health = make(chan *rm.Device)
 	plugin.stop = make(chan any)
 	plugin.disableHealthChecks = make(chan bool, 1)
@@ -492,9 +498,12 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		return fmt.Errorf("device plugin is already started")
 	}
 	plugin.initialize()
+	cgroupAttempted := plugin.operatingMode == nvidia.CgroupMode
 	defer func() {
 		if resultErr != nil {
-			plugin.clearCgroupComputeLabel()
+			if cgroupAttempted {
+				plugin.clearCgroupComputeLabel()
+			}
 			resultErr = errors.Join(resultErr, plugin.stopLocked())
 		}
 	}()
@@ -552,6 +561,10 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		if err := plugin.startMPSV3(); err != nil {
 			return err
 		}
+	} else if plugin.operatingMode == nvidia.CgroupMode {
+		if err := plugin.startCgroupCDI(); err != nil {
+			return err
+		}
 	}
 
 	err = plugin.Serve()
@@ -596,9 +609,12 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 	if plugin.cgroupUsesMPS() {
 		plugin.workers.Add(1)
 		go func() { defer plugin.workers.Done(); plugin.runMPSV3Reconciler() }()
+	} else if plugin.operatingMode == nvidia.CgroupMode {
+		plugin.workers.Add(1)
+		go func() { defer plugin.workers.Done(); plugin.runCgroupCDIReconciler() }()
 	}
 	if plugin.operatingMode == nvidia.CgroupMode {
-		plugin.publishCgroupStatus(nvidia.CgroupStartup{Mode: nvidia.CgroupMode, Compute: plugin.cgroupCompute})
+		plugin.publishCgroupStatus(plugin.cgroupStartup)
 	}
 	return nil
 }
@@ -1468,9 +1484,16 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 	plugin.migAllocationGeneration++
 	allocationCompleted := false
 	var mpsRollback []string
+	var cgroupRollback []string
 	defer func() {
-		if !allocationCompleted && len(mpsRollback) > 0 {
+		if allocationCompleted {
+			return
+		}
+		if len(mpsRollback) > 0 {
 			plugin.rollbackMPSV3(mpsRollback)
+		}
+		if len(cgroupRollback) > 0 {
+			plugin.rollbackCgroupCDI(cgroupRollback)
 		}
 	}()
 	nodename := os.Getenv(util.NodeNameEnvName)
@@ -1647,7 +1670,11 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 				}
 			} else if plugin.operatingMode == nvidia.CgroupMode {
 				// time-slicing: hard memory limit only. Do not start MPS and do not mount libvgpu.
-				if err := plugin.allocateCgroup(&currentCtr, devreq, response); err != nil {
+				name, created, err := plugin.allocateCgroup(current, &currentCtr, devreq, response)
+				if created {
+					cgroupRollback = append(cgroupRollback, name)
+				}
+				if err != nil {
 					PodAllocationFailed(nodename, current, NodeLockNvidia)
 					return nil, err
 				}

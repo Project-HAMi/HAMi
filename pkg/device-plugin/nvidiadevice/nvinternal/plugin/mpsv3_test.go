@@ -808,6 +808,31 @@ func TestMPSV3AllocationValidation(t *testing.T) {
 	_, err = mpsV3AllocationFor(pod, ctr, device.ContainerDevices{cd("GPU-a", "NVIDIA", 1024, 25)})
 	require.ErrorContains(t, err, "reserved")
 }
+
+func TestMPSV3AllocationRejectsReservedEnvFrom(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod"}}
+	devs := device.ContainerDevices{cd("GPU-a", "NVIDIA", 1024, 25)}
+	for _, prefix := range []string{"NVIDIA_GPU_MEMORY_", "CUDA_MPS_"} {
+		prefixed := &corev1.Container{
+			Name: "main",
+			EnvFrom: []corev1.EnvFromSource{{
+				Prefix:       prefix,
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+			}},
+		}
+		_, err := mpsV3AllocationFor(pod, prefixed, devs)
+		require.ErrorContains(t, err, "reserved")
+	}
+
+	fromConfigMap := &corev1.Container{
+		Name: "main",
+		EnvFrom: []corev1.EnvFromSource{{
+			ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+		}},
+	}
+	_, err := mpsV3AllocationFor(pod, fromConfigMap, devs)
+	require.NoError(t, err)
+}
 func TestMPSV3Response(t *testing.T) {
 	m, _ := testMPSV3(t)
 	plugin := newTestPlugin(t)

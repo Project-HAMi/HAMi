@@ -41,6 +41,38 @@ func TestMPSV3AdmissionRejectsReservedEnvironment(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestMPSV3AdmissionRejectsReservedEnvFrom(t *testing.T) {
+	dev := &NvidiaGPUDevices{config: NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AllocateMode: CgroupMode}}}
+	gpu := corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
+
+	for _, prefix := range []string{"NVIDIA_GPU_MEMORY_", "CUDA_MPS_"} {
+		ctr := &corev1.Container{
+			Name: "worker",
+			EnvFrom: []corev1.EnvFromSource{{
+				Prefix:       prefix,
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+			}},
+			Resources: corev1.ResourceRequirements{Limits: gpu},
+		}
+		_, err := dev.MutateAdmission(ctr, pod)
+		require.ErrorContains(t, err, prefix)
+	}
+
+	for _, prefix := range []string{"", "APP_"} {
+		ctr := &corev1.Container{
+			Name: "worker",
+			EnvFrom: []corev1.EnvFromSource{{
+				Prefix:       prefix,
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+			}},
+			Resources: corev1.ResourceRequirements{Limits: gpu},
+		}
+		_, err := dev.MutateAdmission(ctr, pod)
+		require.NoError(t, err)
+	}
+}
+
 func TestMPSV3FitReportsIncompatibleStrategy(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3ComputeModeAnnotation: MPSV3ServerTimeslice}}}
 	req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}

@@ -79,6 +79,7 @@ func (plugin *NvidiaDevicePlugin) prepareCgroup() error {
 	}
 	// Publish hami.io/cgroup-compute only after Start finishes. A later
 	// failure must not leave a compute label from this or an earlier run.
+	plugin.cgroupStartup = decision
 	plugin.cgroupCompute = decision.Compute
 	plugin.operatingMode = decision.Mode
 	klog.InfoS("cgroup backend selected", "mode", decision.Mode, "compute", decision.Compute, "driver", version)
@@ -144,26 +145,6 @@ func (plugin *NvidiaDevicePlugin) publishCgroupStatus(decision nvidia.CgroupStar
 	util.EmitNodeWarningEventWithContext(plugin.operationContext(), node, "CgroupBackendUnavailable", decision.Err.Error(), time.Minute)
 }
 
-// clearCgroupComputeLabel removes hami.io/cgroup-compute after a failed
-// start. The fallback label stays so the last driver or runtime rejection
-// remains visible.
-func (plugin *NvidiaDevicePlugin) clearCgroupComputeLabel() {
-	// Use a fresh context: Start cancels runCtx while stopping a failed cycle.
-	ctx, cancel := context.WithTimeout(context.Background(), cgroupStatusTimeout)
-	defer cancel()
-	node, err := util.GetNodeWithContext(ctx, util.NodeName)
-	if err != nil {
-		klog.ErrorS(err, "cgroup compute label was not cleared")
-		return
-	}
-	if _, ok := node.Labels[nvidia.CgroupComputeLabel]; !ok {
-		return
-	}
-	if err := util.RemoveNodeLabelsWithContext(ctx, node, nvidia.CgroupComputeLabel); err != nil {
-		klog.ErrorS(err, "cgroup compute label removal failed")
-	}
-}
-
 // clearCgroupStatusLabels removes status left by an earlier cgroup run once
 // the node selects another operating mode.
 func clearCgroupStatusLabels(mode string, node *corev1.Node) {
@@ -183,6 +164,26 @@ func clearCgroupStatusLabels(mode string, node *corev1.Node) {
 	defer cancel()
 	if err := util.RemoveNodeLabelsWithContext(ctx, node, stale...); err != nil {
 		klog.ErrorS(err, "stale cgroup status label removal failed", "mode", mode, "labels", stale)
+	}
+}
+
+// clearCgroupComputeLabel removes a compute label left by an earlier successful
+// start or by a start that failed after the backend was selected. Fallback
+// labels stay in place so a rejected driver decision remains visible.
+func (plugin *NvidiaDevicePlugin) clearCgroupComputeLabel() {
+	// Use a fresh context: Start cancels runCtx while stopping a failed cycle.
+	ctx, cancel := context.WithTimeout(context.Background(), cgroupStatusTimeout)
+	defer cancel()
+	node, err := util.GetNodeWithContext(ctx, util.NodeName)
+	if err != nil {
+		klog.ErrorS(err, "cgroup compute label was not cleared")
+		return
+	}
+	if _, ok := node.Labels[nvidia.CgroupComputeLabel]; !ok {
+		return
+	}
+	if err := util.RemoveNodeLabelsWithContext(ctx, node, nvidia.CgroupComputeLabel); err != nil {
+		klog.ErrorS(err, "cgroup compute label removal failed")
 	}
 }
 
@@ -218,15 +219,20 @@ func (plugin *NvidiaDevicePlugin) validateCgroupRuntime() error {
 	return nil
 }
 
-// allocateCgroup applies the CDI hard memory limit and nothing else.
-// No MPS server is created and libvgpu is not mounted.
-func (plugin *NvidiaDevicePlugin) allocateCgroup(ctr *corev1.Container, devreq device.ContainerDevices, response *kubeletdevicepluginv1beta1.ContainerAllocateResponse) error {
+// allocateCgroup publishes the scheduled hard memory limit through a
+// per-container CDI spec and the Allocate response. No MPS server is created
+// and libvgpu is not mounted. created reports whether this call wrote a new
+// CDI file that Allocate must roll back if a later container fails.
+func (plugin *NvidiaDevicePlugin) allocateCgroup(pod *corev1.Pod, ctr *corev1.Container, devreq device.ContainerDevices, response *kubeletdevicepluginv1beta1.ContainerAllocateResponse) (string, bool, error) {
 	if ctr == nil {
-		return fmt.Errorf("cgroup allocation requires a container")
+		return "", false, fmt.Errorf("cgroup allocation requires a container")
+	}
+	if err := rejectMPSV3TimeSlicingAllocation(pod, devreq); err != nil {
+		return "", false, err
 	}
 	// Also validate Pods that bypassed admission or did not explicitly opt in to cgroup.
 	if err := nvidia.ValidateMPSV3Environment(ctr); err != nil {
-		return err
+		return "", false, err
 	}
 	limits := make([]int64, 0, len(devreq))
 	for _, dev := range devreq {
@@ -234,13 +240,39 @@ func (plugin *NvidiaDevicePlugin) allocateCgroup(ctr *corev1.Container, devreq d
 	}
 	env, err := nvidia.CgroupHardLimitEnv(limits)
 	if err != nil {
-		return err
+		return "", false, err
+	}
+	name, created, err := plugin.publishCgroupCDI(pod, ctr, env)
+	if err != nil {
+		return name, created, err
 	}
 	if response.Envs == nil {
 		response.Envs = map[string]string{}
 	}
 	for key, value := range env {
 		response.Envs[key] = value
+	}
+	if err := plugin.attachCgroupCDI(response, name); err != nil {
+		return name, created, err
+	}
+	return name, created, nil
+}
+
+// rejectMPSV3TimeSlicingAllocation refuses a Pod that was scheduled for MPS
+// after the node has switched to cgroup time-slicing. Time-slicing Fit writes
+// Usedcores=0, so a positive core assignment also means the placement was MPS.
+func rejectMPSV3TimeSlicingAllocation(pod *corev1.Pod, devreq device.ContainerDevices) error {
+	if pod != nil {
+		for _, key := range nvidia.MPSV3RequestAnnotations {
+			if _, ok := pod.Annotations[key]; ok {
+				return fmt.Errorf("cgroup time-slicing cannot allocate Pod %s/%s with MPS annotation %s", pod.Namespace, pod.Name, key)
+			}
+		}
+	}
+	for _, dev := range devreq {
+		if dev.Usedcores > 0 {
+			return fmt.Errorf("cgroup time-slicing cannot allocate GPU %s with core assignment %d", dev.UUID, dev.Usedcores)
+		}
 	}
 	return nil
 }
