@@ -113,6 +113,7 @@ func TestUpdateSchedulerLabelIsolatesReleases(t *testing.T) {
 		}}}
 	}
 	leader, peer, other := pod("leader", "one"), pod("peer", "one"), pod("other", "two")
+	leader.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	fakeClient := fake.NewClientset(leader, peer, other)
 	origClient := client.KubeClient
 	client.KubeClient = fakeClient
@@ -148,7 +149,7 @@ func (l orderedPodLister) Get(name string) (*corev1.Pod, error) {
 
 // leaderHandover starts a pod named "new" next to an old leader pod named
 // "old", listed first, and records the pods updateSchedulerLabel patches.
-func leaderHandover(t *testing.T, failPatchOf string) (*fake.Clientset, *[]string) {
+func leaderHandover(t *testing.T, failPatchOf string, newReady bool) (*fake.Clientset, *[]string) {
 	t.Helper()
 	const ns = "hami-system"
 	t.Setenv("POD_NAMESPACE", ns)
@@ -164,6 +165,9 @@ func leaderHandover(t *testing.T, failPatchOf string) (*fake.Clientset, *[]strin
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: podLabels}}
 	}
 	oldPod, newPod := pod("old", util.HAMiRoleLabelValueLeader), pod("new", "")
+	if newReady {
+		newPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	}
 	fakeClient := fake.NewClientset(oldPod, newPod)
 	var patched []string
 	fakeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -188,7 +192,7 @@ func leaderHandover(t *testing.T, failPatchOf string) (*fake.Clientset, *[]strin
 // The Service sends webhook calls to the pod labeled leader. Demoting the old
 // leader first leaves the Service with no endpoint until the new pod is labeled.
 func TestUpdateSchedulerLabelLabelsLeaderBeforeFollowers(t *testing.T) {
-	fakeClient, patched := leaderHandover(t, "")
+	fakeClient, patched := leaderHandover(t, "", true)
 	require.Equal(t, []string{"new", "old"}, *patched)
 	for name, want := range map[string]string{"new": util.HAMiRoleLabelValueLeader, "old": util.HAMiRoleLabelValueFollower} {
 		got, err := fakeClient.CoreV1().Pods("hami-system").Get(t.Context(), name, metav1.GetOptions{})
@@ -198,9 +202,21 @@ func TestUpdateSchedulerLabelLabelsLeaderBeforeFollowers(t *testing.T) {
 }
 
 func TestUpdateSchedulerLabelKeepsOldLeaderWhenOwnPatchFails(t *testing.T) {
-	fakeClient, patched := leaderHandover(t, "new")
+	fakeClient, patched := leaderHandover(t, "new", true)
 	require.Equal(t, []string{"new"}, *patched)
 	got, err := fakeClient.CoreV1().Pods("hami-system").Get(t.Context(), "old", metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, util.HAMiRoleLabelValueLeader, got.Labels[util.HAMiRoleLabel])
+}
+
+// A pod that is not ready gets no traffic from the Service, so the old leader
+// must keep its label until the new pod is ready.
+func TestUpdateSchedulerLabelKeepsOldLeaderUntilReady(t *testing.T) {
+	fakeClient, patched := leaderHandover(t, "", false)
+	require.Equal(t, []string{"new"}, *patched)
+	for name, want := range map[string]string{"new": util.HAMiRoleLabelValueLeader, "old": util.HAMiRoleLabelValueLeader} {
+		got, err := fakeClient.CoreV1().Pods("hami-system").Get(t.Context(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, want, got.Labels[util.HAMiRoleLabel], name)
+	}
 }

@@ -1284,6 +1284,16 @@ func (s *Scheduler) updateSchedulerLabel() {
 		)
 	}
 
+	// The Service only sends traffic to ready pods. Until this pod is ready,
+	// keep the old leader labeled so the webhook still has an endpoint.
+	if !isPodReady(self) {
+		klog.V(4).InfoS("Scheduler pod is not ready yet, keeping the other pods labeled",
+			"namespace", namespace,
+			"pod", podName,
+		)
+		return
+	}
+
 	for idx := range schedulerPods {
 		pod := schedulerPods[idx]
 		if pod.Name == podName || pod.Labels[instanceLabel] != instance {
@@ -1309,6 +1319,15 @@ func (s *Scheduler) updateSchedulerLabel() {
 			)
 		}
 	}
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // IsSynced returns true when the scheduler's internal node/device cache has
