@@ -1489,3 +1489,86 @@ func TestPatchPodAnnotationsRejectsStaleUID(t *testing.T) {
 	assert.Equal(t, false, forged, "the stale patch landed on the pod that replaced the original")
 	assert.Equal(t, "untouched", current.Annotations["pre-existing"])
 }
+
+func TestPatchPodAnnotationsAndDelete(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "mig-pod",
+			Namespace: "default",
+			UID:       types.UID("pod-uid-1"),
+			Annotations: map[string]string{
+				"stale-key": "old-value",
+				"keep-key":  "keep-value",
+				"overwrite": "old",
+			},
+		},
+	}
+	fakeClient := fake.NewClientset(pod)
+	oldClient := client.KubeClient
+	client.KubeClient = fakeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+
+	err := PatchPodAnnotationsAndDelete(
+		pod,
+		map[string]string{"new-key": "new-value", "overwrite": "new"},
+		"stale-key",
+		"overwrite",
+	)
+	assert.NilError(t, err)
+
+	updated, err := fakeClient.CoreV1().Pods("default").Get(context.TODO(), "mig-pod", metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasStale := updated.Annotations["stale-key"]
+	assert.Equal(t, false, hasStale)
+	assert.Equal(t, "keep-value", updated.Annotations["keep-key"])
+	assert.Equal(t, "new-value", updated.Annotations["new-key"])
+	assert.Equal(t, "new", updated.Annotations["overwrite"])
+}
+
+func TestPatchPodAnnotationsAndDeletePinsResourceVersion(t *testing.T) {
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "mig-pod",
+			Namespace:       "default",
+			UID:             types.UID("pod-uid-1"),
+			ResourceVersion: "20",
+			Annotations: map[string]string{
+				"hami.io/vgpu-mig-allocations": `[{"gpuUUID":"GPU-mig"}]`,
+			},
+		},
+	}
+	fakeClient := fake.NewClientset(livePod)
+	var seenRV string
+	fakeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		patchAction := action.(k8stesting.PatchAction)
+		var patch struct {
+			Metadata struct {
+				ResourceVersion string `json:"resourceVersion"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(patchAction.GetPatch(), &patch); err != nil {
+			return false, nil, err
+		}
+		seenRV = patch.Metadata.ResourceVersion
+		if patch.Metadata.ResourceVersion != "" && patch.Metadata.ResourceVersion != livePod.ResourceVersion {
+			return true, nil, apierrors.NewConflict(
+				corev1.Resource("pods"), patchAction.GetName(),
+				fmt.Errorf("object has been modified"),
+			)
+		}
+		return false, nil, nil
+	})
+	oldClient := client.KubeClient
+	client.KubeClient = fakeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+
+	stalePod := livePod.DeepCopy()
+	stalePod.ResourceVersion = "10"
+	err := PatchPodAnnotationsAndDelete(stalePod, map[string]string{AssignedNodeAnnotations: "node-core"}, "hami.io/vgpu-mig-allocations")
+	assert.Assert(t, apierrors.IsConflict(err), "stale resourceVersion must be rejected with conflict, got: %v", err)
+	assert.Equal(t, "10", seenRV)
+
+	current, err := fakeClient.CoreV1().Pods("default").Get(context.TODO(), "mig-pod", metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, `[{"gpuUUID":"GPU-mig"}]`, current.Annotations["hami.io/vgpu-mig-allocations"])
+}
