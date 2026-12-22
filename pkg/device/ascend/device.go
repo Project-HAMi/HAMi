@@ -976,16 +976,6 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 			klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", dev.ID, "health", dev.Health)
 			continue
 		}
-		if isENPU && !npu.enpuPolicyCompatible(dev, pod, nodeSupportENPU) {
-			reason[common.ModeNotFit]++
-			klog.V(4).InfoS("Node filtered: ENPU scheduling policy conflicts with an existing workload", "pod", klog.KObj(pod), "device", dev.ID)
-			continue
-		}
-		if (isENPU || effectiveHamiCore) && !softSliceModeCompatible(dev, isENPU, nodeSupportHamiCore) {
-			reason[common.ModeNotFit]++
-			klog.V(4).InfoS("Node filtered: hami-core and ENPU cannot share one physical DIE", "pod", klog.KObj(pod), "device", dev.ID)
-			continue
-		}
 		_, found, numa := npu.checkType(pod.GetAnnotations(), *dev, k)
 		if !found {
 			reason[common.CardTypeMismatch]++
@@ -1016,6 +1006,16 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 		if isMutex && dev.Used > 0 {
 			reason[common.ExclusiveDeviceAllocateConflict]++
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
+			continue
+		}
+		if isENPU && !npu.enpuPolicyCompatible(dev, pod, nodeSupportENPU) {
+			reason[common.ModeNotFit]++
+			klog.V(4).InfoS("Node filtered: ENPU scheduling policy conflicts with an existing workload", "pod", klog.KObj(pod), "device", dev.ID)
+			continue
+		}
+		if (isENPU || effectiveHamiCore) && !softSliceModeCompatible(dev, isENPU, nodeSupportHamiCore) {
+			reason[common.ModeNotFit]++
+			klog.V(4).InfoS("Node filtered: hami-core and ENPU cannot share one physical DIE", "pod", klog.KObj(pod), "device", dev.ID)
 			continue
 		}
 		if k.Memreq > 0 {
