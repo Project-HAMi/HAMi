@@ -275,7 +275,7 @@ func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string
 	p := patchPod{}
 	p.Metadata.UID = pod.UID
 	if len(annotations) > 0 || len(deleteKeys) > 0 {
-		patchAnnos := make(map[string]*string, len(annotations)+len(deleteKeys))
+		patchAnnos := make(map[string]*string, len(annotations))
 		for k, v := range annotations {
 			patchAnnos[k] = &v
 		}
