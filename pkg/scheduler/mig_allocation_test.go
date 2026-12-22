@@ -473,3 +473,69 @@ func TestFilterDeletesStaleMigAnnotationOnNonMigPlacement(t *testing.T) {
 		t.Fatalf("stale %s remained on cached pod after non-MIG Filter", nvidia.MigAllocationsAnnotation)
 	}
 }
+
+func TestFilterDeletesStaleMigAnnotationWhenListerLags(t *testing.T) {
+	if err := initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
+		ResourceCoreName: "nvidia.com/gpucores", DefaultGPUNum: 1,
+	}}); err != nil {
+		t.Fatalf("initTestDevices() failed: %v", err)
+	}
+
+	s := NewScheduler()
+	s.quotaManager = &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}
+	kubeClient := fake.NewClientset()
+	oldClient := client.KubeClient
+	client.KubeClient = kubeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+	s.kubeClient = kubeClient
+
+	s.addNode("node-core", &device.NodeInfo{
+		ID:   "node-core",
+		Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-core"}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {{
+			ID: "GPU-core", Count: 10, Devmem: 40960, Devcore: 100, Mode: nvidia.HamiCoreMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+		}}},
+	})
+
+	// Incoming pod (and lister copy) does not have the MIG annotation yet,
+	// while the live API server pod already carries the stale MIG annotation.
+	apiPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "mig-lag", Name: "mig-lag", Namespace: "default",
+			Annotations: map[string]string{
+				nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-mig","profile":"1g.5gb","placement":{"start":6,"size":1}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	listerPod := apiPod.DeepCopy()
+	delete(listerPod.Annotations, nvidia.MigAllocationsAnnotation)
+	seedPods(t, s, listerPod)
+	if _, err := kubeClient.CoreV1().Pods("default").Update(context.Background(), apiPod, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update() failed: %v", err)
+	}
+
+	nodeNames := []string{"node-core"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: listerPod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node-core" {
+		t.Fatalf("Filter() NodeNames = %v, want [node-core]", res.NodeNames)
+	}
+
+	live, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), "mig-lag", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get() failed: %v", err)
+	}
+	if _, exists := live.Annotations[nvidia.MigAllocationsAnnotation]; exists {
+		t.Fatalf("stale %s remained on API pod when lister lagged: %q", nvidia.MigAllocationsAnnotation, live.Annotations[nvidia.MigAllocationsAnnotation])
+	}
+}

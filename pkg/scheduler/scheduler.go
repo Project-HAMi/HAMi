@@ -2106,9 +2106,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		s.podManager.SetTraceparent(pod, annotations[tracing.TraceparentAnnotation])
 		var deleteAnnotations []string
 		if _, hasMig := annotations[nvidia.MigAllocationsAnnotation]; !hasMig {
-			if _, hadMig := pod.Annotations[nvidia.MigAllocationsAnnotation]; hadMig {
-				deleteAnnotations = append(deleteAnnotations, nvidia.MigAllocationsAnnotation)
-			}
+			deleteAnnotations = append(deleteAnnotations, nvidia.MigAllocationsAnnotation)
 		}
 		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
 		if err != nil {
