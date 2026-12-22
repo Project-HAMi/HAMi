@@ -17,6 +17,7 @@ limitations under the License.
 package enflame
 
 import (
+	"fmt"
 	"maps"
 	"testing"
 
@@ -126,69 +127,79 @@ func TestGCUDevices_MutateAdmission(t *testing.T) {
 }
 
 func TestGCUDevices_CheckHealth(t *testing.T) {
-	tests := []struct {
-		name string
-		args struct {
-			devType string
-			node    *corev1.Node
+	InitGCUDevice(EnflameConfig{ResourceNameGCU: "enflame.com/gcu"})
+	dev := &GCUDevices{}
+	node := func(name string, capacity, allocatable int64) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{"enflame.com/gcu": *resource.NewQuantity(capacity, resource.DecimalSI)},
+				Allocatable: corev1.ResourceList{"enflame.com/gcu": *resource.NewQuantity(allocatable, resource.DecimalSI)},
+			},
 		}
-		wantHealthy     bool
-		wantSchedulable bool
-	}{
-		{
-			name: "Node with GCU resources",
-			args: struct {
-				devType string
-				node    *corev1.Node
-			}{
-				devType: "GCU",
-				node: &corev1.Node{
-					Status: corev1.NodeStatus{
-						Capacity: corev1.ResourceList{
-							"enflame.com/gcu": *resource.NewQuantity(2, resource.DecimalSI),
-						},
-					},
-				},
-			},
-			wantHealthy:     true,
-			wantSchedulable: true,
-		},
-		{
-			name: "Node without GCU resources",
-			args: struct {
-				devType string
-				node    *corev1.Node
-			}{
-				devType: "GCU",
-				node: &corev1.Node{
-					Status: corev1.NodeStatus{
-						Capacity: corev1.ResourceList{},
-					},
-				},
-			},
-			wantHealthy:     false,
-			wantSchedulable: true,
-		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			config := EnflameConfig{
-				ResourceNameGCU: "enflame.com/gcu",
-			}
-			InitGCUDevice(config)
-			dev := &GCUDevices{}
-			healthy, schedulable := dev.CheckHealth(test.args.devType, test.args.node)
-			assert.Equal(t, healthy, test.wantHealthy)
-			assert.Equal(t, schedulable, test.wantSchedulable)
-		})
+	// The registration state is global, so -count=N must start clean.
+	reset := func() {
+		for _, name := range []string{"gcu-health-none", "gcu-health-gone", "gcu-health-up"} {
+			device.ForgetRegisteredDevices(EnflameGCUDevice, name)
+		}
 	}
+	reset()
+	t.Cleanup(reset)
+
+	healthy, needUpdate := dev.CheckHealth(EnflameGCUDevice, nil)
+	assert.Assert(t, !healthy && !needUpdate, "a nil node is not healthy")
+
+	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gcu-health-none"}})
+	assert.Assert(t, !healthy && !needUpdate, "a node without the resource is not healthy")
+
+	// When the plugin stops, kubelet sets Allocatable to 0 at once and keeps
+	// Capacity during its 5 minute grace period.
+	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, node("gcu-health-gone", 4, 0))
+	assert.Assert(t, !healthy && !needUpdate, "a node with 0 allocatable cards is not healthy")
+
+	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, node("gcu-health-up", 4, 4))
+	assert.Assert(t, healthy && needUpdate, "the first healthy check reads the devices")
+	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, node("gcu-health-up", 4, 4))
+	assert.Assert(t, healthy && !needUpdate, "an unchanged node is not read again")
+	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, node("gcu-health-up", 4, 3))
+	assert.Assert(t, healthy && needUpdate, "a changed card count is read again")
+
+	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, node("gcu-health-up", 4, 0))
+	assert.Assert(t, !healthy && !needUpdate, "losing all cards makes the node unhealthy")
+	healthy, needUpdate = dev.CheckHealth(EnflameGCUDevice, node("gcu-health-up", 4, 4))
+	assert.Assert(t, healthy && needUpdate, "recovered cards are read again")
 }
 
 func TestGCUDevices_NodeCleanUp(t *testing.T) {
 	dev := &GCUDevices{}
 	err := dev.NodeCleanUp("test-node")
 	assert.Equal(t, err, nil)
+}
+
+func gcuCount(n int64) corev1.ResourceList {
+	return corev1.ResourceList{
+		corev1.ResourceName("enflame.com/gcu"): *resource.NewQuantity(n, resource.DecimalSI),
+	}
+}
+
+func gcuDevices(node string, n int) []*device.DeviceInfo {
+	devices := make([]*device.DeviceInfo, 0, n)
+	for i := range n {
+		devices = append(devices, &device.DeviceInfo{
+			Index:        uint(i),
+			ID:           fmt.Sprintf("%s-GCU-%d", node, i),
+			Count:        1,
+			Devmem:       100,
+			Devcore:      100,
+			Type:         EnflameGCUDevice,
+			Numa:         0,
+			Health:       true,
+			DeviceVendor: EnflameGCUCommonWord,
+		})
+	}
+	return devices
 }
 
 func TestGCUDevices_GetNodeDevices(t *testing.T) {
@@ -205,36 +216,28 @@ func TestGCUDevices_GetNodeDevices(t *testing.T) {
 					Name: "testnode",
 				},
 				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{
-						corev1.ResourceName("enflame.com/gcu"): *resource.NewQuantity(2, resource.DecimalSI),
-					},
+					Capacity:    gcuCount(2),
+					Allocatable: gcuCount(2),
 				},
 			},
-			expected: []*device.DeviceInfo{
-				{
-					Index:        0,
-					ID:           "testnode-GCU-0",
-					Count:        1,
-					Devmem:       100,
-					Devcore:      100,
-					Type:         EnflameGCUDevice,
-					Numa:         0,
-					Health:       true,
-					DeviceVendor: EnflameGCUCommonWord,
+			expected: gcuDevices("testnode", 2),
+			err:      nil,
+		},
+		{
+			// The Enflame plugin reports a failed card as unhealthy, and
+			// kubelet drops it from Allocatable but keeps it in Capacity.
+			name: "Test with one unhealthy card",
+			node: corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "testnode",
 				},
-				{
-					Index:        1,
-					ID:           "testnode-GCU-1",
-					Count:        1,
-					Devmem:       100,
-					Devcore:      100,
-					Type:         EnflameGCUDevice,
-					Numa:         0,
-					Health:       true,
-					DeviceVendor: EnflameGCUCommonWord,
+				Status: corev1.NodeStatus{
+					Capacity:    gcuCount(4),
+					Allocatable: gcuCount(3),
 				},
 			},
-			err: nil,
+			expected: gcuDevices("testnode", 3),
+			err:      nil,
 		},
 		{
 			name: "Test with missing resource",
@@ -244,6 +247,20 @@ func TestGCUDevices_GetNodeDevices(t *testing.T) {
 				},
 				Status: corev1.NodeStatus{
 					Capacity: corev1.ResourceList{},
+				},
+			},
+			expected: []*device.DeviceInfo{},
+			err:      nil, // Will check for error in test
+		},
+		{
+			name: "Test with no allocatable cards",
+			node: corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "testnode",
+				},
+				Status: corev1.NodeStatus{
+					Capacity:    gcuCount(4),
+					Allocatable: gcuCount(0),
 				},
 			},
 			expected: []*device.DeviceInfo{},
@@ -260,7 +277,7 @@ func TestGCUDevices_GetNodeDevices(t *testing.T) {
 			dev := &GCUDevices{}
 			got, err := dev.GetNodeDevices(tt.node)
 
-			if tt.name == "Test with missing resource" {
+			if tt.name == "Test with missing resource" || tt.name == "Test with no allocatable cards" {
 				if err == nil {
 					t.Errorf("GetNodeDevices() error = nil, want error")
 				}

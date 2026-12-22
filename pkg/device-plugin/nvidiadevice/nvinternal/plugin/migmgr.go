@@ -123,10 +123,6 @@ type MigInstanceManager struct {
 	now                 func() time.Time
 }
 
-func NewMigInstanceManager() *MigInstanceManager {
-	return newMigInstanceManager(nvml.New())
-}
-
 func newMigInstanceManager(lib nvml.Interface) *MigInstanceManager {
 	return &MigInstanceManager{
 		nvmllib:             lib,

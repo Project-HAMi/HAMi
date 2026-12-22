@@ -17,7 +17,6 @@ limitations under the License.
 package mthreads
 
 import (
-	"flag"
 	"fmt"
 	"math"
 	"strings"
@@ -416,8 +415,7 @@ func Test_GetNodeDevices(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			dev := MthreadsDevices{}
-			fs := flag.FlagSet{}
-			ParseConfig(&fs)
+			resetResourceNames()
 			result, err := dev.GetNodeDevices(test.args)
 			if test.wantErr {
 				if err == nil {
@@ -1814,13 +1812,28 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 		return &corev1.Container{Resources: corev1.ResourceRequirements{Limits: rl}}
 	}
 
+	// A zero whole-card limit requests no whole card and can accompany a slice.
+	zeroWhole := newContainer(map[string]string{
+		"mthreads.com/gpu":         "0",
+		"mthreads.com/vgpu":        "1",
+		"mthreads.com/sgpu-memory": "32",
+	})
+	zeroWhole.Resources.Requests = zeroWhole.Resources.Limits.DeepCopy()
+	found, err := dev.MutateAdmission(zeroWhole, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, true, found)
+	_, limitPresent := zeroWhole.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	_, requestPresent := zeroWhole.Resources.Requests[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, false, limitPresent)
+	assert.Equal(t, false, requestPresent)
+
 	// Whole card + slice request must be rejected.
 	ctr := newContainer(map[string]string{
 		"mthreads.com/gpu":         "1",
 		"mthreads.com/vgpu":        "1",
 		"mthreads.com/sgpu-memory": "32",
 	})
-	_, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	_, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	if err == nil {
 		t.Fatalf("expected mixed whole-card/slice request to be rejected")
 	}
@@ -1834,11 +1847,43 @@ func Test_MutateAdmissionMixedDelivery(t *testing.T) {
 		t.Fatalf("expected mixed whole-card/core request to be rejected")
 	}
 
+	// A zero slice-core quantity does not make a whole-card request mixed.
+	ctr = newContainer(map[string]string{
+		"mthreads.com/gpu":         "1",
+		"mthreads.com/vgpu":        "0",
+		"mthreads.com/sgpu-memory": "0",
+		"mthreads.com/sgpu-core":   "0",
+	})
+	ctr.Resources.Requests = ctr.Resources.Limits.DeepCopy()
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, false, found)
+	for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+		for _, name := range []string{MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores} {
+			_, present := list[corev1.ResourceName(name)]
+			assert.Equal(t, false, present)
+		}
+		whole := list[corev1.ResourceName(MthreadsWholeGPUResource)]
+		assert.Equal(t, "1", whole.String())
+	}
+
 	// Whole card alone must pass through untouched.
 	ctr = newContainer(map[string]string{"mthreads.com/gpu": "1"})
-	found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
 	assert.Equal(t, false, found)
 	assert.NilError(t, err)
+	whole := ctr.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, "1", whole.String())
+
+	ctr = newContainer(map[string]string{"mthreads.com/gpu": "0"})
+	ctr.Resources.Requests = ctr.Resources.Limits.DeepCopy()
+	found, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, false, found)
+	_, limitPresent = ctr.Resources.Limits[corev1.ResourceName(MthreadsWholeGPUResource)]
+	_, requestPresent = ctr.Resources.Requests[corev1.ResourceName(MthreadsWholeGPUResource)]
+	assert.Equal(t, true, limitPresent)
+	assert.Equal(t, true, requestPresent)
 }
 
 func TestBuildLegalMemorySlicesBoundaries(t *testing.T) {
@@ -1947,4 +1992,125 @@ func Test_MutateAdmissionMixedDeliveryCrossList(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Admission rewrites the sGPU core limit, and extended resources must have
+// equal requests and limits. The API server's defaulting does not overwrite a
+// request that is already set, so the rewritten limit has to be mirrored into
+// the request.
+func Test_MutateAdmissionKeepsCoreRequestInSync(t *testing.T) {
+	InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	dev := &MthreadsDevices{}
+	cores := corev1.ResourceName(MthreadsResourceCores)
+	newCtr := func(resources map[string]string) *corev1.Container {
+		rl := corev1.ResourceList{}
+		for k, v := range resources {
+			rl[corev1.ResourceName(k)] = resource.MustParse(v)
+		}
+		return &corev1.Container{Resources: corev1.ResourceRequirements{
+			Limits:   rl.DeepCopy(),
+			Requests: rl.DeepCopy(),
+		}}
+	}
+
+	// Two cards with an explicit core request: the limit is pinned to a full
+	// card per slice, and the request must follow.
+	ctr := newCtr(map[string]string{"mthreads.com/vgpu": "2", "mthreads.com/sgpu-core": "8"})
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	limit, request := ctr.Resources.Limits[cores], ctr.Resources.Requests[cores]
+	assert.Equal(t, "32", limit.String())
+	assert.Equal(t, limit.String(), request.String(), "core request must match the rewritten limit")
+
+	// One card without sgpu-memory takes the same path for a single card.
+	ctr = newCtr(map[string]string{"mthreads.com/vgpu": "1", "mthreads.com/sgpu-core": "8"})
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	limit, request = ctr.Resources.Limits[cores], ctr.Resources.Requests[cores]
+	assert.Equal(t, "16", limit.String())
+	assert.Equal(t, limit.String(), request.String(), "core request must match the rewritten limit")
+
+	// Without a core request the API server defaults one from the new limit,
+	// so admission must not invent one.
+	ctr = newCtr(map[string]string{"mthreads.com/vgpu": "2"})
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	if _, ok := ctr.Resources.Requests[cores]; ok {
+		t.Error("admission added a core request although the pod set none")
+	}
+}
+
+func zeroCountContainer(limits, requests map[string]string) *corev1.Container {
+	toList := func(m map[string]string) corev1.ResourceList {
+		if m == nil {
+			return nil
+		}
+		rl := corev1.ResourceList{}
+		for k, v := range m {
+			rl[corev1.ResourceName(k)] = resource.MustParse(v)
+		}
+		return rl
+	}
+	return &corev1.Container{Name: "ctr", Resources: corev1.ResourceRequirements{Limits: toList(limits), Requests: toList(requests)}}
+}
+
+type zeroCountCase struct {
+	name             string
+	limits, requests map[string]string
+	wantErr          bool
+}
+
+func TestMutateAdmissionZeroCount(t *testing.T) {
+	InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	dev := &MthreadsDevices{}
+	tests := []zeroCountCase{
+		{name: "zero count in limits", limits: map[string]string{"mthreads.com/vgpu": "0"}},
+		{name: "zero count in requests", requests: map[string]string{"mthreads.com/vgpu": "0"}},
+		{name: "zero count with zero memory and cores", limits: map[string]string{"mthreads.com/vgpu": "0", "mthreads.com/sgpu-memory": "0", "mthreads.com/sgpu-core": "0"}},
+		{name: "zero count with memory is still rejected", limits: map[string]string{"mthreads.com/vgpu": "0", "mthreads.com/sgpu-memory": "2"}, wantErr: true},
+		{name: "zero count with cores is still rejected", limits: map[string]string{"mthreads.com/vgpu": "0", "mthreads.com/sgpu-core": "1"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := zeroCountContainer(tt.limits, tt.requests)
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("MutateAdmission() admitted the container, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MutateAdmission() error = %v, want the container admitted", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission() = false, want a zero count to route the pod like other backends")
+			}
+			// Admission must agree with how the scheduler reads the request.
+			req, err := dev.GenerateResourceRequests(ctr)
+			if err != nil || req.Nums != 0 {
+				t.Fatalf("GenerateResourceRequests() = %+v, %v; want no device", req, err)
+			}
+		})
+	}
+}
+
+// resetResourceNames restores the default resource names another test may
+// have changed through InitMthreadsDevice.
+func resetResourceNames() {
+	MthreadsResourceCount = "mthreads.com/vgpu"
+	MthreadsResourceMemory = "mthreads.com/sgpu-memory"
+	MthreadsResourceCores = "mthreads.com/sgpu-core"
 }

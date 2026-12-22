@@ -312,6 +312,7 @@ func devicePreemptor(t *testing.T) (*Scheduler, *corev1.Pod) {
 	priority := int32(1000)
 	pod.Spec.Priority = &priority
 	s, _ := filterLeader(t, pod, 1)
+	withBudgets(t, s)
 	return s, pod
 }
 
@@ -473,12 +474,13 @@ func Test_Preempt_SelectsVictims(t *testing.T) {
 	}
 }
 
-// Preempt only answers: it changes no cache and writes nothing to the API.
+// Preempt only answers: it changes no cache, and writes only events to the API.
 func Test_Preempt_OnlyAnswers(t *testing.T) {
 	pod := movePod()
 	priority := int32(1000)
 	pod.Spec.Priority = &priority
 	s, kubeClient := filterLeader(t, pod, 1)
+	withBudgets(t, s)
 	low := holding(trackedOn(moveNodeX, "low", 10), 8000)
 	track(t, s, low)
 

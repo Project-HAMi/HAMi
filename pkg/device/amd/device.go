@@ -44,6 +44,7 @@ type AMDDevices struct {
 	defaultGPUNum                int64
 	defaultMemory                int64
 	defaultCores                 int64
+	computeSharing               bool
 }
 
 const (
@@ -78,6 +79,10 @@ type AMDConfig struct {
 	DefaultMemory int64 `yaml:"defaultMemory"`
 	// DefaultCores (percent, 1-100) is the cores of a container that asks for none; 0 leaves it all of them.
 	DefaultCores int64 `yaml:"defaultCores"`
+	// ComputeSharing gives a container that asks for memory but no cores no CUs
+	// of its own: the device plugin sets no HSA_CU_MASK, so it runs on all CUs
+	// of the GPU next to the other pods there. It takes precedence over DefaultCores.
+	ComputeSharing bool `yaml:"computeSharing"`
 }
 
 func InitAMDGPUDevice(config AMDConfig) *AMDDevices {
@@ -95,6 +100,7 @@ func InitAMDGPUDevice(config AMDConfig) *AMDDevices {
 		defaultGPUNum:                max(config.DefaultGPUNum, 1),
 		defaultMemory:                max(config.DefaultMemory, 0),
 		defaultCores:                 min(max(config.DefaultCores, 0), 100),
+		computeSharing:               config.ComputeSharing,
 	}
 }
 
@@ -140,11 +146,20 @@ func (dev *AMDDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bo
 			ok = true
 		}
 	}
-	if ok && p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
+	// A count of 0 asks for no card, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if ok && dev.requestsCard(ctr) && p.Spec.RuntimeClassName == nil && dev.runtimeClassName != "" {
 		p.Spec.RuntimeClassName = &dev.runtimeClassName
 	}
 	klog.Infoln("MutateAdmission result", ok)
 	return ok, nil
+}
+
+// requestsCard reports whether the container's card count is above zero.
+// MutateAdmission has put the count in the limits by the time this is called.
+func (dev *AMDDevices) requestsCard(ctr *corev1.Container) bool {
+	count := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
+	return count.Sign() > 0
 }
 
 func (dev *AMDDevices) hasResource(ctr *corev1.Container, name string) bool {
@@ -188,7 +203,7 @@ func (dev *AMDDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, erro
 	}
 	if len(nodedevices) == 0 {
 		klog.InfoS("no amd gpu device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	for idx := range nodedevices {
 		nodedevices[idx].DeviceVendor = AMDCommonWord
@@ -366,9 +381,12 @@ func (dev *AMDDevices) GenerateResourceRequests(ctr *corev1.Container) (device.C
 
 			// An omitted core limit means the container receives all CUs on each
 			// allocated GPU (or the configured default). This also keeps memory-only
-			// AMD requests valid.
+			// AMD requests valid. With compute sharing it receives none of its own:
+			// a memory slice runs on every CU, and Fit still gives a whole GPU all.
 			corePercentageNum := int64(100)
-			if dev.defaultCores > 0 {
+			if dev.computeSharing {
+				corePercentageNum = 0
+			} else if dev.defaultCores > 0 {
 				corePercentageNum = dev.defaultCores
 			}
 			corePercentage, corePercentageOK := ctr.Resources.Limits[amdResourceCore]
@@ -419,28 +437,19 @@ func (dev *AMDDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, 
 // fitQuota checks the pod's total AMD memory, this candidate card included,
 // against the namespace ResourceQuota. Only memory is checked: the core quota
 // counts the CUs the plugin masks while a request is a percentage.
-func fitQuota(pod *corev1.Pod, tmpDevs map[string]device.ContainerDevices, allocated *device.PodDevices, ns, devUUID string, memreq int64) bool {
-	cur := append(device.ContainerDevices{}, tmpDevs[AMDDevice]...)
-	cur = append(cur, device.ContainerDevice{UUID: devUUID, Type: AMDDevice, Usedmem: memreq})
-	return device.GetLocalCache().FitQuotaForPod(pod, quotaMemory(pod, allocated, cur), 0, AMDDevice)
+func fitQuota(pod *corev1.Pod, allocated *device.PodDevices, tentative device.ContainerDevices, candidate device.ContainerDevice) bool {
+	mem, _ := device.PodQuotaUsage(pod, allocated, AMDDevice, tentative, candidate)
+	return device.GetLocalCache().FitQuotaForPod(pod, mem, 0, AMDDevice)
 }
 
 func quotaMemory(pod *corev1.Pod, allocated *device.PodDevices, cur device.ContainerDevices) int64 {
-	hypo := device.PodDevices{}
-	if allocated != nil {
-		for devType, podSingle := range *allocated {
-			hypo[devType] = append(device.PodSingleDevice{}, podSingle...)
-		}
-	}
-	hypo[AMDDevice] = append(hypo[AMDDevice], cur)
-
-	var mem int64
-	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypo)[AMDDevice] {
-		for _, val := range ctrDevs {
-			mem += val.Usedmem
-		}
-	}
+	mem, _ := device.PodQuotaUsage(pod, allocated, AMDDevice, cur)
 	return mem
+}
+
+// CordonedDevices returns devices excluded from placement on this node.
+func (amddevice *AMDDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
 }
 
 func (amddevice *AMDDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeinfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
@@ -483,7 +492,7 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 	topology := util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyTopology) && originReq > 1 && !linkBind
 	var cordoned map[string]struct{}
 	if nodeinfo != nil && nodeinfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeinfo.Node.Annotations)
+		cordoned = amddevice.CordonedDevices(nodeinfo.Node.Annotations)
 	}
 	for i, v := range slices.Backward(devices) {
 		dev := v
@@ -531,20 +540,15 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
 		}
-		memReq := k.Memreq
-		if memReq <= 0 && k.MemPercentagereq > 0 && dev.Totalmem > 0 {
-			memReq = max(dev.Totalmem*k.MemPercentagereq/100, 1)
-		}
-		if memReq <= 0 && dev.Totalmem > 0 {
-			memReq = dev.Totalmem
-		}
+		memReq := requestedMemory(dev, k)
 		// topology mode collects more candidates than it allocates, so a candidate is
 		// checked alone here and combinations are checked as a whole below.
 		quotaDevs := tmpDevs
 		if topology {
 			quotaDevs = nil
 		}
-		if !fitQuota(pod, quotaDevs, allocated, pod.Namespace, dev.ID, memReq) {
+		candidate := device.ContainerDevice{UUID: dev.ID, Type: AMDDevice, Usedmem: memReq}
+		if !fitQuota(pod, allocated, quotaDevs[AMDDevice], candidate) {
 			reason[common.ResourceQuotaNotFit]++
 			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "memreq", memReq)
 			continue
@@ -555,24 +559,11 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 			continue
 		}
 
-		coreReq := int64(0)
-		if k.Coresreq > 0 {
-			if dev.Totalcore <= 0 {
-				reason[common.CardInsufficientCore]++
-				continue
-			}
-			coreReq = dev.Totalcore * k.Coresreq / 100
-			coreReq = max(coreReq, 1)
-			// RDNA applies the CU mask per WGP, so the device plugin hands out
-			// whole WGPs; account for the same count.
-			if unit := cuPerWGP(dev.CustomInfo); unit > 1 {
-				coreReq = min((coreReq+unit-1)/unit*unit, dev.Totalcore)
-			}
-			coreReq = min(coreReq, dev.Totalcore)
-		} else if dev.Totalmem > 0 && memReq >= dev.Totalmem {
-			// Memreq omitted or zero means whole-card memory; treat core request as whole-card as well.
-			coreReq = dev.Totalcore
+		if k.Coresreq > 0 && dev.Totalcore <= 0 {
+			reason[common.CardInsufficientCore]++
+			continue
 		}
+		coreReq := requestedCores(dev, memReq, k.Coresreq)
 		if dev.Totalcore-dev.Usedcores < coreReq {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coreReq)
@@ -803,8 +794,41 @@ func bestInGroup(byID map[string]*device.DeviceUsage, group device.ContainerDevi
 	return best, bestScore
 }
 
-// cuPerWGP returns how many CUs the device plugin allocates together, as
-// published in the registration custominfo; 1 when absent.
+func requestedMemory(dev *device.DeviceUsage, request device.ContainerDeviceRequest) int64 {
+	mem := request.Memreq
+	if mem <= 0 && request.MemPercentagereq > 0 && dev.Totalmem > 0 {
+		mem = max(dev.Totalmem*request.MemPercentagereq/100, 1)
+	}
+	if mem <= 0 && dev.Totalmem > 0 {
+		mem = dev.Totalmem
+	}
+	return mem
+}
+
+// ScoringResources returns the memory and CUs AMD Fit would book.
+func (amddevice *AMDDevices) ScoringResources(dev *device.DeviceUsage, request device.ContainerDeviceRequest) (int64, int64) {
+	mem := requestedMemory(dev, request)
+	return mem, requestedCores(dev, mem, request.Coresreq)
+}
+
+// requestedCores resolves an AMD core percentage to the compute units booked by Fit.
+// memReq is the resolved memory request in MB.
+func requestedCores(dev *device.DeviceUsage, memReq, coresReq int64) int64 {
+	if coresReq > 0 {
+		cores := max(dev.Totalcore*coresReq/100, 1)
+		// RDNA reserves whole WGPs.
+		if unit := cuPerWGP(dev.CustomInfo); unit > 1 {
+			cores = min((cores+unit-1)/unit*unit, dev.Totalcore)
+		}
+		return min(cores, dev.Totalcore)
+	}
+	if dev.Totalmem > 0 && memReq >= dev.Totalmem {
+		return dev.Totalcore
+	}
+	return 0
+}
+
+// cuPerWGP returns the number of CUs allocated together, or 1 when absent.
 func cuPerWGP(info map[string]any) int64 {
 	if v, ok := info["cuPerWGP"].(float64); ok && v > 1 && v < math.MaxInt64 && v == math.Trunc(v) {
 		return int64(v)

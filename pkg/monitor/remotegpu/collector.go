@@ -61,7 +61,7 @@ var droppedSamples = prometheus.NewDesc("hami_remote_gpumonitor_dropped_samples"
 
 var deviceLabels = []string{"node", "device_index", "device_uuid", "device_type"}
 var hostMemoryTotal = prometheus.NewDesc("hami_host_gpu_memory_total_bytes", "GPU device memory capacity in bytes, as the device plugin registered it", deviceLabels, nil)
-var clients = prometheus.NewDesc("hami_remote_gpu_clients", "Lupine clients using memory on the GPU", deviceLabels, nil)
+var servers = prometheus.NewDesc("hami_remote_gpu_servers", "Lupine servers using memory on the GPU", deviceLabels, nil)
 var unattributedMemory = prometheus.NewDesc("hami_remote_gpu_unattributed_memory_used_bytes", "GPU memory used by Lupine clients that match no HAMi allocation", deviceLabels, nil)
 var unattributedUtilization = prometheus.NewDesc("hami_remote_gpu_unattributed_utilization_ratio", "GPU utilization of Lupine clients that match no HAMi allocation (0-100)", deviceLabels, nil)
 var connections = prometheus.NewDesc("hami_remote_gpu_server_connections", "Lupine clients connected to the server", []string{"node"}, nil)
@@ -95,7 +95,7 @@ type Collector struct {
 
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{memory, memoryLimit, utilization, hostMemory, hostUtilization, success, droppedSamples,
-		hostMemoryTotal, clients, unattributedMemory, unattributedUtilization, connections} {
+		hostMemoryTotal, servers, unattributedMemory, unattributedUtilization, connections} {
 		ch <- d
 	}
 }
@@ -143,8 +143,12 @@ func (c *Collector) collect() ([]prometheus.Metric, error) {
 	// A pod whose server cannot be read is left out, rather than reported
 	// with no usage, and the collection counts as failed.
 	byServer := map[string][]*corev1.Pod{}
+	var failed error
 	for _, pod := range pods {
-		if url := c.serverURL(pod); url != "" {
+		url, err := c.serverURL(pod)
+		if err != nil {
+			failed = errors.Join(failed, err)
+		} else if url != "" {
 			byServer[url] = append(byServer[url], pod)
 		}
 	}
@@ -160,7 +164,6 @@ func (c *Collector) collect() ([]prometheus.Metric, error) {
 	wg.Wait()
 	families := map[string]*dto.MetricFamily{}
 	var scraped []*corev1.Pod
-	var failed error
 	for i, url := range urls {
 		if errs[i] != nil {
 			failed = errors.Join(failed, fmt.Errorf("%s: %w", url, errs[i]))
@@ -207,15 +210,15 @@ func (c *Collector) collect() ([]prometheus.Metric, error) {
 
 // serverURL is the metrics endpoint of a pod's Lupine server, when the pod
 // has cards on this node.
-func (c *Collector) serverURL(pod *corev1.Pod) string {
+func (c *Collector) serverURL(pod *corev1.Pod) (string, error) {
 	if len(allocations(c.Node, []*corev1.Pod{pod})) == 0 {
-		return ""
+		return "", nil
 	}
 	_, port, err := net.SplitHostPort(pod.Annotations[remote.LupineServerAnno])
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("pod %s/%s has no valid Lupine server address: %w", pod.Namespace, pod.Name, err)
 	}
-	return "http://" + net.JoinHostPort(c.Host, port) + "/metrics"
+	return "http://" + net.JoinHostPort(c.Host, port) + "/metrics", nil
 }
 
 func (c *Collector) scrape(url string) (map[string]*dto.MetricFamily, error) {
@@ -516,7 +519,7 @@ func adapt(node string, families map[string]*dto.MetricFamily, pods []*corev1.Po
 	// Usage no HAMi allocation accounts for: a session, a client set up by
 	// hand, or anything else on the card.
 	unattributed := map[*prometheus.Desc]map[string]float64{memory: {}, utilization: {}}
-	cardClients := map[string]map[string]struct{}{}
+	cardServers := map[string]map[string]struct{}{}
 	for source, desc := range map[string]*prometheus.Desc{"lupine_client_device_memory_used_bytes": memory, "lupine_client_device_utilization_percent": utilization} {
 		sums := map[sampleKey]float64{}
 		seen := map[[7]string]bool{}
@@ -541,10 +544,10 @@ func adapt(node string, families map[string]*dto.MetricFamily, pods []*corev1.Po
 			}
 			note(uuid, l["device_index"], "")
 			if desc == memory {
-				if cardClients[uuid] == nil {
-					cardClients[uuid] = map[string]struct{}{}
+				if cardServers[uuid] == nil {
+					cardServers[uuid] = map[string]struct{}{}
 				}
-				cardClients[uuid][l[serverLabel]+" "+l["client_id"]] = struct{}{}
+				cardServers[uuid][l[serverLabel]] = struct{}{}
 			}
 			if _, ok := assigned[l["client_id"]][uuid]; !ok {
 				// A workload ID that matches no allocation is a stranger, even
@@ -573,7 +576,7 @@ func adapt(node string, families map[string]*dto.MetricFamily, pods []*corev1.Po
 	// alert on them reads a value rather than an absent series.
 	for uuid, g := range gpus {
 		ls := []string{node, g[0], uuid, g[1]}
-		emit(clients, float64(len(cardClients[uuid])), ls)
+		emit(servers, float64(len(cardServers[uuid])), ls)
 		emit(unattributedUtilization, math.Min(unattributed[utilization][uuid], 100), ls)
 		if v := unattributed[memory][uuid]; !math.IsInf(v, 0) {
 			emit(unattributedMemory, v, ls)

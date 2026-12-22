@@ -205,11 +205,17 @@ type DeviceConfig struct {
 	DisableCoreLimit bool
 }
 
+type topologyAnnotation struct {
+	value   string
+	present bool
+}
+
 type NvidiaGPUDevices struct {
 	config                NvidiaConfig
 	ReportedGPUNum        map[string]int64  // key: nodeName, value: reported GPU count
 	ReportedRegisterAnnos map[string]string // key: nodeName, value: last observed register annotation
-	mu                    sync.Mutex        // protects concurrent access to reported node state
+	reportedTopologyAnnos map[string]topologyAnnotation
+	mu                    sync.Mutex // protects concurrent access to reported node state
 }
 
 func InitNvidiaDevice(nvconfig NvidiaConfig) *NvidiaGPUDevices {
@@ -227,6 +233,7 @@ func InitNvidiaDevice(nvconfig NvidiaConfig) *NvidiaGPUDevices {
 		config:                nvconfig,
 		ReportedGPUNum:        make(map[string]int64),
 		ReportedRegisterAnnos: make(map[string]string),
+		reportedTopologyAnnos: make(map[string]topologyAnnotation),
 	}
 }
 
@@ -280,7 +287,7 @@ func FilterDeviceToRegister(uuid, indexStr string) bool {
 }
 
 // NodeDeleted removes the per-node health bookkeeping entries for nn from
-// ReportedGPUNum and ReportedRegisterAnnos. It must be called whenever a
+// the reported GPU count, inventory and topology annotations. It must be called whenever a
 // node is permanently removed (deletion or unrecoverable health failure) so
 // that the maps do not retain stale entries and node-name reuse starts clean.
 func (dev *NvidiaGPUDevices) NodeDeleted(nn string) {
@@ -288,6 +295,7 @@ func (dev *NvidiaGPUDevices) NodeDeleted(nn string) {
 	defer dev.mu.Unlock()
 	delete(dev.ReportedGPUNum, nn)
 	delete(dev.ReportedRegisterAnnos, nn)
+	delete(dev.reportedTopologyAnnos, nn)
 }
 
 func (dev *NvidiaGPUDevices) NodeCleanUp(nn string) error {
@@ -311,16 +319,20 @@ func (dev *NvidiaGPUDevices) CheckHealth(devType string, n *corev1.Node) (bool, 
 
 	registerAnno := n.Annotations[RegisterAnnos]
 	reportedRegisterAnno := dev.ReportedRegisterAnnos[n.Name]
+	topologyValue, topologyPresent := n.Annotations[RegisterGPUPairScore]
+	topology := topologyAnnotation{value: topologyValue, present: topologyPresent}
 
 	if current == 0 {
 		delete(dev.ReportedGPUNum, n.Name)
 		delete(dev.ReportedRegisterAnnos, n.Name)
+		delete(dev.reportedTopologyAnnos, n.Name)
 		return false, false
 	}
 
-	if reported != current || reportedRegisterAnno != registerAnno {
+	if reported != current || reportedRegisterAnno != registerAnno || dev.reportedTopologyAnnos[n.Name] != topology {
 		dev.ReportedGPUNum[n.Name] = current
 		dev.ReportedRegisterAnnos[n.Name] = registerAnno
+		dev.reportedTopologyAnnos[n.Name] = topology
 		return true, true
 	}
 
@@ -351,17 +363,13 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 		klog.ErrorS(err, "failed to decode node devices", "node", n.Name, "device annotation", devEncoded)
 		return []*device.DeviceInfo{}, err
 	}
-	if len(nodedevices) == 0 {
-		klog.InfoS("no nvidia gpu device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
-	}
 	// The device plugin publishes one registration annotation whatever mode it
 	// runs in, and the remote-gpu backend reads the same annotation. Claiming a
 	// card that lupine is already serving would let this node hand the same
 	// physical GPU to a second pod.
 	local := make([]*device.DeviceInfo, 0, len(nodedevices))
 	for _, nodedevice := range nodedevices {
-		if nodedevice == nil || nodedevice.Mode == RemoteMode {
+		if nodedevice.Mode == RemoteMode {
 			continue
 		}
 		local = append(local, nodedevice)
@@ -371,10 +379,10 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 			"node", n.Name, "skipped", skipped, "kept", len(local))
 	}
 	if len(local) == 0 {
-		// Zero devices rather than an error: Scheduler.register prunes a stale
-		// cache entry only on a successful empty result, and skips the pruning
-		// on error. An error would leave a node that has just switched to
-		// serving lupine still advertising its cards here.
+		// Zero devices rather than an error, whether the annotation is empty,
+		// held only null entries, or lists only lupine-served GPUs:
+		// Scheduler.register prunes a stale cache entry only on a successful
+		// empty result, and skips the pruning on error.
 		return nil, nil
 	}
 	nodedevices = local
@@ -390,7 +398,7 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 		}
 	}
 	pairScores, ok := n.Annotations[RegisterGPUPairScore]
-	if !ok {
+	if !ok || pairScores == "" {
 		klog.V(5).InfoS("no topology score found", "node", n.Name)
 	} else {
 		devicePairScores, err := device.DecodePairScores(pairScores)
@@ -412,8 +420,9 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 			}
 		}
 	}
-	devDecoded := device.EncodeNodeDevices(nodedevices)
-	klog.V(5).InfoS("nodes device information", "node", n.Name, "nodedevices", devDecoded)
+	if klog.V(5).Enabled() {
+		klog.InfoS("nodes device information", "node", n.Name, "nodedevices", device.EncodeNodeDevices(nodedevices))
+	}
 	return nodedevices, nil
 }
 
@@ -461,7 +470,9 @@ func (dev *NvidiaGPUDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		}
 	}
 
-	if hasResource {
+	// A count of 0 asks for no GPU, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if hasResource && dev.requestsGPU(ctr) {
 		// Set runtime class name if it is not set by user and the runtime class name is configured
 		if p.Spec.RuntimeClassName == nil && dev.config.RuntimeClassName != "" {
 			p.Spec.RuntimeClassName = &dev.config.RuntimeClassName
@@ -560,7 +571,8 @@ func (dev *NvidiaGPUDevices) defaultExclusiveCoreIfNeeded(ctr *corev1.Container)
 	}
 
 	countName := corev1.ResourceName(dev.config.ResourceCountName)
-	if countName == "" || !resourcePresent(ctr, countName) {
+	count, present := resourceQuantity(ctr, countName)
+	if !present || count.IsZero() {
 		return false
 	}
 
@@ -599,6 +611,12 @@ func resourceQuantity(ctr *corev1.Container, name corev1.ResourceName) (resource
 	}
 	qty, ok := ctr.Resources.Requests[name]
 	return qty, ok
+}
+
+// requestsGPU reports whether the container's GPU count is above zero.
+func (dev *NvidiaGPUDevices) requestsGPU(ctr *corev1.Container) bool {
+	count, present := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceCountName))
+	return present && count.Sign() > 0
 }
 
 func resourcePresent(ctr *corev1.Container, name corev1.ResourceName) bool {
@@ -973,42 +991,19 @@ func (dev *NvidiaGPUDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceU
 	return nil
 }
 
-func fitQuota(pod *corev1.Pod, tmpDevs map[string]device.ContainerDevices, allocated *device.PodDevices, ns string, devUUID string, memreq int64, coresreq int64) bool {
-	hypo := device.PodDevices{}
-	if allocated != nil {
-		for devType, podSingle := range *allocated {
-			hypo[devType] = append(device.PodSingleDevice{}, podSingle...)
-		}
-	}
-	cur := append(device.ContainerDevices{}, tmpDevs[NvidiaGPUDevice]...)
-	cur = append(cur, device.ContainerDevice{
-		UUID:      devUUID,
-		Type:      NvidiaGPUDevice,
-		Usedmem:   memreq,
-		Usedcores: coresreq,
-	})
-	hypo[NvidiaGPUDevice] = append(hypo[NvidiaGPUDevice], cur)
-
-	var mem, core int64
-	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypo)[NvidiaGPUDevice] {
-		for _, val := range ctrDevs {
-			mem += val.Usedmem
-			core += val.Usedcores
-		}
-	}
-
-	klog.V(4).Infoln("Allocating...", mem, "cores", core)
-	return device.GetLocalCache().FitQuotaForPod(pod, mem, core, NvidiaGPUDevice)
-}
-
 // fitQuotaForDevices verifies that the cumulative allocation of devs satisfies the namespace quota.
-func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated *device.PodDevices, ns string, devType string) bool {
+func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated *device.PodDevices, devType string) bool {
 	for i, c := range devs {
-		if !fitQuota(pod, map[string]device.ContainerDevices{devType: devs[:i]}, allocated, ns, c.UUID, c.Usedmem, c.Usedcores) {
+		if !device.FitPodQuota(pod, allocated, devType, devs[:i], c) {
 			return false
 		}
 	}
 	return true
+}
+
+// CordonedDevices returns devices excluded from placement on this node.
+func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
 }
 
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
@@ -1078,7 +1073,20 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	isMutex := util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyMutex)
 	var cordoned map[string]struct{}
 	if nodeInfo != nil && nodeInfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
+		cordoned = nv.CordonedDevices(nodeInfo.Node.Annotations)
+	}
+	var idle map[string]bool
+	if needTopology && request.Nums > 1 {
+		idle = make(map[string]bool, len(devices))
+		for _, dev := range devices {
+			if dev.Used != 0 || !dev.Health {
+				continue
+			}
+			if _, isCordoned := cordoned[dev.ID]; isCordoned {
+				continue
+			}
+			idle[dev.ID] = true
+		}
 	}
 	preferred := migProfilePreference(pod.GetAnnotations())
 	if len(preferred) > 0 {
@@ -1175,7 +1183,8 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if needTopology {
 			quotaDevs = nil
 		}
-		if !fitQuota(pod, quotaDevs, allocated, pod.Namespace, dev.ID, usedmem, usedcores) {
+		candidate := device.ContainerDevice{UUID: dev.ID, Type: NvidiaGPUDevice, Usedmem: usedmem, Usedcores: usedcores}
+		if !device.FitPodQuota(pod, allocated, NvidiaGPUDevice, quotaDevs[NvidiaGPUDevice], candidate) {
 			reason[common.ResourceQuotaNotFit]++
 			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", coresreq)
 			continue
@@ -1185,7 +1194,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
 			continue
 		}
-		if dev.Totalcore-dev.Usedcores < coresreq {
+		insufficientCore := dev.Totalcore-dev.Usedcores < coresreq
+		if fits, static := mpsV3StaticSMsFit(pod, dev, allocated); static {
+			insufficientCore = !fits
+		}
+		if insufficientCore {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coresreq)
 			continue
@@ -1289,7 +1302,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			if originReq == 1 {
 				if len(tmpDevs[k.Type]) >= 1 {
 					lowestDevices := computeWorstSingleCard(nodeInfo, request, tmpDevs)
-					if !fitQuotaForDevices(pod, lowestDevices, allocated, pod.Namespace, k.Type) {
+					if !fitQuotaForDevices(pod, lowestDevices, allocated, k.Type) {
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
@@ -1318,7 +1331,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				if len(combinations) > 0 {
 					var quotaFit []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, pod.Namespace, k.Type) {
+						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							quotaFit = append(quotaFit, combo)
 						}
 					}
@@ -1326,7 +1339,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
-					combination := computeBestCombination(nodeInfo, quotaFit)
+					combination := computeBestCombination(nodeInfo, quotaFit, idle)
 					tmpDevs[k.Type] = combination
 					klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "best device combination", tmpDevs)
 					recordMigPlans(devices, tmpDevs[k.Type], preferred)
@@ -1343,7 +1356,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				candidates = map[string]device.ContainerDevices{k.Type: distinct}
 			}
 			if len(candidates[k.Type]) == int(originReq) {
-				if !mpsCombinationFits(candidates[k.Type]) || !fitQuotaForDevices(pod, candidates[k.Type], allocated, pod.Namespace, k.Type) {
+				if !mpsCombinationFits(candidates[k.Type]) || !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
 					reason[common.ResourceQuotaNotFit]++
 					return false, tmpDevs, common.GenReason(reason, len(devices))
 				}
@@ -1356,7 +1369,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				if originReq == 1 {
 					// If requesting a device, select the card with the worst connection to other cards (lowest total score).
 					lowestDevices := computeWorstSingleCard(nodeInfo, request, candidates)
-					if !fitQuotaForDevices(pod, lowestDevices, allocated, pod.Namespace, k.Type) {
+					if !fitQuotaForDevices(pod, lowestDevices, allocated, k.Type) {
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
@@ -1367,7 +1380,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 					combinations := generateCombinations(request, candidates)
 					var validCombinations []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, pod.Namespace, k.Type) {
+						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							validCombinations = append(validCombinations, combo)
 						}
 					}
@@ -1375,7 +1388,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
-					combination := computeBestCombination(nodeInfo, validCombinations)
+					combination := computeBestCombination(nodeInfo, validCombinations, idle)
 					tmpDevs[k.Type] = combination
 					klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "best device combination", tmpDevs)
 				}
@@ -1389,6 +1402,16 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
+}
+
+// PlacedRequestAnnotations are the MPS v3 request, which mpsV3Fits checks new
+// pods against and the device plugin allocates from.
+func (dev *NvidiaGPUDevices) PlacedRequestAnnotations() []string {
+	return MPSV3RequestAnnotations
+}
+
+func (dev *NvidiaGPUDevices) PlacedRequestLabels() []string {
+	return nil
 }
 
 func (dev *NvidiaGPUDevices) GetResourceNames() device.ResourceNames {
@@ -1481,29 +1504,67 @@ func computeWorstSingleCard(nodeInfo *device.NodeInfo, request device.ContainerD
 	return worstDevices
 }
 
-func computeBestCombination(nodeInfo *device.NodeInfo, combinations []device.ContainerDevices) device.ContainerDevices {
-	bestScore := -1
+func computeBestCombination(nodeInfo *device.NodeInfo, combinations []device.ContainerDevices, idle map[string]bool) device.ContainerDevices {
+	best := combinationRank{}
 	bestCombination := device.ContainerDevices{}
 	found := false
 	deviceScoreMap := getDevicePairScoreMap(nodeInfo)
-	// Iterate through all combinations to find the one with the highest score
 	for _, partition := range combinations {
-		totalScore := 0
-
-		for i := range len(partition) - 1 {
-			dev1 := partition[i]
-			scoreMapDev1 := deviceScoreMap[dev1.UUID]
-			for z := i + 1; z < len(partition); z++ {
-				dev2 := partition[z]
-				totalScore += scoreMapDev1.Scores[dev2.UUID]
-			}
-		}
-
-		if !found || totalScore > bestScore {
+		rank := rankCombination(deviceScoreMap, partition, idle)
+		if !found || rank.better(best) {
 			found = true
-			bestScore = totalScore
+			best = rank
 			bestCombination = partition
 		}
 	}
 	return bestCombination
+}
+
+const nvlinkLinkScore = 100
+
+type combinationRank struct {
+	nvlinkInside int
+	nvlinkLeft   int
+	score        int
+}
+
+func rankCombination(deviceScoreMap map[string]*device.DevicePairScore, partition device.ContainerDevices, idle map[string]bool) combinationRank {
+	rank := combinationRank{}
+	inSet := make(map[string]bool, len(partition))
+	for i, dev := range partition {
+		inSet[dev.UUID] = true
+		for _, other := range partition[i+1:] {
+			score := pairScore(deviceScoreMap, dev.UUID, other.UUID)
+			rank.score += score
+			rank.nvlinkInside += score / nvlinkLinkScore
+		}
+	}
+	for _, dev := range partition {
+		if !idle[dev.UUID] {
+			continue
+		}
+		for id := range idle {
+			if !inSet[id] {
+				rank.nvlinkLeft += pairScore(deviceScoreMap, dev.UUID, id) / nvlinkLinkScore
+			}
+		}
+	}
+	return rank
+}
+
+func (r combinationRank) better(o combinationRank) bool {
+	if r.nvlinkInside != o.nvlinkInside {
+		return r.nvlinkInside > o.nvlinkInside
+	}
+	if r.nvlinkLeft != o.nvlinkLeft {
+		return r.nvlinkLeft < o.nvlinkLeft
+	}
+	return r.score > o.score
+}
+
+func pairScore(deviceScoreMap map[string]*device.DevicePairScore, from, to string) int {
+	if s := deviceScoreMap[from]; s != nil {
+		return s.Scores[to]
+	}
+	return 0
 }

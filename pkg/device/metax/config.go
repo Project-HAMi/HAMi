@@ -16,8 +16,6 @@ limitations under the License.
 
 package metax
 
-import "flag"
-
 type MetaxConfig struct {
 	// GPU
 	ResourceCountName string `yaml:"resourceCountName"`
@@ -27,15 +25,4 @@ type MetaxConfig struct {
 	ResourceVMemoryName string `yaml:"resourceVMemoryName"`
 	ResourceVCoreName   string `yaml:"resourceVCoreName"`
 	TopologyAware       bool   `yaml:"sgpuTopologyAware"`
-}
-
-func ParseConfig(fs *flag.FlagSet) {
-	// GPU
-	fs.StringVar(&MetaxResourceCount, "metax-name", "metax-tech.com/gpu", "metax resource count")
-
-	// SGPU
-	fs.StringVar(&MetaxResourceNameVCount, "metax-vcount", "metax-tech.com/sgpu", "metax vcount name")
-	fs.StringVar(&MetaxResourceNameVCore, "metax-vcore", "metax-tech.com/vcore", "metax vcore name")
-	fs.StringVar(&MetaxResourceNameVMemory, "metax-vmemory", "metax-tech.com/vmemory", "metax vmemory name")
-	fs.BoolVar(&MetaxTopologyAware, "sgpu-topology-aware", false, "sGPU topology aware enable")
 }

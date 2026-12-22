@@ -211,7 +211,7 @@ func TestFitTopologyQuotaFeasibleCombination(t *testing.T) {
 			assert.DeepEqual(t, ids, tt.want)
 			last := len(got[AMDDevice]) - 1
 			c := got[AMDDevice][last]
-			assert.Assert(t, fitQuota(pod, map[string]device.ContainerDevices{AMDDevice: got[AMDDevice][:last]}, &allocated, pod.Namespace, c.UUID, c.Usedmem))
+			assert.Assert(t, fitQuota(pod, &allocated, got[AMDDevice][:last], device.ContainerDevice{UUID: c.UUID, Type: AMDDevice, Usedmem: c.Usedmem}))
 		})
 	}
 }

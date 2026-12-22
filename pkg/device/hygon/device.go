@@ -343,10 +343,11 @@ func (dev *HCUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, erro
 	}
 	if len(nodedevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
+		return []*device.DeviceInfo{}, nil
 	}
-	devDecoded := device.EncodeNodeDevices(nodedevices)
-	klog.V(5).InfoS("nodes device information", "node", n.Name, "nodedevices", devDecoded)
+	if klog.V(5).Enabled() {
+		klog.InfoS("nodes device information", "node", n.Name, "nodedevices", device.EncodeNodeDevices(nodedevices))
+	}
 	return nodedevices, nil
 }
 

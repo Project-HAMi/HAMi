@@ -274,9 +274,9 @@ lupine_client_device_utilization_percent{client_id="7",device_uuid="GPU-a"} 30`,
 	}{
 		{hostMemoryTotal, "GPU-a", 4000},
 		{hostMemoryTotal, "GPU-idle", 4000},
-		{clients, "GPU-a", 4},
-		{clients, "GPU-other", 1},
-		{clients, "GPU-idle", 0},
+		{servers, "GPU-a", 1},
+		{servers, "GPU-other", 1},
+		{servers, "GPU-idle", 0},
 		// The anonymous client and the Pod UID that no longer exists.
 		{unattributedMemory, "GPU-a", 2 * 9999},
 		// A known workload on a card it was not given.
@@ -306,7 +306,7 @@ lupine_host_gpu_memory_total_bytes{device_index="0",device_uuid="GPU-a"} 4000
 	for range 30 {
 		ms, _ := adapt("gpu-node", families, []*corev1.Pod{allocatedPod()})
 		for _, m := range ms {
-			if m.Desc() != clients {
+			if m.Desc() != servers {
 				continue
 			}
 			d := &dto.Metric{}
@@ -531,8 +531,8 @@ func TestScrapesEveryServerOnTheNode(t *testing.T) {
 		t.Fatalf("no %s for GPU-a", name)
 		return 0
 	}
-	if got := onCard("hami_remote_gpu_clients"); got != 8 {
-		t.Fatalf("clients = %v, want 8", got)
+	if got := onCard("hami_remote_gpu_servers"); got != 2 {
+		t.Fatalf("servers = %v, want 2", got)
 	}
 	if got := onCard("hami_remote_gpu_unattributed_memory_used_bytes"); got != 4*9999 {
 		t.Fatalf("unattributed memory = %v, want %v", got, 4*9999)
@@ -577,5 +577,39 @@ func TestScrapesServersInParallel(t *testing.T) {
 	}
 	if got := len(fs["hami_vgpu_memory_used_bytes"].GetMetric()); got != 2*n {
 		t.Fatalf("container series = %d, want %d", got, 2*n)
+	}
+}
+
+func TestAllocatedPodWithoutUsableEndpointFailsCollection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, fixture) }))
+	defer server.Close()
+	for _, address := range []string{"", "not-a-host-port"} {
+		t.Run(address, func(t *testing.T) {
+			bad := allocatedPod()
+			bad.UID = "uid-bad"
+			bad.Annotations[remote.LupineServerAnno] = address
+			good := servedPod(t, server, "uid-1")
+			c := &Collector{Node: "gpu-node", Host: "127.0.0.1", Pods: func() ([]*corev1.Pod, error) { return []*corev1.Pod{bad, good}, nil }}
+			fs := metricsFor(t, c)
+			if got := fs["hami_remote_gpumonitor_collect_success"].Metric[0].GetGauge().GetValue(); got != 0 {
+				t.Errorf("collect success = %v, want 0 for an allocated Pod without an endpoint", got)
+			}
+			if got := len(fs["hami_vgpu_memory_used_bytes"].GetMetric()); got != 2 {
+				t.Errorf("healthy server samples = %d, want 2", got)
+			}
+			if _, ok := fs["hami_remote_gpu_server_connections"]; ok {
+				t.Error("partial scrape reported a complete connection count")
+			}
+		})
+	}
+}
+
+func TestIrrelevantPodWithoutEndpointDoesNotFailCollection(t *testing.T) {
+	pod := allocatedPod()
+	pod.Status.Phase = corev1.PodSucceeded
+	c := &Collector{Node: "gpu-node", Pods: func() ([]*corev1.Pod, error) { return []*corev1.Pod{pod}, nil }}
+	fs := metricsFor(t, c)
+	if got := fs["hami_remote_gpumonitor_collect_success"].Metric[0].GetGauge().GetValue(); got != 1 {
+		t.Errorf("collect success = %v, want 1 for a completed Pod", got)
 	}
 }

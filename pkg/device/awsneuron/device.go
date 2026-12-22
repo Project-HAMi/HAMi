@@ -82,6 +82,14 @@ func (dev *AWSNeuronDevices) CommonWord() string {
 func (dev *AWSNeuronDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	count, countRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCountName))
 	if countRequested {
+		// An explicit zero count with no NeuronCore request asks for no
+		// device, which is how GenerateResourceRequests reads it too. Denying
+		// it would reject every pod that templates its count down to 0.
+		if n, isInt := count.AsInt64(); isInt && n == 0 {
+			if _, coreRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCoreName)); !coreRequested {
+				return true, nil
+			}
+		}
 		_, err := validateResourceRequest(count, dev.resourceCountName)
 		return err == nil, err
 	}
@@ -252,7 +260,21 @@ func (dev *AWSNeuronDevices) checkType(n device.ContainerDeviceRequest) (bool, b
 }
 
 func (dev *AWSNeuronDevices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
-	return true, true
+	if n == nil {
+		return false, false
+	}
+	countAlloc := n.Status.Allocatable[corev1.ResourceName(dev.resourceCountName)]
+	coreAlloc := n.Status.Allocatable[corev1.ResourceName(dev.resourceCoreName)]
+	count := countAlloc.Value()
+	// Either resource dropping to 0 allocatable means the node cannot serve neuron pods.
+	// A partial drop (still > 0) stays schedulable.
+	usable := min(count, coreAlloc.Value())
+	// GetNodeDevices builds the device list from both capacities and graphSelect reads the
+	// instance-type label, so a change in any of the three must re-register the node.
+	countCap := n.Status.Capacity[corev1.ResourceName(dev.resourceCountName)]
+	coreCap := n.Status.Capacity[corev1.ResourceName(dev.resourceCoreName)]
+	fingerprint := fmt.Sprintf("%d/%d/%s", countCap.Value(), coreCap.Value(), n.Labels["node.kubernetes.io/instance-type"])
+	return device.AllocatableHealth(devType, n.Name, usable, count, fingerprint)
 }
 
 func (dev *AWSNeuronDevices) GetResourceNames() device.ResourceNames {

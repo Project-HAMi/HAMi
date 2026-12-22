@@ -1,4 +1,4 @@
-ARG GOLANG_IMAGE=golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
+ARG GOLANG_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 ARG HAMICORE_IMAGE
 FROM $GOLANG_IMAGE AS build
 FROM $HAMICORE_IMAGE AS corebuild
@@ -9,7 +9,7 @@ ARG VERSION
 RUN go env -w GO111MODULE=on
 RUN cd /k8s-vgpu && make all VERSION=$VERSION
 
-FROM nvidia/cuda:13.5.0-base-ubuntu22.04@sha256:4df174aaa911425cc8ab5beb6f897dfeafa92f03884c25176db134743f6e3736
+FROM nvidia/cuda:13.5.1-base-ubuntu22.04@sha256:54a7adf1daad7d948668121eeeb69a8ad244b0f2bea589e729b0472e3a5d4936
 RUN apt-get update && \
     apt-mark hold cuda-toolkit-config-common cuda-toolkit-13-config-common && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \

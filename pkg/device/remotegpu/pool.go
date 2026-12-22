@@ -19,6 +19,9 @@ package remotegpu
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"strconv"
@@ -103,25 +106,47 @@ type waiter struct {
 	at              time.Time
 }
 
-// apiNudgePods returns the pods it could not patch, so they are kept for the
-// next fleet change instead of being dropped.
+// apiNudgePods returns pods whose patch may succeed later, so they are kept
+// for the next fleet change. Missing pods and stale UID patches are terminal.
 func apiNudgePods(pods []waiter, rev uint64) []waiter {
 	c := client.GetClient()
 	if c == nil {
 		return pods
 	}
 	var failed []waiter
-	payload := []byte(`{"metadata":{"annotations":{"` + RetryAnno + `":"` + strconv.FormatUint(rev, 10) + `"}}}`)
 	for _, w := range pods {
+		payload, _ := json.Marshal(map[string]any{
+			"metadata": map[string]any{
+				"uid":         w.uid,
+				"annotations": map[string]string{RetryAnno: strconv.FormatUint(rev, 10)},
+			},
+		})
 		ctx, cancel := context.WithTimeout(context.Background(), poolFetchTimeout)
 		_, err := c.CoreV1().Pods(w.namespace).Patch(ctx, w.name, types.MergePatchType, payload, metav1.PatchOptions{})
 		cancel()
-		if err != nil && !apierrors.IsNotFound(err) {
+		if err != nil && !apierrors.IsNotFound(err) && !invalidPodUID(err) {
 			klog.V(4).InfoS("remotegpu: failed to requeue waiting pod", "pod", w.namespace+"/"+w.name, "error", err)
 			failed = append(failed, w)
 		}
 	}
 	return failed
+}
+
+// invalidPodUID identifies the API server's immutable UID validation error.
+func invalidPodUID(err error) bool {
+	if !apierrors.IsInvalid(err) {
+		return false
+	}
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) || status.Status().Details == nil {
+		return false
+	}
+	for _, cause := range status.Status().Details.Causes {
+		if cause.Field == "metadata.uid" && cause.Type == metav1.CauseTypeFieldValueInvalid {
+			return true
+		}
+	}
+	return false
 }
 
 func apiListLupineNodes(ctx context.Context) ([]corev1.Node, error) {
@@ -189,6 +214,13 @@ type pool struct {
 	// key. Together they keep two server pods off one port.
 	taken         map[string]bool
 	heldEndpoints map[string]heldEndpoint
+	// binding holds the pod keys whose Bind is running. Their bookings do not
+	// age out, since Bind can wait on node locks for longer than heldTTL.
+	binding map[string]bool
+	// placements holds, by pod key, the annotations Filter wrote for the
+	// pod's server, so Bind starts the server from those and not from
+	// whatever the pod carries by then.
+	placements map[string]placement
 }
 
 // heldEndpoint is an endpoint booked for a pod's server.
@@ -254,6 +286,8 @@ func newPool(defaultPort int) *pool {
 		waiting:       map[types.UID]waiter{},
 		taken:         map[string]bool{},
 		heldEndpoints: map[string]heldEndpoint{},
+		binding:       map[string]bool{},
+		placements:    map[string]placement{},
 	}
 }
 
@@ -426,6 +460,8 @@ func (p *pool) refresh(ctx context.Context) {
 	// not make the allocations of its running Pods appear released.
 	var inUse map[string]map[string]share
 	var taken map[string]bool
+	// claims maps each listed pod to the endpoint it holds.
+	var claims map[string]string
 	// listed says the pod list actually ran. A booking is only expired against
 	// a list that happened; expiring it against one that failed would hand a
 	// bound pod's card to a second pod.
@@ -433,7 +469,7 @@ func (p *pool) refresh(ctx context.Context) {
 	if len(nodes) == 0 {
 		inUse, taken = map[string]map[string]share{}, map[string]bool{}
 	} else {
-		inUse, taken, listed = reservations(ctx, previousInUse, previousTaken)
+		inUse, taken, claims, listed = reservations(ctx, previousInUse, previousTaken)
 	}
 	if !listed {
 		// Only unchanged servers covered by a successful Pod list can keep
@@ -506,7 +542,7 @@ func (p *pool) refresh(ctx context.Context) {
 	if listed {
 		for id, pods := range p.held {
 			for pod, b := range pods {
-				if _, seen := p.inUse[id][pod]; seen || time.Since(b.at) > heldTTL {
+				if _, seen := p.inUse[id][pod]; seen || (time.Since(b.at) > heldTTL && !p.binding[pod]) {
 					delete(pods, pod)
 				}
 			}
@@ -514,8 +550,11 @@ func (p *pool) refresh(ctx context.Context) {
 				delete(p.held, id)
 			}
 		}
+		// Like a card, an endpoint stays booked until its own pod is listed
+		// holding it. Its server is created before the pod binds and can be
+		// listed first, then fail or be removed before the pod is listed.
 		for pod, h := range p.heldEndpoints {
-			if p.taken[h.endpoint] || time.Since(h.at) > heldTTL {
+			if claims[pod] == h.endpoint || (time.Since(h.at) > heldTTL && !p.binding[pod]) {
 				delete(p.heldEndpoints, pod)
 			}
 		}
@@ -612,17 +651,19 @@ func decodeNodeGPUs(n *corev1.Node) ([]*device.DeviceInfo, error) {
 // reservations reads back every allocation the scheduler has already written
 // into a pod annotation, so a device booked for a pod on one client node is not
 // handed out again to a pod landing on another. It also collects the endpoints
-// that client pods and their Lupine servers hold. previous and previousTaken
-// are returned unchanged on a list error, so a transient API error does not
-// free every reservation, and the last return says whether the list ran at all.
-func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool) (map[string]map[string]share, map[string]bool, bool) {
+// that client pods and their Lupine servers hold, and by pod key the endpoint
+// each listed pod holds. previous and previousTaken are returned unchanged on a
+// list error, so a transient API error does not free every reservation, and the
+// last return says whether the list ran at all.
+func reservations(ctx context.Context, previous map[string]map[string]share, previousTaken map[string]bool) (map[string]map[string]share, map[string]bool, map[string]string, bool) {
 	pods, err := listPods(ctx)
 	if err != nil {
 		klog.ErrorS(err, "remotegpu: failed to list pods, keeping previous reservations")
-		return previous, previousTaken, false
+		return previous, previousTaken, nil, false
 	}
 	held := map[string]map[string]share{}
 	taken := map[string]bool{}
+	claims := map[string]string{}
 	for i := range pods {
 		pod := &pods[i]
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
@@ -640,6 +681,7 @@ func reservations(ctx context.Context, previous map[string]map[string]share, pre
 		// long as it runs, even after its client is gone.
 		if ep := pod.Annotations[LupineServerAnno]; ep != "" {
 			taken[ep] = true
+			claims[podKey(pod)] = ep
 		}
 		for id, g := range podShares(pod) {
 			if held[id] == nil {
@@ -649,7 +691,7 @@ func reservations(ctx context.Context, previous map[string]map[string]share, pre
 			held[id][podKey(pod)] = g
 		}
 	}
-	return held, taken, true
+	return held, taken, claims, true
 }
 
 // podShares reads what a pod holds of each card from its allocation
@@ -840,17 +882,41 @@ func (p *pool) book(pod, host string, devs device.ContainerDevices) {
 	}
 }
 
-// booked reports whether the pod still has a booking, which it keeps from
-// Filter until the pod list shows it bound or heldTTL runs out.
-func (p *pool) booked(pod string) bool {
+// pin reports whether the pod still has a booking, which it keeps from Filter
+// until the pod list shows it bound or heldTTL runs out, and if so keeps it
+// from ageing out until unpin.
+func (p *pool) pin(pod string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, pods := range p.held {
 		if _, ok := pods[pod]; ok {
+			p.binding[pod] = true
 			return true
 		}
 	}
 	return false
+}
+
+// unpin ends what pin started. A pod that bound gets a fresh heldTTL on its
+// booking, so it lasts until a pod list shows the pod on its node.
+func (p *pool) unpin(pod string, bound bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.binding, pod)
+	if !bound {
+		return
+	}
+	now := time.Now()
+	for _, pods := range p.held {
+		if b, ok := pods[pod]; ok {
+			b.at = now
+			pods[pod] = b
+		}
+	}
+	if h, ok := p.heldEndpoints[pod]; ok {
+		h.at = now
+		p.heldEndpoints[pod] = h
+	}
 }
 
 // release gives back every card booked for a pod. The scheduler calls this
@@ -870,6 +936,7 @@ func (p *pool) dropBookingLocked(pod string) {
 		return
 	}
 	delete(p.heldEndpoints, pod)
+	delete(p.placements, pod)
 	for id, pods := range p.held {
 		delete(pods, pod)
 		if len(pods) == 0 {
@@ -1117,4 +1184,50 @@ func (p *pool) matchingServers(selector labels.Selector, servers []string) []str
 func isLupineNode(n *corev1.Node) bool {
 	_, ok := n.Labels[LupineServerLabel]
 	return ok
+}
+
+// placement is what Filter wrote for a pod's server: its allocation, endpoint
+// and card list.
+type placement struct {
+	allocation, endpoint, cards string
+	at                          time.Time
+}
+
+// place records what Filter wrote for pod, and forgets placements whose Bind
+// never came.
+func (p *pool) place(pod string, pl placement) {
+	if pod == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k, old := range p.placements {
+		if time.Since(old.at) > heldTTL && !p.binding[k] {
+			delete(p.placements, k)
+		}
+	}
+	pl.at = time.Now()
+	p.placements[pod] = pl
+}
+
+// matchesPlacement reports an error unless pod carries the annotations Filter
+// wrote for its server. A pod that skipped admission can rewrite them between
+// Filter and Bind, so the scheduler's own record decides what a server gets.
+func (p *pool) matchesPlacement(pod *corev1.Pod) error {
+	p.mu.Lock()
+	pl, ok := p.placements[podKey(pod)]
+	p.mu.Unlock()
+	if !ok {
+		return errors.New("no RemoteGPU placement was recorded for the pod")
+	}
+	for _, a := range []struct{ anno, want string }{
+		{AllocatedAnnos, pl.allocation},
+		{LupineServerAnno, pl.endpoint},
+		{ServerDevicesAnno, pl.cards},
+	} {
+		if pod.Annotations[a.anno] != a.want {
+			return fmt.Errorf("%s no longer holds what the scheduler wrote", a.anno)
+		}
+	}
+	return nil
 }

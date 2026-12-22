@@ -36,6 +36,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/biren"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
 	"github.com/Project-HAMi/HAMi/pkg/device/iluvatar"
 	"github.com/Project-HAMi/HAMi/pkg/device/kunlun"
@@ -113,6 +114,8 @@ kunlun:
   resourceCountName: "kunlunxin.com/xpu"
 tecorigin:
   resourceCountName: "tecorigin.com/gpucore"
+googletpu:
+  resourceCountName: "google.com/tpu"
 vnpus:
   hamiVnpuCore: false
   configs:
@@ -234,6 +237,7 @@ func Test_LoadConfig(t *testing.T) {
 		{"Enflame Config", createEnflameConfig(), configData.EnflameConfig},
 		{"Kunlun Config", createKunlunConfig(), configData.KunlunConfig},
 		{"Tecorigin Config", createTecoriginConfig(), configData.TecoConfig},
+		{"Google TPU Config", createGoogleTPUConfig(), configData.GoogleTPUConfig},
 	}
 
 	for _, test := range dataDrivenTests {
@@ -261,6 +265,29 @@ func TestLoadConfigRemoteGPUSessionImagePullSecrets(t *testing.T) {
 	})
 }
 
+func TestLoadConfigENPUPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name, yamlValue, wantPolicy string
+	}{
+		{name: "canonical policy", yamlValue: "elastic", wantPolicy: "elastic"},
+		{name: "text alias", yamlValue: "' FIXED_SHARE '", wantPolicy: " FIXED_SHARE "},
+		{name: "numeric alias", yamlValue: "3", wantPolicy: "3"},
+		{name: "empty string", yamlValue: "''", wantPolicy: ""},
+		{name: "whitespace-only string", yamlValue: "' '", wantPolicy: " "},
+		{name: "null", yamlValue: "null", wantPolicy: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "device-config.yaml")
+			config := "vnpus:\n  enpuPolicy: " + test.yamlValue + "\n"
+			assert.NilError(t, os.WriteFile(path, []byte(config), 0o600))
+
+			configData, err := LoadConfig(path)
+			assert.NilError(t, err)
+			assert.Equal(t, configData.VNPUs.EnpuPolicy, test.wantPolicy)
+		})
+	}
+}
+
 func TestLoadConfigRejectsInvalidFields(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -279,6 +306,11 @@ func TestLoadConfigRejectsInvalidFields(t *testing.T) {
 			name:    "invalid Ascend mode",
 			config:  "vnpus:\n  hamiVnpuMode: enup\n",
 			wantErr: "vnpus.hamiVnpuMode",
+		},
+		{
+			name:    "invalid Ascend ENPU policy",
+			config:  "vnpus:\n  enpuPolicy: elatsic\n",
+			wantErr: `vnpus.enpuPolicy: invalid ENPU scheduling policy "elatsic"`,
 		},
 		{
 			name:    "removed Ascend ENPU flag",
@@ -388,6 +420,12 @@ func createKunlunConfig() kunlun.KunlunConfig {
 func createTecoriginConfig() tecorigin.TecoConfig {
 	return tecorigin.TecoConfig{
 		ResourceCountName: "tecorigin.com/gpucore",
+	}
+}
+
+func createGoogleTPUConfig() googletpu.GoogleTPUConfig {
+	return googletpu.GoogleTPUConfig{
+		ResourceCountName: "google.com/tpu",
 	}
 }
 
@@ -546,6 +584,7 @@ func setupTest(t *testing.T) (map[string]string, map[string]device.Devices) {
 		vastai.VastaiDevice:          vastai.VastaiCommonWord,
 		biren.BirenDevice:            biren.BirenCommonWord,
 		tecorigin.TecoDevice:         tecorigin.TecoCommonWord,
+		googletpu.GoogleTPUDevice:    googletpu.GoogleTPUCommonWord,
 		remotegpu.RemoteGPUDevice:    remotegpu.RemoteGPUCommonWord,
 	}
 
@@ -608,6 +647,27 @@ func Test_GlobalFlagSet(t *testing.T) {
 	assert.Equal(t, configFile, "test-config-file.yaml", "Expected configFile to be test-config-file.yaml")
 }
 
+// The device configuration sets these resource names when the devices are
+// initialized, so the flags that used to set them had no effect.
+func Test_GlobalFlagSetDropsResourceNameFlags(t *testing.T) {
+	fs := GlobalFlagSet()
+	for _, name := range []string{
+		"cambricon-mlu-name", "cambricon-mlu-memory", "cambricon-mlu-cores",
+		"mthreads-name", "mthreads-memory", "mthreads-cores",
+		"kunlun-name", "kunlun-vcount", "kunlun-vmemory",
+		"metax-name", "metax-vcount", "metax-vcore", "metax-vmemory", "sgpu-topology-aware",
+		"enflame-gcu-resource-name", "enflame-drs-gcu-resource-name",
+		"enflame-gcu-memory-resource-name", "enflame-gcu-core-resource-name",
+		"enflame-vgcu-resource-name", "enflame-vgcu-legacy-resource-name",
+		"enflame-vgcu-percentage-resource-name",
+	} {
+		assert.Assert(t, fs.Lookup(name) == nil, "flag --%s is still registered", name)
+	}
+	for _, name := range []string{"enable-ascend", "enable-iluvatar", "hcu-prefix", "debug", "device-config-file"} {
+		assert.Assert(t, fs.Lookup(name) != nil, "flag --%s is missing", name)
+	}
+}
+
 func Test_validateConfig(t *testing.T) {
 	validConfig := &Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -633,6 +693,9 @@ func Test_validateConfig(t *testing.T) {
 	}
 	tecoriginOnly := &Config{
 		TecoConfig: tecorigin.TecoConfig{ResourceCountName: "tecorigin.com/gpucore"},
+	}
+	googleTPUOnly := &Config{
+		GoogleTPUConfig: googletpu.GoogleTPUConfig{ResourceCountName: "google.com/tpu"},
 	}
 
 	coresTooHigh := &Config{
@@ -660,6 +723,7 @@ func Test_validateConfig(t *testing.T) {
 		{"Vastai only", vastaiOnly, ""},
 		{"Biren only", birenOnly, ""},
 		{"Tecorigin only", tecoriginOnly, ""},
+		{"Google TPU only", googleTPUOnly, ""},
 		{"DefaultCores above 100", coresTooHigh, "defaultCores is a percentage"},
 		{"DefaultCores negative", coresNegative, "defaultCores is a percentage"},
 		{"DefaultMemory negative", memoryNegative, "defaultMemory must not be negative"},
@@ -1112,7 +1176,7 @@ func TestGenerateResourceRequests_CountEdgesAcrossBackends(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						corev1.ResourceName(countName): resource.MustParse("1Ei"),
+						corev1.ResourceName(countName): resource.MustParse("9223372036854775808"),
 					},
 				},
 			}

@@ -17,4 +17,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "delete"]
+  # A record of each Lupine server Bind started, so a deleted server can be
+  # created again from it.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "update", "list", "delete"]
 {{- end }}

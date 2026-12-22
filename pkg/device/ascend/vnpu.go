@@ -77,12 +77,17 @@ func (v VNPUs) mode() (string, error) {
 	}
 }
 
-// UnmarshalYAML rejects invalid modes before the scheduler starts.
+// UnmarshalYAML rejects invalid modes and ENPU policies before the scheduler starts.
 func (v *VNPUs) UnmarshalYAML(unmarshal func(any) error) error {
 	type plainVNPUs VNPUs
 	if err := unmarshal((*plainVNPUs)(v)); err != nil {
 		return err
 	}
-	_, err := v.mode()
-	return err
+	if _, err := v.mode(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(v.EnpuPolicy) != "" && !validENPUPolicy(v.EnpuPolicy) {
+		return fmt.Errorf("vnpus.enpuPolicy: invalid ENPU scheduling policy %q (expected fixed-share, elastic, best-effort, or a supported alias)", v.EnpuPolicy)
+	}
+	return nil
 }

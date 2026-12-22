@@ -1,0 +1,108 @@
+suite: Scheduler preemption
+templates:
+  - scheduler/configmap.yaml
+  - validate-values.yaml
+capabilities:
+  majorVersion: 1
+  minorVersion: 38
+tests:
+  - it: leaves the preempt verb out and skips the version check by default
+    capabilities:
+      majorVersion: 1
+      minorVersion: 37
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  filterVerb: filter\n  bindVerb: bind$'
+        template: scheduler/configmap.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: preemptVerb
+        template: scheduler/configmap.yaml
+
+  - it: adds the preempt verb to the extender when enabled
+    set:
+      scheduler.preemption.enabled: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  filterVerb: filter\n  preemptVerb: preempt\n  bindVerb: bind$'
+        template: scheduler/configmap.yaml
+
+  - it: accepts a 1.38 pre-release image on an older cluster
+    capabilities:
+      majorVersion: 1
+      minorVersion: 37
+    set:
+      scheduler.preemption.enabled: true
+      scheduler.kubeScheduler.image.tag: v1.38.0-rc.0
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  preemptVerb: preempt$'
+        template: scheduler/configmap.yaml
+
+  - it: reads an image tag without the v prefix
+    capabilities:
+      majorVersion: 1
+      minorVersion: 37
+    set:
+      scheduler.preemption.enabled: true
+      scheduler.kubeScheduler.image.tag: 1.38.0
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  preemptVerb: preempt$'
+        template: scheduler/configmap.yaml
+
+  - it: rejects a cluster older than 1.38
+    capabilities:
+      majorVersion: 1
+      minorVersion: 37
+    set:
+      scheduler.preemption.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: scheduler.preemption.enabled requires kube-scheduler 1.38 or later, got 1.37
+    template: validate-values.yaml
+
+  - it: rejects an older image on a 1.38 cluster
+    set:
+      scheduler.preemption.enabled: true
+      scheduler.kubeScheduler.image.tag: v1.37.3
+    asserts:
+      - failedTemplate:
+          errorMessage: scheduler.preemption.enabled requires kube-scheduler 1.38 or later, got 1.37
+    template: validate-values.yaml
+
+  - it: compares the minor version as a number
+    set:
+      scheduler.preemption.enabled: true
+      scheduler.kubeScheduler.image.tag: v1.9.0
+    asserts:
+      - failedTemplate:
+          errorMessage: scheduler.preemption.enabled requires kube-scheduler 1.38 or later, got 1.9
+    template: validate-values.yaml
+
+  - it: checks the cluster version when the image tag has no version
+    capabilities:
+      majorVersion: 1
+      minorVersion: 37
+    set:
+      scheduler.preemption.enabled: true
+      scheduler.kubeScheduler.image.tag: latest
+    asserts:
+      - failedTemplate:
+          errorMessage: scheduler.preemption.enabled requires kube-scheduler 1.38 or later, got 1.37
+    template: validate-values.yaml
+
+  - it: skips the check when the chart does not run kube-scheduler
+    capabilities:
+      majorVersion: 1
+      minorVersion: 37
+    set:
+      scheduler.preemption.enabled: true
+      scheduler.kubeScheduler.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 )
 
@@ -33,7 +34,7 @@ type Quota struct {
 	Limit int64
 	// LimitSet distinguishes an explicitly configured limit (including an
 	// explicit 0, which blocks all usage) from an entry auto-created by usage
-	// tracking, which carries Limit 0 but means "no limit configured". FitQuota
+	// tracking, which carries Limit 0 but means "no limit configured". fitQuotaLocked
 	// gates on this rather than Limit != 0 so that a ResourceQuota of "0" is
 	// honored as a hard block instead of being read as unlimited.
 	LimitSet bool
@@ -85,6 +86,18 @@ func NewQuotaManager() *QuotaManager {
 	return &localCache
 }
 
+// Reset drops every quota and all recorded usage. The manager is shared by
+// the whole process, so tests use it to start from, and leave behind, an
+// empty manager.
+func (q *QuotaManager) Reset() {
+	q.mutex.Lock()
+	defer q.mutex.Unlock()
+	q.Quotas = make(map[string]*DeviceQuota)
+	q.objectLimits = make(map[string]map[string]map[string]int64)
+	q.scoped = nil
+	q.podUsages = nil
+}
+
 // FitPodQuota reports whether the pod still fits the namespace quota of
 // devType when the current container gets the tentative devices plus the
 // candidates. allocated holds the devices of the pod's earlier containers;
@@ -92,6 +105,15 @@ func NewQuotaManager() *QuotaManager {
 // Neither allocated nor tentative is modified. Usedcores is summed as a plain
 // number, so backends that store a core bitmask in it need their own count.
 func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentative ContainerDevices, candidates ...ContainerDevice) bool {
+	mem, core := PodQuotaUsage(pod, allocated, devType, tentative, candidates...)
+	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
+}
+
+// PodQuotaUsage returns the memory and cores of devType that the pod would
+// use if the current container got the tentative devices plus the candidates.
+// It is the usage FitPodQuota checks, for backends that check only part of it.
+// Neither allocated nor tentative is modified.
+func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tentative ContainerDevices, candidates ...ContainerDevice) (mem, core int64) {
 	hypo := PodDevices{}
 	if allocated != nil {
 		for t, podSingle := range *allocated {
@@ -102,29 +124,13 @@ func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentati
 	cur = append(cur, candidates...)
 	hypo[devType] = append(hypo[devType], cur)
 
-	var mem, core int64
 	for _, ctrDevs := range CollapseInitContainerUsage(pod, hypo)[devType] {
 		for _, val := range ctrDevs {
 			mem += val.Usedmem
 			core += val.Usedcores
 		}
 	}
-
-	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
-}
-
-// FitQuota checks a request against the quotas without scopes of the
-// namespace. Use FitQuotaForPod when the pod is known, so that the quotas
-// with scopes that match it are checked too.
-func (q *QuotaManager) FitQuota(ns string, memreq int64, coresreq int64, deviceName string) bool {
-	devs, ok := GetDevices()[deviceName]
-	if !ok {
-		return true
-	}
-	resourceNames := devs.GetResourceNames()
-	q.mutex.RLock()
-	defer q.mutex.RUnlock()
-	return q.fitQuotaLocked(ns, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq)
+	return mem, core
 }
 
 // FitQuotaForPod checks a request of pod against the quotas without scopes of
@@ -411,14 +417,21 @@ func IsManagedQuota(quotaName string) bool {
 	return false
 }
 
+type memoryQuotaConverter interface {
+	MemoryQuotaMiB(quantity resource.Quantity) (int64, bool)
+}
+
 // scaledQuotaLimit converts a ResourceQuota limit into the unit Used is
-// recorded in, using the memoryFactor of the backend that owns resourceName.
+// recorded in. Opted-in backends interpret quantities as their pod path does.
 // It reports false when the scaled limit overflows int64.
-func scaledQuotaLimit(resourceName string, limit int64) (int64, bool) {
+func scaledQuotaLimit(resourceName string, limit int64, quantity resource.Quantity) (int64, bool) {
 	for _, val := range GetDevices() {
 		names := val.GetResourceNames()
 		if names.ResourceMemoryName != resourceName || names.MemoryFactor <= 1 {
 			continue
+		}
+		if converter, ok := val.(memoryQuotaConverter); ok {
+			return converter.MemoryQuotaMiB(quantity)
 		}
 		if limit > math.MaxInt64/names.MemoryFactor {
 			return 0, false
@@ -444,7 +457,7 @@ func (q *QuotaManager) DelQuota(quota *corev1.ResourceQuota) {
 
 // UpdateQuota swaps oldQuota's limits for newQuota's without releasing the lock
 // in between. Doing it as DelQuota followed by AddQuota would leave the limits
-// zeroed for the gap between the two, and FitQuota reads a zero limit as no
+// zeroed for the gap between the two, and FitQuotaForPod reads a zero limit as no
 // limit, so a check landing in that gap is waved through. The kube quota
 // controller rewrites status.used on every pod event, so updates arrive
 // constantly while pods are being scheduled.
@@ -527,7 +540,7 @@ func managedLimits(quota *corev1.ResourceQuota, logOverflow bool) map[string]int
 			if !ok {
 				continue
 			}
-			scaled, ok := scaledQuotaLimit(dn, value)
+			scaled, ok := scaledQuotaLimit(dn, value, val)
 			if !ok {
 				if logOverflow {
 					klog.ErrorS(nil, "quota limit overflows int64 after applying memory factor",
@@ -535,7 +548,9 @@ func managedLimits(quota *corev1.ResourceQuota, logOverflow bool) map[string]int
 				}
 				continue
 			}
-			limits[dn] = scaled
+			if previous, found := limits[dn]; !found || scaled < previous {
+				limits[dn] = scaled
+			}
 			klog.V(4).InfoS("quota set:", "quotaName", quota.Name, "idx=", idx, "val", value)
 		}
 	}
@@ -630,10 +645,13 @@ func (q *QuotaManager) delQuotaLocked(quota *corev1.ResourceQuota) {
 // managedQuotaName maps a ResourceQuota key to the device resource it limits,
 // reporting false for keys this manager does not track.
 func managedQuotaName(idx corev1.ResourceName) (string, bool) {
-	if !strings.HasPrefix(idx.String(), "limits.") {
-		return "", false
+	dn, ok := strings.CutPrefix(idx.String(), "limits.")
+	if !ok {
+		dn, ok = strings.CutPrefix(idx.String(), "requests.")
+		if !ok {
+			return "", false
+		}
 	}
-	dn := strings.TrimPrefix(idx.String(), "limits.")
 	if !IsManagedQuota(dn) {
 		return "", false
 	}

@@ -124,6 +124,14 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	}
 
 	// Direct DRS API: enflame.com/drs-gcu
+	// An explicit zero count asks for no DRS slice. GenerateResourceRequests
+	// then falls through to the memory/core path, so admission does the same
+	// instead of denying every pod that templates its count down to 0. A zero
+	// count alone still routes the pod here, like the other backends.
+	zeroDRS := ok && count.Sign() == 0
+	if zeroDRS {
+		ok = false
+	}
 	if ok {
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", EnflameResourceNameDRSGCU)
@@ -141,7 +149,7 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	memReq, hasMem := getContainerResourceRequest(ctr, corev1.ResourceName(EnflameResourceNameGCUMemory))
 	coreReq, hasCore := getContainerResourceRequest(ctr, corev1.ResourceName(EnflameResourceNameGCUCore))
 	if !hasMem && !hasCore {
-		return false, nil
+		return zeroDRS, nil
 	}
 	if hasMem && memReq <= 0 {
 		return false, fmt.Errorf("%s must be greater than 0", EnflameResourceNameGCUMemory)
@@ -196,6 +204,12 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 			maxMemGB = memGB
 		}
 	}
+	// No cards is a valid report: it lets the scheduler drop the cached ones.
+	// A plugin with no cards may leave the profiles out, but profiles it does
+	// send must still be valid.
+	if len(spec.Devices) == 0 && (len(spec.Profiles) == 0 || maxSlice > 0) {
+		return []*device.DeviceInfo{}, nil
+	}
 	if maxSlice <= 0 {
 		return []*device.DeviceInfo{}, fmt.Errorf("no valid drs profiles found on node %s", n.Name)
 	}
@@ -238,9 +252,6 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 				"maxSlice": maxSlice,
 			},
 		})
-	}
-	if len(nodedevices) == 0 {
-		return []*device.DeviceInfo{}, fmt.Errorf("no drs devices found on node %s", n.Name)
 	}
 	return nodedevices, nil
 }
@@ -366,6 +377,10 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 			klog.ErrorS(nil, "enflame drs request is not a plain integer", "container", ctr.Name, "request", v.String())
 			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("drs request %s is not a plain integer", v.String())}
 		}
+		if n < 0 {
+			klog.ErrorS(nil, "enflame drs request is out of range", "container", ctr.Name, "request", n)
+			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("drs request %d is out of range", n)}
+		}
 		if n > 0 {
 			klog.Info("Found enflame devices")
 			return device.ContainerDeviceRequest{
@@ -381,6 +396,14 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	coreReq, hasCore := getContainerResourceRequest(ctr, corev1.ResourceName(EnflameResourceNameGCUCore))
 	if !hasMem && !hasCore {
 		return device.ContainerDeviceRequest{}, nil
+	}
+	if hasMem && memReq <= 0 {
+		memQty, ok := ctr.Resources.Limits[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		if !ok {
+			memQty = ctr.Resources.Requests[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		}
+		klog.ErrorS(nil, "gcu memory request is out of range", "container", ctr.Name, "request", memQty.String())
+		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("gcu memory request %s is out of range", memQty.String())}
 	}
 	if hasCore && (coreReq < 0 || coreReq > 100) {
 		klog.ErrorS(nil, "gcu core request is out of range (must be 0-100)", "container", ctr.Name, "request", coreReq)

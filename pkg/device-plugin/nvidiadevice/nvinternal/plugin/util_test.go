@@ -19,16 +19,19 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
-	"tags.cncf.io/container-device-interface/specs-go"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/rm"
@@ -38,210 +41,6 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 	"github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 )
-
-func TestGetNextDeviceRequest_DeviceInRegularContainer(t *testing.T) {
-	// Save and restore InRequestDevices
-	oldInRequestDevices := device.InRequestDevices
-	defer func() { device.InRequestDevices = oldInRequestDevices }()
-
-	device.InRequestDevices = map[string]string{
-		"NVIDIA": "hami.io/vgpu-devices-to-allocate",
-	}
-
-	// Pod with no init containers, one regular container with a device
-	// Annotation format: "UUID,Type,mem,cores:;"
-	// After split by ";", we get ["UUID,Type,mem,cores:", ""]
-	// Index 0 maps to regular container 0 (since no init containers)
-	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod",
-			Namespace: "default",
-			Annotations: map[string]string{
-				"hami.io/vgpu-devices-to-allocate": "GPU-abc123,NVIDIA,1000,30:;",
-			},
-		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{
-				{Name: "main-container"},
-			},
-		},
-	}
-
-	ctr, ctrDevices, err := GetNextDeviceRequest("NVIDIA", pod)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ctr.Name != "main-container" {
-		t.Errorf("expected container name 'main-container', got '%s'", ctr.Name)
-	}
-	if len(ctrDevices) != 1 {
-		t.Fatalf("expected 1 device, got %d", len(ctrDevices))
-	}
-	if ctrDevices[0].UUID != "GPU-abc123" {
-		t.Errorf("expected UUID 'GPU-abc123', got '%s'", ctrDevices[0].UUID)
-	}
-}
-
-func TestGetNextDeviceRequest_DeviceInInitContainer(t *testing.T) {
-	oldInRequestDevices := device.InRequestDevices
-	defer func() { device.InRequestDevices = oldInRequestDevices }()
-
-	device.InRequestDevices = map[string]string{
-		"NVIDIA": "hami.io/vgpu-devices-to-allocate",
-	}
-
-	// Pod with 1 init container (has device) and 1 regular container (no device)
-	// Annotation: "GPU-init1,NVIDIA,500,10:;;"
-	// After split by ";": ["GPU-init1,NVIDIA,500,10:", "", ""]
-	// Index 0 -> init container 0 (has device), Index 1 -> regular container 0 (empty)
-	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod-init",
-			Namespace: "default",
-			Annotations: map[string]string{
-				"hami.io/vgpu-devices-to-allocate": "GPU-init1,NVIDIA,500,10:;;",
-			},
-		},
-		Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{
-				{Name: "init-with-gpu"},
-			},
-			Containers: []corev1.Container{
-				{Name: "main-no-gpu"},
-			},
-		},
-	}
-
-	ctr, ctrDevices, err := GetNextDeviceRequest("NVIDIA", pod)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ctr.Name != "init-with-gpu" {
-		t.Errorf("expected container name 'init-with-gpu', got '%s'", ctr.Name)
-	}
-	if len(ctrDevices) != 1 {
-		t.Fatalf("expected 1 device, got %d", len(ctrDevices))
-	}
-	if ctrDevices[0].UUID != "GPU-init1" {
-		t.Errorf("expected UUID 'GPU-init1', got '%s'", ctrDevices[0].UUID)
-	}
-}
-
-func TestGetNextDeviceRequest_DeviceInRegularContainerWithInitOffset(t *testing.T) {
-	oldInRequestDevices := device.InRequestDevices
-	defer func() { device.InRequestDevices = oldInRequestDevices }()
-
-	device.InRequestDevices = map[string]string{
-		"NVIDIA": "hami.io/vgpu-devices-to-allocate",
-	}
-
-	// Pod with 2 init containers (no device) and 1 regular container (has device)
-	// Annotation: ";;GPU-main1,NVIDIA,2000,50:;"
-	// After split by ";": ["", "", "GPU-main1,NVIDIA,2000,50:", ""]
-	// Index 0 -> init container 0 (empty)
-	// Index 1 -> init container 1 (empty)
-	// Index 2 -> regular container 0 (has device, regularIdx = 2 - 2 = 0)
-	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod-offset",
-			Namespace: "default",
-			Annotations: map[string]string{
-				"hami.io/vgpu-devices-to-allocate": ";;GPU-main1,NVIDIA,2000,50:;",
-			},
-		},
-		Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{
-				{Name: "init1-no-gpu"},
-				{Name: "init2-no-gpu"},
-			},
-			Containers: []corev1.Container{
-				{Name: "main-with-gpu"},
-			},
-		},
-	}
-
-	ctr, ctrDevices, err := GetNextDeviceRequest("NVIDIA", pod)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if ctr.Name != "main-with-gpu" {
-		t.Errorf("expected container name 'main-with-gpu', got '%s'", ctr.Name)
-	}
-	if len(ctrDevices) != 1 {
-		t.Fatalf("expected 1 device, got %d", len(ctrDevices))
-	}
-	if ctrDevices[0].UUID != "GPU-main1" {
-		t.Errorf("expected UUID 'GPU-main1', got '%s'", ctrDevices[0].UUID)
-	}
-}
-
-func TestGetNextDeviceRequest_NoDeviceFound(t *testing.T) {
-	oldInRequestDevices := device.InRequestDevices
-	defer func() { device.InRequestDevices = oldInRequestDevices }()
-
-	device.InRequestDevices = map[string]string{
-		"NVIDIA": "hami.io/vgpu-devices-to-allocate",
-	}
-
-	// Pod with annotation but all containers have empty devices
-	// Annotation: ";;"
-	// After split by ";": ["", "", ""]
-	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod-empty",
-			Namespace: "default",
-			Annotations: map[string]string{
-				"hami.io/vgpu-devices-to-allocate": ";;",
-			},
-		},
-		Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{
-				{Name: "init1"},
-			},
-			Containers: []corev1.Container{
-				{Name: "main1"},
-			},
-		},
-	}
-
-	_, _, err := GetNextDeviceRequest("NVIDIA", pod)
-	if err == nil {
-		t.Fatal("expected error 'device request not found', got nil")
-	}
-	if err.Error() != "device request not found" {
-		t.Errorf("expected error 'device request not found', got '%s'", err.Error())
-	}
-}
-
-func TestGetNextDeviceRequest_DeviceTypeNotFound(t *testing.T) {
-	oldInRequestDevices := device.InRequestDevices
-	defer func() { device.InRequestDevices = oldInRequestDevices }()
-
-	device.InRequestDevices = map[string]string{
-		"NVIDIA": "hami.io/vgpu-devices-to-allocate",
-	}
-
-	// Pod with annotation for NVIDIA, but we ask for a non-existent device type
-	pod := corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod-notype",
-			Namespace: "default",
-			Annotations: map[string]string{
-				"hami.io/vgpu-devices-to-allocate": "GPU-abc,NVIDIA,1000,30:;",
-			},
-		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{
-				{Name: "main"},
-			},
-		},
-	}
-
-	_, _, err := GetNextDeviceRequest("AMD", pod)
-	if err == nil {
-		t.Fatal("expected error 'device request not found', got nil")
-	}
-}
 
 func Test_PodAllocationTrySuccess(t *testing.T) {
 	// Initialize fake clientset and pre-load test data
@@ -459,298 +258,6 @@ func assertNodeLockAbsent(t *testing.T, nodeName string) {
 	}
 }
 
-func TestCheckCDISpec(t *testing.T) {
-	testCases := []struct {
-		name        string
-		spec        specs.Spec
-		kind        string
-		expectError bool
-		errorMsg    string
-	}{
-		{
-			name: "success - no MIG device with correct kind",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "GPU-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{
-									Path:     "/dev/nvidia0",
-									HostPath: "/dev/nvidia0",
-								},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: false,
-		},
-		{
-			name: "success - MIG device with nvidia-cap and correct kind",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{
-									Path: "/dev/nvidia0",
-								},
-								{
-									Path: "/dev/nvidia-cap",
-								},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: false,
-		},
-		{
-			name: "success - multiple MIG devices all with cap and correct kind",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-11111111-1111-1111-1111-111111111111",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-								{Path: "/dev/nvidia-cap"},
-							},
-						},
-					},
-					{
-						Name: "MIG-22222222-2222-2222-2222-222222222222",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia1"},
-								{Path: "/dev/nvidia-cap"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: false,
-		},
-		{
-			name: "fail - kind mismatch (nvidia.com/gpu vs expected)",
-			spec: specs.Spec{
-				Kind: "nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "GPU-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: true,
-			errorMsg:    "kind mismatch. current: nvidia.com/gpu, expect: k8s.device-plugin.nvidia.com/gpu",
-		},
-		{
-			name: "fail - kind mismatch (custom kind vs expected)",
-			spec: specs.Spec{
-				Kind: "mycompany.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "GPU-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: true,
-			errorMsg:    "kind mismatch. current: mycompany.com/gpu, expect: k8s.device-plugin.nvidia.com/gpu",
-		},
-		{
-			name: "fail - MIG device has no deviceNodes",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: true,
-			errorMsg:    "MIG device MIG-12345678-1234-1234-1234-123456789012 has no deviceNodes",
-		},
-		{
-			name: "fail - MIG device missing nvidia-cap",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-								{Path: "/dev/nvidia1"},
-								{Path: "/dev/nvidia2"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: true,
-			errorMsg:    "MIG device MIG-12345678-1234-1234-1234-123456789012 does not have a corresponding nvidia-cap device",
-		},
-		{
-			name: "fail - multiple MIG devices one missing cap",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-11111111-1111-1111-1111-111111111111",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-								{Path: "/dev/nvidia-cap"},
-							},
-						},
-					},
-					{
-						Name: "MIG-22222222-2222-2222-2222-222222222222",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia1"},
-							},
-						},
-					},
-					{
-						Name: "MIG-33333333-3333-3333-3333-333333333333",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia2"},
-								{Path: "/dev/nvidia-cap"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: true,
-			errorMsg:    "MIG device MIG-22222222-2222-2222-2222-222222222222 does not have a corresponding nvidia-cap device",
-		},
-		{
-			name: "success - MIG device with multiple cap devices and correct kind",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-								{Path: "/dev/nvidia-cap"},
-								{Path: "/dev/nvidia-cap-extra"},
-								{Path: "/dev/nvidia-cap-backup"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: false,
-		},
-		{
-			name: "fail - MIG device with nil deviceNodes",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: nil,
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: true,
-			errorMsg:    "MIG device MIG-12345678-1234-1234-1234-123456789012 has no deviceNodes",
-		},
-		{
-			name: "success - MIG device with cap device path containing 'nvidia-cap' substring",
-			spec: specs.Spec{
-				Kind: "k8s.device-plugin.nvidia.com/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-								{Path: "/dev/nvidia-cap01"},
-								{Path: "/dev/nvidia-cap-abc"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: false,
-		},
-		{
-			name: "fail - wrong kind with MIG device",
-			spec: specs.Spec{
-				Kind: "wrong.kind/gpu",
-				Devices: []specs.Device{
-					{
-						Name: "MIG-12345678-1234-1234-1234-123456789012",
-						ContainerEdits: specs.ContainerEdits{
-							DeviceNodes: []*specs.DeviceNode{
-								{Path: "/dev/nvidia0"},
-								{Path: "/dev/nvidia-cap"},
-							},
-						},
-					},
-				},
-			},
-			kind:        "k8s.device-plugin.nvidia.com/gpu",
-			expectError: true,
-			errorMsg:    "kind mismatch. current: wrong.kind/gpu, expect: k8s.device-plugin.nvidia.com/gpu",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := checkCDISpec(tc.spec, tc.kind)
-
-			if tc.expectError {
-				if err == nil {
-					t.Errorf("Expected error but got nil")
-				} else if tc.errorMsg != "" && err.Error() != tc.errorMsg {
-					t.Errorf("Expected error message:\n'%s'\nGot:\n'%s'", tc.errorMsg, err.Error())
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Expected no error, got: %v", err)
-				}
-			}
-		})
-	}
-}
-
 func gpuContainer(limits corev1.ResourceList) *corev1.Container {
 	return &corev1.Container{
 		Name:      "main",
@@ -768,6 +275,14 @@ func cardPlugin(mode string, uuid string, totalMemoryMB uint64, scaling float64)
 			return rm.Devices{uuid: &rm.Device{TotalMemory: totalMemoryMB * 1024 * 1024}}
 		}},
 	}
+}
+
+// unifiedMemoryPlugin builds a plugin that knows one card whose memory NVML
+// cannot report, as on GB10, so the card registered preConfiguredDeviceMemory.
+func unifiedMemoryPlugin(uuid string, preConfiguredMB int64, scaling float64) *NvidiaDevicePlugin {
+	plugin := cardPlugin("hami-core", uuid, 0, scaling)
+	plugin.schedulerConfig.PreConfiguredDeviceMemory = &preConfiguredMB
+	return plugin
 }
 
 // A forged hami.io/vgpu-devices-to-allocate annotation must not raise a
@@ -848,6 +363,38 @@ func TestValidateContainerAllocation(t *testing.T) {
 			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 24000}},
 		},
 		{
+			name:      "memory left to the default on a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 65536}},
+		},
+		{
+			name:      "within the requested percentage of a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem-percentage": resource.MustParse("50")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 32768}},
+		},
+		{
+			name:      "more than the requested percentage of a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem-percentage": resource.MustParse("50")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 40000}},
+			wantErr:   true,
+		},
+		{
+			name:      "percentage of an oversubscribed unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 2),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem-percentage": resource.MustParse("50")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 65536}},
+		},
+		{
+			name:      "more than the whole of a unified memory card",
+			plugin:    unifiedMemoryPlugin(uuid, 65536, 1),
+			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			allocated: device.ContainerDevices{{UUID: uuid, Usedmem: 131072}},
+			wantErr:   true,
+		},
+		{
 			name:      "mig slice charged its profile",
 			plugin:    cardPlugin("mig", uuid, 24000, 1),
 			limits:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem": resource.MustParse("3000")},
@@ -920,6 +467,17 @@ func TestValidateMigAllocation(t *testing.T) {
 			limits:      gpu("8000"),
 			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "7g.80gb", Placement: placement}},
 			wantErr:     "does not offer",
+		},
+		{
+			name:        "profile named by an older allowlist",
+			limits:      gpu("8000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.12gb", Placement: placement}},
+		},
+		{
+			name:        "older profile name too small for the request",
+			limits:      gpu("20000"),
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.40gb", Placement: placement}},
+			wantErr:     "requests 20000 MB",
 		},
 		{
 			name:        "profile too small for the request",
@@ -1020,6 +578,96 @@ func TestValidateContainerAllocationWithoutDevices(t *testing.T) {
 	}
 }
 
+// registeredMemoryMB has to give back what register published for the card, or
+// a request sized by the scheduler is measured against a different total here.
+func TestRegisteredMemoryMB(t *testing.T) {
+	const uuid = "GPU-1"
+	preConfigured := func(p *NvidiaDevicePlugin, mb int64) *NvidiaDevicePlugin {
+		p.schedulerConfig.PreConfiguredDeviceMemory = &mb
+		return p
+	}
+	tests := []struct {
+		name   string
+		plugin *NvidiaDevicePlugin
+		uuid   string
+		want   int64
+		wantOK bool
+	}{
+		{name: "card memory from NVML", plugin: cardPlugin("hami-core", uuid, 24000, 1), uuid: uuid, want: 24000, wantOK: true},
+		{name: "card memory from NVML scaled", plugin: cardPlugin("hami-core", uuid, 24000, 1.5), uuid: uuid, want: 36000, wantOK: true},
+		{name: "NVML memory wins over the configured value", plugin: preConfigured(cardPlugin("hami-core", uuid, 24000, 1), 65536), uuid: uuid, want: 24000, wantOK: true},
+		{name: "unified memory card uses the configured value", plugin: unifiedMemoryPlugin(uuid, 65536, 1), uuid: uuid, want: 65536, wantOK: true},
+		{name: "unified memory card scales the configured value", plugin: unifiedMemoryPlugin(uuid, 65536, 2), uuid: uuid, want: 131072, wantOK: true},
+		{name: "unified memory card without a configured value", plugin: cardPlugin("hami-core", uuid, 0, 1), uuid: uuid, want: 0, wantOK: true},
+		{name: "unified memory card with the configured value left at 0", plugin: unifiedMemoryPlugin(uuid, 0, 1), uuid: uuid, want: 0, wantOK: true},
+		{name: "unified memory card with a negative configured value", plugin: unifiedMemoryPlugin(uuid, -1, 1), uuid: uuid, want: 0, wantOK: true},
+		{name: "unknown card", plugin: unifiedMemoryPlugin(uuid, 65536, 1), uuid: "GPU-other", wantOK: false},
+		{name: "no resource manager", plugin: &NvidiaDevicePlugin{}, uuid: uuid, wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := tt.plugin.registeredMemoryMB(tt.uuid)
+			if ok != tt.wantOK || got != tt.want {
+				t.Fatalf("registeredMemoryMB(%q) = %d, %v, want %d, %v", tt.uuid, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+// On a GB10 the card registers preConfiguredDeviceMemory, and a container that
+// asks for a GPU without a memory size gets all of it. Allocate must accept that.
+func TestAllocate_UnifiedMemoryCardDefaultRequest(t *testing.T) {
+	setupInRequestDevices(t)
+	restore := device.DevicesMap
+	defer func() { device.DevicesMap = restore }()
+	if err := config.InitDevicesWithConfig(&config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName:            "nvidia.com/gpu",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			DefaultGPUNum:                1,
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	card := &rm.Device{}
+	card.ID = "GPU-gb10"
+	plugin := newTestPluginWithRM(t, map[string]*rm.Device{"GPU-gb10": card})
+	preConfigured := int64(65536)
+	plugin.schedulerConfig.PreConfiguredDeviceMemory = &preConfigured
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gb10-pod", Namespace: "default", UID: "gb10-uid",
+			Annotations: map[string]string{
+				"hami.io/vgpu-devices-to-allocate": "GPU-gb10,NVIDIA,65536,0:;",
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "c0",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			}},
+		}}},
+	}
+	setupFakeClient(t, pod)
+	mockAllocateGlobals(t, pod)
+
+	response, err := plugin.Allocate(context.Background(), &kubeletdevicepluginv1beta1.AllocateRequest{
+		ContainerRequests: []*kubeletdevicepluginv1beta1.ContainerAllocateRequest{
+			{DevicesIds: []string{"GPU-gb10"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("the allocation was rejected: %v", err)
+	}
+	if got := response.ContainerResponses[0].Envs["CUDA_DEVICE_MEMORY_LIMIT_0"]; got != "65536m" {
+		t.Errorf("CUDA_DEVICE_MEMORY_LIMIT_0 = %q, want 65536m", got)
+	}
+}
+
 // Alignment can move an annotated entry onto the card the kubelet picked, so
 // the share has to be measured against that card rather than the one the
 // annotation named. Half of an 80 GB card is 40 GB, and carrying that onto a
@@ -1079,4 +727,59 @@ func TestAllocate_PercentageCheckedAgainstAlignedDevice(t *testing.T) {
 	if !strings.Contains(err.Error(), "GPU-bbb") {
 		t.Errorf("error %q does not name the card the container got", err)
 	}
+}
+
+// The chart's default allowlist must give each NVML name its own profiles,
+// not those of a model whose name it contains, such as H20 inside H200.
+func TestChartMigAllowlistMatchesNVMLNames(t *testing.T) {
+	raw, err := os.ReadFile("../../../../../charts/hami/values.yaml")
+	require.NoError(t, err)
+	var values struct {
+		Devices struct {
+			Nvidia struct {
+				MigProfileAllowlist []device.AllowedMigProfiles `yaml:"migProfileAllowlist"`
+			} `yaml:"nvidia"`
+		} `yaml:"devices"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &values))
+	plugin := &NvidiaDevicePlugin{schedulerConfig: nvidia.NvidiaConfig{MigProfileAllowlist: values.Devices.Nvidia.MigProfileAllowlist}}
+	dev := &nvmlmock.Device{
+		GetGpuInstanceProfileInfoFunc: func(id int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+			return nvml.GpuInstanceProfileInfo{Id: uint32(id)}, nvml.SUCCESS
+		},
+		GetGpuInstancePossiblePlacementsFunc: func(*nvml.GpuInstanceProfileInfo) ([]nvml.GpuInstancePlacement, nvml.Return) {
+			return nil, nvml.SUCCESS
+		},
+	}
+	// want is the largest profile, which tells apart models whose smallest one is the same.
+	for name, want := range map[string]string{
+		"NVIDIA A30":                    "4g.24gb",
+		"NVIDIA A800 40GB Active":       "7g.40gb",
+		"NVIDIA A800-SXM4-40GB":         "7g.40gb",
+		"NVIDIA A800 80GB PCIe":         "7g.79gb",
+		"NVIDIA H100 NVL":               "7g.94gb",
+		"NVIDIA H100":                   "7g.94gb",
+		"NVIDIA H100 80GB HBM3":         "7g.80gb",
+		"NVIDIA H100 PCIe":              "7g.80gb",
+		"NVIDIA H800":                   "7g.80gb",
+		"NVIDIA H800 NVL":               "7g.94gb",
+		"NVIDIA GH200 480GB":            "7g.96gb",
+		"NVIDIA H100 on GH200":          "7g.96gb",
+		"NVIDIA GH200 144G HBM3e":       "7g.144gb",
+		"NVIDIA H200":                   "7g.141gb",
+		"NVIDIA H200 NVL":               "7g.141gb",
+		"NVIDIA H20":                    "7g.96gb",
+		"NVIDIA GB200":                  "7g.186gb",
+		"NVIDIA B200":                   "7g.180gb",
+		"NVIDIA GB300-252":              "7g.251gb",
+		"NVIDIA B300 SXM6 AC":           "7g.269gb",
+		"NVIDIA RTX PRO 5000 Blackwell": "2g.48gb",
+		"NVIDIA RTX PRO 4500 Blackwell": "2g.32gb",
+		"NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": "4g.96gb",
+	} {
+		profiles := plugin.discoverMigProfiles(dev, nvidia.NormalizeDeviceModel(name))
+		require.NotEmpty(t, profiles, name)
+		require.Equal(t, want, profiles[len(profiles)-1].Name, name)
+	}
+	require.Empty(t, plugin.discoverMigProfiles(dev, "NVIDIA RTX A3000 Laptop GPU"))
 }

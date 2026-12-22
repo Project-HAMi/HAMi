@@ -18,6 +18,7 @@ package remotegpu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -27,10 +28,13 @@ import (
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -340,6 +344,8 @@ func TestPool_ReleaseGivesBackAPodsBooking(t *testing.T) {
 	assert.Assert(t, dev.pool.reserved("gpu-a/GPU-1"))
 
 	assert.NilError(t, dev.ReleaseNodeLock(nil, pod))
+	assert.Assert(t, dev.pool.reserved("gpu-a/GPU-1"), "there is no RemoteGPU node lock to release")
+	dev.ReleaseReservation(pod)
 	assert.Assert(t, !dev.pool.reserved("gpu-a/GPU-1"), "the failed attempt's card is free again")
 	assert.Assert(t, dev.pool.reserved("gpu-a/GPU-2"), "and nobody else's booking moved")
 }
@@ -963,23 +969,86 @@ func TestApiNudgePods(t *testing.T) {
 	prev := client.KubeClient
 	t.Cleanup(func() { client.KubeClient = prev })
 
-	client.KubeClient = nil
 	w := waiter{uid: "uid-1", namespace: "ns", name: "p"}
-	assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 1, "no client: keep the pod")
-
-	live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p"}}
-	cs := fake.NewClientset(live)
-	client.KubeClient = cs
-	gone := waiter{uid: "uid-2", namespace: "ns", name: "gone"}
-	assert.Equal(t, len(apiNudgePods([]waiter{w, gone}, 3)), 0, "patched or already gone")
-	got, err := client.KubeClient.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
-	assert.NilError(t, err)
-	assert.Equal(t, got.Annotations[RetryAnno], "3")
-
-	cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("apiserver down")
+	t.Run("keeps waiter without a client", func(t *testing.T) {
+		client.KubeClient = nil
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 1)
 	})
-	assert.Equal(t, len(apiNudgePods([]waiter{w}, 4)), 1, "failed patch: keep the pod")
+
+	t.Run("patches the original pod", func(t *testing.T) {
+		live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: w.namespace, Name: w.name, UID: w.uid}}
+		client.KubeClient = fake.NewClientset(live)
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 0)
+		got, err := client.KubeClient.CoreV1().Pods(w.namespace).Get(context.Background(), w.name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[RetryAnno], "3")
+	})
+
+	t.Run("drops a deleted pod", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 0)
+	})
+
+	t.Run("does not annotate a replacement pod", func(t *testing.T) {
+		live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: w.namespace,
+			Name:      w.name,
+			UID:       "uid-2",
+			Annotations: map[string]string{
+				"pre-existing": "untouched",
+			},
+		}}
+		cs := fake.NewClientset(live)
+		cs.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			patch, ok := action.(k8stesting.PatchAction)
+			assert.Assert(t, ok)
+			var body struct {
+				Metadata struct {
+					UID types.UID `json:"uid"`
+				} `json:"metadata"`
+			}
+			assert.NilError(t, json.Unmarshal(patch.GetPatch(), &body))
+			assert.Equal(t, body.Metadata.UID, w.uid, "retry patch must pin the waiting pod UID")
+			return true, nil, apierrors.NewInvalid(
+				schema.GroupKind{Kind: "Pod"}, patch.GetName(),
+				field.ErrorList{
+					field.Invalid(field.NewPath("metadata", "annotations"), nil, "invalid annotations"),
+					field.Invalid(field.NewPath("metadata", "uid"), body.Metadata.UID, "field is immutable"),
+				},
+			)
+		})
+		client.KubeClient = cs
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 3)), 0, "a stale UID must be dropped")
+
+		got, err := cs.CoreV1().Pods(w.namespace).Get(context.Background(), w.name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations["pre-existing"], "untouched")
+		_, annotated := got.Annotations[RetryAnno]
+		assert.Assert(t, !annotated, "the replacement pod received the retry annotation")
+	})
+
+	t.Run("keeps waiter after unrelated validation failure", func(t *testing.T) {
+		cs := fake.NewClientset()
+		cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInvalid(
+				schema.GroupKind{Kind: "Pod"}, w.name,
+				field.ErrorList{field.TooLong(field.NewPath("metadata", "annotations"), "", 262144)},
+			)
+		})
+		client.KubeClient = cs
+		failed := apiNudgePods([]waiter{w}, 4)
+		assert.Equal(t, len(failed), 1)
+		assert.Equal(t, failed[0], w)
+	})
+
+	t.Run("keeps waiter after a temporary patch failure", func(t *testing.T) {
+		cs := fake.NewClientset()
+		cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver down")
+		})
+		client.KubeClient = cs
+		assert.Equal(t, len(apiNudgePods([]waiter{w}, 4)), 1)
+	})
 }
 
 // A pod refused on a fleet that changed before it registered missed that
@@ -1214,7 +1283,7 @@ func TestPool_EndpointBookingLastsUntilThePodListHasIt(t *testing.T) {
 	p.refreshNow(context.Background())
 	assert.Equal(t, len(p.heldEndpoints), 1, "the pod list has not caught up")
 	pods = []corev1.Pod{{
-		ObjectMeta: metav1.ObjectMeta{Name: "x", Annotations: map[string]string{LupineServerAnno: ep}},
+		ObjectMeta: metav1.ObjectMeta{Name: "x", UID: "x", Annotations: map[string]string{LupineServerAnno: ep}},
 		Spec:       corev1.PodSpec{NodeName: "cpu-1"},
 	}}
 	p.forcedAt = time.Time{}
@@ -1222,4 +1291,118 @@ func TestPool_EndpointBookingLastsUntilThePodListHasIt(t *testing.T) {
 	assert.Equal(t, len(p.heldEndpoints), 0)
 	other, _ := p.assignEndpoint("gpu-a", "y")
 	assert.Assert(t, other != ep, "the listed pod holds it")
+}
+
+// Bind can wait on node locks past heldTTL. The booking and endpoint stay held
+// while it runs, and a pod that bound gets a fresh heldTTL to show up listed.
+func TestPool_PinnedBookingOutlivesHeldTTL(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	listPods = func(context.Context) ([]corev1.Pod, error) { return nil, nil }
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	age := func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, pods := range p.held {
+			for pod, b := range pods {
+				b.at = time.Now().Add(-heldTTL - time.Second)
+				pods[pod] = b
+			}
+		}
+		for pod, h := range p.heldEndpoints {
+			h.at = time.Now().Add(-heldTTL - time.Second)
+			p.heldEndpoints[pod] = h
+		}
+	}
+	refresh := func() {
+		p.forcedAt = time.Time{}
+		p.refreshNow(context.Background())
+	}
+
+	for _, bound := range []bool{true, false} {
+		p.hold("uid-p", "gpu-a/GPU-1")
+		_, ok := p.assignEndpoint("gpu-a", "uid-p")
+		assert.Assert(t, ok)
+		assert.Assert(t, p.pin("uid-p"))
+		age()
+		refresh()
+		assert.Assert(t, p.reserved("gpu-a/GPU-1"), "a running Bind keeps the card")
+		assert.Equal(t, len(p.heldEndpoints), 1, "a running Bind keeps the endpoint")
+
+		p.unpin("uid-p", bound)
+		refresh()
+		assert.Equal(t, p.reserved("gpu-a/GPU-1"), bound, "bound=%v", bound)
+		assert.Equal(t, len(p.heldEndpoints) == 1, bound, "bound=%v", bound)
+		age()
+		refresh()
+		assert.Assert(t, !p.reserved("gpu-a/GPU-1"))
+		assert.Equal(t, len(p.heldEndpoints), 0)
+	}
+	assert.Assert(t, !p.pin("uid-p"), "nothing left to pin")
+}
+
+// Bind starts a pod's server before it binds the pod, so the pod list can show
+// the server holding the endpoint while the pod itself is not placed yet. The
+// server can then fail or be removed before the pod is listed; the endpoint
+// must stay booked for the pod until the list shows the pod holding it.
+func TestPool_EndpointStaysBookedUntilItsOwnPodIsListed(t *testing.T) {
+	var pods []corev1.Pod
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	listPods = func(context.Context) ([]corev1.Pod, error) { return pods, nil }
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	refresh := func() {
+		p.forcedAt = time.Time{}
+		p.refreshNow(context.Background())
+	}
+	withEndpoint := func(uid, node, ep string, phase corev1.PodPhase) corev1.Pod {
+		return corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: uid, UID: types.UID(uid), Annotations: map[string]string{LupineServerAnno: ep}},
+			Spec:       corev1.PodSpec{NodeName: node},
+			Status:     corev1.PodStatus{Phase: phase},
+		}
+	}
+
+	for _, gone := range []string{"failed", "removed"} {
+		t.Run(gone, func(t *testing.T) {
+			p.hold("uid-p", "gpu-a/GPU-1")
+			ep, ok := p.assignEndpoint("gpu-a", "uid-p")
+			assert.Assert(t, ok)
+			assert.Assert(t, p.pin("uid-p"))
+
+			// The server is listed; the pod still waits in Bind.
+			pods = []corev1.Pod{withEndpoint("uid-p", "", ep, corev1.PodPending), withEndpoint("server-p", "gpu-a", ep, corev1.PodRunning)}
+			refresh()
+			if gone == "failed" {
+				pods[1].Status.Phase = corev1.PodFailed
+			} else {
+				pods = pods[:1]
+			}
+			refresh()
+			other, ok := p.assignEndpoint("gpu-a", "uid-q")
+			assert.Assert(t, ok)
+			assert.Assert(t, other != ep, "the endpoint of a pod still in Bind went to another pod")
+
+			// After Bind, until the pod list shows the pod placed.
+			p.unpin("uid-p", true)
+			refresh()
+			other, _ = p.assignEndpoint("gpu-a", "uid-q")
+			assert.Assert(t, other != ep, "the endpoint of a bound pod not listed yet went to another pod")
+
+			// Once the pod is listed holding it, the pod list keeps it taken.
+			pods = []corev1.Pod{withEndpoint("uid-p", "cpu-1", ep, corev1.PodRunning)}
+			refresh()
+			p.mu.Lock()
+			_, booked := p.heldEndpoints["uid-p"]
+			p.mu.Unlock()
+			assert.Assert(t, !booked, "the listed pod's booking is dropped")
+			other, _ = p.assignEndpoint("gpu-a", "uid-q")
+			assert.Assert(t, other != ep, "the listed pod holds it")
+
+			p.release("uid-p")
+			p.release("uid-q")
+			pods = nil
+			refresh()
+		})
+	}
 }

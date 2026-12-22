@@ -389,3 +389,41 @@ func BenchmarkGetNodesUsage(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkCandidatePodSnapshots keeps candidate-node occupancy fixed while
+// varying unrelated pods, and includes all nodes as a control.
+func BenchmarkCandidatePodSnapshots(b *testing.B) {
+	quietKlog(b)
+	for _, remotePods := range []int{0, 1000, 5000} {
+		b.Run(fmt.Sprintf("remote=%d", remotePods), func(b *testing.B) {
+			s := newBenchmarkScheduler(501, 8, 0)
+			nodes := make([]string, 501)
+			for i := range nodes {
+				nodes[i] = fmt.Sprintf("node-%d", i)
+			}
+			for i := range 50 + remotePods {
+				node := nodes[0]
+				if i >= 50 {
+					node = nodes[1+(i-50)/10]
+				}
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", i), Namespace: "default", UID: k8stypes.UID(fmt.Sprintf("uid-%d", i))}}
+				s.podManager.AddPod(pod, node, device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: fmt.Sprintf("%s-gpu-%d", node, i%8), Type: nvidia.NvidiaGPUDevice, Usedmem: benchMemreq, Usedcores: benchCoresreq}}}})
+			}
+			for _, tc := range []struct {
+				name  string
+				nodes []string
+			}{{"candidate", nodes[:1]}, {"all", nodes}} {
+				b.Run(tc.name, func(b *testing.B) {
+					task := newBenchmarkPod(0)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for range b.N {
+						if _, _, _, err := s.getNodesUsage(&tc.nodes, task); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+		})
+	}
+}

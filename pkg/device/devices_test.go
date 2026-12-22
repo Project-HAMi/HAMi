@@ -286,78 +286,6 @@ func TestEmptyPodDeviceCoding(t *testing.T) {
 	assert.DeepEqual(t, pd1, pd2)
 }
 
-func TestExtractMigTemplatesFromUUID(t *testing.T) {
-	testCases := []struct {
-		name          string
-		uuid          string
-		expectedTmpID int
-		expectedPos   int
-		expectError   bool
-	}{
-		{
-			name:          "Valid UUID",
-			uuid:          "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313[7-9]",
-			expectedTmpID: 7,
-			expectedPos:   9,
-			expectError:   false,
-		},
-		{
-			name:          "Invalid UUID format - missing '[' delimiter",
-			uuid:          "GPU-936619fc-f6a1-74a8-0bc6-ecf6b32693137-9]",
-			expectedTmpID: -1,
-			expectedPos:   -1,
-			expectError:   true,
-		},
-		{
-			name:          "Invalid UUID format - missing ']' delimiter",
-			uuid:          "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313[7-9",
-			expectedTmpID: -1,
-			expectedPos:   -1,
-			expectError:   true,
-		},
-		{
-			name:          "Invalid UUID format - missing '-' delimiter",
-			uuid:          "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313[79]",
-			expectedTmpID: -1,
-			expectedPos:   -1,
-			expectError:   true,
-		},
-		{
-			name:          "Invalid template index",
-			uuid:          "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313[a-9]",
-			expectedTmpID: -1,
-			expectedPos:   -1,
-			expectError:   true,
-		},
-		{
-			name:          "Invalid position",
-			uuid:          "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313[7-b]",
-			expectedTmpID: -1,
-			expectedPos:   -1,
-			expectError:   true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tempid, pos, err := ExtractMigTemplatesFromUUID(tc.uuid)
-
-			if tc.expectError {
-				if err == nil {
-					t.Errorf("Expected an error but got none")
-				}
-			} else {
-				if err != nil {
-					t.Errorf("Did not expect an error but got: %v", err)
-				}
-				if tempid != tc.expectedTmpID || pos != tc.expectedPos {
-					t.Errorf("Expected %d:%d, got %d:%d", tc.expectedTmpID, tc.expectedPos, tempid, pos)
-				}
-			}
-		})
-	}
-}
-
 func TestPodDevicesCoding(t *testing.T) {
 	tests := []struct {
 		name string
@@ -737,6 +665,36 @@ func TestUnMarshalNodeDevices(t *testing.T) {
 				},
 			},
 			wantErr: false,
+		},
+		{
+			name: "null entries are dropped",
+			args: args{
+				str: "[null,{\"index\":1,\"id\":\"id-1\",\"count\":1,\"devmem\":1024,\"devcore\":10,\"type\":\"type\",\"health\":true},null]",
+			},
+			want: []*DeviceInfo{
+				{
+					Index:   1,
+					ID:      "id-1",
+					Count:   1,
+					Devmem:  1024,
+					Devcore: 10,
+					Type:    "type",
+					Health:  true,
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:    "only null entries",
+			args:    args{str: "[null]"},
+			want:    []*DeviceInfo{},
+			wantErr: false,
+		},
+		{
+			name:    "invalid json",
+			args:    args{str: "[{"},
+			want:    nil,
+			wantErr: true,
 		},
 	}
 	for _, tt := range tests {
@@ -1164,99 +1122,6 @@ func TestDecodeNodeDevices(t *testing.T) {
 	assert.NilError(t, err)
 }
 
-func TestPlatternMIG(t *testing.T) {
-	tests := []struct {
-		name        string
-		n           *MigInUse
-		templates   []Geometry
-		templateIdx int
-		want        *MigInUse
-	}{
-		{
-			name: "empty template",
-			n:    &MigInUse{},
-			templates: []Geometry{
-				{},
-			},
-			templateIdx: 0,
-			want: &MigInUse{
-				Index:     0,
-				UsageList: nil,
-			},
-		},
-		{
-			name: "single template with one count",
-			n:    &MigInUse{},
-			templates: []Geometry{
-				{
-					{
-						Name:   "1g.5gb",
-						Memory: 5,
-						Count:  1,
-					},
-				},
-			},
-			templateIdx: 0,
-			want: &MigInUse{
-				Index: 0,
-				UsageList: MIGS{
-					{
-						Name:   "1g.5gb",
-						Memory: 5,
-						InUse:  false,
-					},
-				},
-			},
-		},
-		{
-			name: "multiple templates with different counts",
-			n:    &MigInUse{},
-			templates: []Geometry{
-				{
-					{
-						Name:   "1g.5gb",
-						Memory: 5,
-						Count:  2,
-					},
-					{
-						Name:   "2g.10gb",
-						Memory: 10,
-						Count:  1,
-					},
-				},
-			},
-			templateIdx: 0,
-			want: &MigInUse{
-				Index: 0,
-				UsageList: MIGS{
-					{
-						Name:   "1g.5gb",
-						Memory: 5,
-						InUse:  false,
-					},
-					{
-						Name:   "1g.5gb",
-						Memory: 5,
-						InUse:  false,
-					},
-					{
-						Name:   "2g.10gb",
-						Memory: 10,
-						InUse:  false,
-					},
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			PlatternMIG(tt.n, tt.templates, tt.templateIdx)
-			assert.DeepEqual(t, tt.want, tt.n)
-		})
-	}
-}
-
 func TestGetDevicesUUIDList(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -1356,46 +1221,6 @@ func TestEncodeDecodeContainerDevicesSlots(t *testing.T) {
 			decoded, err := DecodeContainerDevices(encoded)
 			assert.NilError(t, err)
 			assert.DeepEqual(t, tt.wantDecoded, decoded)
-		})
-	}
-}
-
-func TestEncodeContainerDeviceType(t *testing.T) {
-	tests := []struct {
-		name string
-		cd   ContainerDevices
-		t    string
-		want string
-	}{
-		{
-			name: "empty container devices",
-			cd:   ContainerDevices{},
-			t:    "NVIDIA",
-			want: "",
-		},
-		{
-			name: "single matching device",
-			cd: ContainerDevices{
-				{UUID: "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313", Type: "NVIDIA", Usedmem: 1000, Usedcores: 10},
-			},
-			t:    "NVIDIA",
-			want: "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313,NVIDIA,1000,10",
-		},
-		{
-			name: "multiple devices with type match",
-			cd: ContainerDevices{
-				{UUID: "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313", Type: "NVIDIA", Usedmem: 1000, Usedcores: 10},
-				{UUID: "GPU-8dcd427f-483b-b48f-d7e5-75fb19a52b76", Type: "AMD", Usedmem: 2000, Usedcores: 20},
-				{UUID: "GPU-ebe7c3f7-303d-558d-435e-99a160631fe4", Type: "NVIDIA", Usedmem: 3000, Usedcores: 30},
-			},
-			t:    "NVIDIA",
-			want: "GPU-936619fc-f6a1-74a8-0bc6-ecf6b3269313,NVIDIA,1000,10:GPU-ebe7c3f7-303d-558d-435e-99a160631fe4,NVIDIA,3000,30",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := EncodeContainerDeviceType(tt.cd, tt.t)
-			assert.Equal(t, got, tt.want)
 		})
 	}
 }
@@ -2319,4 +2144,86 @@ func TestPodRequiresDevice(t *testing.T) {
 			assert.Equal(t, got, tt.want)
 		})
 	}
+}
+
+func TestDeviceInfoDeepCopy(t *testing.T) {
+	t.Run("isolates nested slices and maps", func(t *testing.T) {
+		orig := DeviceInfo{
+			ID:      "gpu-0",
+			Index:   0,
+			Count:   10,
+			Devmem:  81920,
+			Devcore: 100,
+			Type:    "NVIDIA-H100",
+			Health:  true,
+			MIGProfiles: []MigProfile{
+				{
+					Name:       "1g.10gb",
+					MemoryMB:   10240,
+					Core:       14,
+					SliceCount: 1,
+					Placements: []MigPlacement{{Start: 0, Size: 1}},
+				},
+			},
+			MIGTemplate: []Geometry{
+				{{Name: "1g.10gb", Core: 14, Memory: 10240, Count: 7}},
+			},
+			CustomInfo: map[string]any{"vendor": "nvidia"},
+			DevicePairScore: DevicePairScore{
+				ID:     "gpu-0",
+				Scores: map[string]int{"gpu-1": 100},
+			},
+		}
+
+		cp := orig.DeepCopy()
+		assert.DeepEqual(t, cp, orig)
+
+		cp.MIGProfiles[0].Name = "2g.20gb"
+		cp.MIGProfiles[0].Placements[0].Start = 4
+		cp.MIGTemplate[0][0].Count = 99
+		cp.CustomInfo["vendor"] = "changed"
+		cp.DevicePairScore.Scores["gpu-1"] = 0
+
+		assert.Equal(t, orig.MIGProfiles[0].Name, "1g.10gb")
+		assert.Equal(t, orig.MIGProfiles[0].Placements[0].Start, uint32(0))
+		assert.Equal(t, orig.MIGTemplate[0][0].Count, int64(7))
+		assert.Equal(t, orig.CustomInfo["vendor"], "nvidia")
+		assert.Equal(t, orig.DevicePairScore.Scores["gpu-1"], 100)
+	})
+
+	t.Run("zero value preserves nil collections", func(t *testing.T) {
+		cp := (DeviceInfo{ID: "gpu-empty"}).DeepCopy()
+		assert.Equal(t, cp.ID, "gpu-empty")
+		assert.Assert(t, cp.MIGProfiles == nil)
+		assert.Assert(t, cp.MIGTemplate == nil)
+		assert.Assert(t, cp.CustomInfo == nil)
+		assert.Assert(t, cp.DevicePairScore.Scores == nil)
+	})
+}
+
+func TestDeepCopyDeviceInfos(t *testing.T) {
+	assert.Assert(t, DeepCopyDeviceInfos(nil) == nil)
+
+	orig := []DeviceInfo{
+		{
+			ID:         "gpu-0",
+			CustomInfo: map[string]any{"k": "v0"},
+		},
+		{
+			ID: "gpu-1",
+			DevicePairScore: DevicePairScore{
+				ID:     "gpu-1",
+				Scores: map[string]int{"gpu-0": 50},
+			},
+		},
+	}
+
+	cp := DeepCopyDeviceInfos(orig)
+	assert.DeepEqual(t, cp, orig)
+
+	cp[0].CustomInfo["k"] = "mutated"
+	cp[1].DevicePairScore.Scores["gpu-0"] = 0
+
+	assert.Equal(t, orig[0].CustomInfo["k"], "v0")
+	assert.Equal(t, orig[1].DevicePairScore.Scores["gpu-0"], 50)
 }

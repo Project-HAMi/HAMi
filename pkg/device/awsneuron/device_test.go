@@ -1112,3 +1112,122 @@ func Test_graphSelect_ReturnsMasksForCoreRequests(t *testing.T) {
 	assert.DeepEqual(t, got, []int{0, 1})
 	assert.DeepEqual(t, masks, []int64{12, 7})
 }
+
+func Test_AWSNeuronDevices_CheckHealth(t *testing.T) {
+	const countName, coreName = "aws.amazon.com/neuron", "aws.amazon.com/neuroncore"
+	dev := &AWSNeuronDevices{resourceCountName: countName, resourceCoreName: coreName}
+
+	set := func(l corev1.ResourceList, name string, v int64) {
+		if v > 0 {
+			l[corev1.ResourceName(name)] = *resource.NewQuantity(v, resource.DecimalSI)
+		}
+	}
+	// allocatable/capacity are {neuron count, neuroncore count}.
+	node := func(name, instanceType string, allocatable, capacity [2]int64) *corev1.Node {
+		n := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{}},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{},
+				Capacity:    corev1.ResourceList{},
+			},
+		}
+		if instanceType != "" {
+			n.Labels["node.kubernetes.io/instance-type"] = instanceType
+		}
+		set(n.Status.Allocatable, countName, allocatable[0])
+		set(n.Status.Allocatable, coreName, allocatable[1])
+		set(n.Status.Capacity, countName, capacity[0])
+		set(n.Status.Capacity, coreName, capacity[1])
+		return n
+	}
+	check := func(n *corev1.Node, wantHealthy, wantUpdate bool) {
+		t.Helper()
+		healthy, needUpdate := dev.CheckHealth(AWSNeuronDevice, n)
+		assert.Equal(t, healthy, wantHealthy)
+		assert.Equal(t, needUpdate, wantUpdate)
+	}
+
+	check(nil, false, false)
+
+	// Devices still in Capacity but gone from Allocatable must not stay schedulable.
+	check(node("neuron-health-unallocatable", "inf2.xlarge", [2]int64{0, 0}, [2]int64{4, 8}), false, false)
+	check(node("neuron-health-absent", "", [2]int64{}, [2]int64{}), false, false)
+	// Neuron count still allocatable but every neuroncore gone: not usable either.
+	check(node("neuron-health-nocores", "inf2.xlarge", [2]int64{4, 0}, [2]int64{4, 8}), false, false)
+
+	present := node("neuron-health-present", "inf2.xlarge", [2]int64{4, 8}, [2]int64{4, 8})
+	check(present, true, true)
+	check(present, true, false)
+
+	// The device list is built from both capacities, so a core-count change re-registers.
+	check(node("neuron-health-present", "inf2.xlarge", [2]int64{4, 8}, [2]int64{4, 16}), true, true)
+	// graphSelect reads the instance-type label, so a label-only change re-registers too.
+	relabeled := node("neuron-health-present", "inf2.48xlarge", [2]int64{4, 8}, [2]int64{4, 16})
+	check(relabeled, true, true)
+	check(relabeled, true, false)
+
+	// A partial allocatable drop stays healthy; the changed count re-registers the node.
+	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{2, 4}, [2]int64{4, 16}), true, true)
+
+	// Allocatable going to 0 forgets the registration, so the same observation coming back
+	// re-registers even though nothing in the fingerprint changed.
+	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{0, 0}, [2]int64{4, 16}), false, false)
+	check(node("neuron-health-present", "inf2.48xlarge", [2]int64{2, 4}, [2]int64{4, 16}), true, true)
+}
+
+func zeroCountContainer(limits, requests map[string]string) *corev1.Container {
+	toList := func(m map[string]string) corev1.ResourceList {
+		if m == nil {
+			return nil
+		}
+		rl := corev1.ResourceList{}
+		for k, v := range m {
+			rl[corev1.ResourceName(k)] = resource.MustParse(v)
+		}
+		return rl
+	}
+	return &corev1.Container{Name: "ctr", Resources: corev1.ResourceRequirements{Limits: toList(limits), Requests: toList(requests)}}
+}
+
+type zeroCountCase struct {
+	name             string
+	limits, requests map[string]string
+	wantErr          bool
+}
+
+func TestMutateAdmissionZeroCount(t *testing.T) {
+	dev := InitAWSNeuronDevice(AWSNeuronConfig{
+		ResourceCountName: "aws.amazon.com/neuron",
+		ResourceCoreName:  "aws.amazon.com/neuroncore",
+	})
+	tests := []zeroCountCase{
+		{name: "zero count in limits", limits: map[string]string{"aws.amazon.com/neuron": "0"}},
+		{name: "zero count in requests", requests: map[string]string{"aws.amazon.com/neuron": "0"}},
+		{name: "zero count with cores is still rejected", limits: map[string]string{"aws.amazon.com/neuron": "0", "aws.amazon.com/neuroncore": "2"}, wantErr: true},
+		{name: "zero cores is still rejected", limits: map[string]string{"aws.amazon.com/neuroncore": "0"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := zeroCountContainer(tt.limits, tt.requests)
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("MutateAdmission() admitted the container, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MutateAdmission() error = %v, want the container admitted", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission() = false, want a zero count to route the pod like other backends")
+			}
+			// Admission must agree with how the scheduler reads the request.
+			req, err := dev.GenerateResourceRequests(ctr)
+			if err != nil || req.Nums != 0 {
+				t.Fatalf("GenerateResourceRequests() = %+v, %v; want no device", req, err)
+			}
+		})
+	}
+}

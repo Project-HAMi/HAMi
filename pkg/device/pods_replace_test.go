@@ -29,7 +29,7 @@ func TestReplacePodDevicesPreservesInitFlag(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-uid", Name: "pod", Namespace: "ns"}}
 	m.AddPod(pod, "node-1", PodDevices{"NVIDIA": {{{UUID: "GPU-a", Usedmem: 100}}}})
 
-	old, ok := m.ReplacePodDevices(pod, PodDevices{"NVIDIA": {{{UUID: "GPU-b", Usedmem: 100}}}})
+	old, ok := m.ReplacePodDevices(pod, PodDevices{"NVIDIA": {{{UUID: "GPU-b", Usedmem: 100}}}}, nil)
 	assert.Equal(t, ok, true)
 	assert.Equal(t, old["NVIDIA"][0][0].UUID, "GPU-a")
 
@@ -42,6 +42,6 @@ func TestReplacePodDevicesPreservesInitFlag(t *testing.T) {
 
 func TestReplacePodDevicesUnknownPod(t *testing.T) {
 	m := NewPodManager()
-	_, ok := m.ReplacePodDevices(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "missing"}}, nil)
+	_, ok := m.ReplacePodDevices(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "missing"}}, nil, nil)
 	assert.Equal(t, ok, false)
 }

@@ -17,7 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
@@ -147,8 +146,4 @@ func writeWholeGPUDryRunReport(writer io.Writer, report *nvidia.WholeGPUDryRunRe
 		}
 		fmt.Fprintf(writer, " status=%s message=%q\n", diagnostic.Status, diagnostic.Message)
 	}
-}
-
-func runWholeGPUDryRun(ctx context.Context, client kubernetes.Interface, nvmllib nvml.Interface, nodeName string, options nvidia.WholeGPUDryRunOptions) (*nvidia.WholeGPUDryRunReport, error) {
-	return nvidia.RunWholeGPUDryRun(ctx, client, nvmllib, nodeName, options)
 }

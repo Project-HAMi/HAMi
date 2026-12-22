@@ -127,6 +127,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
+    Return the version of the kube-scheduler the chart runs, as major.minor.
+    It is read from the image tag, or from the cluster when the tag does not start with a version.
+    v1.38.0-rc.0 -> 1.38
+    v1.38.2@sha256:... -> 1.38
+    latest -> the cluster version
+*/}}
+{{- define "hami-vgpu.kubeSchedulerVersion" -}}
+{{- $pattern := "^v?[0-9]+\\.[0-9]+" -}}
+{{- $version := regexFind $pattern (include "resolvedKubeSchedulerTag" .) -}}
+{{- if not $version -}}
+{{- $version = regexFind $pattern .Capabilities.KubeVersion.Version -}}
+{{- end -}}
+{{- trimPrefix "v" $version -}}
+{{- end -}}
+
+{{/*
   Per-component image tag takes precedence over global.imageTag (trimmed non-empty imageRoot.tag wins).
 */}}
 {{- define "hami.imageTagOrGlobal" -}}
@@ -325,6 +341,15 @@ Returns a YAML list that can be used directly or converted to JSON via fromYaml 
 {{- $resources = append $resources (dict "name" . "ignoredByScheduler" true) -}}
 {{- end -}}
 {{- end -}}
+{{/* Google TPU resources. GKE publishes the real chip count of a node, so
+     kube-scheduler keeps its node-fit check for them. That check also counts
+     the Pods another scheduler placed, which the extender does not see. */}}
+{{- if .Values.devices.googletpu.enabled -}}
+{{- $standardResources := list .Values.devices.googletpu.resourceCountName -}}
+{{- range (concat $standardResources (.Values.devices.googletpu.customresources | default (list)) | uniq) -}}
+{{- $resources = append $resources (dict "name" . "ignoredByScheduler" false) -}}
+{{- end -}}
+{{- end -}}
 {{/* AMD resources */}}
 {{- $resources = append $resources (dict "name" .Values.devices.amd.resourceMemoryPercentageName "ignoredByScheduler" true) -}}
 {{- range .Values.devices.amd.customresources -}}
@@ -366,6 +391,22 @@ Returns a YAML list that can be used directly or converted to JSON via fromYaml 
   {{- fail (printf "devices.ascend.hamiVnpuMode must be template, hami-core (or hamiCore), or enpu, got %q" $ascend.hamiVnpuMode) -}}
 {{- end -}}
 {{- $mode -}}
+{{- end -}}
+
+{{/* Keep the policy aliases in sync with validENPUPolicy in pkg/device/ascend/device.go. */}}
+{{- define "hami-vgpu.ascendEnpuPolicy" -}}
+{{- $value := .Values.devices.ascend.enpuPolicy -}}
+{{- $policy := "" -}}
+{{- if ne $value nil -}}
+  {{- $policy = toString $value -}}
+{{- end -}}
+{{- $normalized := lower (trim $policy) -}}
+{{- if eq $normalized "" -}}
+  {{- $policy = "elastic" -}}
+{{- else if not (has $normalized (list "1" "fixed" "fixed-share" "fixed_share" "2" "elastic" "3" "best-effort" "best_effort" "besteffort")) -}}
+  {{- fail (printf "devices.ascend.enpuPolicy: invalid ENPU scheduling policy %q (expected fixed-share, elastic, best-effort, or a supported alias)" $policy) -}}
+{{- end -}}
+{{- $policy -}}
 {{- end -}}
 
 {{/*
@@ -452,6 +493,7 @@ is not hcu. Any other explicit value is kept.
   "devicePlugin.runtimeClassName" "devices.nvidia.runtimeClassName"
   "devicePlugin.createRuntimeClass" "devices.nvidia.createRuntimeClass"
   "devices.ascend.enpu" "devices.ascend.hamiVnpuMode (template, hami-core, or enpu)"
+  "devicePlugin.numaRefit.tlsInsecure" "caFile or caSecret"
   "scheduler.patch.image" "scheduler.patch.imageNew"
 -}}
 {{- $errors := list -}}
@@ -474,6 +516,7 @@ is not hcu. Any other explicit value is kept.
 {{- end -}}
 {{/* Validate values even when device-config.content overrides the generated config. */}}
 {{- $_ := include "hami-vgpu.ascendVnpuMode" . -}}
+{{- $_ := include "hami-vgpu.ascendEnpuPolicy" . -}}
 {{- $count := .Values.devices.ascend.deviceSplitCount -}}
 {{- $integer := int64 $count -}}
 {{- $numeric := has (kindOf $count) (list "int" "int64" "float64") -}}
@@ -506,4 +549,21 @@ is not hcu. Any other explicit value is kept.
   {{- end -}}
 {{- end -}}
 {{- $_ := include "hami-vgpu.hygon.prefix" . -}}
+{{/* Before 1.38, kube-scheduler ends a preemption for extender-managed resources
+     before it calls the extender, so the preempt verb has no effect. */}}
+{{- if and .Values.devicePlugin.enabled .Values.devicePlugin.numaRefit.enabled -}}
+  {{- $hasAutoSchedulerCA := and .Values.scheduler.admissionWebhook.enabled (or .Values.scheduler.patch.enabled .Values.scheduler.certManager.enabled) -}}
+  {{- if and (not .Values.devicePlugin.numaRefit.schedulerEndpoint) (not .Values.devicePlugin.numaRefit.caFile) (not .Values.devicePlugin.numaRefit.caSecret) (not $hasAutoSchedulerCA) -}}
+    {{- fail "devicePlugin.numaRefit.enabled requires caFile, caSecret, schedulerEndpoint, or chart-managed scheduler TLS" -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .Values.scheduler.kubeScheduler.enabled .Values.scheduler.preemption.enabled -}}
+  {{- $version := include "hami-vgpu.kubeSchedulerVersion" . -}}
+  {{- $parts := splitList "." $version -}}
+  {{- $major := index $parts 0 | int -}}
+  {{- $minor := index $parts 1 | int -}}
+  {{- if or (lt $major 1) (and (eq $major 1) (lt $minor 38)) -}}
+    {{- fail (printf "scheduler.preemption.enabled requires kube-scheduler 1.38 or later, got %s" $version) -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}

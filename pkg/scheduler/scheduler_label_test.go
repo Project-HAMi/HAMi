@@ -84,16 +84,49 @@ func (l failingPodLister) Pods(string) listerscorev1.PodNamespaceLister {
 type failingPodNamespaceLister struct{ err error }
 
 func (l failingPodNamespaceLister) List(labels.Selector) ([]*corev1.Pod, error) { return nil, l.err }
-func (l failingPodNamespaceLister) Get(string) (*corev1.Pod, error)             { return nil, l.err }
+func (l failingPodNamespaceLister) Get(name string) (*corev1.Pod, error) {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}}, nil
+}
 
 // Test_updateSchedulerLabel_ListErrorDoesNotExit verifies that a failing pod
 // list is logged and does not terminate the scheduler. Reaching the end of the
 // test proves updateSchedulerLabel returned instead of calling os.Exit.
 func Test_updateSchedulerLabel_ListErrorDoesNotExit(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "kube-system")
+	t.Setenv("POD_NAME", "hami-scheduler-0")
 
 	s := NewScheduler()
 	s.podLister = failingPodLister{err: fmt.Errorf("the server was unable to return a response in time")}
 
 	s.updateSchedulerLabel()
+}
+
+func TestUpdateSchedulerLabelIsolatesReleases(t *testing.T) {
+	const ns = "default"
+	t.Setenv("POD_NAMESPACE", ns)
+	t.Setenv("POD_NAME", "leader")
+	pod := func(name, instance string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{
+			util.HAMiComponentLabel:      util.HAMiComponentScheduler,
+			"app.kubernetes.io/instance": instance,
+			util.HAMiRoleLabel:           util.HAMiRoleLabelValueLeader,
+		}}}
+	}
+	leader, peer, other := pod("leader", "one"), pod("peer", "one"), pod("other", "two")
+	fakeClient := fake.NewClientset(leader, peer, other)
+	origClient := client.KubeClient
+	client.KubeClient = fakeClient
+	t.Cleanup(func() { client.KubeClient = origClient })
+	s := NewScheduler()
+	informer := informers.NewSharedInformerFactory(fakeClient, 0).Core().V1().Pods()
+	for _, p := range []*corev1.Pod{leader, peer, other} {
+		require.NoError(t, informer.Informer().GetIndexer().Add(p))
+	}
+	s.podLister = informer.Lister()
+	s.updateSchedulerLabel()
+	for name, want := range map[string]string{"leader": util.HAMiRoleLabelValueLeader, "peer": util.HAMiRoleLabelValueFollower, "other": util.HAMiRoleLabelValueLeader} {
+		got, err := fakeClient.CoreV1().Pods(ns).Get(t.Context(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, want, got.Labels[util.HAMiRoleLabel], name)
+	}
 }

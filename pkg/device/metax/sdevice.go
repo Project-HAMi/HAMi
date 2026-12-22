@@ -34,6 +34,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 )
 
@@ -54,10 +55,11 @@ const (
 	CardAppClassMismatch  = "CardAppClassMismatch"
 )
 
+// These come from the device configuration; InitMetaxSDevice sets them.
 var (
-	MetaxResourceNameVCount  string
-	MetaxResourceNameVCore   string
-	MetaxResourceNameVMemory string
+	MetaxResourceNameVCount  = "metax-tech.com/sgpu"
+	MetaxResourceNameVCore   = "metax-tech.com/vcore"
+	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
 	MetaxTopologyAware       bool
 )
 
@@ -90,6 +92,9 @@ func (sdev *MetaxSDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVCount)]
 	if !ok {
 		return false, nil
+	}
+	if count.IsZero() {
+		return true, nil
 	}
 
 	appClass, ok := p.GetAnnotations()[MetaxSGPUAppClass]
@@ -194,10 +199,20 @@ func (sdev *MetaxSDevices) checkType(annos map[string]string, d device.DeviceUsa
 	return strings.Compare(n.Type, MetaxSGPUDevice) == 0
 }
 
+// CheckHealth needs both the device annotation and the sGPU count in
+// Allocatable. The annotation stays on the node after the device plugin
+// stops, while kubelet sets the count in Allocatable to 0.
 func (sdev *MetaxSDevices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
+	if n == nil {
+		return false, false
+	}
 	devices, _ := sdev.getMetaxSDevices(*n)
-
-	return len(devices) > 0, true
+	countQty := n.Status.Allocatable[corev1.ResourceName(MetaxResourceNameVCount)]
+	count := countQty.Value()
+	if len(devices) == 0 {
+		count = 0
+	}
+	return device.AllocatableHealth(devType, n.Name, count, int64(len(devices)), n.Annotations[MetaxSDeviceAnno])
 }
 
 func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
@@ -239,25 +254,11 @@ func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	mem := int64(0)
 	memQuantity, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVMemory)]
 	if ok {
-		if v, ok := memQuantity.AsInt64(); ok {
-			hasUnit := strings.IndexFunc(memQuantity.String(), func(c rune) bool {
-				return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-			}) >= 0
-
-			// if user not set unit, default unit is Gi
-			if hasUnit {
-				mem = v / 1024 / 1024
-			} else {
-				if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
-					klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
-					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
-				}
-				mem = v * int64(MemoryFactor)
-			}
-			if mem < 0 {
-				klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
-				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
-			}
+		var valid bool
+		mem, valid = memoryQuantityMiB(memQuantity)
+		if !valid {
+			klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
+			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
 		}
 	}
 
@@ -295,6 +296,17 @@ func (sdev *MetaxSDevices) ScoreNode(node *corev1.Node, podDevices device.PodSin
 // score from ScoreNode, so the shared scheduler policy layer owns the weighting
 // and Spread-policy sign inversion.
 func (sdev *MetaxSDevices) PolicyNeutralScore() {}
+
+// PlacedRequestAnnotations are read from the pods already on a device: the
+// app class decides which pods may share it, and the QoS policy sets the
+// policy a new pod has to match.
+func (sdev *MetaxSDevices) PlacedRequestAnnotations() []string {
+	return []string{MetaxSGPUAppClass, MetaxSGPUQosPolicy}
+}
+
+func (sdev *MetaxSDevices) PlacedRequestLabels() []string {
+	return nil
+}
 
 func (sdev *MetaxSDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
@@ -506,6 +518,37 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	return true, map[string]device.ContainerDevices{request.Type: containerDevices}, ""
 }
 
+// memoryQuantityMiB applies the same unit interpretation to pods and quotas.
+func memoryQuantityMiB(quantity resource.Quantity) (int64, bool) {
+	v, ok := quantity.AsInt64()
+	if !ok {
+		return 0, true
+	}
+	canonical := quantity.String()
+	format := quantity.Format
+	if format == resource.DecimalExponent {
+		canonical = resource.NewQuantity(v, resource.DecimalSI).String()
+		format = resource.DecimalSI
+	}
+	hasUnit := strings.IndexFunc(canonical, func(c rune) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}) >= 0
+	// Kubernetes canonicalizes bare multiples of 1000 to the k suffix.
+	if hasUnit && (format != resource.DecimalSI || !strings.HasSuffix(canonical, "k")) {
+		v /= 1024 * 1024
+	} else {
+		if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
+			return 0, false
+		}
+		v *= int64(MemoryFactor)
+	}
+	return v, v >= 0
+}
+
+func (*MetaxSDevices) MemoryQuotaMiB(quantity resource.Quantity) (int64, bool) {
+	return memoryQuantityMiB(quantity)
+}
+
 func (dev *MetaxSDevices) GetResourceNames() device.ResourceNames {
 	return device.ResourceNames{
 		ResourceCountName:  MetaxResourceNameVCount,
@@ -527,6 +570,7 @@ func (sdev *MetaxSDevices) getMetaxSDevices(n corev1.Node) ([]*MetaxSDeviceInfo,
 		klog.ErrorS(err, "failed to unmarshal metax sdevices", "node", n.Name, "sdevice annotation", anno)
 		return []*MetaxSDeviceInfo{}, err
 	}
+	metaxSDevices = slices.DeleteFunc(metaxSDevices, func(d *MetaxSDeviceInfo) bool { return d == nil })
 
 	if len(metaxSDevices) == 0 {
 		klog.InfoS("no metax sgpu device found", "node", n.Name, "sdevice annotation", anno)

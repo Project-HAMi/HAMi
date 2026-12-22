@@ -338,3 +338,65 @@ func TestUnknownProcessCountsWithoutSupportedDevices(t *testing.T) {
 		})
 	}
 }
+
+func TestUnknownProcessOwnersWithLegacyInitContainers(t *testing.T) {
+	uid := "12345678-1234-1234-1234-123456789abc"
+	appID, initID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	restartAlways := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Annotations: wholeGPUAnnotation(device.ContainerDevices{{UUID: "GPU-a", Type: "NVIDIA"}})},
+		Spec:       corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init", RestartPolicy: &restartAlways}}, Containers: []corev1.Container{{Name: "app"}}},
+		Status: corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", ContainerID: "containerd://" + initID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://" + appID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+		},
+	}
+	owners, err := allocatedProcessOwners([]*corev1.Pod{pod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, id string
+		want     int
+	}{
+		{"allocated app", appID, 0},
+		{"unallocated init", initID, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := &mock.Device{
+				GetComputeRunningProcessesFunc:  func() ([]nvml.ProcessInfo, nvml.Return) { return []nvml.ProcessInfo{{Pid: 1}}, nvml.SUCCESS },
+				GetGraphicsRunningProcessesFunc: func() ([]nvml.ProcessInfo, nvml.Return) { return nil, nvml.SUCCESS },
+			}
+			count, err := countUnknownProcesses(dev, owners["GPU-a"], func(uint32) (processIdentity, error) {
+				return processIdentity{cgroup: "0::/kubepods/pod" + uid + "/" + tc.id, start: "1"}, nil
+			})
+			if err != nil || count != tc.want {
+				t.Fatalf("unknown process count = %d, error = %v; want %d", count, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnknownProcessOwnersWithCurrentInitContainers(t *testing.T) {
+	uid := "12345678-1234-1234-1234-123456789abc"
+	initID, appID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	restartAlways := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Annotations: wholeGPUAnnotation(
+			device.ContainerDevices{{UUID: "GPU-init", Type: "NVIDIA"}},
+			device.ContainerDevices{{UUID: "GPU-app", Type: "NVIDIA"}},
+		)},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init", RestartPolicy: &restartAlways}}, Containers: []corev1.Container{{Name: "app"}}},
+		Status: corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", ContainerID: "containerd://" + initID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://" + appID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+		},
+	}
+	owners, err := allocatedProcessOwners([]*corev1.Pod{pod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owners["GPU-init"][initID] != uid || owners["GPU-app"][appID] != uid || len(owners["GPU-init"]) != 1 || len(owners["GPU-app"]) != 1 {
+		t.Fatalf("current-format allocations assigned to wrong containers: %v", owners)
+	}
+}

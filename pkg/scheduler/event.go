@@ -46,6 +46,11 @@ const (
 	// EventReasonNumaRefitSucceed indicates that a NUMA refit succeeded.
 	EventReasonNumaRefitSucceed = "NumaRefitSucceed"
 
+	// EventReasonPreemptionFailed indicates that preemption failed.
+	EventReasonPreemptionFailed = "PreemptionFailed"
+	// EventReasonPreemptionVictimsAdded indicates that victims were added.
+	EventReasonPreemptionVictimsAdded = "PreemptionVictimsAdded"
+
 	// EventReasonAllocationDecodeFailed indicates that a live Pod allocation
 	// annotation could not be decoded during scheduler accounting.
 	EventReasonAllocationDecodeFailed = "AllocationDecodeFailed"
@@ -84,6 +89,18 @@ func (s *Scheduler) recordNumaRefitResultEvent(pod *corev1.Pod, successMsg strin
 		s.eventRecorder.Event(pod, corev1.EventTypeNormal, EventReasonNumaRefitSucceed, successMsg)
 	} else {
 		s.eventRecorder.Event(pod, corev1.EventTypeWarning, EventReasonNumaRefitFailed, refitErr.Error())
+	}
+}
+
+// recordPreemptionResultEvent emits the outcome of a preemption on the pod.
+func (s *Scheduler) recordPreemptionResultEvent(pod *corev1.Pod, successMsg string, preemptErr error) {
+	if pod == nil || s.eventRecorder == nil {
+		return
+	}
+	if preemptErr == nil {
+		s.eventRecorder.Event(pod, corev1.EventTypeNormal, EventReasonPreemptionVictimsAdded, successMsg)
+	} else {
+		s.eventRecorder.Event(pod, corev1.EventTypeWarning, EventReasonPreemptionFailed, preemptErr.Error())
 	}
 }
 

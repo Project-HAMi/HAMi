@@ -18,6 +18,7 @@ package remotegpu
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"testing"
 	"time"
@@ -161,6 +162,11 @@ func TestServerPod_RefusesAnIncompletePlacement(t *testing.T) {
 		"bad port":    func(p *corev1.Pod) { p.Annotations[LupineServerAnno] = "10.0.0.5:0" },
 		"no cards":    func(p *corev1.Pod) { delete(p.Annotations, ServerDevicesAnno) },
 		"no alloc":    func(p *corev1.Pod) { delete(p.Annotations, AllocatedAnnos) },
+		// The card list must name the allocation's cards and nothing else:
+		// the server would otherwise expose a card no share limits.
+		"unallocated card": func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1,GPU-2,GPU-3" },
+		"missing card":     func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1" },
+		"repeated card":    func(p *corev1.Pod) { p.Annotations[ServerDevicesAnno] = "GPU-1,GPU-1" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod := placedPod("uid-a")
@@ -168,6 +174,17 @@ func TestServerPod_RefusesAnIncompletePlacement(t *testing.T) {
 			_, err := serverPod("hami", pod, testServer)
 			assert.Assert(t, err != nil)
 		})
+	}
+	// Each wrong card list is reported for what it is.
+	for list, want := range map[string]string{
+		"GPU-1,GPU-2,GPU-3": `card "GPU-3" in hami.io/lupine-server-devices is not allocated to the pod`,
+		"GPU-1,GPU-1":       `card "GPU-1" is listed twice in hami.io/lupine-server-devices`,
+		"GPU-2":             "hami.io/lupine-server-devices does not list every card allocated to the pod",
+	} {
+		pod := placedPod("uid-a")
+		pod.Annotations[ServerDevicesAnno] = list
+		_, err := serverPod("hami", pod, testServer)
+		assert.Error(t, err, want)
 	}
 	_, err := serverPod("hami", placedPod("uid-a"), ServerConfig{})
 	assert.ErrorContains(t, err, "image")
@@ -312,6 +329,7 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 	live := placedPod("uid-a")
 	live.Spec.NodeName = ""
 	dev, c := serverScene(t, live)
+	placeAsFilter(dev, live)
 	cached := live.DeepCopy()
 	cached.Annotations[LupineServerAnno] = "10.0.0.5:14899"
 	assert.NilError(t, dev.StartServer(context.Background(), cached))
@@ -323,6 +341,48 @@ func TestStartServer_ReadsTheAnnotationsFilterWrote(t *testing.T) {
 
 	dev.StopServer(context.Background(), live)
 	assert.Equal(t, len(serverNames(t, c)), 0)
+}
+
+// placeAsFilter records the pod's server annotations the way Filter does when
+// it writes them.
+func placeAsFilter(dev *RemoteGPUDevices, pod *corev1.Pod) {
+	dev.pool.place(podKey(pod), placement{
+		allocation: pod.Annotations[AllocatedAnnos],
+		endpoint:   pod.Annotations[LupineServerAnno],
+		cards:      pod.Annotations[ServerDevicesAnno],
+	})
+}
+
+// A pod that skipped admission, in an excluded namespace or while the webhook
+// was down, can rewrite its annotations after Filter. Bind starts a server
+// only from what Filter wrote, so any change, or no Filter at all, starts
+// nothing.
+func TestStartServer_StartsOnlyWhatFilterWrote(t *testing.T) {
+	for name, tc := range map[string]struct {
+		anno, value string
+		noFilter    bool
+	}{
+		"allocation rewritten": {anno: AllocatedAnnos, value: device.EncodePodSingleDevice(device.PodSingleDevice{
+			{{UUID: "gpu-a/GPU-3", Type: RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100}},
+		})},
+		"endpoint rewritten":  {anno: LupineServerAnno, value: "10.0.0.5:14999"},
+		"card list rewritten": {anno: ServerDevicesAnno, value: "GPU-2,GPU-1"},
+		"never filtered":      {noFilter: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := placedPod("uid-a")
+			pod.Spec.NodeName = ""
+			if tc.anno != "" {
+				pod.Annotations[tc.anno] = tc.value
+			}
+			dev, c := serverScene(t, pod)
+			if !tc.noFilter {
+				placeAsFilter(dev, placedPod("uid-a"))
+			}
+			assert.Assert(t, dev.StartServer(context.Background(), pod) != nil)
+			assert.Equal(t, len(serverNames(t, c)), 0)
+		})
+	}
 }
 
 func TestStartServer_NeedsANamespace(t *testing.T) {
@@ -352,18 +412,20 @@ func TestReconcileServers(t *testing.T) {
 	abandoned.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * serverBindGrace))
 	orphan := mustServer(t, placedPod("deleted"))
 	done := mustServer(t, finished)
-
 	dev, c := serverScene(t, running, finished, pending, stale, moved, crashed,
 		old, failed, starting, abandoned, orphan, done)
 	dev.ReconcileServers(context.Background())
 
-	// The failed server is replaced under the same name.
-	want := []string{mustServer(t, running).Name, mustServer(t, moved).Name, starting.Name, failed.Name}
+	// The failed server is restarted under the same name. Neither the running
+	// client without a server nor the moved one gets a new server: only Bind
+	// starts one, so annotations a pod wrote itself never start a server.
+	want := []string{starting.Name, failed.Name}
 	sort.Strings(want)
 	assert.DeepEqual(t, serverNames(t, c), want)
 	replaced, err := c.CoreV1().Pods("hami").Get(context.Background(), failed.Name, metav1.GetOptions{})
 	assert.NilError(t, err)
 	assert.Equal(t, replaced.Status.Phase, corev1.PodPhase(""))
+	assert.DeepEqual(t, replaced.Spec, failed.Spec)
 
 	dev.ReconcileServers(context.Background())
 	assert.DeepEqual(t, serverNames(t, c), want)
@@ -382,4 +444,309 @@ func TestReconcileServers_KeepsServersWhenClientsCannotBeListed(t *testing.T) {
 	})
 	dev.ReconcileServers(context.Background())
 	assert.DeepEqual(t, serverNames(t, c), []string{server.Name})
+}
+
+// recordNames lists the server records in the scheduler's namespace.
+func recordNames(t *testing.T, c *fake.Clientset) []string {
+	t.Helper()
+	list, err := c.CoreV1().ConfigMaps("hami").List(context.Background(), metav1.ListOptions{LabelSelector: ServerClientLabel})
+	assert.NilError(t, err)
+	var names []string
+	for _, cm := range list.Items {
+		names = append(names, cm.Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// recordOf keeps server's manifest the way Bind does.
+func recordOf(t *testing.T, server *corev1.Pod) *corev1.ConfigMap {
+	t.Helper()
+	c := fake.NewSimpleClientset()
+	assert.NilError(t, recordServer(context.Background(), c, server))
+	cm, err := c.CoreV1().ConfigMaps(server.Namespace).Get(context.Background(), server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	return cm
+}
+
+// Bind records the server it starts, and a server deleted while its client
+// runs comes back from that record with the same name and spec.
+func TestReconcileServers_RecreatesADeletedServer(t *testing.T) {
+	ctx := context.Background()
+	live := placedPod("uid-a")
+	live.Spec.NodeName = ""
+	dev, c := serverScene(t, live)
+	placeAsFilter(dev, live)
+	assert.NilError(t, dev.StartServer(ctx, live))
+	started := mustServer(t, live)
+	assert.DeepEqual(t, recordNames(t, c), []string{started.Name})
+
+	live.Spec.NodeName = "cpu-1"
+	_, err := c.CoreV1().Pods(live.Namespace).Update(ctx, live, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, started.Name, metav1.DeleteOptions{}))
+
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, started.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, again.Spec, started.Spec)
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, serverNames(t, c), []string{started.Name})
+	assert.DeepEqual(t, recordNames(t, c), []string{started.Name})
+}
+
+// The record lives in the cluster, so a server deleted while the scheduler
+// was down still comes back after it restarts.
+func TestReconcileServers_RecreatesAServerDeletedWhileTheSchedulerWasDown(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	dev, c := serverScene(t, pod, recordOf(t, server))
+
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, again.Spec, server.Spec)
+}
+
+// A server running from before records were kept gets one, so it too comes
+// back once deleted.
+func TestReconcileServers_RecordsAServerStartedBeforeRecords(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	dev, c := serverScene(t, pod, server)
+
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, recordNames(t, c), []string{server.Name})
+	assert.NilError(t, c.CoreV1().Pods("hami").Delete(ctx, server.Name, metav1.DeleteOptions{}))
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, serverNames(t, c), []string{server.Name})
+}
+
+// A client whose annotations no longer name its server, that finished, or
+// that is gone gets nothing back, and its record is dropped.
+func TestReconcileServers_ForgetsServersNoClientWants(t *testing.T) {
+	ctx := context.Background()
+	changed, finished := placedPod("changed"), placedPod("finished")
+	changed.Annotations[LupineServerAnno] = "10.0.0.5:14999"
+	finished.Status.Phase = corev1.PodSucceeded
+	dev, c := serverScene(t, changed, finished,
+		recordOf(t, mustServer(t, placedPod("changed"))),
+		recordOf(t, mustServer(t, placedPod("finished"))),
+		recordOf(t, mustServer(t, placedPod("deleted"))))
+
+	dev.ReconcileServers(ctx)
+	assert.Equal(t, len(serverNames(t, c)), 0)
+	assert.Equal(t, len(recordNames(t, c)), 0)
+}
+
+// The client list may come from a cache that is behind. A record is kept
+// unless a fresh read of its client agrees it is no longer wanted.
+func TestReconcileServers_ConfirmsWithAFreshReadBeforeForgetting(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	dev, c := serverScene(t, pod, server, recordOf(t, server))
+	stale := pod.DeepCopy()
+	stale.Status.Phase = corev1.PodSucceeded
+	c.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() != metav1.NamespaceAll {
+			return false, nil, nil
+		}
+		return true, &corev1.PodList{Items: []corev1.Pod{*stale}}, nil
+	})
+
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, recordNames(t, c), []string{server.Name})
+}
+
+// A recorded manifest that carries ephemeral containers, which create
+// refuses, still comes back without them.
+func TestReconcileServers_RecreatesWithoutEphemeralContainers(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	debugged := server.DeepCopy()
+	debugged.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", Image: "busybox"}}}
+	dev, c := serverScene(t, pod, recordOf(t, debugged))
+
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, len(again.Spec.EphemeralContainers), 0)
+}
+
+// When Bind fails after starting a server, StopServer removes the server and
+// its record.
+func TestStopServer_RemovesTheRecord(t *testing.T) {
+	ctx := context.Background()
+	live := placedPod("uid-a")
+	live.Spec.NodeName = ""
+	dev, c := serverScene(t, live)
+	placeAsFilter(dev, live)
+	assert.NilError(t, dev.StartServer(ctx, live))
+	dev.StopServer(ctx, live)
+	assert.Equal(t, len(serverNames(t, c)), 0)
+	assert.Equal(t, len(recordNames(t, c)), 0)
+}
+
+// A server with no record is recorded and restarted from its own spec, never
+// rebuilt from the client's annotations, which a pod could choose so that they
+// hash to the server's name.
+func TestReconcileServers_KeepsTheSpecOfAServerWithoutARecord(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	server.Spec.Containers[0].Env = append(server.Spec.Containers[0].Env, corev1.EnvVar{Name: "STARTED_BY", Value: "bind"})
+	server.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+		EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", Image: "busybox"},
+	}}
+	server.Status.Phase = corev1.PodFailed
+	dev, c := serverScene(t, pod, server)
+
+	dev.ReconcileServers(ctx)
+	want := server.Spec.DeepCopy()
+	want.EphemeralContainers = nil
+	again, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, again.Spec, *want)
+	record, err := c.CoreV1().ConfigMaps("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	kept, err := recordedServer(record)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, kept.Spec, *want)
+	assert.Equal(t, kept.Status.Phase, corev1.PodPhase(""))
+}
+
+// failedUnrecorded is a failed server from before records were kept, which
+// only the live pod describes.
+func failedUnrecorded(t *testing.T) (*corev1.Pod, *corev1.Pod) {
+	t.Helper()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	server.UID = "server-uid"
+	server.Status.Phase = corev1.PodFailed
+	return pod, server
+}
+
+// A failed server whose record cannot be saved is the only copy of its
+// manifest, so it is kept until a later pass saves it, then replaced.
+func TestReconcileServers_KeepsAnUnrecordedServerItCannotSave(t *testing.T) {
+	ctx := context.Background()
+	pod, server := failedUnrecorded(t)
+	dev, c := serverScene(t, pod, server)
+	saving := errors.New("configmaps unavailable")
+	c.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return saving != nil, nil, saving
+	})
+
+	dev.ReconcileServers(ctx)
+	kept, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, kept.UID, server.UID)
+	assert.Equal(t, len(recordNames(t, c)), 0)
+
+	saving = nil
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, recordNames(t, c), []string{server.Name})
+	again, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, again.UID != server.UID)
+}
+
+// Without the record list there is no telling whether a failed server is
+// recorded, so it is kept for a pass that can tell.
+func TestReconcileServers_KeepsAFailedServerWhenRecordsCannotBeListed(t *testing.T) {
+	ctx := context.Background()
+	pod, server := failedUnrecorded(t)
+	dev, c := serverScene(t, pod, server)
+	c.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("configmaps unavailable")
+	})
+
+	dev.ReconcileServers(ctx)
+	kept, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, kept.UID, server.UID)
+}
+
+// A failed Bind call may still have bound the pod. If a fresh read shows it
+// bound, or cannot be made, the server and its record stay for
+// ReconcileServers; a pod that is unbound or gone gives them up.
+func TestStopServer_KeepsTheServerOfAPodThatMayBeBound(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		after func(t *testing.T, c *fake.Clientset, live *corev1.Pod)
+		keeps bool
+	}{
+		{"bound despite the error", func(t *testing.T, c *fake.Clientset, live *corev1.Pod) {
+			bound := live.DeepCopy()
+			bound.Spec.NodeName = "cpu-1"
+			_, err := c.CoreV1().Pods(live.Namespace).Update(ctx, bound, metav1.UpdateOptions{})
+			assert.NilError(t, err)
+		}, true},
+		{"cannot be read", func(t *testing.T, c *fake.Clientset, live *corev1.Pod) {
+			c.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("apiserver unavailable")
+			})
+		}, true},
+		{"still unbound", func(*testing.T, *fake.Clientset, *corev1.Pod) {}, false},
+		{"deleted", func(t *testing.T, c *fake.Clientset, live *corev1.Pod) {
+			assert.NilError(t, c.CoreV1().Pods(live.Namespace).Delete(ctx, live.Name, metav1.DeleteOptions{}))
+		}, false},
+		{"replaced", func(t *testing.T, c *fake.Clientset, live *corev1.Pod) {
+			assert.NilError(t, c.CoreV1().Pods(live.Namespace).Delete(ctx, live.Name, metav1.DeleteOptions{}))
+			other := live.DeepCopy()
+			other.UID = "uid-b"
+			other.Spec.NodeName = "cpu-1"
+			_, err := c.CoreV1().Pods(live.Namespace).Create(ctx, other, metav1.CreateOptions{})
+			assert.NilError(t, err)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := placedPod("uid-a")
+			live.Spec.NodeName = ""
+			dev, c := serverScene(t, live)
+			placeAsFilter(dev, live)
+			assert.NilError(t, dev.StartServer(ctx, live))
+			started := mustServer(t, live)
+			tc.after(t, c, live)
+
+			dev.StopServer(ctx, live)
+			if tc.keeps {
+				assert.DeepEqual(t, serverNames(t, c), []string{started.Name})
+				assert.DeepEqual(t, recordNames(t, c), []string{started.Name})
+			} else {
+				assert.Equal(t, len(serverNames(t, c)), 0)
+				assert.Equal(t, len(recordNames(t, c)), 0)
+			}
+		})
+	}
+}
+
+// A recreated server keeps its placement from the record but runs the image
+// and pull secrets configured now, not ones the operator has since retired.
+func TestReconcileServers_RecreatesWithTheCurrentImage(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	old := server.DeepCopy()
+	old.Spec.Containers[0].Image = "lupine-server:retired"
+	old.Spec.Containers[0].ImagePullPolicy = corev1.PullAlways
+	old.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "retired-secret"}}
+	dev, c := serverScene(t, pod, recordOf(t, old))
+	dev.server.ImagePullPolicy = corev1.PullIfNotPresent
+	dev.server.ImagePullSecrets = []string{"current-secret"}
+
+	dev.ReconcileServers(ctx)
+	again, err := c.CoreV1().Pods("hami").Get(ctx, server.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, again.Spec.Containers[0].Image, testServer.Image)
+	assert.Equal(t, again.Spec.Containers[0].ImagePullPolicy, corev1.PullIfNotPresent)
+	assert.DeepEqual(t, again.Spec.ImagePullSecrets, []corev1.LocalObjectReference{{Name: "current-secret"}})
+	assert.Equal(t, again.Spec.NodeName, old.Spec.NodeName)
+	assert.DeepEqual(t, again.Spec.Containers[0].Env, old.Spec.Containers[0].Env)
+	assert.DeepEqual(t, again.Spec.Containers[0].Ports, old.Spec.Containers[0].Ports)
 }

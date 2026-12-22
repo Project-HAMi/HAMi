@@ -602,3 +602,20 @@ func Test_Fit_MultiDevice(t *testing.T) {
 		})
 	}
 }
+
+func TestInitContainerMultipleAllocationsPreserveCoreMasks(t *testing.T) {
+	oldDevices, oldSupport := device.DevicesMap, maps.Clone(device.SupportDevices)
+	t.Cleanup(func() { device.DevicesMap, device.SupportDevices = oldDevices, oldSupport })
+	device.DevicesMap = map[string]device.Devices{AWSNeuronDevice: InitAWSNeuronDevice(AWSNeuronConfig{
+		ResourceCountName: "aws.amazon.com/neuron", ResourceCoreName: "aws.amazon.com/neuroncore",
+	})}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: []corev1.Container{{}, {}}, Containers: []corev1.Container{{}}}}
+	raw := device.PodDevices{AWSNeuronDevice: {
+		{{UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b0011}, {UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b0110}},
+		{{UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b1000}},
+		{{UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b0001}},
+	}}
+	got := device.CollapseInitContainerUsage(pod, raw)[AWSNeuronDevice][0][0]
+	assert.Equal(t, got.Usedcores, int64(0b1111))
+	assert.Equal(t, got.Slots, int64(2))
+}

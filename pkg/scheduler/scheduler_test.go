@@ -433,108 +433,6 @@ func Test_getNodesUsage_StalePodDeviceAllocation(t *testing.T) {
 	})
 }
 
-func Test_getPodUsage(t *testing.T) {
-	s := NewScheduler()
-	t.Cleanup(func() { close(s.stopCh) })
-	client.KubeClient = fake.NewClientset()
-	s.kubeClient = client.KubeClient
-	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
-	s.podLister = informerFactory.Core().V1().Pods().Lister()
-	informerFactory.Start(s.stopCh)
-	informerFactory.WaitForCacheSync(s.stopCh)
-
-	tests := []struct {
-		name    string
-		pods    []*corev1.Pod
-		want    map[string]device.PodUseDeviceStat
-		wantErr error
-	}{
-		{
-			name: "One pod running",
-			pods: []*corev1.Pod{
-				{
-					Status: corev1.PodStatus{Phase: corev1.PodRunning},
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-pod-2",
-						Namespace: "default",
-						UID:       "uuid12",
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node12",
-					},
-				},
-			},
-			want: map[string]device.PodUseDeviceStat{
-				"node12": {
-					TotalPod:     0, // Running pod does not count
-					UseDevicePod: 0,
-				},
-			},
-		},
-		{
-			name: "one pod succeeded,no annotation",
-			pods: []*corev1.Pod{
-				{
-					Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-pod-3",
-						Namespace: "default",
-						UID:       "uuid14",
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node13",
-					},
-				},
-			},
-			want: map[string]device.PodUseDeviceStat{
-				"node13": {
-					TotalPod:     1,
-					UseDevicePod: 0, // No annotation
-				},
-			},
-		},
-		{
-			name: "All pods succeeded with device bind success",
-			pods: []*corev1.Pod{
-				{
-					Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
-					ObjectMeta: metav1.ObjectMeta{
-						Name:        "test-pod-1",
-						Namespace:   "default",
-						UID:         "uuid11",
-						Annotations: map[string]string{util.DeviceBindPhase: util.DeviceBindSuccess},
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node11",
-					},
-				},
-			},
-			want: map[string]device.PodUseDeviceStat{
-				"node11": {
-					TotalPod:     1,
-					UseDevicePod: 1,
-				},
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			for _, pod := range test.pods {
-				client.KubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
-				s.podManager.AddPod(pod, pod.Spec.NodeName, device.PodDevices{})
-			}
-
-			result, err := s.getPodUsage()
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			assert.Equal(t, test.want[test.pods[0].Namespace], result[test.pods[0].Namespace])
-		})
-	}
-}
-
 // test case matrix
 /**
 | node policy|  gpu policy| node num | per node device | pod use device | device use info           | result       |
@@ -546,21 +444,6 @@ func Test_getPodUsage(t *testing.T) {
 test case matrix.
 */
 func Test_Filter(t *testing.T) {
-	s := NewScheduler()
-	t.Cleanup(func() { close(s.stopCh) })
-	client.KubeClient = fake.NewClientset()
-	s.kubeClient = client.KubeClient
-	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
-	s.podLister = informerFactory.Core().V1().Pods().Lister()
-	informer := informerFactory.Core().V1().Pods().Informer()
-	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    s.onAddPod,
-		UpdateFunc: s.onUpdatePod,
-		DeleteFunc: s.onDelPod,
-	})
-	informerFactory.Start(s.stopCh)
-	informerFactory.WaitForCacheSync(s.stopCh)
-	s.addAllEventHandlers()
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
@@ -572,10 +455,29 @@ func Test_Filter(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	// Set up the devices before the informers start, so that their cleanup,
+	// which restores the default devices, runs after the informers stopped.
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
+	s := NewScheduler()
+	client.KubeClient = fake.NewClientset()
+	s.kubeClient = client.KubeClient
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
+	t.Cleanup(func() {
+		close(s.stopCh)
+		informerFactory.Shutdown()
+	})
+	s.podLister = informerFactory.Core().V1().Pods().Lister()
+	informer := informerFactory.Core().V1().Pods().Informer()
+	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    s.onAddPod,
+		UpdateFunc: s.onUpdatePod,
+		DeleteFunc: s.onDelPod,
+	})
+	informerFactory.Start(s.stopCh)
+	informerFactory.WaitForCacheSync(s.stopCh)
+	s.addAllEventHandlers()
 	pod1 := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod1",
@@ -989,6 +891,7 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 }
 
 func TestSchedulerOnDelQuotaClearsLimitFromTombstone(t *testing.T) {
+	resetQuotaManager(t)
 	const namespace = "quota-tombstone-test"
 
 	s := NewScheduler()
@@ -1033,6 +936,7 @@ func TestSchedulerOnDelQuotaClearsLimitFromTombstone(t *testing.T) {
 }
 
 func TestSchedulerOnDelQuotaIgnoresInvalidObjects(t *testing.T) {
+	resetQuotaManager(t)
 	const namespace = "invalid-quota-delete-test"
 
 	s := NewScheduler()
@@ -1292,7 +1196,7 @@ func Test_register_InitsOutcomeMetricsForNodeDevices(t *testing.T) {
 	s.register(labels.Everything())
 
 	require.Equal(t, 3, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocations_total"))
-	require.Equal(t, 10, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocation_failures_total"))
+	require.Equal(t, 30, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocation_failures_total"))
 	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
 # HELP hami_scheduler_allocations_total Successful HAMi device allocations.
 # TYPE hami_scheduler_allocations_total counter
@@ -2126,21 +2030,7 @@ func Test_register_StaleDeviceVendorRemoval(t *testing.T) {
 }
 
 func Test_ResourceQuota(t *testing.T) {
-	s := NewScheduler()
-	t.Cleanup(func() { close(s.stopCh) })
-	client.KubeClient = fake.NewClientset()
-	s.kubeClient = client.KubeClient
-	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
-	s.podLister = informerFactory.Core().V1().Pods().Lister()
-	informer := informerFactory.Core().V1().Pods().Informer()
-	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    s.onAddPod,
-		UpdateFunc: s.onUpdatePod,
-		DeleteFunc: s.onDelPod,
-	})
-	informerFactory.Start(s.stopCh)
-	informerFactory.WaitForCacheSync(s.stopCh)
-	s.addAllEventHandlers()
+	resetQuotaManager(t)
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
@@ -2152,10 +2042,29 @@ func Test_ResourceQuota(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	// Set up the devices before the informers start, so that their cleanup,
+	// which restores the default devices, runs after the informers stopped.
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
+	s := NewScheduler()
+	client.KubeClient = fake.NewClientset()
+	s.kubeClient = client.KubeClient
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(client.KubeClient, time.Hour*1)
+	t.Cleanup(func() {
+		close(s.stopCh)
+		informerFactory.Shutdown()
+	})
+	s.podLister = informerFactory.Core().V1().Pods().Lister()
+	informer := informerFactory.Core().V1().Pods().Informer()
+	informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    s.onAddPod,
+		UpdateFunc: s.onUpdatePod,
+		DeleteFunc: s.onDelPod,
+	})
+	informerFactory.Start(s.stopCh)
+	informerFactory.WaitForCacheSync(s.stopCh)
+	s.addAllEventHandlers()
 
 	initNode := func() {
 		nodes, _ := s.ListNodes()
@@ -2479,7 +2388,8 @@ func Test_ListNodes_Concurrent(t *testing.T) {
 }
 
 func Test_Filter_EvictsStaleEntry(t *testing.T) {
-	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
+	resetQuotaManager(t)
+	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -2505,11 +2415,11 @@ func Test_Filter_EvictsStaleEntry(t *testing.T) {
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{}})
 	require.NoError(t, err)
 	require.Empty(t, result.NodeNames)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="no_fit",phase="filter"} 1
-`), "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocation_failures_total"))
 	_, inCache := s.podManager.GetPod(pod)
 	assert.Equal(t, false, inCache)
 	for _, v := range *s.quotaManager.GetResourceQuota()[pod.Namespace] {
@@ -2532,7 +2442,7 @@ func TestFilterUsesTemplateNodesWithoutSideEffects(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 	config.NodeSchedulerPolicy = "binpack"
 
 	pod := &corev1.Pod{
@@ -2588,6 +2498,7 @@ func TestFilterUsesTemplateNodesWithoutSideEffects(t *testing.T) {
 }
 
 func TestFilterTemplateNodesDoesNotTouchSchedulingCaches(t *testing.T) {
+	resetQuotaManager(t)
 	s := NewScheduler()
 	client.KubeClient = fake.NewSimpleClientset()
 	s.kubeClient = client.KubeClient
@@ -2603,7 +2514,7 @@ func TestFilterTemplateNodesDoesNotTouchSchedulingCaches(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 
 	quota := &corev1.ResourceQuota{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2682,7 +2593,7 @@ func TestFilterTemplateNodesReturnsDetailedFailureReason(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2739,7 +2650,7 @@ func TestFilterTemplateNodesMissingRegisterAnnotation(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	require.NoError(t, config.InitDevicesWithConfig(sConfig))
+	require.NoError(t, initTestDevices(t, sConfig))
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2819,6 +2730,7 @@ func Test_SchedulerTerminatingPodRetainsCache(t *testing.T) {
 	assert.Equal(t, false, ok, "Pod should be removed from cache after reaching a terminal phase (Succeeded/Failed)")
 }
 func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
+	resetQuotaManager(t)
 	s := NewScheduler()
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -2831,7 +2743,7 @@ func Test_onUpdatePod_InitContainerShrink(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	client.KubeClient = fake.NewClientset()
@@ -2995,7 +2907,7 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="de
 
 			s.onUpdatePod(oldPod, newPod)
 
-			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 		})
 	}
@@ -3124,7 +3036,7 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="ti
 
 			s.observeAllocateTimeouts(now)
 
-			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocation_failures_total"))
 		})
 	}
@@ -3156,7 +3068,7 @@ func Test_observeAllocateTimeouts_CountsEachBindOnce(t *testing.T) {
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="timeout",phase="allocate"} %d
 `, n)
-		require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(want),
+		require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(want)),
 			"hami_scheduler_allocation_failures_total"))
 	}
 
@@ -3203,11 +3115,11 @@ func Test_WatchAllocateTimeouts(t *testing.T) {
 	s.podLister = informerFactory.Core().V1().Pods().Lister()
 	require.NoError(t, informerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod))
 	counted := func() bool {
-		return promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+		return promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="timeout",phase="allocate"} 1
-`), "hami_scheduler_allocation_failures_total") == nil
+`)), "hami_scheduler_allocation_failures_total") == nil
 	}
 
 	done := make(chan struct{})
@@ -3323,7 +3235,7 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 
 			s.onUpdatePod(oldPod, newPod)
 
-			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 			require.Equal(t, test.wantDuration, promtestutil.CollectAndCount(s.GetAllocationMetrics(), "hami_scheduler_allocation_duration_seconds"))
 			require.Empty(t, s.timedOutPods)
@@ -3502,11 +3414,11 @@ func Test_Bind_DelPodOnGetPodFailure(t *testing.T) {
 
 	podsAfter, _ := s.podManager.ListPodsUID()
 	require.Empty(t, podsAfter)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lookup",phase="bind"} 1
-`), "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocation_failures_total"))
 }
 
 func Test_Bind_DelPodOnGetNodeFailure(t *testing.T) {
@@ -3562,11 +3474,11 @@ func Test_Bind_DelPodOnGetNodeFailure(t *testing.T) {
 
 	podsAfter, _ := s.podManager.ListPodsUID()
 	require.Empty(t, podsAfter)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lookup",phase="bind"} 1
-`), "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocation_failures_total"))
 }
 
 type bindLockMockDevice struct {
@@ -3644,14 +3556,19 @@ func Test_Bind_NonPodGroupPodDoesNotRetry(t *testing.T) {
 	require.Contains(t, res.Error, "node lock contention")
 	require.Equal(t, int32(1), mock.lockCalls.Load(),
 		"non-PodGroup pod must not retry LockNode")
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
 # TYPE hami_scheduler_allocation_failures_total counter
 hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
 # HELP hami_scheduler_bind_rollbacks_total HAMi bind operations that released a reservation after failure.
 # TYPE hami_scheduler_bind_rollbacks_total counter
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
+hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
 hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
-`), "hami_scheduler_allocation_failures_total", "hami_scheduler_bind_rollbacks_total"))
+`)), "hami_scheduler_allocation_failures_total", "hami_scheduler_bind_rollbacks_total"))
 }
 
 func Test_Bind_SuccessCountsAllocation(t *testing.T) {
@@ -3667,11 +3584,11 @@ func Test_Bind_SuccessCountsAllocation(t *testing.T) {
 	res, err := s.Bind(args)
 	require.NoError(t, err)
 	require.Empty(t, res.Error)
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(`
+	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
 # HELP hami_scheduler_allocations_total Successful HAMi device allocations.
 # TYPE hami_scheduler_allocations_total counter
 hami_scheduler_allocations_total{device_type="unknown",failure_reason="none",phase="bind"} 1
-`), "hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
+`)), "hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 }
 
 func Test_Bind_PodGroupPodRetriesOnContention(t *testing.T) {
@@ -4111,7 +4028,7 @@ func Test_register_OverviewIncludesCachedNodesOutsideSelector(t *testing.T) {
 // declares a HAMi device resource with an invalid value is rejected by the
 // filter instead of being treated as device-less and bound without any GPU.
 func TestFilterInvalidDeviceRequestFailsClosed(t *testing.T) {
-	require.NoError(t, config.InitDevicesWithConfig(&config.Config{
+	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -4308,4 +4225,28 @@ func TestSchedulerStopIsIdempotent(t *testing.T) {
 	default:
 		t.Fatal("Stop did not close stopCh")
 	}
+}
+
+// withInitialAllocationFailures includes zero-valued constructor series in metric expectations.
+func withInitialAllocationFailures(want string) string {
+	const header = "# TYPE hami_scheduler_allocation_failures_total counter\n"
+	if !strings.Contains(want, header) {
+		want += "\n# HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.\n" + header
+	}
+	reasons := map[string][]string{
+		"filter":   {"no_fit", "internal", "annotation_patch"},
+		"bind":     {"lookup", "identity", "lock", "annotation_patch", "bind"},
+		"allocate": {"device_plugin", "timeout"},
+	}
+	for _, deviceType := range []string{"unknown", "mixed"} {
+		for phase, names := range reasons {
+			for _, reason := range names {
+				series := fmt.Sprintf("hami_scheduler_allocation_failures_total{device_type=\"%s\",failure_reason=\"%s\",phase=\"%s\"}", deviceType, reason, phase)
+				if !strings.Contains(want, series) {
+					want += series + " 0\n"
+				}
+			}
+		}
+	}
+	return want
 }

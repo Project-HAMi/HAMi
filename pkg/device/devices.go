@@ -242,11 +242,40 @@ type ContainerDeviceRequest struct {
 	TotalCoresreq int64
 }
 
+// ScoringResourceRequests resolves a request into the memory and cores booked by Fit.
+type ScoringResourceRequests interface {
+	ScoringResources(dev *DeviceUsage, request ContainerDeviceRequest) (memory, cores int64)
+}
+
+// PlacedRequestReader is implemented by backends that read the annotations or
+// labels of pods already on a device, to decide which pods may join it or what
+// to allocate. They are part of a placed pod's request, so they must not
+// change once the scheduler has placed the pod.
+type PlacedRequestReader interface {
+	PlacedRequestAnnotations() []string
+	PlacedRequestLabels() []string
+}
+
+// CordonAware is implemented by backends that exclude cordoned devices.
+type CordonAware interface {
+	CordonedDevices(annotations map[string]string) map[string]struct{}
+}
+
 // CoreMaskAccounting is implemented by backends whose Usedcores values are
 // bit masks rather than additive core counts.
 type CoreMaskAccounting interface {
 	AccumulateCores(used, allocated int64) int64
 	CountAllocatedCores(allocated int64) int64
+}
+
+// CoreCount returns how many cores a Usedcores or Totalcore value of a
+// devType device stands for. Backends that implement CoreMaskAccounting store
+// bit masks in these fields; the others already store counts.
+func CoreCount(devType string, cores int64) int64 {
+	if accounting, ok := GetDevices()[devType].(CoreMaskAccounting); ok {
+		return accounting.CountAllocatedCores(cores)
+	}
+	return cores
 }
 
 type ContainerDevices []ContainerDevice
@@ -468,10 +497,14 @@ func MarshalNodeDevices(dlist []*DeviceInfo) string {
 	return string(data)
 }
 
+// UnMarshalNodeDevices decodes a node registration annotation. JSON null
+// entries are dropped, so callers never get a nil *DeviceInfo.
 func UnMarshalNodeDevices(str string) ([]*DeviceInfo, error) {
 	var dlist []*DeviceInfo
-	err := json.Unmarshal([]byte(str), &dlist)
-	return dlist, err
+	if err := json.Unmarshal([]byte(str), &dlist); err != nil {
+		return dlist, err
+	}
+	return slices.DeleteFunc(dlist, func(d *DeviceInfo) bool { return d == nil }), nil
 }
 
 func EncodeContainerDevices(cd ContainerDevices) string {
@@ -487,21 +520,6 @@ func EncodeContainerDevices(cd ContainerDevices) string {
 	}
 	tmp := builder.String()
 	klog.Infof("Encoded container Devices: %s", tmp)
-	return tmp
-}
-
-func EncodeContainerDeviceType(cd ContainerDevices, t string) string {
-	var builder strings.Builder
-	for _, val := range cd {
-		if val.Type == t {
-			if builder.Len() > 0 {
-				builder.WriteString(OneContainerMultiDeviceSplitSymbol)
-			}
-			fmt.Fprintf(&builder, "%s,%s,%d,%d", val.UUID, val.Type, val.Usedmem, val.Usedcores)
-		}
-	}
-	tmp := builder.String()
-	klog.Infof("Encoded container Certain Device type: %s->%s", t, tmp)
 	return tmp
 }
 
@@ -633,16 +651,6 @@ func GetDevicesUUIDList(infos []*DeviceInfo) []string {
 	return uuids
 }
 
-// Deprecated: dynamic NVIDIA MIG constructs candidates from MigProfiles.
-func PlatternMIG(n *MigInUse, templates []Geometry, templateIdx int) {
-	for _, value := range templates[templateIdx] {
-		for range value.Count {
-			n.Index = int64(templateIdx)
-			n.UsageList = append(n.UsageList, MigTemplateUsage{Name: value.Name, Memory: value.Memory, Core: value.Core})
-		}
-	}
-}
-
 var registeredDevices = struct {
 	sync.Mutex
 	seen map[string]string
@@ -707,28 +715,6 @@ func AllocatableHealth(devType, nodeName string, allocatable, cardCount int64, a
 	}
 	observed := strconv.FormatInt(cardCount, 10) + "\n" + anno
 	return true, registerAnnoChanged(devType, nodeName, observed)
-}
-
-// Deprecated: new MIG allocations never encode template/slot indexes in UUIDs.
-func ExtractMigTemplatesFromUUID(uuid string) (int, int, error) {
-	left := strings.Index(uuid, "[")
-	right := strings.Index(uuid, "]")
-	if left < 0 || right <= left {
-		return -1, -1, fmt.Errorf("invalid legacy MIG UUID %q", uuid)
-	}
-	parts := strings.Split(uuid[left+1:right], "-")
-	if len(parts) != 2 {
-		return -1, -1, fmt.Errorf("invalid legacy MIG UUID %q", uuid)
-	}
-	templateIdx, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return -1, -1, err
-	}
-	slotIdx, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return -1, -1, err
-	}
-	return templateIdx, slotIdx, nil
 }
 
 // ErrInvalidDeviceRequest is returned by GenerateResourceRequests when a

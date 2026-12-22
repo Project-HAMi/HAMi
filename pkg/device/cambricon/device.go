@@ -19,12 +19,12 @@ package cambricon
 import (
 	"context"
 	"encoding/json"
-	"flag"
+	"errors"
 	"fmt"
 	"math"
-	"math/rand"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 )
 
@@ -58,16 +59,16 @@ const (
 	DsmluLockTime         = "cambricon.com/dsmlu.lock"
 	DsmluProfile          = "CAMBRICON_DSMLU_PROFILE"
 	DsmluResourceAssigned = "CAMBRICON_DSMLU_ASSIGNED"
-	retry                 = 5
 	// MemoryFactor converts the vmemory unit used in the pod spec into the MiB
 	// HAMi accounts internally. One cambricon.com/mlu.smlu.vmemory is 256 MiB.
 	MemoryFactor = 256
 )
 
+// The resource names come from the device configuration; InitMLUDevice sets them.
 var (
-	MLUResourceCount  string
-	MLUResourceMemory string
-	MLUResourceCores  string
+	MLUResourceCount  = "cambricon.com/mlu"
+	MLUResourceMemory = "cambricon.com/mlu.smlu.vmemory"
+	MLUResourceCores  = "cambricon.com/mlu.smlu.vcore"
 )
 
 type CambriconConfig struct {
@@ -77,12 +78,6 @@ type CambriconConfig struct {
 }
 
 type CambriconDevices struct {
-}
-
-func ParseConfig(fs *flag.FlagSet) {
-	fs.StringVar(&MLUResourceCount, "cambricon-mlu-name", "cambricon.com/mlu", "cambricon mlu resource count")
-	fs.StringVar(&MLUResourceMemory, "cambricon-mlu-memory", "cambricon.com/mlu.smlu.vmemory", "cambricon mlu memory resource")
-	fs.StringVar(&MLUResourceCores, "cambricon-mlu-cores", "cambricon.com/mlu.smlu.vcore", "cambricon mlu core resource")
 }
 
 func InitMLUDevice(config CambriconConfig) *CambriconDevices {
@@ -101,100 +96,139 @@ func (dev *CambriconDevices) CommonWord() string {
 	return CambriconMLUCommonWord
 }
 
-func (dev *CambriconDevices) setNodeLock(node *corev1.Node) error {
-	ctx := context.Background()
-	patchedAnnotation, err := json.Marshal(
-		map[string]any{
-			"metadata": map[string]map[string]string{"annotations": {
-				DsmluLockTime: time.Now().Format(time.RFC3339),
-			}}})
-	if err != nil {
-		klog.ErrorS(err, "Failed to marshal node annotation", "node", node.Name)
-		return fmt.Errorf("marshal node annotation: %w", err)
-	}
+// errNodeLocked reports that another pod holds the node lock.
+var errNodeLocked = errors.New("node lock held")
 
-	_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, patchedAnnotation, metav1.PatchOptions{})
-	for i := 0; i < retry && err != nil; i++ {
-		klog.ErrorS(err, "Failed to patch node annotation", "node", node.Name, "retry", i)
-		time.Sleep(time.Duration(rand.Intn(i+1)) * 10 * time.Millisecond)
-		_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, node.Name, types.MergePatchType, patchedAnnotation, metav1.PatchOptions{})
-	}
-	if err != nil {
-		return fmt.Errorf("setNodeLock exceeds retry count %d", retry)
-	}
-	klog.InfoS("Node lock set", "node", node.Name)
-	return nil
+// dsmluLockTimeout is how long a lock is honored when its holder never
+// releases it.
+const dsmluLockTimeout = 2 * time.Minute
+
+// nodeLockState serializes this scheduler's lock operations on one node and
+// records which pod took the lock and the value it wrote, so that a pod only
+// ever releases its own lock.
+type nodeLockState struct {
+	mu    sync.Mutex
+	owner string
+	value string
 }
 
+var (
+	nodeLockStatesMu sync.Mutex
+	nodeLockStates   = map[string]*nodeLockState{}
+)
+
+func getNodeLockState(nodeName string) *nodeLockState {
+	nodeLockStatesMu.Lock()
+	defer nodeLockStatesMu.Unlock()
+	st, ok := nodeLockStates[nodeName]
+	if !ok {
+		st = &nodeLockState{}
+		nodeLockStates[nodeName] = st
+	}
+	return st
+}
+
+func lockOwner(p *corev1.Pod) string {
+	if p.UID != "" {
+		return string(p.UID)
+	}
+	return p.Namespace + "/" + p.Name
+}
+
+// LockNode sets cambricon.com/dsmlu.lock, which the Cambricon device plugin
+// removes after it allocates the pod's dynamic sMLU. The node passed in comes
+// from the informer cache and may not show a lock that was just taken, so the
+// lock is checked on the live node, and the patch carries the resourceVersion
+// that was read so that it cannot overwrite a lock set in between.
 func (dev *CambriconDevices) LockNode(n *corev1.Node, p *corev1.Pod) error {
 	if !device.PodRequiresDevice(dev, p) {
 		return nil
 	}
-	if _, ok := n.Annotations[DsmluLockTime]; !ok {
-		return dev.setNodeLock(n)
-	}
-	lockTime, err := time.Parse(time.RFC3339, n.Annotations[DsmluLockTime])
+	st := getNodeLockState(n.Name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	ctx := context.Background()
+	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return !errors.Is(err, errNodeLocked)
+	}, func() error {
+		node, err := client.GetClient().CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if held, ok := node.Annotations[DsmluLockTime]; ok {
+			lockTime, err := time.Parse(time.RFC3339, held)
+			if err != nil {
+				return fmt.Errorf("node %s has an invalid lock %q: %w", n.Name, held, errNodeLocked)
+			}
+			if time.Since(lockTime) <= dsmluLockTimeout {
+				return fmt.Errorf("node %s has been locked within 2 minutes: %w", n.Name, errNodeLocked)
+			}
+			klog.InfoS("Node lock expired", "node", n.Name, "lockTime", lockTime)
+		}
+		value := time.Now().Format(time.RFC3339)
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+			"annotations":     map[string]string{DsmluLockTime: value},
+			"resourceVersion": node.ResourceVersion,
+		}})
+		if err != nil {
+			return fmt.Errorf("marshal node lock patch: %w", err)
+		}
+		// Record the lock before the patch: a lost response can still leave it applied.
+		st.owner, st.value = lockOwner(p), value
+		_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		return err
+	})
 	if err != nil {
 		return err
 	}
-	if time.Since(lockTime) > time.Minute*2 {
-		klog.InfoS("Node lock expired", "node", n.Name, "lockTime", lockTime)
-		err = dev.ReleaseNodeLock(n, p)
-		if err != nil {
-			klog.ErrorS(err, "Failed to release node lock", "node", n.Name)
-			return err
-		}
-		return dev.setNodeLock(n)
-	}
-	return fmt.Errorf("node %s has been locked within 2 minutes", n.Name)
+	klog.InfoS("Node lock set", "node", n.Name, "pod", klog.KObj(p))
+	return nil
 }
 
+// ReleaseNodeLock removes the lock only when p took it and it still has the
+// value p wrote. Bind calls this for every backend when it fails, including
+// when LockNode failed because another pod holds the lock, so it must leave
+// locks it does not own alone. A lock left behind expires after
+// dsmluLockTimeout.
 func (dev *CambriconDevices) ReleaseNodeLock(n *corev1.Node, p *corev1.Pod) error {
 	if !device.PodRequiresDevice(dev, p) {
 		return nil
 	}
+	st := getNodeLockState(n.Name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.owner == "" || st.owner != lockOwner(p) {
+		klog.V(4).InfoS("Node lock not held by this pod", "node", n.Name, "pod", klog.KObj(p))
+		return nil
+	}
+
 	ctx := context.Background()
-	nodeName := n.Name
-
-	current, err := client.GetClient().CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("failed to get node for lock release: %w", err)
-	}
-	if current.Annotations == nil {
-		return nil
-	}
-	if _, ok := current.Annotations[DsmluLockTime]; !ok {
-		klog.InfoS("Node lock not set", "node", nodeName)
-		return nil
-	}
-
-	patchData, err := json.Marshal(
-		map[string]any{
-			"metadata": map[string]map[string]any{"annotations": {
-				DsmluLockTime: nil,
-			}}})
-	if err != nil {
-		return fmt.Errorf("marshal patch for lock release: %w", err)
-	}
-
-	_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType, patchData, metav1.PatchOptions{})
-	for i := 0; i < retry && err != nil; i++ {
-		klog.ErrorS(err, "Failed to release node lock", "node", nodeName, "retry", i)
-		time.Sleep(time.Duration(rand.Intn(i+1)) * 10 * time.Millisecond)
-
-		current, err = client.GetClient().CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	err := retry.OnError(retry.DefaultBackoff, func(error) bool { return true }, func() error {
+		node, err := client.GetClient().CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("failed to re-get node during release retry: %w", err)
+			return err
 		}
-		if current.Annotations == nil || current.Annotations[DsmluLockTime] == "" {
+		if node.Annotations[DsmluLockTime] != st.value {
+			// The device plugin already removed it, or it expired and
+			// another pod took it.
 			return nil
 		}
-		_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType, patchData, metav1.PatchOptions{})
-	}
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+			"annotations":     map[string]any{DsmluLockTime: nil},
+			"resourceVersion": node.ResourceVersion,
+		}})
+		if err != nil {
+			return fmt.Errorf("marshal node lock patch: %w", err)
+		}
+		_, err = client.GetClient().CoreV1().Nodes().Patch(ctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		return err
+	})
 	if err != nil {
-		return fmt.Errorf("releaseNodeLock exceeds retry count %d", retry)
+		return fmt.Errorf("release node lock on %s: %w", n.Name, err)
 	}
-	klog.InfoS("Node lock released", "node", nodeName)
+	st.owner, st.value = "", ""
+	klog.InfoS("Node lock released", "node", n.Name, "pod", klog.KObj(p))
 	return nil
 }
 
@@ -406,39 +440,6 @@ func (dev *CambriconDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceU
 	return nil
 }
 
-// fitQuota resolves the pod's hypothetical total usage (this candidate device
-// plus whatever is already tentatively allocated) and checks it against the
-// namespace ResourceQuota. It mirrors the equivalent helper in the nvidia
-// backend so that quota is enforced against the same resolved memory value
-// (including percentage/whole-card requests) that fitResourceQuota misses at
-// admission time, rather than only against explicit vmemory requests.
-func fitQuota(pod *corev1.Pod, tmpDevs map[string]device.ContainerDevices, allocated *device.PodDevices, ns string, devUUID string, memreq int64, coresreq int64) bool {
-	hypo := device.PodDevices{}
-	if allocated != nil {
-		for devType, podSingle := range *allocated {
-			hypo[devType] = append(device.PodSingleDevice{}, podSingle...)
-		}
-	}
-	cur := append(device.ContainerDevices{}, tmpDevs[CambriconMLUDevice]...)
-	cur = append(cur, device.ContainerDevice{
-		UUID:      devUUID,
-		Type:      CambriconMLUDevice,
-		Usedmem:   memreq,
-		Usedcores: coresreq,
-	})
-	hypo[CambriconMLUDevice] = append(hypo[CambriconMLUDevice], cur)
-
-	var mem, core int64
-	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypo)[CambriconMLUDevice] {
-		for _, val := range ctrDevs {
-			mem += val.Usedmem
-			core += val.Usedcores
-		}
-	}
-
-	return device.GetLocalCache().FitQuotaForPod(pod, mem, core, CambriconMLUDevice)
-}
-
 func (cam *CambriconDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	k := request
 	originReq := k.Nums
@@ -504,7 +505,8 @@ func (cam *CambriconDevices) Fit(devices []*device.DeviceUsage, request device.C
 			// allocation and the quota take the whole card.
 			memreq = dev.Totalmem
 		}
-		if !fitQuota(pod, tmpDevs, allocated, pod.Namespace, dev.ID, memreq, k.Coresreq) {
+		candidate := device.ContainerDevice{UUID: dev.ID, Type: CambriconMLUDevice, Usedmem: memreq, Usedcores: k.Coresreq}
+		if !device.FitPodQuota(pod, allocated, CambriconMLUDevice, tmpDevs[CambriconMLUDevice], candidate) {
 			reason[common.ResourceQuotaNotFit]++
 			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", k.Coresreq)
 			continue

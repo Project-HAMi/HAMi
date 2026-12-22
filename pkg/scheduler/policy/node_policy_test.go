@@ -185,27 +185,50 @@ func TestNodeScorePolicy(t *testing.T) {
 type policyRecordingDevice struct {
 	device.Devices
 	gotPolicy string
+	score     float32
 }
 
 func (d *policyRecordingDevice) ScoreNode(_ *corev1.Node, _ device.PodSingleDevice, _ []*device.DeviceUsage, policy string) float32 {
 	d.gotPolicy = policy
-	return 0
+	return d.score
+}
+
+func TestOverrideScoreSkipsEmptyAllocations(t *testing.T) {
+	originalDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = originalDevices })
+	scorer := &policyRecordingDevice{gotPolicy: "not called", score: 17}
+	device.DevicesMap = map[string]device.Devices{"test": scorer}
+
+	ns := &NodeScore{
+		Node:    &corev1.Node{},
+		Devices: device.PodDevices{"test": {nil, {}, nil}},
+		Score:   42,
+	}
+	ns.OverrideScore(nil, "binpack")
+	if scorer.gotPolicy != "not called" || ns.Score != 42 {
+		t.Fatalf("ScoreNode policy = %q, score = %v; want no call and score 42", scorer.gotPolicy, ns.Score)
+	}
 }
 
 func TestOverrideScorePassesPrimarySortKeyToDevice(t *testing.T) {
 	originalDevices := device.DevicesMap
 	t.Cleanup(func() { device.DevicesMap = originalDevices })
-	scorer := &policyRecordingDevice{}
-	device.DevicesMap = map[string]device.Devices{"test": scorer}
-
-	ns := &NodeScore{
-		Node:    &corev1.Node{},
-		Devices: device.PodDevices{"test": device.PodSingleDevice{}},
-	}
-	ns.OverrideScore(nil, "superpod,spread")
-
-	if scorer.gotPolicy != "spread" {
-		t.Fatalf("ScoreNode received policy %q, want %q", scorer.gotPolicy, "spread")
+	for _, tc := range []struct{ policy, want string }{
+		{policy: "binpack", want: "binpack"},
+		{policy: "superpod,spread", want: "spread"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			scorer := &policyRecordingDevice{score: 17}
+			device.DevicesMap = map[string]device.Devices{"test": scorer}
+			ns := &NodeScore{
+				Node:    &corev1.Node{},
+				Devices: device.PodDevices{"test": {{}, {{UUID: "gpu"}}}},
+			}
+			ns.OverrideScore(nil, tc.policy)
+			if scorer.gotPolicy != tc.want || ns.Score != 17 {
+				t.Fatalf("ScoreNode policy = %q, score = %v; want %q and 17", scorer.gotPolicy, ns.Score, tc.want)
+			}
+		})
 	}
 }
 

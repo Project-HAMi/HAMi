@@ -196,6 +196,14 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		return false, nil
 	}
 
+	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
+	// it too. Leave the container and pod as they are: no runtime class, memory,
+	// vNPU mode or template check, since the pod may land on a node without the
+	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
+	if count.IsZero() && !isENPU {
+		return true, nil
+	}
+
 	reqNum := count.Value()
 	if dev.config.CommonWord == Ascend910CType && dev.config.SuperPod && !isENPU {
 		if reqNum == 1 {
@@ -319,7 +327,7 @@ func (dev *Devices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) 
 	}
 	if len(nodeDevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", anno)
-		return []*device.DeviceInfo{}, errors.New("no device found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodeDevices, nil
 }
@@ -403,7 +411,10 @@ func (dev *Devices) checkType(annos map[string]string, d device.DeviceUsage, n d
 }
 
 func (dev *Devices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
-	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, n.Annotations[dev.nodeRegisterAnno])
+	// Both capabilities affect the device core budget and the cached Node
+	// used by Fit, even if the registration annotation itself did not change.
+	fingerprint := fmt.Sprintf("%q:%t:%t", n.Annotations[dev.nodeRegisterAnno], dev.nodeSupportsHamiCore(n), dev.nodeSupportsENPU(n))
+	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, fingerprint)
 }
 
 func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
@@ -668,6 +679,25 @@ func (dev *Devices) enpuPolicyCompatible(usage *device.DeviceUsage, pod *corev1.
 		}
 	}
 	return true
+}
+
+// placedRequestAnnotations are read from the pods already on a DIE: the mode
+// keeps hami-core and ENPU apart, and the policy, fixed at admission, keeps
+// ENPU pods with different policies apart.
+var placedRequestAnnotations = []string{
+	VNPUModeAnnotation,
+	"huawei.com/enpu-policy",
+	"huawei.com/scheduler.softShareDev.policy",
+}
+
+func (dev *Devices) PlacedRequestAnnotations() []string {
+	return placedRequestAnnotations
+}
+
+// PlacedRequestLabels is the policy label enpuPolicyOverride falls back to
+// when the pod has no policy annotation.
+func (dev *Devices) PlacedRequestLabels() []string {
+	return []string{"huawei.com/scheduler.softShareDev.policy"}
 }
 
 // softSliceModeCompatible keeps hami-core and ENPU on separate physical DIEs.

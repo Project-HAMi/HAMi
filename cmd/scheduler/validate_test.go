@@ -99,6 +99,10 @@ func TestValidateDeviceConfig(t *testing.T) {
 				if !strings.Contains(string(output), tt.wantError) {
 					t.Fatalf("want error %q, got:\n%s", tt.wantError, output)
 				}
+				// main prints the error with klog.Fatal, so cobra must not print it too.
+				if strings.Contains("\n"+string(output), "\nError: ") {
+					t.Fatalf("cobra printed the error too:\n%s", output)
+				}
 				if strings.Contains(string(output), "passed startup validation") {
 					t.Fatalf("failed validation reported success:\n%s", output)
 				}

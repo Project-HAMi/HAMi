@@ -21,13 +21,21 @@ set -ex
 REPO_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
 cd "${REPO_ROOT}"
 
-if [[ "$(which addlicense)" == "" ]]; then
+if ADDLICENSE_BIN=$(command -v addlicense); then
+  :
+else
   go install github.com/google/addlicense@v1.2.0
+  bin_dir=$(go env GOBIN)
+  if [[ -z "${bin_dir}" ]]; then
+    go_path=$(go env GOPATH)
+    bin_dir="${go_path%%:*}/bin"
+  fi
+  ADDLICENSE_BIN="${bin_dir}/addlicense"
 fi
-ADDLICENSE_BIN=$(which addlicense)
 
 # verify presence of license headers and exit with non-zero code if missing
-missing_license_header_files="$($ADDLICENSE_BIN \
+check_status=0
+missing_license_header_files="$("${ADDLICENSE_BIN}" \
   -check \
   -ignore "benchmarks/**" \
   -ignore "charts/**" \
@@ -44,13 +52,18 @@ missing_license_header_files="$($ADDLICENSE_BIN \
   -ignore "**/*.yml" \
   -ignore "**/*.json" \
   -ignore ".idea/**" \
-  .)" || true
+  .)" || check_status=$?
 
 if [[ "$missing_license_header_files" ]]; then
   echo "Files with no license header detected:"
   echo "$missing_license_header_files"
   echo "Please add all missing license headers."
   exit 1
+fi
+
+if (( check_status != 0 )); then
+  echo "License checker failed with status ${check_status}." >&2
+  exit "${check_status}"
 fi
 
 echo "Congratulations! All files have passed license header check."

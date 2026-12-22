@@ -18,6 +18,7 @@ package enflame
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"math"
 	"strings"
@@ -734,6 +735,72 @@ func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
 	}
 }
 
+func Test_GenerateResourceRequests_InvalidDRSAndMemoryFailClosed(t *testing.T) {
+	dev := InitEnflameDevice(EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu",
+		ResourceNameMemory: "enflame.com/gcu-memory",
+		ResourceNameCore:   "enflame.com/gcu-core",
+	})
+
+	tests := []struct {
+		name    string
+		limits  corev1.ResourceList
+		wantQty string
+	}{
+		{
+			name: "negative drs-gcu count",
+			limits: corev1.ResourceList{
+				"enflame.com/drs-gcu": resource.MustParse("-1"),
+			},
+			wantQty: "-1",
+		},
+		{
+			name: "zero gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("0"),
+			},
+			wantQty: "0",
+		},
+		{
+			name: "negative gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("-1"),
+			},
+			wantQty: "-1",
+		},
+		{
+			name: "fractional gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("500m"),
+			},
+			wantQty: "500m",
+		},
+		{
+			name: "int64-overflow gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("1e19"),
+			},
+			wantQty: "10e18",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "worker",
+				Resources: corev1.ResourceRequirements{
+					Limits: tt.limits,
+				},
+			}
+			req, err := dev.GenerateResourceRequests(ctr)
+			var invalidErr *device.ErrInvalidDeviceRequest
+			assert.Assert(t, errors.As(err, &invalidErr), "expected ErrInvalidDeviceRequest, got %v", err)
+			assert.Assert(t, strings.Contains(invalidErr.Reason, tt.wantQty), "expected %q in reason %q", tt.wantQty, invalidErr.Reason)
+			assert.Equal(t, req.Nums, int64(0))
+		})
+	}
+}
+
 func TestMutateAdmission_CoresValidation(t *testing.T) {
 	dev := InitEnflameDevice(EnflameConfig{
 		ResourceNameDRSGCU: "enflame.com/drs-gcu",
@@ -810,4 +877,439 @@ func TestFit_CoresValidation(t *testing.T) {
 		assert.Equal(t, ok, false)
 		assert.Equal(t, reason, "core limit out of range")
 	})
+}
+
+// An empty DRS inventory is a valid answer: the scheduler then drops the
+// node's cached cards instead of keeping them as it does on a decode error.
+func TestGetNodeDevices_DRSEmptyInventory(t *testing.T) {
+	dev := &EnflameDevices{}
+	for _, encoded := range []string{
+		`{"devices":[],"profiles":{"1g.6gb":"0"}}`,
+		`{"devices":[],"profiles":{}}`,
+		`{"devices":[]}`,
+		`{}`,
+	} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{GCUDrsCapacity: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	for _, encoded := range []string{
+		"invalid",
+		`{"devices":[],"profiles":{"bogus":"0"}}`,
+	} {
+		_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-invalid",
+			Annotations: map[string]string{GCUDrsCapacity: encoded},
+		}})
+		assert.Assert(t, err != nil, "annotation %q", encoded)
+	}
+}
+
+func TestParseProfilesFromCustomInfo(t *testing.T) {
+	tests := []struct {
+		name       string
+		customInfo map[string]any
+		want       map[string]string
+	}{
+		{
+			name:       "nil customInfo returns empty map",
+			customInfo: nil,
+			want:       map[string]string{},
+		},
+		{
+			name:       "missing profiles key returns empty map",
+			customInfo: map[string]any{"other": "value"},
+			want:       map[string]string{},
+		},
+		{
+			name: "map[string]string is returned as-is",
+			customInfo: map[string]any{
+				"profiles": map[string]string{"1g.6gb": "0", "2g.12gb": "1"},
+			},
+			want: map[string]string{"1g.6gb": "0", "2g.12gb": "1"},
+		},
+		{
+			name: "map[string]any keeps string values and skips non-strings",
+			customInfo: map[string]any{
+				"profiles": map[string]any{"1g.6gb": "0", "bad": 42},
+			},
+			want: map[string]string{"1g.6gb": "0"},
+		},
+		{
+			name:       "unexpected type returns empty map",
+			customInfo: map[string]any{"profiles": []string{"1g.6gb"}},
+			want:       map[string]string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseProfilesFromCustomInfo(tt.customInfo)
+			assert.DeepEqual(t, got, tt.want)
+		})
+	}
+}
+
+func TestParseDRSCapacity(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     any
+		want    int64
+		wantErr bool
+	}{
+		{name: "valid float64", raw: float64(6), want: 6},
+		{name: "NaN float64 errors", raw: math.NaN(), wantErr: true},
+		{name: "overflow float64 errors", raw: math.Inf(1), wantErr: true},
+		{name: "int", raw: int(4), want: 4},
+		{name: "int32", raw: int32(8), want: 8},
+		{name: "int64", raw: int64(12), want: 12},
+		{name: "trimmed numeric string", raw: " 16 ", want: 16},
+		{name: "non-numeric string errors", raw: "abc", wantErr: true},
+		{name: "unknown type errors", raw: true, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseDRSCapacity(tt.raw)
+			if tt.wantErr {
+				assert.Assert(t, err != nil)
+				return
+			}
+			assert.NilError(t, err)
+			assert.Equal(t, got, tt.want)
+		})
+	}
+}
+
+func TestNormalizeMemoryRequestToGB(t *testing.T) {
+	tests := []struct {
+		name               string
+		rawMemory          int64
+		maxProfileMemoryGB int64
+		want               int64
+	}{
+		{name: "non-positive request returns 0", rawMemory: 0, maxProfileMemoryGB: 24, want: 0},
+		{name: "negative request returns 0", rawMemory: -10, maxProfileMemoryGB: 24, want: 0},
+		{name: "non-positive maxProfile returns raw", rawMemory: 8, maxProfileMemoryGB: 0, want: 8},
+		{name: "overflow guard on maxProfile returns raw", rawMemory: 8, maxProfileMemoryGB: math.MaxInt64, want: 8},
+		{name: "request within 2x maxProfile stays GB", rawMemory: 24, maxProfileMemoryGB: 24, want: 24},
+		{name: "request at exact 2x maxProfile boundary stays GB", rawMemory: 48, maxProfileMemoryGB: 24, want: 48},
+		{name: "request just above 2x maxProfile converts MiB with ceil", rawMemory: 49, maxProfileMemoryGB: 24, want: 1},
+		{name: "request above 2x maxProfile converts MiB with ceil", rawMemory: 1500, maxProfileMemoryGB: 24, want: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, normalizeMemoryRequestToGB(tt.rawMemory, tt.maxProfileMemoryGB), tt.want)
+		})
+	}
+}
+
+func TestReadCustomInfoHelpers(t *testing.T) {
+	t.Run("readCustomInfoString", func(t *testing.T) {
+		assert.Equal(t, readCustomInfoString(nil, "k"), "")
+		assert.Equal(t, readCustomInfoString(map[string]any{}, "k"), "")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": "val"}, "k"), "val")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": int(7)}, "k"), "7")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": int32(8)}, "k"), "8")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": int64(9)}, "k"), "9")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": float64(10)}, "k"), "10")
+		assert.Equal(t, readCustomInfoString(map[string]any{"k": true}, "k"), "true")
+	})
+
+	t.Run("readCustomInfoInt", func(t *testing.T) {
+		assert.Equal(t, readCustomInfoInt(nil, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{}, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": int(7)}, "k"), int64(7))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": int32(8)}, "k"), int64(8))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": int64(9)}, "k"), int64(9))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": float64(10)}, "k"), int64(10))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": math.NaN()}, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": " 11 "}, "k"), int64(11))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": "bad"}, "k"), int64(0))
+		assert.Equal(t, readCustomInfoInt(map[string]any{"k": true}, "k"), int64(0))
+	})
+}
+
+func TestContainerNameByIndex(t *testing.T) {
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "init-0"}},
+			Containers:     []corev1.Container{{Name: "app-0"}, {Name: "app-1"}},
+		},
+	}
+
+	assert.Equal(t, containerNameByIndex(nil, 2), "container-2")
+	assert.Equal(t, containerNameByIndex(pod, 0), "init-0")
+	assert.Equal(t, containerNameByIndex(pod, 1), "app-0")
+	assert.Equal(t, containerNameByIndex(pod, 2), "app-1")
+	assert.Equal(t, containerNameByIndex(pod, 5), "container-5")
+}
+
+func TestGetContainerResourceRequest(t *testing.T) {
+	const resName = corev1.ResourceName("enflame.com/drs-gcu")
+
+	val, ok := getContainerResourceRequest(nil, resName)
+	assert.Equal(t, ok, false)
+	assert.Equal(t, val, int64(0))
+
+	val, ok = getContainerResourceRequest(&corev1.Container{}, "")
+	assert.Equal(t, ok, false)
+	assert.Equal(t, val, int64(0))
+
+	val, ok = getContainerResourceRequest(&corev1.Container{}, resName)
+	assert.Equal(t, ok, false)
+	assert.Equal(t, val, int64(0))
+
+	limitCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{resName: resource.MustParse("2")},
+		},
+	}
+	val, ok = getContainerResourceRequest(limitCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(2))
+
+	fracLimitCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{resName: resource.MustParse("1500m")},
+		},
+	}
+	val, ok = getContainerResourceRequest(fracLimitCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(-1))
+
+	reqCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{resName: resource.MustParse("3")},
+		},
+	}
+	val, ok = getContainerResourceRequest(reqCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(3))
+
+	fracReqCtr := &corev1.Container{
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{resName: resource.MustParse("500m")},
+		},
+	}
+	val, ok = getContainerResourceRequest(fracReqCtr, resName)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, val, int64(-1))
+}
+
+func TestMutateAdmission_DirectAndUnifiedMirroring(t *testing.T) {
+	dev := InitEnflameDevice(EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu",
+		ResourceNameMemory: "enflame.com/gcu-memory",
+		ResourceNameCore:   "enflame.com/gcu-core",
+	})
+
+	t.Run("no enflame resources returns false", func(t *testing.T) {
+		ctr := &corev1.Container{}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, false)
+	})
+
+	t.Run("direct DRS count < 0 returns error", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/drs-gcu": resource.MustParse("-1"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.Equal(t, found, false)
+		assert.ErrorContains(t, err, "must be greater than 0")
+	})
+
+	t.Run("direct DRS in Requests only mirrors to Limits", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					"enflame.com/drs-gcu": resource.MustParse("2"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		lim := ctr.Resources.Limits["enflame.com/drs-gcu"]
+		assert.Equal(t, lim.Value(), int64(2))
+	})
+
+	t.Run("direct DRS in Limits only mirrors to Requests", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/drs-gcu": resource.MustParse("3"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		req := ctr.Resources.Requests["enflame.com/drs-gcu"]
+		assert.Equal(t, req.Value(), int64(3))
+	})
+
+	t.Run("unified memory <= 0 returns error", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/gcu-memory": resource.MustParse("0"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.Equal(t, found, false)
+		assert.ErrorContains(t, err, "must be greater than 0")
+	})
+
+	t.Run("unified memory and core in Requests only mirror to Limits", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					"enflame.com/gcu-memory": resource.MustParse("12"),
+					"enflame.com/gcu-core":   resource.MustParse("50"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		limMem := ctr.Resources.Limits["enflame.com/gcu-memory"]
+		limCore := ctr.Resources.Limits["enflame.com/gcu-core"]
+		assert.Equal(t, limMem.Value(), int64(12))
+		assert.Equal(t, limCore.Value(), int64(50))
+	})
+
+	t.Run("unified memory and core in Limits only mirror to Requests", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"enflame.com/gcu-memory": resource.MustParse("16"),
+					"enflame.com/gcu-core":   resource.MustParse("40"),
+				},
+			},
+		}
+		found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Equal(t, found, true)
+		reqMem := ctr.Resources.Requests["enflame.com/gcu-memory"]
+		reqCore := ctr.Resources.Requests["enflame.com/gcu-core"]
+		assert.Equal(t, reqMem.Value(), int64(16))
+		assert.Equal(t, reqCore.Value(), int64(40))
+	})
+}
+
+func TestSelectProfileByRequest_EdgeCases(t *testing.T) {
+	dev := &EnflameDevices{}
+
+	t.Run("no profiles returns false", func(t *testing.T) {
+		_, ok := dev.selectProfileByRequest(nil, device.ContainerDeviceRequest{Memreq: 1})
+		assert.Equal(t, ok, false)
+	})
+
+	devices := []*device.DeviceUsage{
+		{
+			ID: "dev-0",
+			CustomInfo: map[string]any{
+				"maxSlice": int64(4),
+				"profiles": map[string]string{
+					"1g.6gb":  "0",
+					"2g.12gb": "1",
+				},
+			},
+		},
+	}
+
+	t.Run("direct mode matches exact slice size", func(t *testing.T) {
+		got, ok := dev.selectProfileByRequest(devices, device.ContainerDeviceRequest{
+			Memreq:           2,
+			MemPercentagereq: enflameRequestModeDirect,
+		})
+		assert.Equal(t, ok, true)
+		assert.Equal(t, got.Name, "2g.12gb")
+		assert.Equal(t, got.ID, "1")
+	})
+
+	t.Run("direct mode returns false for unknown slice size", func(t *testing.T) {
+		_, ok := dev.selectProfileByRequest(devices, device.ContainerDeviceRequest{
+			Memreq:           4,
+			MemPercentagereq: enflameRequestModeDirect,
+		})
+		assert.Equal(t, ok, false)
+	})
+
+	t.Run("unified mode returns false when core exceeds largest profile", func(t *testing.T) {
+		_, ok := dev.selectProfileByRequest(devices, device.ContainerDeviceRequest{
+			Memreq:           6,
+			MemPercentagereq: enflameRequestModeBySpec,
+			Coresreq:         90,
+		})
+		assert.Equal(t, ok, false)
+	})
+}
+
+func zeroCountContainer(limits, requests map[string]string) *corev1.Container {
+	toList := func(m map[string]string) corev1.ResourceList {
+		if m == nil {
+			return nil
+		}
+		rl := corev1.ResourceList{}
+		for k, v := range m {
+			rl[corev1.ResourceName(k)] = resource.MustParse(v)
+		}
+		return rl
+	}
+	return &corev1.Container{Name: "ctr", Resources: corev1.ResourceRequirements{Limits: toList(limits), Requests: toList(requests)}}
+}
+
+type zeroCountCase struct {
+	name             string
+	limits, requests map[string]string
+	wantErr          bool
+}
+
+func TestMutateAdmissionZeroCount(t *testing.T) {
+	dev := InitEnflameDevice(EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu",
+		ResourceNameMemory: "enflame.com/gcu-memory",
+		ResourceNameCore:   "enflame.com/gcu-core",
+	})
+	tests := []zeroCountCase{
+		{name: "zero DRS count in limits", limits: map[string]string{"enflame.com/drs-gcu": "0"}},
+		{name: "zero DRS count in requests", requests: map[string]string{"enflame.com/drs-gcu": "0"}},
+		{name: "zero DRS count with zero memory is still rejected", limits: map[string]string{"enflame.com/drs-gcu": "0", "enflame.com/gcu-memory": "0"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := zeroCountContainer(tt.limits, tt.requests)
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("MutateAdmission() admitted the container, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MutateAdmission() error = %v, want the container admitted", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission() = false, want a zero count to route the pod like other backends")
+			}
+			// Admission must agree with how the scheduler reads the request.
+			req, err := dev.GenerateResourceRequests(ctr)
+			if err != nil || req.Nums != 0 {
+				t.Fatalf("GenerateResourceRequests() = %+v, %v; want no device", req, err)
+			}
+		})
+	}
 }

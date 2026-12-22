@@ -18,6 +18,7 @@ package policy
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -118,6 +119,9 @@ func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string
 	devScore := float32(0)
 	scorePolicy := nodeScorePolicy(policy)
 	for idx, val := range ns.Devices {
+		if !slices.ContainsFunc(val, func(container device.ContainerDevices) bool { return len(container) > 0 }) {
+			continue
+		}
 		dev, ok := device.GetDevices()[idx]
 		if !ok || dev == nil {
 			klog.V(4).Infof("Skip scoring for device type %s: not registered", idx)
@@ -156,26 +160,32 @@ func (ns *NodeScore) SnapshotDevice(devices DeviceUsageList) []*device.DeviceUsa
 
 func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 	used, usedCore, usedMem := int64(0), int64(0), int64(0)
-	for _, device := range devices.DeviceLists {
-		used += device.Device.Used
-		usedCore += device.Device.Usedcores
-		usedMem += device.Device.Usedmem
+	for _, ds := range devices.DeviceLists {
+		used += ds.Device.Used
+		usedCore += device.CoreCount(ds.Device.DeviceVendor, ds.Device.Usedcores)
+		usedMem += ds.Device.Usedmem
 	}
 	klog.V(2).Infof("node %s used %d, usedCore %d, usedMem %d,", ns.NodeID, used, usedCore, usedMem)
 
 	total, totalCore, totalMem := int64(0), int64(0), int64(0)
 	for _, deviceLists := range devices.DeviceLists {
 		total += deviceLists.Device.Count
-		totalCore += deviceLists.Device.Totalcore
+		totalCore += device.CoreCount(deviceLists.Device.DeviceVendor, deviceLists.Device.Totalcore)
 		totalMem += deviceLists.Device.Totalmem
 	}
-	if total == 0 || totalCore == 0 || totalMem == 0 {
+	if total == 0 || totalCore == 0 {
 		ns.Score = 0
 		return
 	}
 	useScore := float32(used) / float32(total)
 	coreScore := float32(usedCore) / float32(totalCore)
-	memScore := float32(usedMem) / float32(totalMem)
+	// Some backends (AWS Neuron) do not report device memory. Leave the
+	// memory term out instead of zeroing the whole score, so slot and core
+	// usage still rank the node.
+	memScore := float32(0)
+	if totalMem > 0 {
+		memScore = float32(usedMem) / float32(totalMem)
+	}
 	ns.Score = float32(util.Weight) * (useScore + coreScore + memScore)
 	klog.V(2).Infof("node %s computer default score is %f", ns.NodeID, ns.Score)
 }
@@ -310,7 +320,7 @@ func (ns *NodeScore) AddTaintTolerationScore(count, maxCount int, policy string,
 	}
 	// Normalize first so a large finite weight cannot overflow float32 before the division.
 	penalty := weight * (float32(count) / float32(maxCount))
-	if policy == util.NodeSchedulerPolicySpread.String() {
+	if NodePolicyUsesSpread(policy) {
 		penalty = -penalty
 	}
 	ns.Score -= penalty
