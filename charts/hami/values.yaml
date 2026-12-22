@@ -115,6 +115,10 @@ scheduler:
   # -- Enable leader election for the scheduler extender and kube-scheduler. Required for `replicas` above 1; it also adds a readiness probe,
   # spreads replicas across nodes when possible, and allows the PodDisruptionBudget. Only the leader receives Service traffic.
   leaderElect: true
+  gpuReservations:
+    # -- Install the `GPUReservation` CRD and let the scheduler hold the GPU shares it names back for one Pod. Whoever may create these objects can
+    # block GPUs, so grant that only to trusted controllers such as gpu-descheduler.
+    enabled: false
   # -- Number of scheduler replicas. Used only when `leaderElect` is true; otherwise one replica runs.
   replicas: 1
   podDisruptionBudget:

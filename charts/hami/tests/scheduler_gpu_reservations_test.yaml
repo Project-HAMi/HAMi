@@ -1,0 +1,53 @@
+suite: GPU reservations
+templates:
+  - scheduler/gpureservation-crd.yaml
+  - scheduler/clusterrole.yaml
+  - scheduler/deployment.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+tests:
+  - it: is off by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: scheduler/gpureservation-crd.yaml
+      - notContains:
+          path: spec.template.spec.containers[1].command
+          content: --gpu-reservations=true
+        template: scheduler/deployment.yaml
+
+  - it: installs the CRD, the rights and the flag together
+    set:
+      scheduler.gpuReservations.enabled: true
+    asserts:
+      - equal:
+          path: metadata.name
+          value: gpureservations.hami.io
+        template: scheduler/gpureservation-crd.yaml
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["hami.io"]
+            resources: ["gpureservations/status"]
+            verbs: ["patch"]
+        template: scheduler/clusterrole.yaml
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[1].command
+          content: --gpu-reservations=true
+        template: scheduler/deployment.yaml
+      - equal:
+          path: spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.devices.items.properties.memoryMiB.maximum
+          value: 16777216
+        template: scheduler/gpureservation-crd.yaml
+
+  - it: is refused where the API server drops the validation rules
+    capabilities:
+      majorVersion: 1
+      minorVersion: 24
+    set:
+      scheduler.gpuReservations.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: needs Kubernetes 1.25 or later
+        template: scheduler/gpureservation-crd.yaml
