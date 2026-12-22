@@ -991,8 +991,13 @@ func (m *mpsV3Manager) removeCDI(a mpsV3Allocation) error {
 	return os.Remove(m.cdiPath(a.Namespace))
 }
 func (m *mpsV3Manager) allocationEnvs(a mpsV3Allocation) map[string]string {
-	env := map[string]string{"NVIDIA_GPU_MEMORY_REQUEST": strconv.FormatInt(a.Memory, 10), "NVIDIA_GPU_MEMORY_LIMIT": strconv.FormatInt(a.Memory, 10), "CUDA_MPS_PIPE_DIRECTORY": mpsV3ContainerPipe}
-	return env
+	// REQUEST is pinned to 0, matching cgroup time-slicing, so the CDI hook
+	// does not accumulate dmem.min on ancestor cgroups.
+	return map[string]string{
+		nvidia.CgroupMemoryRequestEnv: "0",
+		nvidia.CgroupMemoryLimitEnv:   strconv.FormatInt(a.Memory, 10),
+		"CUDA_MPS_PIPE_DIRECTORY":     mpsV3ContainerPipe,
+	}
 }
 func (m *mpsV3Manager) cdiSpec(a mpsV3Allocation) ([]byte, error) {
 	env := m.allocationEnvs(a)
@@ -1343,8 +1348,8 @@ func (plugin *NvidiaDevicePlugin) startMPSV3() error {
 	}
 	major, _, _ := strings.Cut(driver, ".")
 	version, err := strconv.Atoi(major)
-	if err != nil || version != 620 {
-		return fmt.Errorf("mps-v3 requires NVIDIA driver branch r620, got %q", driver)
+	if err != nil || version < nvidia.CgroupMinDriverMajor {
+		return fmt.Errorf("mps-v3 requires NVIDIA driver branch r620 or newer, got %q", driver)
 	}
 	var config nvidia.MPSV3NodeConfig
 	if plugin.schedulerConfig.MPSV3 != nil {

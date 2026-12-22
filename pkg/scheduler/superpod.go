@@ -36,6 +36,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	schedulerpolicy "github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -334,6 +335,8 @@ type devicePodDemand struct {
 
 // countFittingPods estimates capacity arithmetically from device slots,
 // per-device memory/core headroom, and the node's remaining host resources.
+// Multi-GPU cgroup pods are counted only among cards that would receive the
+// same hard memory limit, matching NVIDIA Fit.
 func (s *Scheduler) countFittingPods(
 	node *NodeUsage,
 	pod *corev1.Pod,
@@ -360,8 +363,19 @@ func (s *Scheduler) countFittingPods(
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
-		var availableSlots int64
-		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
+		type capacityPool struct {
+			deviceCapacities []int64
+			availableSlots   int64
+		}
+		pools := map[string]*capacityPool{}
+		poolFor := func(key string) *capacityPool {
+			pool := pools[key]
+			if pool == nil {
+				pool = &capacityPool{deviceCapacities: make([]int64, 0, len(node.Devices.DeviceLists))}
+				pools[key] = pool
+			}
+			return pool
+		}
 		for _, ds := range node.Devices.DeviceLists {
 			if ds == nil || ds.Device == nil || !ds.Device.Health ||
 				ds.Device.DeviceVendor != deviceType ||
@@ -392,17 +406,34 @@ func (s *Scheduler) countFittingPods(
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
 			coresPerSlot := ceilDiv(demand.cores, demand.slots)
-			if coresPerSlot > 0 {
+			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
+			// MPS v3 still charges cores, so keep the core constraint there.
+			timeSlicing := usage.Mode == nvidia.CgroupMode && !nvidia.UsesMPSV3Compute(usage)
+			if coresPerSlot > 0 && !timeSlicing {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalcore-usage.Usedcores, 0)/coresPerSlot)
 			}
 			if deviceCapacity > 0 {
-				deviceCapacities = append(deviceCapacities, deviceCapacity)
+				// A multi-GPU cgroup container has one hard memory limit, so
+				// cards that would receive different limits cannot share a pod.
+				key := ""
+				if demand.minDevices > 1 && usage.Mode == nvidia.CgroupMode {
+					key = "cgroup:" + strconv.FormatInt(memoryPerSlot, 10)
+					if nvidia.UsesMPSV3Compute(usage) {
+						key += "/" + strconv.FormatInt(coresPerSlot, 10)
+					}
+				}
+				pool := poolFor(key)
+				pool.deviceCapacities = append(pool.deviceCapacities, deviceCapacity)
+				pool.availableSlots = saturatingAdd(pool.availableSlots, deviceCapacity)
 			}
-			availableSlots = saturatingAdd(availableSlots, deviceCapacity)
 		}
-		fittingPods = min(fittingPods, countPodsWithDistinctDevices(
-			deviceCapacities, availableSlots, demand.slots, demand.minDevices))
+		var typeFit int64
+		for _, pool := range pools {
+			typeFit = saturatingAdd(typeFit, countPodsWithDistinctDevices(
+				pool.deviceCapacities, pool.availableSlots, demand.slots, demand.minDevices))
+		}
+		fittingPods = min(fittingPods, typeFit)
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
 }

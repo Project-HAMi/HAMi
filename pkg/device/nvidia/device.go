@@ -66,7 +66,6 @@ const (
 	MigMode      = "mig"
 	HamiCoreMode = "hami-core"
 	MpsMode      = "mps"
-	MpsV3Mode    = "mps-v3"
 	// WholeGPUUsedCores is the cores percentage recorded in the
 	// vgpu-devices-allocated annotation when a container holds the entire GPU.
 	// Shared by the device plugin and the monitor as the "whole-GPU" marker.
@@ -145,11 +144,12 @@ type NvidiaConfig struct {
 
 // These configs can be specified for each node by using Nodeconfig.
 type NodeDefaultConfig struct {
-	MPSV3                     *MPSV3NodeConfig `yaml:"mpsv3,omitempty" json:"mpsv3,omitempty"`
-	DeviceSplitCount          *uint            `yaml:"deviceSplitCount" json:"devicesplitcount"`
-	DeviceMemoryScaling       *float64         `yaml:"deviceMemoryScaling" json:"devicememoryscaling"`
-	DeviceCoreScaling         *float64         `yaml:"deviceCoreScaling" json:"devicecorescaling"`
-	PreConfiguredDeviceMemory *int64           `yaml:"preConfiguredDeviceMemory" json:"preconfigureddevicememory"`
+	MPSV3                     *MPSV3NodeConfig  `yaml:"mpsv3,omitempty" json:"mpsv3,omitempty"`
+	Cgroup                    *CgroupNodeConfig `yaml:"cgroup,omitempty" json:"cgroup,omitempty"`
+	DeviceSplitCount          *uint             `yaml:"deviceSplitCount" json:"devicesplitcount"`
+	DeviceMemoryScaling       *float64          `yaml:"deviceMemoryScaling" json:"devicememoryscaling"`
+	DeviceCoreScaling         *float64          `yaml:"deviceCoreScaling" json:"devicecorescaling"`
+	PreConfiguredDeviceMemory *int64            `yaml:"preConfiguredDeviceMemory" json:"preconfigureddevicememory"`
 	// LogLevel is LIBCUDA_LOG_LEVEL value
 	LogLevel *LibCudaLogLevel `yaml:"libCudaLogLevel" json:"libcudaloglevel"`
 	// LimitDelivery is how containers get their limits: file (default) or env.
@@ -183,8 +183,10 @@ type NodeConfig struct {
 	Name string `json:"name"`
 	// NodeLabelSelector selects nodes by label when no entry names the node.
 	NodeLabelSelector *metav1.LabelSelector `json:"nodelabelselector,omitempty"`
-	// OperatingMode selects hami-core, mig, remote, or mps-v3. The device plugin
-	// mirrors remote mode onto the Lupine discovery label.
+	// OperatingMode selects hami-core, mig, remote, or cgroup. The device plugin
+	// mirrors remote mode onto the Lupine discovery label. cgroup has two
+	// configurations: time-slicing (no MPS, no core quota) and mps-v3 (MPS
+	// namespace caps). Neither configuration mounts libvgpu.
 	OperatingMode                string        `json:"operatingmode"`
 	Migstrategy                  string        `json:"migstrategy"`
 	FilterDevice                 *FilterDevice `json:"filterdevices"`
@@ -389,7 +391,8 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 	for idx := range nodedevices {
 		nodedevices[idx].DeviceVendor = dev.CommonWord()
 		d := nodedevices[idx]
-		if d.Mode == MpsV3Mode {
+		compute, _ := d.CustomInfo[CgroupComputeModeKey].(string)
+		if d.Mode == CgroupMode && compute == CgroupComputeMPSV3 {
 			mode, _ := d.CustomInfo[MPSV3ComputeModeKey].(string)
 			if mode != MPSV3NamespaceCap && mode != MPSV3ServerTimeslice {
 				d.Health = false
@@ -464,7 +467,7 @@ func (dev *NvidiaGPUDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		hasResource = true
 	}
 
-	if hasResource && requestsMPSV3(p.Annotations) {
+	if hasResource && requestsCgroupBackend(p.Annotations) {
 		if err := ValidateMPSV3Environment(ctr); err != nil {
 			return false, err
 		}
@@ -1018,18 +1021,21 @@ func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.Co
 	groups := make(map[limits][]*device.DeviceUsage)
 	var order []limits
 	for _, dev := range slices.Backward(devices) {
-		if dev.Mode != MpsV3Mode {
+		if dev.Mode != CgroupMode {
 			continue
 		}
-		cores, ok := mpsV3Fits(pod, dev, request.Nums, nil, request.Coresreq, allocated)
-		if !ok {
-			continue
+		key := limits{memory: request.Memreq}
+		if UsesMPSV3Compute(dev) {
+			cores, ok := mpsV3Fits(pod, dev, request.Nums, nil, request.Coresreq, allocated)
+			if !ok {
+				continue
+			}
+			set, err := mpsV3ExistingGPUSet(dev, allocated)
+			if err != nil {
+				continue
+			}
+			key.cores, key.set = cores, strings.Join(set, ",")
 		}
-		set, err := mpsV3ExistingGPUSet(dev, allocated)
-		if err != nil {
-			continue
-		}
-		key := limits{memory: request.Memreq, cores: cores, set: strings.Join(set, ",")}
 		if request.Memreq == 0 && request.MemPercentagereq != 101 {
 			key.memory = dev.Totalmem * request.MemPercentagereq / 100
 		}
@@ -1133,6 +1139,12 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			reason[common.CardMPSV3Incompatible]++
 			continue
 		}
+		// cgroup time-slicing has no core quota. Pods share the GPU through
+		// CUDA's own scheduler, so a gpucores request must not reserve or
+		// exhaust the card. The mps-v3 configuration keeps the core charge.
+		if dev.Mode == CgroupMode && !UsesMPSV3Compute(dev) {
+			coresreq = 0
+		}
 		klog.V(4).InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
 
 		memreq := int64(0)
@@ -1161,10 +1173,16 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		// A MIG slice is booked and charged its profile's capacity, not the raw request, so resolve
 		// the profile before the quota check and keep it on the tentative slice.
 		usedmem, usedcores := memreq, coresreq
-		if dev.Mode == MpsV3Mode && len(selected) > 0 {
+		// The cgroup backend applies one hard memory limit per container, and
+		// mps-v3 also applies one core share, so every selected GPU must match.
+		if dev.Mode == CgroupMode && len(selected) > 0 {
 			first := selected[0]
 			if first.Usedmem != usedmem || first.Usedcores != usedcores {
-				reason[common.CardMPSV3Incompatible]++
+				if UsesMPSV3Compute(dev) {
+					reason[common.CardMPSV3Incompatible]++
+				} else {
+					reason[common.CardCgroupMemoryMismatch]++
+				}
 				continue
 			}
 		}
@@ -1245,7 +1263,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				Usedmem:   usedmem,
 				Usedcores: usedcores,
 			}
-			if dev.Mode == MpsV3Mode {
+			if UsesMPSV3Compute(dev) {
 				gpuSet, err := mpsV3ExistingGPUSet(dev, allocated)
 				if err != nil {
 					if !needTopology {
@@ -1274,21 +1292,49 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 	}
 	if needTopology {
-		mpsCombinationFits := func(combo device.ContainerDevices) bool {
+		cgroupCombinationMismatch := func(combo device.ContainerDevices) string {
 			for i, chosen := range combo {
 				dev := byID[chosen.UUID]
-				if dev.Mode != MpsV3Mode {
+				if dev == nil || dev.Mode != CgroupMode {
 					continue
 				}
 				first := combo[0]
 				if first.Usedmem != chosen.Usedmem || first.Usedcores != chosen.Usedcores {
-					return false
+					if UsesMPSV3Compute(dev) {
+						return common.CardMPSV3Incompatible
+					}
+					return common.CardCgroupMemoryMismatch
+				}
+				if !UsesMPSV3Compute(dev) {
+					continue
 				}
 				if _, ok := mpsV3Fits(pod, dev, originReq, combo[:i], k.Coresreq, allocated); !ok {
-					return false
+					return common.CardMPSV3Incompatible
 				}
 			}
-			return true
+			return ""
+		}
+		cgroupCombinationFits := func(combo device.ContainerDevices) bool {
+			return cgroupCombinationMismatch(combo) == ""
+		}
+		recordTopologyComboFailure := func(combos []device.ContainerDevices) {
+			mismatch := ""
+			quotaFailed := false
+			for _, combo := range combos {
+				if why := cgroupCombinationMismatch(combo); why != "" {
+					mismatch = why
+					continue
+				}
+				if !fitQuotaForDevices(pod, combo, allocated, k.Type) {
+					quotaFailed = true
+				}
+			}
+			if mismatch != "" {
+				reason[mismatch]++
+			}
+			if quotaFailed || mismatch == "" {
+				reason[common.ResourceQuotaNotFit]++
+			}
 		}
 		if assertNuma(pod.GetAnnotations()) {
 			numaGroups := make(map[int]device.ContainerDevices)
@@ -1331,12 +1377,12 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				if len(combinations) > 0 {
 					var quotaFit []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
+						if cgroupCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							quotaFit = append(quotaFit, combo)
 						}
 					}
 					if len(quotaFit) == 0 {
-						reason[common.ResourceQuotaNotFit]++
+						recordTopologyComboFailure(combinations)
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
 					combination := computeBestCombination(nodeInfo, quotaFit, idle)
@@ -1356,7 +1402,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				candidates = map[string]device.ContainerDevices{k.Type: distinct}
 			}
 			if len(candidates[k.Type]) == int(originReq) {
-				if !mpsCombinationFits(candidates[k.Type]) || !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
+				if mismatch := cgroupCombinationMismatch(candidates[k.Type]); mismatch != "" {
+					reason[mismatch]++
+					return false, tmpDevs, common.GenReason(reason, len(devices))
+				}
+				if !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
 					reason[common.ResourceQuotaNotFit]++
 					return false, tmpDevs, common.GenReason(reason, len(devices))
 				}
@@ -1380,12 +1430,12 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 					combinations := generateCombinations(request, candidates)
 					var validCombinations []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
+						if cgroupCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							validCombinations = append(validCombinations, combo)
 						}
 					}
 					if len(validCombinations) == 0 {
-						reason[common.ResourceQuotaNotFit]++
+						recordTopologyComboFailure(combinations)
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
 					combination := computeBestCombination(nodeInfo, validCombinations, idle)

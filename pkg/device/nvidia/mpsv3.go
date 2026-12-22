@@ -42,8 +42,8 @@ const (
 // MPSV3RequestAnnotations are the annotations MPSV3Request reads.
 var MPSV3RequestAnnotations = []string{MPSV3ComputeModeAnnotation, MPSV3SMCountAnnotation, MPSV3SMShareableAnnotation, MPSV3SMMaxChunksAnnotation}
 
-func requestsMPSV3(annotations map[string]string) bool {
-	if MatchesOperatingMode(annotations[AllocateMode], MpsV3Mode) {
+func requestsCgroupBackend(annotations map[string]string) bool {
+	if MatchesOperatingMode(annotations[AllocateMode], CgroupMode) {
 		return true
 	}
 	for _, key := range MPSV3RequestAnnotations {
@@ -54,11 +54,30 @@ func requestsMPSV3(annotations map[string]string) bool {
 	return false
 }
 
+const (
+	mpsV3MemoryEnvPrefix = "NVIDIA_GPU_MEMORY_"
+	mpsV3CUDAEnvPrefix   = "CUDA_MPS_"
+)
+
+func reservedMPSV3EnvName(name string) bool {
+	return strings.HasPrefix(name, mpsV3MemoryEnvPrefix) || strings.HasPrefix(name, mpsV3CUDAEnvPrefix)
+}
+
 // ValidateMPSV3Environment rejects explicit overrides of the MPS and CDI hook settings.
+// envFrom prefixes that already start with a reserved name are rejected because
+// kubelet injects prefix+key after admission, which a ctr.Env-only check misses.
 func ValidateMPSV3Environment(ctr *corev1.Container) error {
+	if ctr == nil {
+		return nil
+	}
 	for _, env := range ctr.Env {
-		if strings.HasPrefix(env.Name, "NVIDIA_GPU_MEMORY_") || strings.HasPrefix(env.Name, "CUDA_MPS_") {
+		if reservedMPSV3EnvName(env.Name) {
 			return fmt.Errorf("container %q sets reserved MPS environment variable %s", ctr.Name, env.Name)
+		}
+	}
+	for _, source := range ctr.EnvFrom {
+		if reservedMPSV3EnvName(source.Prefix) {
+			return fmt.Errorf("container %q envFrom prefix %s can inject reserved MPS environment variables", ctr.Name, source.Prefix)
 		}
 	}
 	return nil
@@ -262,7 +281,7 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 	if err != nil {
 		return 0, false
 	}
-	if dev.Mode != MpsV3Mode {
+	if !UsesMPSV3Compute(dev) {
 		_, optedIn := pod.Annotations[MPSV3ComputeModeAnnotation]
 		return cores, sms == 0 && !optedIn
 	}

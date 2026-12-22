@@ -265,6 +265,7 @@ func TestMPSV3Lifecycle(t *testing.T) {
 			var spec cdspec.Spec
 			require.NoError(t, json.Unmarshal(data, &spec))
 			require.Contains(t, spec.Devices[0].ContainerEdits.Env, "NVIDIA_GPU_MEMORY_LIMIT=2048")
+			require.Contains(t, spec.Devices[0].ContainerEdits.Env, "NVIDIA_GPU_MEMORY_REQUEST=0")
 			require.NotContains(t, strings.Join(spec.Devices[0].ContainerEdits.Env, "\n"), "CUDA_MPS_SM_PARTITION=")
 			mounts := spec.Devices[0].ContainerEdits.Mounts
 			require.Len(t, mounts, 1)
@@ -807,10 +808,36 @@ func TestMPSV3AllocationValidation(t *testing.T) {
 	_, err = mpsV3AllocationFor(pod, ctr, device.ContainerDevices{cd("GPU-a", "NVIDIA", 1024, 25)})
 	require.ErrorContains(t, err, "reserved")
 }
+
+func TestMPSV3AllocationRejectsReservedEnvFrom(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod"}}
+	devs := device.ContainerDevices{cd("GPU-a", "NVIDIA", 1024, 25)}
+	for _, prefix := range []string{"NVIDIA_GPU_MEMORY_", "CUDA_MPS_"} {
+		prefixed := &corev1.Container{
+			Name: "main",
+			EnvFrom: []corev1.EnvFromSource{{
+				Prefix:       prefix,
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+			}},
+		}
+		_, err := mpsV3AllocationFor(pod, prefixed, devs)
+		require.ErrorContains(t, err, "reserved")
+	}
+
+	fromConfigMap := &corev1.Container{
+		Name: "main",
+		EnvFrom: []corev1.EnvFromSource{{
+			ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+		}},
+	}
+	_, err := mpsV3AllocationFor(pod, fromConfigMap, devs)
+	require.NoError(t, err)
+}
 func TestMPSV3Response(t *testing.T) {
 	m, _ := testMPSV3(t)
 	plugin := newTestPlugin(t)
-	plugin.operatingMode = nvidia.MpsV3Mode
+	plugin.operatingMode = nvidia.CgroupMode
+	plugin.cgroupCompute = nvidia.CgroupComputeMPSV3
 	plugin.mpsV3 = m
 	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
 	plugin.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
@@ -822,6 +849,7 @@ func TestMPSV3Response(t *testing.T) {
 	_, _, err := plugin.allocateMPSV3(context.Background(), pod, ctr, device.ContainerDevices{cd("GPU-a", "NVIDIA", 2048, 25)}, response)
 	require.NoError(t, err)
 	require.Equal(t, "2048", response.Envs["NVIDIA_GPU_MEMORY_LIMIT"])
+	require.Equal(t, "0", response.Envs["NVIDIA_GPU_MEMORY_REQUEST"])
 	require.Empty(t, response.Mounts)
 	require.Len(t, response.CdiDevices, 1)
 	require.True(t, strings.HasPrefix(response.CdiDevices[0].Name, "hami.io/mps-v3="))
@@ -837,7 +865,8 @@ func TestMPSV3Response(t *testing.T) {
 func TestMPSV3ResponseUnifiedMemoryCard(t *testing.T) {
 	m, _ := testMPSV3(t)
 	plugin := newTestPlugin(t)
-	plugin.operatingMode = nvidia.MpsV3Mode
+	plugin.operatingMode = nvidia.CgroupMode
+	plugin.cgroupCompute = nvidia.CgroupComputeMPSV3
 	plugin.mpsV3 = m
 	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
 	plugin.rm = &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
@@ -858,12 +887,14 @@ func TestMPSV3ResponseUnifiedMemoryCard(t *testing.T) {
 	_, _, err = plugin.allocateMPSV3(context.Background(), pod, ctr, device.ContainerDevices{cd("GPU-a", "NVIDIA", 2048, 25)}, response)
 	require.NoError(t, err)
 	require.Equal(t, "2048", response.Envs["NVIDIA_GPU_MEMORY_LIMIT"])
+	require.Equal(t, "0", response.Envs["NVIDIA_GPU_MEMORY_REQUEST"])
 }
 
 func TestAllocateMPSV3ExcludesHAMiCore(t *testing.T) {
 	setupInRequestDevices(t)
 	plugin := newTestPlugin(t)
-	plugin.operatingMode = nvidia.MpsV3Mode
+	plugin.operatingMode = nvidia.CgroupMode
+	plugin.cgroupCompute = nvidia.CgroupComputeMPSV3
 	plugin.mpsV3, _ = testMPSV3(t)
 	plugin.deviceListStrategies = mustStrategies(t, "cdi-cri")
 	*plugin.config.Flags.Plugin.DeviceIDStrategy = "uuid"
@@ -880,6 +911,7 @@ func TestAllocateMPSV3ExcludesHAMiCore(t *testing.T) {
 	require.Len(t, response.ContainerResponses, 1)
 	ctr := response.ContainerResponses[0]
 	require.Equal(t, "2048", ctr.Envs["NVIDIA_GPU_MEMORY_LIMIT"])
+	require.Equal(t, "0", ctr.Envs["NVIDIA_GPU_MEMORY_REQUEST"])
 	require.Len(t, ctr.CdiDevices, 2)
 	require.False(t, hasLdSoPreloadMount(ctr.Mounts))
 	require.Empty(t, ctr.Mounts)
@@ -1121,17 +1153,32 @@ func TestMPSV3NodeConfigOverride(t *testing.T) {
 	t.Setenv(util.NodeNameEnvName, "node1")
 	path := filepath.Join(t.TempDir(), "node.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"nodeconfig":[
-		{"name":"node1","operatingmode":"mps-v3","mpsv3":{"computeMode":"server-timeslice","timeslice":"long","timesliceYieldLevel":1}},
+		{"name":"node1","operatingmode":"cgroup","cgroup":{"computeMode":"mps-v3"},"mpsv3":{"computeMode":"server-timeslice","timeslice":"long","timesliceYieldLevel":1}},
 		{"name":"node1","mpsv3":{"computeMode":"namespace-cap"}}
 	]}`), 0600))
 	var config nvidia.NvidiaConfig
 	mode, err := readFromConfigFile(&config, path, nil)
 	require.NoError(t, err)
-	require.Equal(t, nvidia.MpsV3Mode, mode)
+	require.Equal(t, nvidia.CgroupMode, mode)
+	require.NotNil(t, config.Cgroup)
+	require.Equal(t, nvidia.CgroupComputeMPSV3, config.Cgroup.ComputeMode)
 	require.NotNil(t, config.MPSV3)
 	resolved, err := config.MPSV3.Resolve()
 	require.NoError(t, err)
 	require.Equal(t, nvidia.MPSV3NodeConfig{ComputeMode: nvidia.MPSV3NamespaceCap}, resolved)
+}
+
+func TestUnknownOperatingMode(t *testing.T) {
+	for _, mode := range []string{"mps-v3", "quota"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(util.NodeNameEnvName, "node1")
+			path := filepath.Join(t.TempDir(), "node.json")
+			require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(`{"nodeconfig":[{"name":"node1","operatingmode":%q}]}`, mode)), 0600))
+			var config nvidia.NvidiaConfig
+			_, err := readFromConfigFile(&config, path, nil)
+			require.ErrorContains(t, err, fmt.Sprintf("unknown operatingmode %q", mode))
+		})
+	}
 }
 
 func TestMPSV3BorrowingAndBindingDrift(t *testing.T) {

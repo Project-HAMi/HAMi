@@ -1202,7 +1202,7 @@ func TestRegisterMPSV3SchedulingMetadata(t *testing.T) {
 			manager.allocations[a.Namespace] = a
 			require.NoError(t, manager.save())
 			plugin := &NvidiaDevicePlugin{
-				operatingMode: nvidia.MpsV3Mode, mpsV3: manager,
+				operatingMode: nvidia.CgroupMode, cgroupCompute: nvidia.CgroupComputeMPSV3, mpsV3: manager,
 				rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
 					return rm.Devices{"GPU-a": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-a", Health: "Healthy"}}}
 				}},
@@ -1216,6 +1216,8 @@ func TestRegisterMPSV3SchedulingMetadata(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, decoded, 1)
 			require.True(t, decoded[0].Health)
+			require.Equal(t, nvidia.CgroupMode, decoded[0].Mode)
+			require.Equal(t, nvidia.CgroupComputeMPSV3, decoded[0].CustomInfo[nvidia.CgroupComputeModeKey])
 			require.Equal(t, mode, decoded[0].CustomInfo[nvidia.MPSV3ComputeModeKey])
 			geometry, err := nvidia.MPSV3DeviceGeometry(decoded[0].CustomInfo)
 			require.NoError(t, err)
