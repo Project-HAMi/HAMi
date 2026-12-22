@@ -1441,6 +1441,28 @@ func TestMetaxSDevices_Fit(t *testing.T) {
 			wantDevIDs: []string{},
 			wantReason: "1/1 CardTimeSlicingExhausted",
 		},
+		{
+			name: "used card of another qos policy is a qos mismatch",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-qos", Index: 0, Used: 1, Count: 100, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true, CustomInfo: map[string]any{"QosPolicy": BestEffort},
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				MetaxSGPUQosPolicy: FixedShare,
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardQosPolicyMismatch",
+		},
 	}
 
 	for _, test := range tests {
