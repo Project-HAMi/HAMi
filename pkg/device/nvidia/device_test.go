@@ -1770,6 +1770,11 @@ func TestAssertNuma(t *testing.T) {
 func TestCheckHealth(t *testing.T) {
 	config := NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}
 
+	// InitNvidiaDevice sets the shared annotation maps only on its first call.
+	// Make that call before swapping util.HandshakeAnnos, or the nvidia key
+	// goes into the copy below and is lost when the test restores the map.
+	InitNvidiaDevice(config)
+
 	oldHandshakeAnnos := util.HandshakeAnnos
 	defer func() { util.HandshakeAnnos = oldHandshakeAnnos }()
 

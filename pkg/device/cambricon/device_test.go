@@ -688,9 +688,11 @@ func Test_PatchAnnotations(t *testing.T) {
 	// InitMLUDevice sets the allocation annotation names this test expects.
 	// Call it here too, so the test passes when run alone or shuffled.
 	InitMLUDevice(CambriconConfig{
+		ResourceCountName:  "cambricon.com/mlu",
 		ResourceMemoryName: "cambricon.com/mlu.smlu.vmemory",
 		ResourceCoreName:   "cambricon.com/mlu.smlu.vcore",
 	})
+	t.Cleanup(resetResourceNames)
 	tests := []struct {
 		name string
 		args struct {
