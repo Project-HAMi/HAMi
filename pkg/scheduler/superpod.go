@@ -109,7 +109,7 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 				nodeName = podInfo.NodeID
 			}
 		}
-		if nodeName == "" {
+		if nodeName == "" && !s.reservationReleased(p) {
 			nodeName = p.Annotations[util.AssignedNodeAnnotations]
 		}
 		if nodeName == "" {
@@ -1082,7 +1082,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 			if cached {
 				nodeName = podInfo.NodeID
 			}
-			if nodeName == "" && pod.Annotations != nil {
+			if nodeName == "" && pod.Annotations != nil && !s.reservationReleased(pod) {
 				nodeName = pod.Annotations[util.AssignedNodeAnnotations]
 			}
 			if nodeName == "" {
