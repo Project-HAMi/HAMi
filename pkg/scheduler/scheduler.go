@@ -405,10 +405,9 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	// RefitNumaAllocation reads the release flag, devices, and quota as one
-	// accounting snapshot. Keep the normal update and the one-time init-usage
-	// transition in the same critical section so a refit cannot commit from a
-	// stale pre-release snapshot after this handler records steady-state usage.
+	// RefitNumaAllocation reads devices and quota as one accounting snapshot.
+	// Serialize pod updates with refits so a refit cannot observe or commit
+	// from a stale snapshot.
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
 
@@ -443,10 +442,7 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	_, current := s.syncAllocationLocked(oldObj, newPod, pi)
-	if !current {
-		return
-	}
+	s.syncAllocationLocked(oldObj, newPod)
 }
 
 // filterWriteSettle is how long the replica that ran a Filter skips updates
@@ -544,16 +540,13 @@ func allocationRewritten(oldPod, newPod *corev1.Pod) bool {
 //
 // The replica that did the refit has already updated its cache. Updates that
 // still show the old devices are older than the refit, so for up to a minute
-// they are skipped, also for the init release.
-//
-// It returns the decoded allocation (nil if not needed), and false if the
-// update must be skipped. Callers hold allocLock.
-func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *device.PodInfo) (device.PodDevices, bool) {
+// they are skipped. Callers hold allocLock.
+func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod) {
 	oldPod, _ := oldObj.(*corev1.Pod)
 	rewritten := oldPod != nil && allocationRewritten(oldPod, newPod)
 	write, pending := s.refitWrites[newPod.UID]
 	if !rewritten && !pending {
-		return nil, true
+		return
 	}
 
 	rawDevices, err := device.DecodePodDevices(device.SupportDevices, newPod.Annotations)
@@ -565,7 +558,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 			}
 			klog.ErrorS(err, "failed to decode updated pod devices, keeping the cached allocation", "pod", klog.KObj(newPod))
 		}
-		return nil, false
+		return
 	}
 	if pending {
 		if write.predates(rawDevices) {
@@ -573,7 +566,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 			// still shows the old devices after a minute means another
 			// replica moved the container back, so follow it.
 			if time.Since(write.at) < refitWriteSettle {
-				return nil, false
+				return
 			}
 			rewritten = true
 		}
@@ -583,7 +576,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 	// after comparing with it.
 	device.AlignLegacyInitSlots(newPod, rawDevices)
 	if !rewritten {
-		return rawDevices, true
+		return
 	}
 
 	effective := device.CollapseInitContainerUsage(newPod, rawDevices)
@@ -595,7 +588,6 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 			"newDevices", effective,
 		)
 	}
-	return rawDevices, true
 }
 
 // observeAllocateResult counts the device plugin result once, when bind-phase leaves allocating.

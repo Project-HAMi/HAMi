@@ -679,7 +679,7 @@ func TestFilterSuperpodPodLimit(t *testing.T) {
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
 }
 
-func TestSuperpodReleasedInitReservation(t *testing.T) {
+func TestSuperpodRetainsInitReservation(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	for _, tc := range []struct {
 		name, total string

@@ -454,7 +454,7 @@ func (cc ClusterManagerCollector) collectQuotaMetrics(ch chan<- prometheus.Metri
 func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, deviceMetaByUUID map[string]deviceMeta, legacy bool) {
 	// PodManager only ever stores the pod's collapsed device usage, a single
 	// entry per device type, so there is no per-container breakdown to label
-	// with. See device.CollapseInitContainerUsage and SteadyStateDeviceUsage.
+	// with. See device.CollapseInitContainerUsage.
 	ctrvGPUdeviceAllocatedMemoryDesc := prometheus.NewDesc(
 		"hami_vgpu_memory_allocated_bytes",
 		"vGPU memory allocated from a pod",

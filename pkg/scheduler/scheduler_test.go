@@ -2764,8 +2764,8 @@ func Test_onUpdatePod_KeepsInitContainerPeak(t *testing.T) {
 	// Effective = max(20,10)=20Gi mem, max(10,5)=10 cores.
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			UID:       "shrink-uid",
-			Name:      "test-shrink",
+			UID:       "keep-init-peak-uid",
+			Name:      "test-keep-init-peak",
 			Namespace: "default",
 			Annotations: map[string]string{
 				util.AssignedNodeAnnotations: "node1",

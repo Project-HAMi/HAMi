@@ -300,13 +300,13 @@ func TestCollapseInitContainerUsage_SidecarAddsToAppSum(t *testing.T) {
 	assert.DeepEqual(t, expected, CollapseInitContainerUsage(pod, raw))
 }
 
-// Design case "shrink restored": sidecar 2000 + init 20000 + app 10000.
+// Design case: sidecar 2000 + init 20000 + app 10000.
 // The sidecar must be declared BEFORE the regular init for the design
 // numbers to hold — only then do the two overlap:
-// collapse = max(2000+20000, 2000+10000) = 22000, steady state = 12000.
+// collapse = max(2000+20000, 2000+10000) = 22000.
 // The reverse declaration order is pinned by
 // TestCollapseInitContainerUsage_LateSidecarDoesNotInflatePeak.
-func TestCollapseAndSteadyState_SidecarWithInitAndApp(t *testing.T) {
+func TestCollapseInitContainerUsage_SidecarWithInitAndApp(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
 	pod := makePodWithSidecars("test", []*corev1.ContainerRestartPolicy{&always, nil}, 1)
 	raw := PodDevices{
@@ -343,7 +343,7 @@ func TestCollapseInitContainerUsage_NilRestartPolicyUnchanged(t *testing.T) {
 }
 
 // All init containers are sidecars: init_peak = 0, so
-// effective = sidecar_sum + max(0, app_sum), and the steady state equals it.
+// effective = sidecar_sum + max(0, app_sum).
 func TestCollapseInitContainerUsage_AllSidecars(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
 	pod := makePodWithSidecars("test", []*corev1.ContainerRestartPolicy{&always, &always}, 1)
@@ -431,7 +431,7 @@ func TestCollapseInitContainerUsage_SidecarThenRegularOverlap(t *testing.T) {
 // Interleaved order exercises the per-step running sum: the second regular
 // init overlaps only with the sidecar declared before it.
 // Peak walks 5000 → max(5000, 3000) → max(5000, 3000+4000) = 7000;
-// steady state = 3000 + 1000 = 4000; effective = 7000.
+// effective = 7000.
 // The order-blind formula charged 3000 + max(5000, 1000) = 8000.
 func TestCollapseInitContainerUsage_InterleavedRunningSum(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
@@ -455,7 +455,7 @@ func TestCollapseInitContainerUsage_InterleavedRunningSum(t *testing.T) {
 // The design case's containers in the OLD declaration order: with the
 // regular init first, the late sidecar must not inflate the init-phase
 // peak. Collapse = max(20000, 2000+10000) = 20000 (was 22000 under the
-// order-blind formula), and the shrink target keeps the sidecar's share.
+// order-blind formula).
 func TestCollapseInitContainerUsage_LateSidecarDoesNotInflatePeak(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
 	pod := makePodWithSidecars("test", []*corev1.ContainerRestartPolicy{nil, &always}, 1)

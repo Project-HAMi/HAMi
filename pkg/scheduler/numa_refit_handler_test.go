@@ -1853,9 +1853,9 @@ func TestRefitWritePredates(t *testing.T) {
 }
 
 // legacyRefitFixture tracks a pod whose annotation predates init container
-// slots: one completed init and two apps reserving 5000 MiB each, on GPU-b and
-// GPU-a. The cache holds the steady state rebuilt from the annotation, as the
-// informer paths build it.
+// slots: one init and two apps reserving 5000 MiB each, on GPU-b and
+// GPU-a. The cache holds the collapsed usage rebuilt from the annotation, as
+// the informer paths build it.
 func legacyRefitFixture(t *testing.T, gpuBDevmem int64) (*Scheduler, *corev1.Pod) {
 	t.Helper()
 	reserved := device.PodSingleDevice{
@@ -1884,8 +1884,8 @@ func legacyRefitRequest() device.NumaRefitRequest {
 }
 
 // A refit of a pod whose annotation predates init container slots keeps the
-// app reservations after the init release, and a stale update still finds the
-// refit by the position it recorded.
+// app reservations, and a stale update still finds the refit by the position
+// it recorded.
 func TestRefitNumaAllocationLegacyInitLayout(t *testing.T) {
 	s, pod := legacyRefitFixture(t, 40000)
 	patch, _ := stubRefitPatch(t, nil)

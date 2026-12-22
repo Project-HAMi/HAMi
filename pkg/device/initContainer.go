@@ -144,8 +144,8 @@ func CollapseInitContainerUsage(pod *corev1.Pod, raw PodDevices) PodDevices {
 		for uuid, s := range states {
 			cores := max(s.peak.cores, s.sc.cores+s.app.cores)
 			if coresAreMasks {
-				// Different phases can select different core IDs. Reserve all
-				// of them until init completion releases the init-only cores.
+				// Different phases can select different core IDs. Reserve the
+				// union of all core IDs used across init and app phases.
 				cores = s.coreMask
 			}
 			containerDevs = append(containerDevs, ContainerDevice{
