@@ -299,7 +299,10 @@ func TestFitChecksQuotaAgainstThePlannedMigProfile(t *testing.T) {
 		MemoryFactor: 1,
 	})
 	device.DevicesMap = map[string]device.Devices{NvidiaGPUDevice: dev}
-	device.NewQuotaManager().AddQuota(&corev1.ResourceQuota{
+	qm := device.NewQuotaManager()
+	qm.Reset()
+	t.Cleanup(qm.Reset)
+	qm.AddQuota(&corev1.ResourceQuota{
 		ObjectMeta: metav1.ObjectMeta{Name: "mig-quota", Namespace: "mig-quota"},
 		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
 			corev1.ResourceName("limits.nvidia.com/gpumem"): resource.MustParse("10000"),

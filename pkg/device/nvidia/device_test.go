@@ -1491,7 +1491,11 @@ func TestFitQuota(t *testing.T) {
 	device.DevicesMap = make(map[string]device.Devices)
 	device.DevicesMap[NvidiaGPUDevice] = dev
 
+	// The quota manager is shared by the whole package. Leave it empty, or
+	// later Fit calls in the default namespace hit this 2048 MiB quota.
 	qm := device.NewQuotaManager()
+	qm.Reset()
+	t.Cleanup(qm.Reset)
 	qm.AddQuota(&corev1.ResourceQuota{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",

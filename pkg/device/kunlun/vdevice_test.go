@@ -154,6 +154,13 @@ func Test_MutateAdmission(t *testing.T) {
 }
 
 func Test_KunlunVDevices_CheckHealth(t *testing.T) {
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"node-absent", "node-present"} {
+		device.ForgetRegisteredDevices(XPUDevice, name)
+		t.Cleanup(func() { device.ForgetRegisteredDevices(XPUDevice, name) })
+	}
 	InitKunlunVDevice(testVConfig())
 	dev := &KunlunVDevices{}
 

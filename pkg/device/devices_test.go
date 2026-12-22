@@ -999,6 +999,13 @@ func Test_CheckHealth(t *testing.T) {
 		resourceName = "huawei.com/Ascend910"
 		registerKey  = "hami.io/node-register-Ascend910"
 	)
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"absent", "cached", "flapping", "stale-handshake"} {
+		ForgetRegisteredDevices(devType, name)
+		t.Cleanup(func() { ForgetRegisteredDevices(devType, name) })
+	}
 
 	node := func(name string, allocatable int64, registerAnno string) *corev1.Node {
 		n := &corev1.Node{

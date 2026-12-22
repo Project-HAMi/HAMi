@@ -1123,6 +1123,11 @@ func Test_register_RegistersTecoriginNode(t *testing.T) {
 	device.DevicesMap = map[string]device.Devices{
 		tecorigin.TecoDevice: tecorigin.InitTecoDevice(tecorigin.TecoConfig{ResourceCountName: "tecorigin.com/gpucore"}),
 	}
+	// register() only adds a node whose register annotation it has not seen,
+	// and that cache lives for the whole process. Forget the node before and
+	// after, or a second run (go test -count=2) skips it.
+	device.ForgetRegisteredDevices(tecorigin.TecoDevice, "teco-register-node")
+	t.Cleanup(func() { device.ForgetRegisteredDevices(tecorigin.TecoDevice, "teco-register-node") })
 
 	client.KubeClient = fake.NewClientset()
 	s := NewScheduler()
