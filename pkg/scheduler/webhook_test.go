@@ -2411,6 +2411,131 @@ func TestPrivilegedContainerName(t *testing.T) {
 	}
 }
 
+func TestSysAdminContainerName(t *testing.T) {
+	caps := func(add ...corev1.Capability) *corev1.SecurityContext {
+		return &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: add}}
+	}
+	testCases := []struct {
+		name     string
+		pod      *corev1.Pod
+		wantName string
+		wantOK   bool
+	}{
+		{
+			name: "SYS_ADMIN on a regular container is found",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "app-a"},
+				{Name: "app-admin", SecurityContext: caps("SYS_ADMIN")},
+			}}},
+			wantName: "app-admin",
+			wantOK:   true,
+		},
+		{
+			name: "SYS_ADMIN on an init container is found",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init-admin", SecurityContext: caps("SYS_ADMIN")}},
+				Containers:     []corev1.Container{{Name: "app"}},
+			}},
+			wantName: "init-admin",
+			wantOK:   true,
+		},
+		{
+			name: "CAP_ prefix and lower case are found",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "app", SecurityContext: caps("NET_ADMIN", "cap_sys_admin")},
+			}}},
+			wantName: "app",
+			wantOK:   true,
+		},
+		{
+			name: "ALL includes SYS_ADMIN",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "app", SecurityContext: caps("ALL")},
+			}}},
+			wantName: "app",
+			wantOK:   true,
+		},
+		{
+			name: "other capabilities are ignored",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "app", SecurityContext: caps("NET_ADMIN", "SYS_PTRACE")},
+			}}},
+			wantOK: false,
+		},
+		{
+			name: "dropping SYS_ADMIN is ignored",
+			pod: &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "app", SecurityContext: &corev1.SecurityContext{Capabilities: &corev1.Capabilities{
+					Drop: []corev1.Capability{"SYS_ADMIN"},
+				}}},
+			}}},
+			wantOK: false,
+		},
+		{
+			name:   "no security context",
+			pod:    &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}},
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotName, gotOK := sysAdminContainerName(tc.pod)
+			if gotOK != tc.wantOK {
+				t.Fatalf("sysAdminContainerName() ok = %v, want %v", gotOK, tc.wantOK)
+			}
+			if gotName != tc.wantName {
+				t.Errorf("sysAdminContainerName() name = %q, want %q", gotName, tc.wantName)
+			}
+		})
+	}
+}
+
+// SYS_ADMIN lets a container unmount the read-only files that enforce its
+// device limits, so a pod using an isolated device may not add it.
+func TestWebhookDeniesSysAdminContainer(t *testing.T) {
+	oldName, oldForce := config.SchedulerName, config.ForceOverwriteDefaultScheduler
+	t.Cleanup(func() { config.SchedulerName, config.ForceOverwriteDefaultScheduler = oldName, oldForce })
+	config.SchedulerName = "hami-scheduler"
+	config.ForceOverwriteDefaultScheduler = true
+	if err := initTestDevices(t, &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	newPod := func(count string, add ...corev1.Capability) *corev1.Pod {
+		limits := corev1.ResourceList{"hami.io/gpu": resource.MustParse(count)}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "sys-admin", Namespace: "sys-admin-test"},
+			Spec: corev1.PodSpec{
+				SchedulerName: corev1.DefaultSchedulerName,
+				Containers: []corev1.Container{{
+					Name:            "main",
+					Resources:       corev1.ResourceRequirements{Limits: limits},
+					SecurityContext: &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: add}},
+				}},
+			},
+		}
+	}
+
+	resp := admitPod(t, newPod("1", "SYS_ADMIN"))
+	if resp.Allowed {
+		t.Fatal("pod adding SYS_ADMIN to a GPU container was admitted")
+	}
+	if got, want := resp.Result.Message, "container main adds capability SYS_ADMIN"; got != want {
+		t.Errorf("denial message = %q, want %q", got, want)
+	}
+	if resp := admitPod(t, newPod("1", "NET_ADMIN")); !resp.Allowed {
+		t.Errorf("pod adding NET_ADMIN to a GPU container was denied: %v", resp.Result)
+	}
+	if resp := admitPod(t, newPod("0", "SYS_ADMIN")); !resp.Allowed {
+		t.Errorf("pod adding SYS_ADMIN and asking for zero GPUs was denied: %v", resp.Result)
+	}
+}
+
 // Unrelated annotations, including other hami.io keys the scheduler does not
 // own, must still be admitted.
 func TestUnrelatedAnnotationsStillAdmitted(t *testing.T) {

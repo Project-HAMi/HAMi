@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -177,6 +178,13 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 		klog.Warningf(template+" - Denying admission as container %s is privileged", pod.Namespace, pod.Name, pod.UID, privilegedName)
 		tracing.SetError(span, fmt.Sprintf("container %s is privileged", privilegedName))
 		return admission.Denied(fmt.Sprintf("container %s is privileged", privilegedName))
+	}
+	// SYS_ADMIN can unmount the read-only files that enforce device limits.
+	if sysAdminName, ok := sysAdminContainerName(pod); ok && isolated {
+		msg := fmt.Sprintf("container %s adds capability SYS_ADMIN", sysAdminName)
+		klog.Warningf(template+" - Denying admission: %s", pod.Namespace, pod.Name, pod.UID, msg)
+		tracing.SetError(span, msg)
+		return admission.Denied(msg)
 	}
 
 	if !hasResource {
@@ -396,17 +404,40 @@ func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) 
 }
 
 func privilegedContainerName(pod *corev1.Pod) (string, bool) {
+	return firstContainerName(pod, isPrivilegedContainer)
+}
+
+func sysAdminContainerName(pod *corev1.Pod) (string, bool) {
+	return firstContainerName(pod, addsSysAdmin)
+}
+
+func firstContainerName(pod *corev1.Pod, match func(*corev1.Container) bool) (string, bool) {
 	for i := range pod.Spec.InitContainers {
-		if isPrivilegedContainer(&pod.Spec.InitContainers[i]) {
+		if match(&pod.Spec.InitContainers[i]) {
 			return pod.Spec.InitContainers[i].Name, true
 		}
 	}
 	for i := range pod.Spec.Containers {
-		if isPrivilegedContainer(&pod.Spec.Containers[i]) {
+		if match(&pod.Spec.Containers[i]) {
 			return pod.Spec.Containers[i].Name, true
 		}
 	}
 	return "", false
+}
+
+// addsSysAdmin reports whether the container adds SYS_ADMIN, directly or
+// through ALL. Runtimes ignore case, and CRI-O also accepts the CAP_ prefix.
+func addsSysAdmin(ctr *corev1.Container) bool {
+	if ctr.SecurityContext == nil || ctr.SecurityContext.Capabilities == nil {
+		return false
+	}
+	for _, c := range ctr.SecurityContext.Capabilities.Add {
+		switch strings.TrimPrefix(strings.ToUpper(string(c)), "CAP_") {
+		case "SYS_ADMIN", "ALL":
+			return true
+		}
+	}
+	return false
 }
 
 func isPrivilegedContainer(ctr *corev1.Container) bool {
