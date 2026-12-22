@@ -795,8 +795,11 @@ func (s *Scheduler) onDelPod(obj any) {
 	s.clearFilterFailure(pod)
 	// A pending gang sibling may never have entered podManager. Reconcile
 	// that case before taking allocLock, and skip the lock entirely when the
-	// deleted Pod is not a hard gang.
+	// deleted Pod is not a hard gang. Still drop the reservation-release
+	// marker: removePodAllocation is the usual place, but that path is
+	// skipped for untracked pods.
 	if _, tracked := s.podManager.GetPod(pod); !tracked {
+		s.forgetReleasedReservation(pod.UID)
 		if _, _, hard := topologyHardGangLease(pod); hard {
 			s.allocLock.Lock()
 			s.reconcileTopologyGangLease(pod)
