@@ -252,3 +252,38 @@ func TestReleaseNodeLockAfterLostPatchResponse(t *testing.T) {
 		t.Errorf("lock %q still present after the pod that wrote %q released it", got, written)
 	}
 }
+
+func TestLockNodeDoesNotReleaseConcurrentSameSecondLock(t *testing.T) {
+	cs, cached := newLockTestClient(t, nil)
+	other := time.Now().Format(time.RFC3339)
+	raced := false
+	cs.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if raced {
+			return false, nil, nil
+		}
+		raced = true
+		seen, err := trackedNode(cs, "mlu-node")
+		if err != nil {
+			return true, nil, err
+		}
+		locked := seen.DeepCopy()
+		locked.Annotations = map[string]string{DsmluLockTime: other}
+		locked.ResourceVersion = "2"
+		if err := cs.Tracker().Update(nodesResource, locked, ""); err != nil {
+			return true, nil, err
+		}
+		return true, seen, nil
+	})
+
+	dev := &CambriconDevices{}
+	b := mluPodNamed("b")
+	if err := dev.LockNode(cached, b); err == nil {
+		t.Fatal("LockNode() succeeded although another scheduler took the lock")
+	}
+	if err := dev.ReleaseNodeLock(cached, b); err != nil {
+		t.Fatalf("ReleaseNodeLock() unexpected error: %v", err)
+	}
+	if got, _ := liveLock(t, cs); got != other {
+		t.Errorf("lock = %q, want the concurrent lock %q", got, other)
+	}
+}
