@@ -229,6 +229,7 @@ func TestMIGRecoveryRestoresPersistedHAMiInstanceByDefault(t *testing.T) {
 	require.NoError(t, manager.RestoreAllocations(1, nil, nil, owned, false))
 	key := allocationKey(0, "1g.5gb", placement)
 	require.Equal(t, migInstanceIdle, manager.byAllocation[key].State)
+	require.Equal(t, "1g.5gb", manager.byAllocation[key].Profile)
 
 	result, err := manager.EnsureAllocation(0, "1g.5gb", placement)
 	require.NoError(t, err)
