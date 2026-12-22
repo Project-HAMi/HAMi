@@ -2018,8 +2018,11 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
 
-	if pi, ok := s.podManager.TakeAndDeletePod(pod); ok {
-		s.quotaManager.RmUsage(pod, pi.Devices)
+	prevPI, hadPrev := s.podManager.TakeAndDeletePod(pod)
+	prevRefit, hadPrevRefit := s.refitWrites[pod.UID]
+	prevFilter, hadPrevFilter := s.filterWrites[pod.UID]
+	if hadPrev {
+		s.quotaManager.RmUsage(pod, prevPI.Devices)
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
 	}
@@ -2117,6 +2120,18 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 				s.quotaManager.RmUsage(pod, effectiveDevices)
 			}
 			s.podManager.DelPod(pod)
+			if apierrors.IsConflict(err) && hadPrev {
+				if s.podManager.AddPodWithRawDevices(prevPI.Pod, prevPI.NodeID, prevPI.Devices, prevPI.RawDevices) {
+					s.quotaManager.AddUsage(prevPI.Pod, prevPI.Devices)
+				}
+				s.podManager.SetTraceparent(prevPI.Pod, prevPI.Traceparent)
+				if hadPrevRefit {
+					s.refitWrites[pod.UID] = prevRefit
+				}
+				if hadPrevFilter {
+					s.filterWrites[pod.UID] = prevFilter
+				}
+			}
 			if hasRGPU {
 				rgpu.ReleaseReservation(pod)
 			}

@@ -18,12 +18,16 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -535,5 +539,84 @@ func TestFilterDeletesStaleMigAnnotationWhenListerLags(t *testing.T) {
 	}
 	if _, exists := live.Annotations[nvidia.MigAllocationsAnnotation]; exists {
 		t.Fatalf("stale %s remained on API pod when lister lagged: %q", nvidia.MigAllocationsAnnotation, live.Annotations[nvidia.MigAllocationsAnnotation])
+	}
+}
+
+func TestFilterRestoresPreviousReservationOnConflict(t *testing.T) {
+	if err := initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
+		ResourceCoreName: "nvidia.com/gpucores", DefaultGPUNum: 1,
+	}}); err != nil {
+		t.Fatalf("initTestDevices() failed: %v", err)
+	}
+
+	s := NewScheduler()
+	s.quotaManager = &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}
+	kubeClient := fake.NewClientset()
+	kubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, apierrors.NewConflict(corev1.Resource("pods"), action.(k8stesting.PatchAction).GetName(), fmt.Errorf("object has been modified"))
+	})
+	oldClient := client.KubeClient
+	client.KubeClient = kubeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+	s.kubeClient = kubeClient
+
+	s.addNode("node-mig", &device.NodeInfo{
+		ID:   "node-mig",
+		Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-mig"}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {{
+			ID: "GPU-mig", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+			MIGProfiles: []device.MigProfile{{Name: "1g.5gb", MemoryMB: 5120, Core: 14, Placements: []device.MigPlacement{{Start: 6, Size: 1}}}},
+		}}},
+	})
+	s.addNode("node-core", &device.NodeInfo{
+		ID:   "node-core",
+		Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-core"}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {{
+			ID: "GPU-core", Count: 10, Devmem: 40960, Devcore: 100, Mode: nvidia.HamiCoreMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+		}}},
+	})
+
+	prevPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "conflict-pod", Name: "conflict-pod", Namespace: "default", ResourceVersion: "10",
+			Annotations: map[string]string{
+				nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-mig","profile":"1g.5gb","placement":{"start":6,"size":1}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	prevDevices := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-mig", Type: nvidia.NvidiaGPUDevice, Usedmem: 5120, Usedcores: 14}}}}
+	s.podManager.AddPodWithRawDevices(prevPod, "node-mig", prevDevices, prevDevices)
+	s.quotaManager.AddUsage(prevPod, prevDevices)
+	s.recordFilterWrite(prevPod.UID, map[string]string{util.AssignedNodeAnnotations: "node-mig"})
+	s.podLister = newTestPodLister(t, prevPod)
+	seedPods(t, s, prevPod)
+
+	nodeNames := []string{"node-core"}
+	_, err := s.Filter(extenderv1.ExtenderArgs{Pod: prevPod, NodeNames: &nodeNames})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("Filter() err = %v, want conflict", err)
+	}
+
+	pi, ok := s.podManager.GetPod(prevPod)
+	if !ok {
+		t.Fatalf("previous reservation was dropped after conflict")
+	}
+	if pi.NodeID != "node-mig" {
+		t.Fatalf("restored NodeID = %q, want node-mig", pi.NodeID)
+	}
+	if _, hasFilterWrite := s.filterWrites[prevPod.UID]; !hasFilterWrite {
+		t.Fatalf("previous filterWrite record was dropped after conflict")
+	}
+	quota := s.quotaManager.GetResourceQuota()["default"]
+	if quota == nil || (*quota)["nvidia.com/gpumem"] == nil || (*quota)["nvidia.com/gpumem"].Used != 5120 {
+		t.Fatalf("expected restored quota usage 5120, got %+v", quota)
 	}
 }
