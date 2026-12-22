@@ -220,3 +220,40 @@ func TestUpdateSchedulerLabelKeepsOldLeaderUntilReady(t *testing.T) {
 		require.Equal(t, want, got.Labels[util.HAMiRoleLabel], name)
 	}
 }
+
+// With leaderElect false every pod treats itself as leader. A pod that is
+// shutting down keeps running during its preStop sleep and must not take the
+// leader label back from its replacement.
+func TestUpdateSchedulerLabelSkipsTerminatingPod(t *testing.T) {
+	const ns = "hami-system"
+	t.Setenv("POD_NAMESPACE", ns)
+	t.Setenv("POD_NAME", "old")
+	pod := func(name, role string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{
+				util.HAMiComponentLabel:      util.HAMiComponentScheduler,
+				"app.kubernetes.io/instance": "hami",
+				util.HAMiRoleLabel:           role,
+			}},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		}
+	}
+	oldPod, newPod := pod("old", util.HAMiRoleLabelValueFollower), pod("new", util.HAMiRoleLabelValueLeader)
+	now := metav1.Now()
+	oldPod.DeletionTimestamp = &now
+	fakeClient := fake.NewClientset(oldPod, newPod)
+	var patched []string
+	fakeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patch, ok := action.(k8stesting.PatchAction)
+		require.True(t, ok)
+		patched = append(patched, patch.GetName())
+		return false, nil, nil
+	})
+	origClient := client.KubeClient
+	client.KubeClient = fakeClient
+	t.Cleanup(func() { client.KubeClient = origClient })
+	s := NewScheduler()
+	s.podLister = orderedPodLister{oldPod, newPod}
+	s.updateSchedulerLabel()
+	require.Empty(t, patched)
+}

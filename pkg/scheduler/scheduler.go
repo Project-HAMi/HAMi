@@ -1249,6 +1249,12 @@ func (s *Scheduler) updateSchedulerLabel() {
 		klog.V(4).InfoS("Scheduler pod not available in cache", "pod", klog.KRef(namespace, podName), "err", err)
 		return
 	}
+	// A pod that is shutting down keeps running during its preStop sleep.
+	// Without leader election it still sees itself as leader, so it must not
+	// take the label back from its replacement.
+	if util.IsPodTerminating(self) {
+		return
+	}
 	const instanceLabel = "app.kubernetes.io/instance"
 	schedulerSelector := labels.Set{util.HAMiComponentLabel: util.HAMiComponentScheduler}.AsSelector()
 	instance := self.Labels[instanceLabel]
