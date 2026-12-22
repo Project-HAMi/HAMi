@@ -261,115 +261,6 @@ func TestCollapseInitContainerUsage_MultiSlotAppContainers(t *testing.T) {
 	assert.Equal(t, result["Enflame"][0][0].Slots, int64(6))
 }
 
-func TestSteadyStateDeviceUsage_NilInput(t *testing.T) {
-	result := SteadyStateDeviceUsage(nil, nil)
-	assert.Assert(t, result == nil)
-
-	pod := makePod("test", 1, 1)
-	result = SteadyStateDeviceUsage(pod, nil)
-	assert.Assert(t, result == nil)
-}
-
-func TestSteadyStateDeviceUsage_OnlyAppContainers(t *testing.T) {
-	pod := makePod("test", 0, 2)
-	raw := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10}},
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 200, Usedcores: 20}},
-		},
-	}
-	expected := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 300, Usedcores: 30, Slots: 2}},
-		},
-	}
-	result := SteadyStateDeviceUsage(pod, raw)
-	assert.DeepEqual(t, expected, result)
-}
-
-func TestSteadyStateDeviceUsage_IgnoresInitContainers(t *testing.T) {
-	pod := makePod("test", 1, 2)
-	raw := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 999, Usedcores: 99}}, // init
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10}}, // app0
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 200, Usedcores: 20}}, // app1
-		},
-	}
-	expected := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 300, Usedcores: 30, Slots: 2}},
-		},
-	}
-	result := SteadyStateDeviceUsage(pod, raw)
-	assert.DeepEqual(t, expected, result)
-}
-
-func TestSteadyStateDeviceUsage_MultipleDeviceTypes(t *testing.T) {
-	pod := makePod("test", 1, 1)
-	raw := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 500, Usedcores: 50}},
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 200, Usedcores: 20}},
-		},
-		"kunlun": PodSingleDevice{
-			{ContainerDevice{UUID: "xpu0", Type: "kunlun", Usedmem: 300, Usedcores: 30}},
-			{ContainerDevice{UUID: "xpu0", Type: "kunlun", Usedmem: 400, Usedcores: 40}},
-		},
-	}
-	expected := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 200, Usedcores: 20, Slots: 1}},
-		},
-		"kunlun": PodSingleDevice{
-			{ContainerDevice{UUID: "xpu0", Type: "kunlun", Usedmem: 400, Usedcores: 40, Slots: 1}},
-		},
-	}
-	result := SteadyStateDeviceUsage(pod, raw)
-	assert.DeepEqual(t, expected, result)
-}
-
-func TestSteadyStateDeviceUsage_MultipleDevicesPerContainer(t *testing.T) {
-	pod := makePod("test", 1, 1)
-	raw := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ // init (ignored)
-				ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 1000, Usedcores: 100},
-				ContainerDevice{UUID: "gpu1", Type: "NVIDIA", Usedmem: 2000, Usedcores: 200},
-			},
-			{ // app
-				ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10},
-				ContainerDevice{UUID: "gpu1", Type: "NVIDIA", Usedmem: 200, Usedcores: 20},
-			},
-		},
-	}
-	expected := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{
-				ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10, Slots: 1},
-				ContainerDevice{UUID: "gpu1", Type: "NVIDIA", Usedmem: 200, Usedcores: 20, Slots: 1},
-			},
-		},
-	}
-	result := SteadyStateDeviceUsage(pod, raw)
-	assert.DeepEqual(t, expected, result)
-}
-
-// TestSteadyStateDeviceUsage_MultiAppSameGPUSlots guards that the steady-state
-// shrink path also preserves the per-container slot count.
-func TestSteadyStateDeviceUsage_MultiAppSameGPUSlots(t *testing.T) {
-	pod := makePod("test", 1, 2)
-	raw := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 999, Usedcores: 99}}, // init
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10}}, // app0
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 100, Usedcores: 10}}, // app1
-		},
-	}
-	result := SteadyStateDeviceUsage(pod, raw)
-	assert.Equal(t, result["NVIDIA"][0][0].Slots, int64(2))
-}
-
 // --- Sidecar container accounting (sidecarsContainer-design.md) ---
 
 func makePodWithSidecars(name string, initPolicies []*corev1.ContainerRestartPolicy, numApp int) *corev1.Pod {
@@ -431,13 +322,6 @@ func TestCollapseAndSteadyState_SidecarWithInitAndApp(t *testing.T) {
 		},
 	}
 	assert.DeepEqual(t, expectedCollapsed, CollapseInitContainerUsage(pod, raw))
-
-	expectedSteady := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 12000, Usedcores: 40, Slots: 2}},
-		},
-	}
-	assert.DeepEqual(t, expectedSteady, SteadyStateDeviceUsage(pod, raw))
 }
 
 // A nil restartPolicy is a regular init container: results must be identical
@@ -476,7 +360,6 @@ func TestCollapseInitContainerUsage_AllSidecars(t *testing.T) {
 		},
 	}
 	assert.DeepEqual(t, expected, CollapseInitContainerUsage(pod, raw))
-	assert.DeepEqual(t, expected, SteadyStateDeviceUsage(pod, raw))
 }
 
 // Per-UUID independence: sidecar on gpu0, regular init on gpu1, app on gpu0.
@@ -589,18 +472,10 @@ func TestCollapseInitContainerUsage_LateSidecarDoesNotInflatePeak(t *testing.T) 
 		},
 	}
 	assert.DeepEqual(t, expectedCollapsed, CollapseInitContainerUsage(pod, raw))
-
-	expectedSteady := PodDevices{
-		"NVIDIA": PodSingleDevice{
-			{ContainerDevice{UUID: "gpu0", Type: "NVIDIA", Usedmem: 12000, Usedcores: 40, Slots: 2}},
-		},
-	}
-	assert.DeepEqual(t, expectedSteady, SteadyStateDeviceUsage(pod, raw))
 }
 
 // Annotations written before v2.9.0 hold app containers only. Their slots
-// must move behind the init containers, or the completed-init release drops
-// the app reservation of a running pod.
+// must move behind the init containers so app accounting matches.
 func TestAlignLegacyInitSlots(t *testing.T) {
 	gpu := ContainerDevices{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 81920, Usedcores: 100}}
 	for _, tc := range []struct {
@@ -620,9 +495,6 @@ func TestAlignLegacyInitSlots(t *testing.T) {
 			assert.NilError(t, err)
 			AlignLegacyInitSlots(tc.pod, pd)
 			assert.DeepEqual(t, tc.want, pd["NVIDIA"])
-			// The app reservation survives the completed-init release.
-			steady := ContainerDevices{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 81920, Usedcores: 100, Slots: 1}}
-			assert.DeepEqual(t, PodSingleDevice{steady}, SteadyStateDeviceUsage(tc.pod, pd)["NVIDIA"])
 		})
 	}
 }
@@ -652,6 +524,4 @@ func TestCollapseInitContainerUsage_MultipleInitAllocationsWithSidecar(t *testin
 	}}
 	expected := PodDevices{"NVIDIA": {{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 340, Usedcores: 34, Slots: 3}}}}
 	assert.DeepEqual(t, expected, CollapseInitContainerUsage(pod, raw))
-	steady := PodDevices{"NVIDIA": {{{UUID: "gpu0", Type: "NVIDIA", Usedmem: 240, Usedcores: 24, Slots: 2}}}}
-	assert.DeepEqual(t, steady, SteadyStateDeviceUsage(pod, raw))
 }

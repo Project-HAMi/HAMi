@@ -240,7 +240,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	// each allowed candidate so adding the moved container produces the same
 	// effective usage as normal scheduling (for example max(init, app), not
 	// init+app, for a non-sidecar init container).
-	preparePhaseAwareRefitUsage(nodeUsage, pod, pi.Devices, aligned, req.DeviceType, alignedIndex, current[0].Usedmem, current[0].Usedcores, allowed, pi.InitContainerResourceReleased)
+	preparePhaseAwareRefitUsage(nodeUsage, pod, pi.Devices, aligned, req.DeviceType, alignedIndex, current[0].Usedmem, current[0].Usedcores, allowed)
 
 	weights, err := util.GetDeviceScoringWeightsByPod(pod)
 	if err != nil {
@@ -296,7 +296,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	maps.Copy(hypothetical, aligned)
 	hypothetical[req.DeviceType] = refitted
 	var quotaMem, quotaCores int64
-	for _, ctrDevs := range effectivePodDeviceUsage(pod, hypothetical, pi.InitContainerResourceReleased)[req.DeviceType] {
+	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypothetical)[req.DeviceType] {
 		for _, d := range ctrDevs {
 			quotaMem += d.Usedmem
 			quotaCores += d.Usedcores
@@ -338,11 +338,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	maps.Copy(patchedAnnotations, annotations)
 	if rawDevices, decodeErr := device.DecodePodDevices(device.SupportDevices, patchedAnnotations); decodeErr == nil {
 		device.AlignLegacyInitSlots(pod, rawDevices)
-		// Mirror whichever accounting shape the pod already has: once the
-		// init-container usage has been released, collapsing again would
-		// re-inflate the reservation back to the init peak, the same hazard
-		// PodManager.AddPod guards against on a re-add.
-		effective := effectivePodDeviceUsage(pod, rawDevices, pi.InitContainerResourceReleased)
+		effective := device.CollapseInitContainerUsage(pod, rawDevices)
 		if _, ok := s.podManager.ReplacePodDevices(key, effective, rawDevices); ok {
 			s.quotaManager.AddUsage(pod, effective)
 			s.recordRefitWrite(key.UID, req.DeviceType, req.ContainerIndex, current)
@@ -396,16 +392,6 @@ func (s *Scheduler) recordRefitWrite(uid k8stypes.UID, deviceType string, contai
 	s.refitWrites[uid] = refitWrite{deviceType: deviceType, containerIndex: containerIndex, replaced: containerDeviceIDs(replaced), at: time.Now()}
 }
 
-// effectivePodDeviceUsage mirrors the accounting shape stored by PodManager.
-// Non-sidecar init-container usage is part of the phase peak until the
-// informer records its release, and excluded from steady-state usage after it.
-func effectivePodDeviceUsage(pod *corev1.Pod, raw device.PodDevices, initReleased bool) device.PodDevices {
-	if initReleased {
-		return device.SteadyStateDeviceUsage(pod, raw)
-	}
-	return device.CollapseInitContainerUsage(pod, raw)
-}
-
 // replaceContainerDeviceEntry swaps one container's entry inside an encoded
 // pod-device annotation value, preserving every other byte, so blanked
 // entries and the separator layout survive the round trip unchanged.
@@ -454,7 +440,7 @@ func aggregateDeviceUsage(single device.PodSingleDevice) map[string]device.Conta
 // effectiveUsageOnCandidate evaluates only one physical device. Init/app
 // collapsing is independent per UUID, so filtering the raw rows first avoids
 // copying and collapsing the pod's complete allocation for every candidate.
-func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDevice, deviceType string, containerIndex int, movedMemory, movedCores int64, candidateID string, initReleased bool) device.ContainerDevice {
+func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDevice, deviceType string, containerIndex int, movedMemory, movedCores int64, candidateID string) device.ContainerDevice {
 	candidateRows := make(device.PodSingleDevice, len(withoutMoved))
 	for index, containerDevices := range withoutMoved {
 		for _, d := range containerDevices {
@@ -472,7 +458,7 @@ func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDev
 		Usedmem:   movedMemory,
 		Usedcores: movedCores,
 	})
-	effective := effectivePodDeviceUsage(pod, device.PodDevices{deviceType: candidateRows}, initReleased)
+	effective := device.CollapseInitContainerUsage(pod, device.PodDevices{deviceType: candidateRows})
 	return aggregateDeviceUsage(effective[deviceType])[candidateID]
 }
 
@@ -482,14 +468,14 @@ func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDev
 // resulting per-device usage equals the pod's effective init/app usage on that
 // candidate. Computing the full hypothetical through the shared collapse
 // helpers also preserves native-sidecar ordering.
-func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw device.PodDevices, deviceType string, containerIndex int, movedMemory, movedCores int64, allowed map[string]struct{}, initReleased bool) {
+func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw device.PodDevices, deviceType string, containerIndex int, movedMemory, movedCores int64, allowed map[string]struct{}) {
 	for _, containerDevices := range cached[deviceType] {
 		releaseContainerUsage(node, deviceType, containerDevices)
 	}
 
 	withoutMoved := raw.DeepCopy()
 	withoutMoved[deviceType][containerIndex] = nil
-	withoutUsage := aggregateDeviceUsage(effectivePodDeviceUsage(pod, withoutMoved, initReleased)[deviceType])
+	withoutUsage := aggregateDeviceUsage(device.CollapseInitContainerUsage(pod, withoutMoved)[deviceType])
 
 	for _, deviceList := range node.Devices.DeviceLists {
 		candidate := deviceList.Device
@@ -499,7 +485,7 @@ func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw d
 		preload, exists := withoutUsage[candidate.ID]
 		_, candidateAllowed := allowed[candidate.ID]
 		if candidateAllowed {
-			withUsage := effectiveUsageOnCandidate(pod, withoutMoved[deviceType], deviceType, containerIndex, movedMemory, movedCores, candidate.ID, initReleased)
+			withUsage := effectiveUsageOnCandidate(pod, withoutMoved[deviceType], deviceType, containerIndex, movedMemory, movedCores, candidate.ID)
 			preload = device.ContainerDevice{
 				UUID:      candidate.ID,
 				Type:      deviceType,

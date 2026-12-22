@@ -36,8 +36,6 @@ func TestReplacePodDevicesPreservesInitFlag(t *testing.T) {
 	pi, found := m.GetPod(pod)
 	assert.Equal(t, found, true)
 	assert.Equal(t, pi.Devices["NVIDIA"][0][0].UUID, "GPU-b")
-	// Unlike UpdatePodDevice, the init-container shrink must stay armed.
-	assert.Equal(t, pi.InitContainerResourceReleased, false)
 }
 
 func TestReplacePodDevicesUnknownPod(t *testing.T) {

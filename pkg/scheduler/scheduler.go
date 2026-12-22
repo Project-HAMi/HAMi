@@ -124,9 +124,8 @@ type Scheduler struct {
 	lastSyncSuccessTime atomic.Int64
 
 	// allocLock serializes reservation mutations between Filter, the NUMA
-	// refit (RefitNumaAllocation), pod adds/updates that release init-container
-	// usage, and removals of tracked pods, so these paths cannot observe or
-	// produce half-applied accounting.
+	// refit (RefitNumaAllocation), and pod adds/updates/removals, so these
+	// paths cannot observe or produce half-applied accounting.
 	allocLock sync.Mutex
 
 	// refitWrites keeps the last NUMA refit this replica made for each pod,
@@ -380,10 +379,6 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 	if s.podManager.AddPodWithRawDevices(pod, assignedNodeName, effectiveDevices, rawDevices) {
 		s.quotaManager.AddUsage(pod, effectiveDevices)
 	}
-	// Initial informer sync can replay a pod after its init containers have
-	// already finished. Restore the same usage and release flag as an update,
-	// without waiting for another pod event to free the completed init usage.
-	s.releaseCompletedInitContainersLocked(pod, nil, rawDevices)
 }
 
 func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
@@ -448,12 +443,10 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	rawDevices, current := s.syncAllocationLocked(oldObj, newPod, pi)
+	_, current := s.syncAllocationLocked(oldObj, newPod, pi)
 	if !current {
 		return
 	}
-
-	s.releaseCompletedInitContainersLocked(newPod, pi, rawDevices)
 }
 
 // filterWriteSettle is how long the replica that ran a Filter skips updates
@@ -593,7 +586,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 		return rawDevices, true
 	}
 
-	effective := effectivePodDeviceUsage(newPod, rawDevices, pi.InitContainerResourceReleased)
+	effective := device.CollapseInitContainerUsage(newPod, rawDevices)
 	if oldDevices, ok := s.podManager.ReplacePodDevices(newPod, effective, rawDevices); ok {
 		s.quotaManager.ReplaceUsage(newPod, oldDevices, effective)
 		klog.InfoS("Pod allocation rewritten, rebuilt devices from annotations",
@@ -713,46 +706,6 @@ func (s *Scheduler) observeAllocateTimeouts(now time.Time) {
 		if s.markAllocateTimeout(pod) {
 			s.GetAllocationMetrics().ObserveAllocationFailure("allocate", s.podAllocationType(pod), metrics.FailureReasonTimeout)
 		}
-	}
-}
-
-// releaseCompletedInitContainersLocked releases init usage once with allocLock held.
-// Callers can reuse a snapshot obtained under that lock and decoded allocations.
-// Missing inputs are loaded only when needed for the transition.
-func (s *Scheduler) releaseCompletedInitContainersLocked(pod *corev1.Pod, pi *device.PodInfo, rawDevices device.PodDevices) {
-	if (pi != nil && pi.InitContainerResourceReleased) || !util.AllNonSidecarInitContainersSucceeded(pod) {
-		return
-	}
-	if pi == nil {
-		var exists bool
-		pi, exists = s.podManager.GetPod(pod)
-		if !exists || pi.InitContainerResourceReleased {
-			return
-		}
-	}
-	if rawDevices == nil {
-		var err error
-		rawDevices, err = device.DecodePodDevices(device.SupportDevices, pod.Annotations)
-		if err != nil {
-			if pod.Spec.NodeName != "" {
-				s.recordAllocationDecodeFailureEvent(pod, pod.Spec.NodeName, err)
-			}
-			klog.ErrorS(err, "failed to decode pod devices during shrink", "pod", klog.KObj(pod), "assignedNode", pod.Annotations[util.AssignedNodeAnnotations], "nodeName", pod.Spec.NodeName)
-			return
-		}
-		device.AlignLegacyInitSlots(pod, rawDevices)
-	}
-
-	steadyStateDevices := device.SteadyStateDeviceUsage(pod, rawDevices)
-
-	oldDevices, ok := s.podManager.UpdatePodDevice(pod, steadyStateDevices)
-	if ok {
-		s.quotaManager.ReplaceUsage(pod, oldDevices, steadyStateDevices)
-		klog.InfoS("Non-sidecar init containers completed, shrunk usage to steady state",
-			"pod", klog.KObj(pod),
-			"oldUsage", oldDevices,
-			"newUsage", steadyStateDevices,
-		)
 	}
 }
 
