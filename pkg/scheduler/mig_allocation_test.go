@@ -22,12 +22,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
 func TestGetNodesUsageRestoresMigAllocationByProfileAndPlacement(t *testing.T) {
@@ -261,5 +265,141 @@ func TestFitInDevicesRetainsPhysicalCountCheckForNonMigGPU(t *testing.T) {
 	fit, reason := fitInDevices(&node, requests, pod, node.NodeInfo, &allocated, util.DefaultDeviceScoringWeights())
 	if fit || common.ParseReason(reason)[common.NodeInsufficientDevice] != 1 {
 		t.Fatalf("fitInDevices() = %v, reason = %q, devices = %+v; want physical-device-count rejection", fit, reason, allocated)
+	}
+}
+
+func TestFilterCachesPatchedMigAnnotations(t *testing.T) {
+	if err := initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
+		ResourceCoreName: "nvidia.com/gpucores", DefaultGPUNum: 1,
+	}}); err != nil {
+		t.Fatalf("initTestDevices() failed: %v", err)
+	}
+
+	s := NewScheduler()
+	s.quotaManager = &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}
+	kubeClient := fake.NewClientset()
+	oldClient := client.KubeClient
+	client.KubeClient = kubeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+	s.kubeClient = kubeClient
+
+	s.addNode("node1", &device.NodeInfo{
+		ID:   "node1",
+		Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {{
+			ID: "GPU-node1", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+			MIGProfiles: []device.MigProfile{{
+				Name: "1g.5gb", MemoryMB: 5120, Core: 14,
+				Placements: []device.MigPlacement{{Start: 5, Size: 1}, {Start: 6, Size: 1}},
+			}},
+		}}},
+	})
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "mig-pod-1", Name: "mig-pod-1", Namespace: "default"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	seedPods(t, s, pod)
+
+	nodeNames := []string{"node1"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node1" {
+		t.Fatalf("Filter() NodeNames = %v, want [node1]", res.NodeNames)
+	}
+
+	// Before the pod informer delivers Filter's patch, the cached pod must
+	// still carry the MIG reservation so getNodesUsage keeps the GPU healthy.
+	usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+	if err != nil {
+		t.Fatalf("getNodesUsage() failed: %v", err)
+	}
+	dev := (*usage)["node1"].Devices.DeviceLists[0].Device
+	if !dev.Health {
+		t.Fatalf("MIG GPU marked unhealthy right after Filter before informer sync")
+	}
+	if len(dev.MigAllocationsInUse) != 1 {
+		t.Fatalf("MigAllocationsInUse len = %d, want 1", len(dev.MigAllocationsInUse))
+	}
+	if pod.Annotations[nvidia.MigAllocationsAnnotation] != "" {
+		t.Fatalf("Filter mutated caller's pod.Annotations")
+	}
+}
+
+func TestFilterReplacesStaleMigAnnotationsInCache(t *testing.T) {
+	if err := initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
+		ResourceCoreName: "nvidia.com/gpucores", DefaultGPUNum: 1,
+	}}); err != nil {
+		t.Fatalf("initTestDevices() failed: %v", err)
+	}
+
+	s := NewScheduler()
+	s.quotaManager = &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}
+	kubeClient := fake.NewClientset()
+	oldClient := client.KubeClient
+	client.KubeClient = kubeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+	s.kubeClient = kubeClient
+
+	s.addNode("node2", &device.NodeInfo{
+		ID:   "node2",
+		Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node2"}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {{
+			ID: "GPU-node2", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+			MIGProfiles: []device.MigProfile{{
+				Name: "1g.5gb", MemoryMB: 5120, Core: 14,
+				Placements: []device.MigPlacement{{Start: 5, Size: 1}, {Start: 6, Size: 1}},
+			}},
+		}}},
+	})
+
+	// Simulate a pod re-filtered onto node2 whose incoming object still carries
+	// node1's stale MIG annotation from a previous failed bind.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "mig-pod-2", Name: "mig-pod-2", Namespace: "default",
+			Annotations: map[string]string{
+				nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-node1","profile":"1g.5gb","placement":{"start":6,"size":1}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	seedPods(t, s, pod)
+
+	nodeNames := []string{"node2"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node2" {
+		t.Fatalf("Filter() NodeNames = %v, want [node2]", res.NodeNames)
+	}
+
+	usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+	if err != nil {
+		t.Fatalf("getNodesUsage() failed: %v", err)
+	}
+	dev := (*usage)["node2"].Devices.DeviceLists[0].Device
+	if !dev.Health {
+		t.Fatalf("node2 MIG GPU marked unhealthy due to stale node1 MIG annotation in cache")
+	}
+	if len(dev.MigAllocationsInUse) != 1 {
+		t.Fatalf("MigAllocationsInUse len = %d, want 1", len(dev.MigAllocationsInUse))
 	}
 }

@@ -2091,7 +2091,15 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	rawDevices := m.Devices
 	effectiveDevices := device.CollapseInitContainerUsage(pod, rawDevices)
 	if args.Nodes == nil {
-		added := s.podManager.AddPodWithRawDevices(pod, m.NodeID, effectiveDevices, rawDevices)
+		// Cache a copy with the newly written annotations so usage checks run
+		// before the informer catches up see the pod's current reservations.
+		cachedPod := pod.DeepCopy()
+		if cachedPod.Annotations == nil {
+			cachedPod.Annotations = make(map[string]string, len(annotations))
+		}
+		delete(cachedPod.Annotations, nvidia.MigAllocationsAnnotation)
+		maps.Copy(cachedPod.Annotations, annotations)
+		added := s.podManager.AddPodWithRawDevices(cachedPod, m.NodeID, effectiveDevices, rawDevices)
 		if added {
 			s.quotaManager.AddUsage(pod, effectiveDevices) // use collapsed
 		}
