@@ -248,6 +248,13 @@ func AllNonSidecarInitContainersSucceeded(pod *corev1.Pod) bool {
 }
 
 func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
+	return PatchPodAnnotationsAndDelete(pod, annotations)
+}
+
+// PatchPodAnnotationsAndDelete patches pod annotations with a JSON merge patch,
+// removing any keys listed in deleteKeys by encoding them as null. Keys present
+// in annotations take precedence over deleteKeys.
+func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string, deleteKeys ...string) error {
 	if pod == nil {
 		return fmt.Errorf("pod is nil")
 	}
@@ -257,9 +264,9 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 		// pod can land on a different pod that later took the same name.
 		// Kubernetes rejects an update that changes the UID, so a mismatch
 		// fails the request instead of writing to the wrong object.
-		UID         k8stypes.UID      `json:"uid,omitempty"`
-		Annotations map[string]string `json:"annotations,omitempty"`
-		Labels      map[string]string `json:"labels,omitempty"`
+		UID         k8stypes.UID       `json:"uid,omitempty"`
+		Annotations map[string]*string `json:"annotations,omitempty"`
+		Labels      map[string]string  `json:"labels,omitempty"`
 	}
 	type patchPod struct {
 		Metadata patchMetadata `json:"metadata"`
@@ -267,7 +274,19 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 
 	p := patchPod{}
 	p.Metadata.UID = pod.UID
-	p.Metadata.Annotations = annotations
+	if len(annotations) > 0 || len(deleteKeys) > 0 {
+		patchAnnos := make(map[string]*string, len(annotations)+len(deleteKeys))
+		for k, v := range annotations {
+			val := v
+			patchAnnos[k] = &val
+		}
+		for _, k := range deleteKeys {
+			if _, exists := annotations[k]; !exists {
+				patchAnnos[k] = nil
+			}
+		}
+		p.Metadata.Annotations = patchAnnos
+	}
 	label := make(map[string]string)
 	if v, ok := annotations[AssignedNodeAnnotations]; ok && v != "" {
 		label[AssignedNodeAnnotations] = v

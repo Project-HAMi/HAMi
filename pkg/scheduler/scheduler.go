@@ -2104,7 +2104,13 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			s.quotaManager.AddUsage(pod, effectiveDevices) // use collapsed
 		}
 		s.podManager.SetTraceparent(pod, annotations[tracing.TraceparentAnnotation])
-		err = util.PatchPodAnnotations(pod, annotations)
+		var deleteAnnotations []string
+		if _, hasMig := annotations[nvidia.MigAllocationsAnnotation]; !hasMig {
+			if _, hadMig := pod.Annotations[nvidia.MigAllocationsAnnotation]; hadMig {
+				deleteAnnotations = append(deleteAnnotations, nvidia.MigAllocationsAnnotation)
+			}
+		}
+		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
 		if err != nil {
 			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonAnnotationPatch)
 			tracing.SetFailure(span, string(metrics.FailureReasonAnnotationPatch), err.Error())

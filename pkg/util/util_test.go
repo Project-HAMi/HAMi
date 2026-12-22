@@ -1489,3 +1489,38 @@ func TestPatchPodAnnotationsRejectsStaleUID(t *testing.T) {
 	assert.Equal(t, false, forged, "the stale patch landed on the pod that replaced the original")
 	assert.Equal(t, "untouched", current.Annotations["pre-existing"])
 }
+
+func TestPatchPodAnnotationsAndDelete(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "mig-pod",
+			Namespace: "default",
+			UID:       types.UID("pod-uid-1"),
+			Annotations: map[string]string{
+				"stale-key": "old-value",
+				"keep-key":  "keep-value",
+				"overwrite": "old",
+			},
+		},
+	}
+	fakeClient := fake.NewClientset(pod)
+	oldClient := client.KubeClient
+	client.KubeClient = fakeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+
+	err := PatchPodAnnotationsAndDelete(
+		pod,
+		map[string]string{"new-key": "new-value", "overwrite": "new"},
+		"stale-key",
+		"overwrite",
+	)
+	assert.NilError(t, err)
+
+	updated, err := fakeClient.CoreV1().Pods("default").Get(context.TODO(), "mig-pod", metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasStale := updated.Annotations["stale-key"]
+	assert.Equal(t, false, hasStale)
+	assert.Equal(t, "keep-value", updated.Annotations["keep-key"])
+	assert.Equal(t, "new-value", updated.Annotations["new-key"])
+	assert.Equal(t, "new", updated.Annotations["overwrite"])
+}
