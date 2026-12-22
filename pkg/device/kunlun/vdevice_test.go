@@ -18,6 +18,8 @@ package kunlun
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"testing"
 
@@ -604,4 +606,38 @@ func Test_KunlunVDevices_GenerateResourceRequests_CountRange(t *testing.T) {
 	zeroResult, err := dev.GenerateResourceRequests(zero)
 	assert.NilError(t, err)
 	assert.DeepEqual(t, device.ContainerDeviceRequest{}, zeroResult)
+}
+
+func Test_KunlunVDevices_RejectsUnsupportedVXPUCount(t *testing.T) {
+	dev := InitKunlunVDevice(testVConfig())
+
+	for count, supported := range map[int64]bool{
+		0: true, 1: true, 2: true, 3: false, 4: true, 5: false, 6: false, 7: false, 8: true, 9: false, 16: false,
+	} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "train",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceName(KunlunResourceVCount):  *resource.NewQuantity(count, resource.DecimalSI),
+						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse("24576"),
+					},
+				},
+			}
+
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			assert.Assert(t, found)
+			req, reqErr := dev.GenerateResourceRequests(ctr)
+			if supported {
+				assert.NilError(t, err)
+				assert.NilError(t, reqErr)
+				assert.Equal(t, req.Nums, count)
+				return
+			}
+			assert.ErrorContains(t, err, "kunlunxin.com/vxpu request must be 1, 2, 4 or 8")
+			var invalid *device.ErrInvalidDeviceRequest
+			assert.Assert(t, errors.As(reqErr, &invalid), "got %v", reqErr)
+			assert.Equal(t, req.Nums, int64(0))
+		})
+	}
 }
