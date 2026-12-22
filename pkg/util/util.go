@@ -264,9 +264,10 @@ func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string
 		// pod can land on a different pod that later took the same name.
 		// Kubernetes rejects an update that changes the UID, so a mismatch
 		// fails the request instead of writing to the wrong object.
-		UID         k8stypes.UID       `json:"uid,omitempty"`
-		Annotations map[string]*string `json:"annotations,omitempty"`
-		Labels      map[string]string  `json:"labels,omitempty"`
+		UID             k8stypes.UID       `json:"uid,omitempty"`
+		ResourceVersion string             `json:"resourceVersion,omitempty"`
+		Annotations     map[string]*string `json:"annotations,omitempty"`
+		Labels          map[string]string  `json:"labels,omitempty"`
 	}
 	type patchPod struct {
 		Metadata patchMetadata `json:"metadata"`
@@ -274,6 +275,12 @@ func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string
 
 	p := patchPod{}
 	p.Metadata.UID = pod.UID
+	if len(deleteKeys) > 0 && pod.ResourceVersion != "" {
+		// Guard deletions with optimistic concurrency so a patch computed from
+		// a stale pod snapshot cannot remove annotations written after it was
+		// read (for example, a MIG reservation on a pod that has since bound).
+		p.Metadata.ResourceVersion = pod.ResourceVersion
+	}
 	if len(annotations) > 0 || len(deleteKeys) > 0 {
 		patchAnnos := make(map[string]*string, len(annotations)+len(deleteKeys))
 		for k, v := range annotations {
