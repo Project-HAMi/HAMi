@@ -594,6 +594,7 @@ func TestFilterRestoresPreviousReservationOnConflict(t *testing.T) {
 	}
 	prevDevices := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-mig", Type: nvidia.NvidiaGPUDevice, Usedmem: 5120, Usedcores: 14}}}}
 	s.podManager.AddPodWithRawDevices(prevPod, "node-mig", prevDevices, prevDevices)
+	s.podManager.UpdatePodDevice(prevPod, prevDevices)
 	s.quotaManager.AddUsage(prevPod, prevDevices)
 	s.recordFilterWrite(prevPod.UID, map[string]string{util.AssignedNodeAnnotations: "node-mig"})
 	s.podLister = newTestPodLister(t, prevPod)
@@ -611,6 +612,9 @@ func TestFilterRestoresPreviousReservationOnConflict(t *testing.T) {
 	}
 	if pi.NodeID != "node-mig" {
 		t.Fatalf("restored NodeID = %q, want node-mig", pi.NodeID)
+	}
+	if !pi.InitContainerResourceReleased {
+		t.Fatalf("InitContainerResourceReleased was not restored after conflict")
 	}
 	if _, hasFilterWrite := s.filterWrites[prevPod.UID]; !hasFilterWrite {
 		t.Fatalf("previous filterWrite record was dropped after conflict")

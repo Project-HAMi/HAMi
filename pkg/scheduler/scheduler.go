@@ -2124,6 +2124,9 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 				if s.podManager.AddPodWithRawDevices(prevPI.Pod, prevPI.NodeID, prevPI.Devices, prevPI.RawDevices) {
 					s.quotaManager.AddUsage(prevPI.Pod, prevPI.Devices)
 				}
+				if prevPI.InitContainerResourceReleased {
+					s.podManager.UpdatePodDevice(prevPI.Pod, prevPI.Devices)
+				}
 				s.podManager.SetTraceparent(prevPI.Pod, prevPI.Traceparent)
 				if hadPrevRefit {
 					s.refitWrites[pod.UID] = prevRefit
