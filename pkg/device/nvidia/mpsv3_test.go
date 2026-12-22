@@ -921,9 +921,7 @@ func TestMPSV3FitChecksCapacityAndMutexBeforeCompatibility(t *testing.T) {
 					Annotations: map[string]string{MPSV3ComputeModeAnnotation: MPSV3NamespaceCap},
 				},
 			}
-			for k, v := range tc.extraAnnos {
-				incoming.Annotations[k] = v
-			}
+			maps.Copy(incoming.Annotations, tc.extraAnnos)
 
 			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
 			fit, allocation, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, incoming, &device.NodeInfo{}, nil)
