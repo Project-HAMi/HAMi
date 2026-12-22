@@ -883,24 +883,34 @@ func TestMPSV3ReservedSMsIsLargestPartitionWithCharge(t *testing.T) {
 
 func TestMPSV3FitChecksCapacityAndMutexBeforeCompatibility(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		used       int64
-		count      int64
-		extraAnnos map[string]string
-		wantReason string
+		name         string
+		used         int64
+		count        int64
+		incomingMode string
+		extraAnnos   map[string]string
+		wantReason   string
 	}{
 		{
-			name:       "exhausted slots report time-slicing exhausted before MPS v3 compatibility",
-			used:       4,
-			count:      4,
-			wantReason: common.GenReason(map[string]int{common.CardTimeSlicingExhausted: 1}, 1),
+			name:         "full card still reports MPS v3 mode mismatch",
+			used:         4,
+			count:        4,
+			incomingMode: MPSV3ServerTimeslice,
+			wantReason:   common.GenReason(map[string]int{common.CardMPSV3Incompatible: 1}, 1),
 		},
 		{
-			name:       "mutex reports conflict for used card before MPS v3 compatibility",
-			used:       1,
-			count:      4,
-			extraAnnos: map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
-			wantReason: common.GenReason(map[string]int{common.ExclusiveDeviceAllocateConflict: 1}, 1),
+			name:         "exhausted slots report time-slicing exhausted before static SM compatibility",
+			used:         4,
+			count:        4,
+			incomingMode: MPSV3NamespaceCap,
+			wantReason:   common.GenReason(map[string]int{common.CardTimeSlicingExhausted: 1}, 1),
+		},
+		{
+			name:         "mutex reports conflict for used card before static SM compatibility",
+			used:         1,
+			count:        4,
+			incomingMode: MPSV3NamespaceCap,
+			extraAnnos:   map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
+			wantReason:   common.GenReason(map[string]int{common.ExclusiveDeviceAllocateConflict: 1}, 1),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -908,7 +918,7 @@ func TestMPSV3FitChecksCapacityAndMutexBeforeCompatibility(t *testing.T) {
 			existing := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					UID:         "existing",
-					Annotations: map[string]string{MPSV3ComputeModeAnnotation: MPSV3ServerTimeslice},
+					Annotations: map[string]string{MPSV3SMCountAnnotation: "32"},
 				},
 			}
 			dev.PodInfos = []*device.PodInfo{{Pod: existing}}
@@ -918,7 +928,7 @@ func TestMPSV3FitChecksCapacityAndMutexBeforeCompatibility(t *testing.T) {
 			incoming := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					UID:         "incoming",
-					Annotations: map[string]string{MPSV3ComputeModeAnnotation: MPSV3NamespaceCap},
+					Annotations: map[string]string{MPSV3ComputeModeAnnotation: tc.incomingMode},
 				},
 			}
 			maps.Copy(incoming.Annotations, tc.extraAnnos)
