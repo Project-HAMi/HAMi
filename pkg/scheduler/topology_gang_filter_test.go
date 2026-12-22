@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	policylisters "k8s.io/client-go/listers/policy/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
@@ -51,6 +52,8 @@ type gangCluster struct {
 	pods      cache.Indexer
 	nodes     []*corev1.Node
 	nodeNames []string
+
+	nodeIndexer cache.Indexer
 }
 
 func newGangCluster(t *testing.T, nodes []*corev1.Node, gpus int) *gangCluster {
@@ -70,13 +73,13 @@ func newGangCluster(t *testing.T, nodes []*corev1.Node, gpus int) *gangCluster {
 	c.s.kubeClient = c.api
 	c.s.eventRecorder = record.NewFakeRecorder(1000)
 	c.s.podLister = corelisters.NewPodLister(c.pods)
-	nodeIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	c.s.nodeLister = corelisters.NewNodeLister(nodeIndexer)
+	c.nodeIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	c.s.nodeLister = corelisters.NewNodeLister(c.nodeIndexer)
 	for _, node := range nodes {
 		info := testNodeInfo(node.Name, gpus)
 		info.Node = node
 		c.s.addNode(node.Name, info)
-		require.NoError(t, nodeIndexer.Add(node))
+		require.NoError(t, c.nodeIndexer.Add(node))
 		_, err := c.api.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
 		require.NoError(t, err)
 		c.nodeNames = append(c.nodeNames, node.Name)
@@ -187,6 +190,49 @@ func (c *gangCluster) remove(name string) {
 	c.s.onDelPod(old)
 }
 
+// result returns the chosen node, or "" with the error of the Filter call.
+func (c *gangCluster) result(pod *corev1.Pod) (string, string) {
+	c.t.Helper()
+	res, err := c.s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &c.nodeNames})
+	require.NoError(c.t, err)
+	if res.NodeNames == nil || len(*res.NodeNames) == 0 {
+		return "", res.Error
+	}
+	return (*res.NodeNames)[0], res.Error
+}
+
+// updateNode changes the Node in the informer only, as a kubelet or an admin
+// does between two device registrations.
+func (c *gangCluster) updateNode(name string, mutate func(*corev1.Node)) {
+	c.t.Helper()
+	old, err := c.s.nodeLister.Get(name)
+	require.NoError(c.t, err)
+	node := old.DeepCopy()
+	mutate(node)
+	require.NoError(c.t, c.nodeIndexer.Update(node))
+}
+
+// rackNodes returns nodes of one rack with room for ordinary requests.
+func rackNodes(n int) []*corev1.Node {
+	nodes := make([]*corev1.Node, n)
+	for i := range nodes {
+		nodes[i] = &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("node%d", i), Labels: map[string]string{
+				"test-tier-1": "rack", "test-tier-2": "row", "test-tier-3": "fabric",
+			}},
+			Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{"cpu": resource.MustParse("8"), "pods": resource.MustParse("110")}},
+		}
+	}
+	return nodes
+}
+
+func ownedByJob(uid string) func(*corev1.Pod) {
+	return func(p *corev1.Pod) {
+		controller := true
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: uid, UID: types.UID(uid), Controller: &controller}}
+	}
+}
+
 // Four cards hold one gang of three. The second gang must not get any card
 // until the first one is gone.
 func TestGangFilterBindTwoGangsCompete(t *testing.T) {
@@ -213,13 +259,7 @@ func TestGangFilterBindTwoGangsCompete(t *testing.T) {
 // A quota one member short fails every assignment. The search used to try all
 // of them, over 90 seconds here, while Filter held allocLock.
 func TestGangFilterQuotaTooSmall(t *testing.T) {
-	nodes := make([]*corev1.Node, 8)
-	for i := range nodes {
-		nodes[i] = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("node%d", i), Labels: map[string]string{
-			"test-tier-1": "rack", "test-tier-2": "row", "test-tier-3": "fabric",
-		}}}
-	}
-	c := newGangCluster(t, nodes, 8)
+	c := newGangCluster(t, rackNodes(8), 8)
 	quota := func(cores int64) *corev1.ResourceQuota {
 		return &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"}, Spec: corev1.ResourceQuotaSpec{
 			Hard: corev1.ResourceList{"limits.hami.io/gpucores": *resource.NewQuantity(cores, resource.DecimalSI)},
@@ -289,12 +329,6 @@ func TestGangClaimSurvivesNodeJoiningTheRack(t *testing.T) {
 }
 
 func TestGangRecreatedMember(t *testing.T) {
-	owned := func(uid string) func(*corev1.Pod) {
-		return func(p *corev1.Pod) {
-			controller := true
-			p.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: uid, UID: types.UID(uid), Controller: &controller}}
-		}
-	}
 	t.Run("one sibling finished, one is running", func(t *testing.T) {
 		c := newGangCluster(t, cceTopologyNodes()[:2], 2)
 		a := c.gang("a", 3, 1, 100)
@@ -315,11 +349,11 @@ func TestGangRecreatedMember(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newGangCluster(t, cceTopologyNodes()[:2], 2)
-			c.pod("a-0", "a", 3, 1, 100, owned("job-1"))
-			c.pod("a-1", "a", 3, 1, 100, owned("job-1"))
+			c.pod("a-0", "a", 3, 1, 100, ownedByJob("job-1"))
+			c.pod("a-1", "a", 3, 1, 100, ownedByJob("job-1"))
 			c.finish("a-0")
 			c.finish("a-1")
-			pod := c.pod("a-2", "a", 3, 1, 100, owned(tt.job))
+			pod := c.pod("a-2", "a", 3, 1, 100, ownedByJob(tt.job))
 			res, err := c.s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &c.nodeNames})
 			require.NoError(t, err)
 			assert.Equal(t, tt.fits, res.Error == "", res.Error)
@@ -356,4 +390,263 @@ func TestGangLastMemberRespectsForeignClaim(t *testing.T) {
 		c.remove(pod.Name)
 	}
 	c.place(a[1])
+}
+
+// kube-scheduler can reject a Pod after Filter, for example at Permit. The gang
+// then holds no device, and its claim must not close the rack.
+func TestGangClaimReleasedWhenSchedulingFails(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a, b := c.gang("a", 3, 1, 100), c.gang("b", 2, 1, 100)
+	require.NotEmpty(t, c.filter(a[0]))
+	reserved := c.sync("a-0", nil)
+	assert.Empty(t, c.filter(b[0]))
+	c.s.onUpdatePod(reserved, c.sync("a-0", func(p *corev1.Pod) {
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}
+	}))
+	assert.NotEmpty(t, c.filter(b[0]))
+}
+
+// 65 equal members need one slot more than the rack has. Trying every order of
+// them took over 30 seconds, while Filter held allocLock.
+func TestGangSearchSkipsEqualMembers(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 8)
+	members := make([]topologyGangMember, 0, 65)
+	for _, pod := range c.gang("a", 65, 1, 25) {
+		members = append(members, topologyGangMember{pod: pod})
+	}
+	members[64].pod.Labels = map[string]string{"batch.kubernetes.io/job-completion-index": "64"}
+	classes := topologyGangMemberClasses(members)
+	assert.Equal(t, make([]int, 65), classes)
+	members[64].pod.Spec.NodeSelector = map[string]string{"zone": "a"}
+	assert.Equal(t, 1, topologyGangMemberClasses(members)[64], "a different node selector is a different member")
+
+	budget := &topologyGangSearchBudget{classes: classes}
+	candidates, fits := map[string]*NodeUsage{}, map[string]topologyGangNodeFit{}
+	for _, node := range c.nodeNames {
+		candidates[node], fits[node] = &NodeUsage{}, topologyGangNodeFit{capacity: 33}
+		for i := range members {
+			fits[node] = topologyGangNodeFit{capacity: 33, admits: append(fits[node].admits, i)}
+		}
+	}
+	feasible, _ := topologyGangFeasibleNodes(c.s.topologySnapshot().tree, candidates, fits, nil, 1, 65, nil, budget,
+		func(_ string, assigned []int) bool { return len(assigned) <= 32 })
+	assert.Empty(t, feasible)
+	assert.Less(t, budget.attempts, maxTopologyGangSearchStates, "the search must finish, not run out of attempts")
+
+	budget = &topologyGangSearchBudget{deadline: time.Now()}
+	assert.False(t, budget.spend(), "the search also ends when its time is up")
+}
+
+// Every case leaves room for one member only, for a reason that HAMi does not
+// track itself. Placing the first member would strand the gang.
+func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
+	antiAffinity := func(p *corev1.Pod) {
+		p.Labels = map[string]string{"app": "db"}
+		p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				TopologyKey: corev1.LabelHostname, LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
+			}},
+		}}
+	}
+	hostPort := func(p *corev1.Pod) {
+		p.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 29500, HostPort: 29500}}
+	}
+	rdma := func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"rdma/hca": resource.MustParse("1")}
+	}
+	occupied := func(mutate func(*corev1.Pod)) func(*gangCluster) {
+		return func(c *gangCluster) {
+			c.pod("old", "", 0, 0, 10, mutate, func(p *corev1.Pod) { p.Spec.NodeName = "node1" })
+		}
+	}
+	for name, tt := range map[string]struct {
+		member func(*corev1.Pod)
+		setup  func(*gangCluster)
+	}{
+		"node cordoned after registration": {func(*corev1.Pod) {}, func(c *gangCluster) {
+			c.updateNode("node1", func(n *corev1.Node) {
+				n.Spec.Unschedulable = true
+				n.Spec.Taints = []corev1.Taint{{Key: corev1.TaintNodeUnschedulable, Effect: corev1.TaintEffectNoSchedule}}
+			})
+		}},
+		"node lost the label a member needs": {func(p *corev1.Pod) {
+			if p.Name == "a-1" {
+				p.Spec.NodeSelector = map[string]string{"role": "worker"}
+			}
+		}, func(c *gangCluster) {
+			c.updateNode("node1", func(n *corev1.Node) { delete(n.Labels, "role") })
+		}},
+		"resource only one node has": {rdma, func(c *gangCluster) {
+			c.updateNode("node0", func(n *corev1.Node) { n.Status.Allocatable["rdma/hca"] = resource.MustParse("1") })
+		}},
+		"anti-affinity with a running Pod": {antiAffinity, occupied(antiAffinity)},
+		"host port of a running Pod":       {hostPort, occupied(hostPort)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes := rackNodes(2)
+			nodes[1].Labels["role"] = "worker"
+			c := newGangCluster(t, nodes, 1)
+			c.pod("a-1", "a", 2, 1, 100, tt.member)
+			first := c.pod("a-0", "a", 2, 1, 100, tt.member)
+			require.NotEmpty(t, c.filter(first), "the gang fits an empty rack")
+			c.remove("a-0")
+			c.s.topologyDomainLease.Clear()
+
+			first = c.pod("a-0b", "a", 2, 1, 100, tt.member)
+			tt.setup(c)
+			assert.Empty(t, c.filter(first, "node0"))
+		})
+	}
+	t.Run("members share a host port", func(t *testing.T) {
+		c := newGangCluster(t, rackNodes(1), 4)
+		first := c.pod("a-0", "a", 2, 1, 100, hostPort)
+		c.pod("a-1", "a", 2, 1, 100, hostPort)
+		assert.Empty(t, c.filter(first))
+	})
+}
+
+// With one card per node the search meets many assignments that exceed the
+// quota before the one on the two small cards.
+func TestGangFilterFindsTheAssignmentWithinQuota(t *testing.T) {
+	nodes := rackNodes(12)
+	c := newGangCluster(t, nodes, 1)
+	require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem", ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
+		ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+	}}))
+	for _, node := range nodes[10:] {
+		info := testNodeInfo(node.Name, 1)
+		info.Node = node
+		info.Devices[nvidia.NvidiaGPUDevice][0].Devmem = 1024
+		c.s.rmNode(node.Name)
+		c.s.addNode(node.Name, info)
+	}
+	c.s.quotaManager.AddQuota(&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"}, Spec: corev1.ResourceQuotaSpec{
+		Hard: corev1.ResourceList{"limits.hami.io/gpumem": resource.MustParse("8192")},
+	}})
+	wholeCard := func(p *corev1.Pod) {
+		limits := p.Spec.Containers[0].Resources.Limits
+		delete(limits, "hami.io/gpumem")
+		limits["hami.io/gpumem-percentage"] = resource.MustParse("100")
+	}
+	first := c.pod("a-0", "a", 2, 1, 100, wholeCard)
+	c.pod("a-1", "a", 2, 1, 100, wholeCard)
+	assert.NotEmpty(t, c.filter(first))
+}
+
+func TestGangFinishedMembers(t *testing.T) {
+	t.Run("second wave of a Job waits for its own members", func(t *testing.T) {
+		c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+		for i := range 3 {
+			c.pod(fmt.Sprintf("a-%d", i), "a", 3, 1, 100, ownedByJob("job"))
+			c.finish(fmt.Sprintf("a-%d", i))
+		}
+		_, msg := c.result(c.pod("a-3", "a", 3, 1, 100, ownedByJob("job")))
+		assert.Contains(t, msg, "have=1 need=3")
+	})
+	for name, tt := range map[string]struct {
+		start time.Duration
+		want  string
+	}{
+		"siblings ran while the last one waited": {time.Minute, ""},
+		"siblings ran before it was created":     {-time.Minute, "have=1 need=3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+			created := time.Now()
+			for i := range 2 {
+				name := fmt.Sprintf("a-%d", i)
+				c.pod(name, "a", 3, 1, 100)
+				c.sync(name, func(p *corev1.Pod) {
+					p.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, StartTime: &metav1.Time{Time: created.Add(tt.start)}}
+				})
+			}
+			_, msg := c.result(c.pod("a-2", "a", 3, 1, 100, func(p *corev1.Pod) { p.CreationTimestamp = metav1.Time{Time: created} }))
+			if tt.want == "" {
+				assert.Empty(t, msg)
+			} else {
+				assert.Contains(t, msg, tt.want)
+			}
+		})
+	}
+}
+
+// Without a tier limit the first member may run on a node outside the topology.
+func TestGangLastMemberWithoutTierLimit(t *testing.T) {
+	nodes := append(cceTopologyNodes()[:2:2], &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "unlabeled"}})
+	c := newGangCluster(t, nodes, 2)
+	noTier := func(p *corev1.Pod) { delete(p.Annotations, util.TopologyHighestTierAnnotationKey) }
+	first, last := c.pod("a-0", "a", 2, 1, 100, noTier), c.pod("a-1", "a", 2, 1, 100, noTier)
+	c.place(first, "unlabeled")
+	c.place(last)
+}
+
+// kube-scheduler asks whether the last member fits once the victim is gone. The
+// CPU of the victim must not count against it.
+func TestGangLastMemberCanPreempt(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	cpu := func(value string, priority int32) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(value)}
+			p.Spec.Priority = &priority
+		}
+	}
+	first, last := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100)), c.pod("a-1", "a", 2, 1, 100, cpu("4", 100))
+	c.place(first, "node0")
+	c.place(c.pod("low", "", 0, 0, 100, cpu("8", 0)), "node1")
+	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: last, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
+		"node1": {Pods: []*extenderv1.MetaPod{{UID: "low"}}},
+	}})
+	require.NoError(t, err)
+	assert.Contains(t, res.NodeNameToMetaVictims, "node1")
+}
+
+// A launcher shares the job label with the workers, but is not in the gang.
+func TestGangIgnoresLauncherWithoutGangSize(t *testing.T) {
+	const label = "training.kubeflow.org/job-name"
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	inJob := func(p *corev1.Pod) {
+		p.Labels = map[string]string{label: "mpi"}
+		delete(p.Annotations, util.TopologyGroupAnnotationKey)
+	}
+	c.pod("launcher", "", 0, 0, 0, inJob, func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		p.Spec.NodeName = "node0"
+	})
+	worker := c.pod("w-0", "", 2, 1, 100, inJob)
+	_, msg := c.result(worker)
+	assert.Contains(t, msg, "have=1 need=2")
+	c.pod("w-1", "", 2, 1, 100, inJob)
+	assert.NotEmpty(t, c.filter(worker))
+}
+
+// Claims live in memory. A new leader must not give the rack of a half placed
+// gang to the gang that happens to ask first.
+func TestGangClaimSurvivesRestart(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a, b := c.gang("a", 3, 1, 100), c.gang("b", 2, 1, 100)
+	c.place(a[0])
+	topologyView := c.s.topology.Load()
+	c.s.onStoppedLeading()
+	c.s.topologyDomainLease.Clear()
+	c.s.topology.Store(topologyView)
+	c.s.synced.Store(true)
+
+	assert.Empty(t, c.filter(b[0]))
+	c.place(a[1])
+	c.place(a[2])
+}
+
+// A lost leadership can leave an admission behind. It must not refuse a Pod
+// that needs no claim, because its gang is already complete.
+func TestGangExtraPodIgnoresOldAdmission(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 2, 1, 100)
+	extra := c.pod("a-2", "a", 2, 1, 100)
+	c.place(a[0])
+	c.place(a[1])
+	c.s.topologyGangLeaseAdmitted[extra.UID] = topologyGroupKey(extra)
+	c.place(extra)
 }

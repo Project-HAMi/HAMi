@@ -114,6 +114,9 @@ type Scheduler struct {
 	// cleared (for example after leadership loss) so ProtectBind is not
 	// skipped for an expired admission. Guarded by allocLock.
 	topologyGangLeaseAdmitted map[k8stypes.UID]string
+	// topologyClaimsRestored is false until this replica rebuilt the claims of
+	// half placed gangs after it started or became leader.
+	topologyClaimsRestored atomic.Bool
 	// Preempt reads PodDisruptionBudgets, and looks up pods by UID.
 	pdbLister  policylisters.PodDisruptionBudgetLister
 	pdbSynced  cache.InformerSynced
@@ -220,6 +223,7 @@ func (s *Scheduler) onStoppedLeading() {
 	defer s.lock.Unlock()
 	s.overviewstatus = make(map[string]*NodeUsage)
 	s.topology.Store(nil)
+	s.topologyClaimsRestored.Store(false)
 	s.synced.Store(false)
 }
 
@@ -885,6 +889,65 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	}
 }
 
+// restoreTopologyGangClaims claims a domain for every half placed gang before
+// this replica answers its first Filter. Claims live in memory, so after a
+// restart or a leader change another gang could take the missing places first.
+// Caller must hold allocLock.
+func (s *Scheduler) restoreTopologyGangClaims() {
+	if s.topologySnapshot() == nil || s.podLister == nil || !s.topologyClaimsRestored.CompareAndSwap(false, true) {
+		return
+	}
+	// Claims of an earlier leadership may belong to gangs finished elsewhere.
+	s.topologyDomainLease.Clear()
+	clear(s.topologyGangLeaseAdmitted)
+	pods, err := s.podLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list pods to restore topology gang claims")
+		return
+	}
+	placed := make(map[string]bool)
+	pending := make(map[string]*corev1.Pod)
+	for _, pod := range pods {
+		group, _, hard := topologyHardGangLease(pod)
+		if !hard || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
+			continue
+		}
+		if _, reserved := s.podManager.GetPod(pod); reserved || pod.Spec.NodeName != "" {
+			placed[group] = true
+		} else if other := pending[group]; len(pod.Spec.SchedulingGates) == 0 && (other == nil || pod.Name < other.Name) {
+			pending[group] = pod
+		}
+	}
+	nodes, err := s.ListNodes()
+	if err != nil {
+		klog.ErrorS(err, "Failed to list nodes to restore topology gang claims")
+		return
+	}
+	names := slices.Sorted(maps.Keys(nodes))
+	for _, group := range slices.Sorted(maps.Keys(pending)) {
+		pod := pending[group]
+		if !placed[group] {
+			continue
+		}
+		requests, err := device.Resourcereqs(pod)
+		if err != nil {
+			continue
+		}
+		usage, _, failed, err := s.nodesUsageFrom(&names, pod, append(s.podManager.ListPodsInfo(), s.nominatedReservations(pod)...), nil)
+		if err != nil {
+			continue
+		}
+		plan := s.topologyPlanFor(pod)
+		s.applyTopologyFilter(plan, pod, usage, failed, false)
+		if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {
+			continue
+		}
+		// The Pod itself still has to pass Filter before it may bind.
+		delete(s.topologyGangLeaseAdmitted, pod.UID)
+		s.topologyDomainLease.Confirm(group)
+	}
+}
+
 // recordTopologyGangBound remembers a successful Bind before the informer
 // shows Spec.NodeName. Caller must hold allocLock.
 func (s *Scheduler) recordTopologyGangBound(uid k8stypes.UID, group string) {
@@ -975,7 +1038,7 @@ func (s *Scheduler) topologyGangHasOutstandingAdmission(task *corev1.Pod, group 
 		if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if topologyGroupKey(info.Pod) != group {
+		if !topologyGroupMember(task, info.Pod, group) {
 			continue
 		}
 		// Any podManager reservation (NodeID set) means this sibling still
@@ -1010,7 +1073,7 @@ func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bo
 			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 				continue
 			}
-			if topologyGroupKey(pod) != group {
+			if !topologyGroupMember(task, pod, group) {
 				continue
 			}
 			if pod.Spec.NodeName != "" {
@@ -1040,7 +1103,7 @@ func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bo
 			if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
 				continue
 			}
-			if topologyGroupKey(info.Pod) != group {
+			if !topologyGroupMember(task, info.Pod, group) {
 				continue
 			}
 			if info.Spec.NodeName != "" {
@@ -2319,6 +2382,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
 	}
+	s.restoreTopologyGangClaims()
 	// Devices held back for nominated pods count as taken.
 	podsInfo := append(s.podManager.ListPodsInfoForNodes(args.NodeNames), s.nominatedReservations(pod)...)
 	nodeUsage, _, failedNodes, err := s.nodesUsageFrom(args.NodeNames, pod, podsInfo, nil)

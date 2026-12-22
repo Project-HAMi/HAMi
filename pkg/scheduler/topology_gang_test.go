@@ -333,7 +333,7 @@ func TestTopologyGangMemoizedVerifierCanonicalizesMemberOrder(t *testing.T) {
 		assert.Equal(t, "node-a", nodeID)
 		assert.Equal(t, []int{0, 1, 2}, members)
 		return true
-	})
+	}, nil)
 
 	require.True(t, verify("node-a", []int{2, 0, 1}))
 	require.True(t, verify("node-a", []int{1, 2, 0}))

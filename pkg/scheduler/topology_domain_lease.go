@@ -241,6 +241,13 @@ func (s *topologyDomainLeaseStore) Release(gangKey string) {
 	}
 }
 
+// Clear drops every claim.
+func (s *topologyDomainLeaseStore) Clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.claims)
+}
+
 // ReleaseUnconfirmed drops non-sticky claims owned by gangKey. Sticky claims
 // from earlier successful binds are preserved until Release or abandon cleanup.
 func (s *topologyDomainLeaseStore) ReleaseUnconfirmed(gangKey string) {
@@ -313,10 +320,10 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 				claim.nodes = append([]string(nil), currentNodes...)
 				continue
 			}
-			if !topologyGangCoversNodes(currentNodes, claim.nodes) {
-				// Key survived but lost a node (for example one node moved
-				// to another switch). A node that only joined keeps the
-				// claim, or another gang could take its slots.
+			if !slices.ContainsFunc(currentNodes, func(nodeID string) bool { return slices.Contains(claim.nodes, nodeID) }) {
+				// The key survived with entirely different nodes. As long as
+				// one node remains the claim stays, or another gang could
+				// take the places a half placed gang still needs.
 				delete(s.claims, domain)
 				klog.V(4).InfoS("Topology domain lease dropped after membership change",
 					"domain", domain, "group", claim.gangKey)

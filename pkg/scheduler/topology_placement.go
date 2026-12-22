@@ -170,7 +170,7 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]st
 			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 				continue
 			}
-			if topologyGroupKey(pod) != group {
+			if !topologyGroupMember(task, pod, group) {
 				continue
 			}
 			if pod.Spec.NodeName == "" {
@@ -192,7 +192,7 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]st
 		if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if topologyGroupKey(info.Pod) != group {
+		if !topologyGroupMember(task, info.Pod, group) {
 			continue
 		}
 		if info.NodeID == "" {
@@ -230,11 +230,17 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]st
 	return slices.Sorted(maps.Keys(placed)), len(active), pendingPods, placedPods
 }
 
+// topologyGroupMember reports whether pod shares task's group. A Pod without a
+// gang size, such as a CPU launcher with the same job label, is no gang member.
+func topologyGroupMember(task, pod *corev1.Pod, group string) bool {
+	return topologyGroupKey(pod) == group && (topologyGangSize(task) <= 1 || topologyGangSize(pod) > 1)
+}
+
 // topologyFinishedMembers returns how many of the gang's missing members already
 // succeeded, given the number of its other live members. A Pod recreated after a
 // failure must not wait for siblings that will never run again. Without a live
-// sibling only Pods of the same controller count, so leftovers of an earlier run
-// that reused the group name do not stand in for new members.
+// sibling only Pods of the same controller, or Pods started after this one was
+// created, count: leftovers of an earlier run must not stand in for new members.
 func (s *Scheduler) topologyFinishedMembers(task *corev1.Pod, group string, size, bound, pending int) int {
 	missing := size - 1 - bound - pending
 	if missing <= 0 || s.podLister == nil {
@@ -248,14 +254,20 @@ func (s *Scheduler) topologyFinishedMembers(task *corev1.Pod, group string, size
 	owner := metav1.GetControllerOf(task)
 	finished := 0
 	for _, pod := range pods {
-		if pod.UID == task.UID || pod.Status.Phase != corev1.PodSucceeded || topologyGroupKey(pod) != group {
+		if pod.UID == task.UID || pod.Status.Phase != corev1.PodSucceeded || !topologyGroupMember(task, pod, group) {
 			continue
 		}
-		if bound > 0 || (owner != nil && metav1.IsControlledBy(pod, &metav1.ObjectMeta{UID: owner.UID})) {
+		startedSince := pod.Status.StartTime != nil && !pod.Status.StartTime.Before(&task.CreationTimestamp)
+		if bound > 0 || startedSince || (owner != nil && metav1.IsControlledBy(pod, &metav1.ObjectMeta{UID: owner.UID})) {
 			finished++
 		}
 	}
-	return min(finished, missing)
+	// More finished Pods than free places belong to an earlier run, or to an
+	// earlier wave of a Job, and say nothing about the members still missing.
+	if finished > missing {
+		return 0
+	}
+	return finished
 }
 
 // topologyGangSize reads the optional gang size. A missing or malformed value,

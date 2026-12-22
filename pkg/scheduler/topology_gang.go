@@ -17,12 +17,15 @@ limitations under the License.
 package scheduler
 
 import (
+	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -34,9 +37,11 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/topology"
+	"github.com/Project-HAMi/HAMi/pkg/tracing"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
@@ -55,7 +60,11 @@ const (
 	// maxTopologyGangJointRejections bounds how many complete assignments of
 	// one Filter call may fail the joint check. A quota that is too small
 	// fails every assignment, and Filter holds allocLock while it searches.
-	maxTopologyGangJointRejections = 64
+	maxTopologyGangJointRejections = 1024
+
+	// maxTopologyGangSearchTime bounds the fallback searches of one Filter call,
+	// which blocks every other Filter through allocLock meanwhile.
+	maxTopologyGangSearchTime = 3 * time.Second
 )
 
 // errTopologyGangMembershipInvalid means a visible member cannot be scored,
@@ -278,12 +287,44 @@ func topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, oth
 }
 
 // topologyGangAntiAffinityConflicts is true when either Pod's required
-// hostname anti-affinity selects the other.
+// hostname anti-affinity selects the other, or both need the same host port.
 func topologyGangAntiAffinityConflicts(a, b *corev1.Pod) bool {
 	if a == nil || b == nil || a == b {
 		return false
 	}
-	return topologyGangAntiAffinityMatches(a, b) || topologyGangAntiAffinityMatches(b, a)
+	return topologyGangAntiAffinityMatches(a, b) || topologyGangAntiAffinityMatches(b, a) || topologyGangHostPortsConflict(a, b)
+}
+
+func topologyGangHostPortsConflict(a, b *corev1.Pod) bool {
+	anyIP := func(ip string) bool { return ip == "" || ip == "0.0.0.0" || ip == "::" }
+	protocol := func(p corev1.ContainerPort) corev1.Protocol { return cmp.Or(p.Protocol, corev1.ProtocolTCP) }
+	others := topologyGangHostPorts(b)
+	return slices.ContainsFunc(topologyGangHostPorts(a), func(port corev1.ContainerPort) bool {
+		return slices.ContainsFunc(others, func(other corev1.ContainerPort) bool {
+			return port.HostPort == other.HostPort && protocol(port) == protocol(other) &&
+				(port.HostIP == other.HostIP || anyIP(port.HostIP) || anyIP(other.HostIP))
+		})
+	})
+}
+
+func topologyGangHostPorts(pod *corev1.Pod) []corev1.ContainerPort {
+	var out []corev1.ContainerPort
+	add := func(ctr *corev1.Container) {
+		for _, port := range ctr.Ports {
+			if port.HostPort > 0 {
+				out = append(out, port)
+			}
+		}
+	}
+	for i := range pod.Spec.Containers {
+		add(&pod.Spec.Containers[i])
+	}
+	for i := range pod.Spec.InitContainers {
+		if util.IsSidecarContainer(&pod.Spec.InitContainers[i]) {
+			add(&pod.Spec.InitContainers[i])
+		}
+	}
+	return out
 }
 
 // topologyGangNodeAssignment computes the fit information for one node. Each
@@ -293,28 +334,21 @@ func topologyGangAntiAffinityConflicts(a, b *corev1.Pod) bool {
 // capacity pass then greedily shares one simulated copy. Failed fits are
 // remembered per Pod: slots the job controller has not created yet reuse the
 // current Pod, and repeating the same failed placeholder cannot make it fit.
-func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, members []topologyGangMember, placedPods []*corev1.Pod) topologyGangNodeFit {
+func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, members []topologyGangMember, nodePods []*corev1.Pod) topologyGangNodeFit {
 	if len(members) == 0 || usage == nil {
 		return topologyGangNodeFit{}
 	}
-	placedOnNode := make([]*corev1.Pod, 0)
-	for _, pod := range placedPods {
-		if pod != nil && pod.Spec.NodeName == nodeID {
-			placedOnNode = append(placedOnNode, pod)
-		}
-	}
-
 	fit := topologyGangNodeFit{admits: make([]int, 0, len(members))}
 	admitted := make([]bool, len(members))
 	fitsAlone := make(map[*corev1.Pod]bool, len(members))
-	baseUsed, basePods := s.topologyGangNodeConsumption(nodeID, placedOnNode)
+	baseUsed, basePods := topologyGangSumRequests(nodePods), len(nodePods)
 	for i := range members {
 		member := &members[i]
 		if !topologyGangMemberMatchesNode(member.pod, usage.Node) {
 			continue
 		}
 		blocked := false
-		for _, placed := range placedOnNode {
+		for _, placed := range nodePods {
 			if topologyGangAntiAffinityConflicts(member.pod, placed) {
 				blocked = true
 				break
@@ -345,8 +379,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 
 	simulated := usage.DeepCopy()
 	failed := make(map[*corev1.Pod]struct{}, len(members))
-	packed := make([]*corev1.Pod, 0, len(members))
-	packed = append(packed, placedOnNode...)
+	packed := slices.Clone(nodePods)
 	used, podCount := cloneResourceList(baseUsed), basePods
 	for i := range members {
 		member := &members[i]
@@ -403,7 +436,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 // greedy capacity count is useful for pruning, but a heterogeneous match can
 // assign a different subset whose combined request does not fit. Verifying the
 // actual set keeps hard mode all-or-nothing.
-func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, members []topologyGangMember, assigned []int, placedPods []*corev1.Pod) bool {
+func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, members []topologyGangMember, assigned []int, nodePods []*corev1.Pod) bool {
 	if usage == nil {
 		return false
 	}
@@ -428,15 +461,14 @@ func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, mem
 				return false
 			}
 		}
-		for _, placed := range placedPods {
-			if placed != nil && placed.Spec.NodeName == nodeID &&
-				topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
+		for _, placed := range nodePods {
+			if topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
 				return false
 			}
 		}
 	}
 	simulated := usage.DeepCopy()
-	used, podCount := s.topologyGangNodeConsumption(nodeID, placedPodsOnNode(nodeID, placedPods))
+	used, podCount := topologyGangSumRequests(nodePods), len(nodePods)
 	for _, index := range assigned {
 		member := &members[index]
 		if !topologyGangNativeFits(usage.Node, used, podCount, member.pod) {
@@ -455,16 +487,6 @@ func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, mem
 	return true
 }
 
-func placedPodsOnNode(nodeID string, placed []*corev1.Pod) []*corev1.Pod {
-	var onNode []*corev1.Pod
-	for _, pod := range placed {
-		if pod != nil && pod.Spec.NodeName == nodeID {
-			onNode = append(onNode, pod)
-		}
-	}
-	return onNode
-}
-
 func topologyGangPodKey(pod *corev1.Pod) string {
 	if pod == nil {
 		return ""
@@ -475,16 +497,14 @@ func topologyGangPodKey(pod *corev1.Pod) string {
 	return pod.Namespace + "/" + pod.Name
 }
 
-// topologyGangNodeConsumption sums native requests of pods already placed on
-// nodeID. placed is included even when the informer has not observed it yet.
-func (s *Scheduler) topologyGangNodeConsumption(nodeID string, placed []*corev1.Pod) (corev1.ResourceList, int) {
-	seen := make(map[string]struct{})
-	var pods []*corev1.Pod
-	add := func(pod *corev1.Pod) {
-		if pod == nil || pod.DeletionTimestamp != nil {
-			return
-		}
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+// topologyGangNodePods groups every Pod that occupies a node by that node. It
+// covers the informer, the reservations of this scheduler, and the placed gang
+// members. A terminating Pod still counts, as it does in kube-scheduler.
+func (s *Scheduler) topologyGangNodePods(task *corev1.Pod, placed []*corev1.Pod) map[string][]*corev1.Pod {
+	out := make(map[string][]*corev1.Pod)
+	seen := map[string]struct{}{topologyGangPodKey(task): {}}
+	add := func(nodeID string, pod *corev1.Pod) {
+		if pod == nil || nodeID == "" || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			return
 		}
 		key := topologyGangPodKey(pod)
@@ -492,36 +512,68 @@ func (s *Scheduler) topologyGangNodeConsumption(nodeID string, placed []*corev1.
 			return
 		}
 		seen[key] = struct{}{}
-		pods = append(pods, pod)
+		out[nodeID] = append(out[nodeID], pod)
 	}
 	for _, pod := range placed {
-		add(pod)
+		add(pod.Spec.NodeName, pod)
 	}
-	if s != nil && s.podLister != nil {
-		listed, err := s.podLister.List(labels.Everything())
-		if err == nil {
-			for _, pod := range listed {
-				if pod != nil && pod.Spec.NodeName == nodeID {
-					add(pod)
-				}
-			}
+	if s.podLister != nil {
+		pods, err := s.podLister.List(labels.Everything())
+		if err != nil {
+			klog.ErrorS(err, "Failed to list pods for the topology gang check")
+		}
+		for _, pod := range pods {
+			add(pod.Spec.NodeName, pod)
 		}
 	}
-	if s != nil && s.podManager != nil {
-		for _, info := range s.podManager.ListPodsInfo() {
-			if info == nil || info.Pod == nil {
-				continue
-			}
-			if info.NodeID == nodeID || info.Spec.NodeName == nodeID {
-				add(info.Pod)
-			}
-		}
+	for _, info := range s.podManager.ListPodsInfo() {
+		add(info.NodeID, info.Pod)
 	}
+	return out
+}
+
+func topologyGangSumRequests(pods []*corev1.Pod) corev1.ResourceList {
 	used := corev1.ResourceList{}
 	for _, pod := range pods {
 		used = topologyGangAddRequests(used, topologyGangPodRequests(pod))
 	}
-	return used, len(pods)
+	return used
+}
+
+// useLiveNodes swaps in the informer's labels, spec and status. The cached Node
+// is refreshed only when its devices change, so its taints can be outdated. A
+// resource that only some nodes advertise counts as zero on the others.
+func (s *Scheduler) useLiveNodes(usages map[string]*NodeUsage) {
+	advertised := make(map[corev1.ResourceName]struct{})
+	for nodeID, usage := range usages {
+		if usage == nil || usage.Node == nil {
+			continue
+		}
+		node := *usage.Node
+		if s.nodeLister != nil {
+			if live, err := s.nodeLister.Get(nodeID); err == nil {
+				node.Labels, node.Spec, node.Status = live.Labels, live.Spec, live.Status
+			}
+		}
+		current := *usage
+		current.Node = &node
+		usages[nodeID] = &current
+		for name := range node.Status.Allocatable {
+			advertised[name] = struct{}{}
+		}
+	}
+	for _, usage := range usages {
+		if usage == nil || usage.Node == nil || len(usage.Node.Status.Allocatable) == 0 {
+			continue
+		}
+		allocatable := maps.Clone(usage.Node.Status.Allocatable)
+		for name := range advertised {
+			if _, ok := allocatable[name]; !ok {
+				allocatable[name] = resource.Quantity{}
+			}
+		}
+		usage.Node.Status.Allocatable = allocatable
+	}
 }
 
 func topologyGangPodRequests(pod *corev1.Pod) corev1.ResourceList {
@@ -747,7 +799,11 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 		return nil
 	}
 	remaining := plan.gangSize - plan.placedMembers
-	if remaining <= 0 {
+	if remaining <= 0 || (remaining == 1 && plan.highest == unlimitedTier) {
+		// No choice is left to check, so an earlier admission no longer counts.
+		if claimLease {
+			delete(s.topologyGangLeaseAdmitted, task.UID)
+		}
 		return nil
 	}
 	tree := plan.view.tree
@@ -782,9 +838,16 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 		anchors[nodeID] = struct{}{}
 	}
 	searchNodes := s.topologyGangSearchNodes(plan, task, *nodes, highest)
+	s.useLiveNodes(searchNodes)
+	var nodePods map[string][]*corev1.Pod
+	if remaining > 1 {
+		// kube-scheduler checks the current Pod itself, and only it knows which
+		// victims a preemption would remove.
+		nodePods = s.topologyGangNodePods(task, plan.placedPods)
+	}
 	assignments := make(map[string]topologyGangNodeFit, len(searchNodes))
 	for nodeID, usage := range searchNodes {
-		assignments[nodeID] = s.topologyGangNodeAssignment(nodeID, usage, members, plan.placedPods)
+		assignments[nodeID] = s.topologyGangNodeAssignment(nodeID, usage, members, nodePods[nodeID])
 	}
 
 	var reserved map[string]int
@@ -792,11 +855,14 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 		reserved = s.topologyDomainLease.ReservedByDomain(plan.group)
 	}
 	_, domainAnchors := topologyGangFeasibleNodes(tree, searchNodes, assignments, plan.placed, highest, remaining, reserved,
-		func(assigned map[string][]int) bool {
-			return s.topologyGangJointFits(searchNodes, members, assigned)
+		&topologyGangSearchBudget{
+			classes: topologyGangMemberClasses(members),
+			joint: func(assigned map[string][]int) bool {
+				return s.topologyGangJointFits(searchNodes, members, assigned)
+			},
 		},
 		func(nodeID string, assigned []int) bool {
-			return s.topologyGangNodeSetFits(nodeID, searchNodes[nodeID], members, assigned, plan.placedPods)
+			return s.topologyGangNodeSetFits(nodeID, searchNodes[nodeID], members, assigned, nodePods[nodeID])
 		})
 	// Keep each domain's own pinned-verified anchors, restricted to the
 	// extender-provided set. A domain stays only when at least one of its
@@ -1016,11 +1082,6 @@ func topologyGangSameNodes(a, b []string) bool {
 	return slices.Equal(left, right)
 }
 
-// topologyGangCoversNodes reports whether nodes contains every wanted node.
-func topologyGangCoversNodes(nodes, wanted []string) bool {
-	return !slices.ContainsFunc(wanted, func(nodeID string) bool { return !slices.Contains(nodes, nodeID) })
-}
-
 // topologyGangRemapDomain finds a domain key in index that covers the same
 // node set a claim previously protected.
 func topologyGangRemapDomain(index map[string][]string, nodes []string) string {
@@ -1222,20 +1283,22 @@ func topologyGangNodeInDomains(tree *topology.Tree, nodeID string, domains []str
 // not automatically preferred: the result is a union, and a node survives when
 // any allowed domain can hold the gang. The hard tier filter that runs next
 // still rejects a node that is too far from the members already placed.
-func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeUsage, assignments map[string]topologyGangNodeFit, placed []string, highest, remaining int, reserved map[string]int, joint func(map[string][]int) bool, verifiers ...func(string, []int) bool) (map[string]struct{}, map[string][]string) {
+func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeUsage, assignments map[string]topologyGangNodeFit, placed []string, highest, remaining int, reserved map[string]int, budget *topologyGangSearchBudget, verifiers ...func(string, []int) bool) (map[string]struct{}, map[string][]string) {
 	feasible := make(map[string]struct{})
 	domainAnchors := make(map[string][]string)
 	if tree == nil || remaining <= 0 {
 		return feasible, nil
 	}
-	var verify func(string, []int) bool
-	if len(verifiers) > 0 {
-		verify = topologyGangMemoizedVerifier(verifiers[0])
-	}
-	index := topologyGangDomainNodeIndex(tree)
 	// One budget covers the unpinned check and every anchor in this filter
 	// call, so a wide domain cannot multiply the fallback search by its nodes.
-	budget := &topologyGangSearchBudget{joint: joint}
+	if budget == nil {
+		budget = &topologyGangSearchBudget{}
+	}
+	var verify func(string, []int) bool
+	if len(verifiers) > 0 {
+		verify = topologyGangMemoizedVerifier(verifiers[0], budget)
+	}
+	index := topologyGangDomainNodeIndex(tree)
 	highest = min(highest, tree.MaxTier())
 	for level := 0; level <= highest; level++ {
 		domains := make(map[*topology.HyperNode][]string)
@@ -1305,13 +1368,18 @@ func topologyGangFeasibleNodes(tree *topology.Tree, candidates map[string]*NodeU
 // topologyGangMemoizedVerifier canonicalizes member sets before both caching
 // and verification. Device allocation is simulated in member-index order, which
 // is the order the scheduler places a gang, so arriving at the same set through
-// a different search order must not change the result.
-func topologyGangMemoizedVerifier(verify func(string, []int) bool) func(string, []int) bool {
+// a different search order must not change the result. Sets that differ only in
+// interchangeable members share one entry.
+func topologyGangMemoizedVerifier(verify func(string, []int) bool, budget *topologyGangSearchBudget) func(string, []int) bool {
 	cache := make(map[string]bool)
 	return func(nodeID string, members []int) bool {
 		canonical := slices.Clone(members)
 		slices.Sort(canonical)
-		key := topologyGangMemberSetKey(nodeID, canonical)
+		classes := make([]int, len(canonical))
+		for i, member := range canonical {
+			classes[i] = budget.classOf(member)
+		}
+		key := topologyGangMemberSetKey(nodeID, classes)
 		if result, seen := cache[key]; seen {
 			return result
 		}
@@ -1503,7 +1571,7 @@ func topologyGangDomainSearch(nodes []string, fits map[string]topologyGangDomain
 		if len(a.nodes) != len(b.nodes) {
 			return len(a.nodes) - len(b.nodes)
 		}
-		return a.member - b.member
+		return cmp.Or(budget.classOf(a.member)-budget.classOf(b.member), a.member-b.member)
 	})
 
 	maxMembers := make(map[string]int, len(nodes))
@@ -1511,8 +1579,8 @@ func topologyGangDomainSearch(nodes []string, fits map[string]topologyGangDomain
 		maxMembers[nodeID] = topologyGangAdmittedCount(fits[nodeID])
 	}
 
-	var search func(index int) bool
-	search = func(index int) bool {
+	var search func(index, from int) bool
+	search = func(index, from int) bool {
 		if index == len(choices) {
 			if budget.joint == nil || budget.joint(assigned) {
 				return true
@@ -1521,7 +1589,13 @@ func topologyGangDomainSearch(nodes []string, fits map[string]topologyGangDomain
 			return false
 		}
 		choice := choices[index]
-		for _, nodeID := range choice.nodes {
+		// An interchangeable predecessor already tried the earlier nodes, and
+		// swapping the two would repeat the same assignment.
+		if index == 0 || budget.classOf(choices[index-1].member) != budget.classOf(choice.member) {
+			from = 0
+		}
+		for at := from; at < len(choice.nodes); at++ {
+			nodeID := choice.nodes[at]
 			// capacity is a greedy lower bound, not an upper bound. The
 			// verified search must be able to place a larger heterogeneous
 			// subset, so bound by the number of members that node admits.
@@ -1538,14 +1612,14 @@ func topologyGangDomainSearch(nodes []string, fits map[string]topologyGangDomain
 				continue
 			}
 			assigned[nodeID] = next
-			if search(index + 1) {
+			if search(index+1, at) {
 				return true
 			}
 			assigned[nodeID] = previous
 		}
 		return false
 	}
-	if !search(0) {
+	if !search(0, 0) {
 		return nil, false
 	}
 	return assigned, true
@@ -1561,6 +1635,9 @@ type topologyGangSearchBudget struct {
 	// from its own usage copy.
 	joint           func(map[string][]int) bool
 	jointRejections int
+	// classes gives interchangeable members the same number.
+	classes  []int
+	deadline time.Time
 }
 
 func topologyGangAssignmentAccepted(assigned map[string][]int, verify func(string, []int) bool, joint func(map[string][]int) bool) bool {
@@ -1571,8 +1648,80 @@ func topologyGangAssignmentAccepted(assigned map[string][]int, verify func(strin
 }
 
 func (b *topologyGangSearchBudget) spend() bool {
+	if b.deadline.IsZero() {
+		b.deadline = time.Now().Add(maxTopologyGangSearchTime)
+	}
 	b.attempts++
-	return b.attempts <= maxTopologyGangSearchStates && b.jointRejections < maxTopologyGangJointRejections
+	return b.attempts <= maxTopologyGangSearchStates && time.Now().Before(b.deadline) && b.jointRejections < maxTopologyGangJointRejections
+}
+
+func (b *topologyGangSearchBudget) classOf(member int) int {
+	if b == nil || b.classes == nil {
+		return member
+	}
+	return b.classes[member]
+}
+
+// topologyGangPerPodKeys are labels and annotations whose value differs between
+// otherwise identical members and does not affect placement.
+var topologyGangPerPodKeys = []string{
+	"batch.kubernetes.io/job-completion-index",
+	"apps.kubernetes.io/pod-index",
+	"statefulset.kubernetes.io/pod-name",
+	"training.kubeflow.org/replica-index",
+	"volcano.sh/task-index",
+	util.AssignedNodeAnnotations,
+	util.AssignedTimeAnnotations,
+	util.AllocationIDAnnotation,
+	util.BindTimeAnnotations,
+	util.DeviceBindPhase,
+	tracing.TraceparentAnnotation,
+	nvidia.MigAllocationsAnnotation,
+}
+
+// topologyGangMemberClasses numbers the members so that two members share a
+// number when everything the simulation reads from them is equal. Without it
+// the search tries every permutation of identical members. A field that is
+// missing here would merge members that differ, so only the per-Pod parts of
+// the metadata and of the containers are left out.
+func topologyGangMemberClasses(members []topologyGangMember) []int {
+	perPod := slices.Concat(topologyGangPerPodKeys,
+		slices.Collect(maps.Values(device.SupportDevices)), slices.Collect(maps.Values(device.InRequestDevices)))
+	shared := func(in map[string]string) map[string]string {
+		out := maps.Clone(in)
+		for _, key := range perPod {
+			delete(out, key)
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	containers := func(in []corev1.Container) []corev1.Container {
+		out := make([]corev1.Container, len(in))
+		for i := range in {
+			out[i] = corev1.Container{Name: in[i].Name, Resources: in[i].Resources, Ports: in[i].Ports, RestartPolicy: in[i].RestartPolicy}
+		}
+		return out
+	}
+	classes := make([]int, len(members))
+	seen := make(map[string]int)
+	for i, member := range members {
+		spec := member.pod.Spec
+		spec.Containers, spec.InitContainers = containers(spec.Containers), containers(spec.InitContainers)
+		spec.Volumes, spec.Hostname, spec.Subdomain = nil, "", ""
+		key, err := json.Marshal([]any{member.pod.Namespace, shared(member.pod.Labels), shared(member.pod.Annotations), spec})
+		if err != nil {
+			return nil
+		}
+		class, ok := seen[string(key)]
+		if !ok {
+			class = len(seen)
+			seen[string(key)] = class
+		}
+		classes[i] = class
+	}
+	return classes
 }
 
 // topologyGangMemberSetKey builds a verifier cache key from a node and an

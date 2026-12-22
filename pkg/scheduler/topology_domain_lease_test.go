@@ -376,7 +376,7 @@ func TestTopologyDomainLeaseReconcileRemapsDomainKeys(t *testing.T) {
 			"foreign gang must not claim the remapped domain")
 	})
 
-	t.Run("membership change invalidates claim", func(t *testing.T) {
+	t.Run("a domain that lost a node keeps its claim", func(t *testing.T) {
 		scheduler := topologyTestScheduler(t, gangFabric())
 		tree := scheduler.topologySnapshot().tree
 		key := tree.Chain("gang-a")[1].String()
@@ -393,10 +393,9 @@ func TestTopologyDomainLeaseReconcileRemapsDomainKeys(t *testing.T) {
 			}
 		}
 		scheduler.rebuildTopology(split)
-		assert.Empty(t, store.OwnedDomains("gang-a"),
-			"a claim whose domain membership changed must be dropped")
-		require.True(t, store.TryClaim(scheduler.topologySnapshot().tree.Chain("gang-a")[1].String(), "gang-b", 1, nil, []string{"gang-a"}),
-			"another gang may claim the reduced domain after invalidation")
+		assert.Equal(t, []string{key}, store.OwnedDomains("gang-a"))
+		require.False(t, store.TryClaim(key, "gang-b", 1, nil, []string{"gang-a"}),
+			"the places left in the domain are still reserved")
 	})
 }
 
