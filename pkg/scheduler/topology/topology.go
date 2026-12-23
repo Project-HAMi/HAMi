@@ -38,7 +38,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
 const (
@@ -116,7 +116,7 @@ func ParseTiers(spec string) ([]Tier, error) {
 		if key == "" {
 			return nil, fmt.Errorf("empty topology tier key in %q", raw)
 		}
-		if reasons := validation.IsQualifiedName(key); len(reasons) > 0 {
+		if reasons := content.IsLabelKey(key); len(reasons) > 0 {
 			return nil, fmt.Errorf("invalid topology tier key %q: %s", key, strings.Join(reasons, "; "))
 		}
 

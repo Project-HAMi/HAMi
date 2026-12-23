@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -355,16 +356,6 @@ func Test_MutateAdmission_CoresValidation(t *testing.T) {
 
 func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 	ptr := func(v int64) *int64 { return &v }
-	clone := func(in corev1.ResourceList) corev1.ResourceList {
-		if in == nil {
-			return nil
-		}
-		out := corev1.ResourceList{}
-		for k, v := range in {
-			out[k] = v.DeepCopy()
-		}
-		return out
-	}
 
 	defaultConfig := NvidiaConfig{
 		ResourceCountName:            "nvidia.com/gpu",
@@ -486,8 +477,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
-					Limits:   clone(tt.limits),
-					Requests: clone(tt.requests),
+					Limits:   maps.Clone(tt.limits),
+					Requests: maps.Clone(tt.requests),
 				},
 			}
 			dev := &NvidiaGPUDevices{config: tt.config}

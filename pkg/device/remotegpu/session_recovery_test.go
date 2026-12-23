@@ -173,7 +173,7 @@ func TestReconcileSessionStubs_RecoversTerminalAndOutdatedPods(t *testing.T) {
 		}},
 		{name: "running"},
 		{name: "pending", mutate: func(p *corev1.Pod) { p.Status.Phase = corev1.PodPending }},
-		{name: "unknown phase", mutate: func(p *corev1.Pod) { p.Status.Phase = corev1.PodUnknown }},
+		{name: "unknown phase", mutate: func(p *corev1.Pod) { p.Status.Phase = corev1.PodPhase("Unknown") }},
 		{name: "no phase yet", mutate: func(p *corev1.Pod) { p.Status.Phase = "" }},
 		{name: "kubelet restarting the container", mutate: func(p *corev1.Pod) {
 			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "relay", RestartCount: 4,

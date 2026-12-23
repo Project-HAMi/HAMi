@@ -590,7 +590,7 @@ func Test_IsPodInTerminatedState(t *testing.T) {
 			name: "pod in unknown state",
 			args: &corev1.Pod{
 				Status: corev1.PodStatus{
-					Phase: corev1.PodUnknown,
+					Phase: corev1.PodPhase("Unknown"),
 				},
 			},
 			want: false,
