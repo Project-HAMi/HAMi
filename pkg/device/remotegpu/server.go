@@ -358,6 +358,11 @@ func forgetServer(ctx context.Context, c kubernetes.Interface, record *corev1.Co
 //
 // Only the leader should call this.
 func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
+	// Unconfigured resource name means the feature is off, and the chart then
+	// grants no access to the records; do not poll the API.
+	if RemoteGPUResourceCount == "" {
+		return
+	}
 	c := client.GetClient()
 	namespace := os.Getenv(podNamespaceEnv)
 	if c == nil || namespace == "" {
