@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/util"
@@ -190,6 +191,17 @@ func (c *gangCluster) remove(name string) {
 	c.s.onDelPod(old)
 }
 
+// occupy binds a Pod without Filter, so a test can fill a slot the gang hold
+// would otherwise keep for a remaining member.
+func (c *gangCluster) occupy(pod *corev1.Pod, node string) {
+	c.t.Helper()
+	pod.Spec.NodeName = node
+	require.NoError(c.t, c.pods.Update(pod))
+	require.True(c.t, c.s.podManager.AddPod(pod, node, device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: node + "-gpu-0", Type: nvidia.NvidiaGPUDevice, Usedmem: 100, Usedcores: 100, Slots: 1}}},
+	}))
+}
+
 // result returns the chosen node, or "" with the error of the Filter call.
 func (c *gangCluster) result(pod *corev1.Pod) (string, string) {
 	c.t.Helper()
@@ -297,15 +309,16 @@ func TestGangBindRefusesExpiredClaim(t *testing.T) {
 	assert.Contains(t, c.bind(a[0], node), "lease expired")
 }
 
-// Ordinary Pods can take the cards a half placed gang needs. Its claim must not
-// close the rack to other gangs for good.
+// Ordinary Pods may use surplus cards, but not the last cards a half placed
+// gang still needs. After the claim expires the rack opens again.
 func TestGangClaimOfStuckGangExpires(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
 	a := c.gang("a", 3, 1, 100)
 	c.place(a[0])
 	c.place(c.pod("plain-0", "", 0, 0, 100))
-	c.place(c.pod("plain-1", "", 0, 0, 100))
-	assert.Empty(t, c.filter(a[1]))
+	assert.Empty(t, c.filter(c.pod("plain-1", "", 0, 0, 100)),
+		"a plain Pod must not take a card the half placed gang still needs")
+	assert.NotEmpty(t, c.filter(a[1]))
 
 	b := c.gang("b", 2, 1, 50)
 	assert.Empty(t, c.filter(b[0]))
@@ -380,8 +393,12 @@ func TestGangWaitsForGatedSibling(t *testing.T) {
 func TestGangLastMemberRespectsForeignClaim(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:4], 1)
 	a, b := c.gang("a", 2, 2, 100), c.gang("b", 2, 1, 100)
-	c.place(a[0], "node0", "node1")
-	c.place(c.pod("plain", "", 0, 0, 100), "node0", "node1")
+	node := c.place(a[0], "node0", "node1")
+	other := "node0"
+	if node == "node0" {
+		other = "node1"
+	}
+	c.occupy(c.pod("plain", "", 0, 0, 100), other)
 	c.place(b[0])
 
 	assert.Empty(t, c.filter(a[1]))
@@ -595,12 +612,36 @@ func TestGangLastMemberCanPreempt(t *testing.T) {
 	}
 	first, last := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100)), c.pod("a-1", "a", 2, 1, 100, cpu("4", 100))
 	c.place(first, "node0")
-	c.place(c.pod("low", "", 0, 0, 100, cpu("8", 0)), "node1")
+	c.occupy(c.pod("low", "", 0, 0, 100, cpu("8", 0)), "node1")
 	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: last, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
 		"node1": {Pods: []*extenderv1.MetaPod{{UID: "low"}}},
 	}})
 	require.NoError(t, err)
 	assert.Contains(t, res.NodeNameToMetaVictims, "node1")
+}
+
+// The first gang member must be able to preempt too. Gang feasibility used to
+// keep the victim on the node, so the first member never saw the free CPU.
+func TestGangFirstMemberCanPreempt(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	cpu := func(value string, priority int32) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(value)}
+			p.Spec.Priority = &priority
+		}
+	}
+	first, last := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100)), c.pod("a-1", "a", 2, 1, 100, cpu("4", 100))
+	c.place(c.pod("low-0", "", 0, 0, 100, cpu("8", 0)), "node0")
+	c.place(c.pod("low-1", "", 0, 0, 100, cpu("8", 0)), "node1")
+	_ = last
+	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
+		"node0": {Pods: []*extenderv1.MetaPod{{UID: "low-0"}}},
+		"node1": {Pods: []*extenderv1.MetaPod{{UID: "low-1"}}},
+	}})
+	require.NoError(t, err)
+	assert.NotEmpty(t, res.NodeNameToMetaVictims)
 }
 
 // A launcher shares the job label with the workers, but is not in the gang.
@@ -620,6 +661,27 @@ func TestGangIgnoresLauncherWithoutGangSize(t *testing.T) {
 	assert.Contains(t, msg, "have=1 need=2")
 	c.pod("w-1", "", 2, 1, 100, inJob)
 	assert.NotEmpty(t, c.filter(worker))
+}
+
+// A hard group without a gang size still has to ignore a CPU launcher that
+// landed on a node with no topology labels.
+func TestHardGroupIgnoresLauncherWithoutGangSize(t *testing.T) {
+	nodes := append(cceTopologyNodes()[:2], &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "unlabeled"}})
+	c := newGangCluster(t, nodes, 2)
+	inJob := func(p *corev1.Pod) {
+		p.Labels = map[string]string{"job-name": "mpi"}
+		p.Annotations = map[string]string{
+			util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+			util.TopologyHighestTierAnnotationKey: "1",
+		}
+	}
+	c.pod("launcher", "", 0, 0, 0, func(p *corev1.Pod) {
+		p.Labels = map[string]string{"job-name": "mpi"}
+		p.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		p.Spec.NodeName = "unlabeled"
+	})
+	worker := c.pod("w-0", "", 0, 0, 100, inJob)
+	assert.NotEmpty(t, c.filter(worker), "the launcher must not pin the hard group to the unlabeled node")
 }
 
 // Claims live in memory. A new leader must not give the rack of a half placed
@@ -649,4 +711,27 @@ func TestGangExtraPodIgnoresOldAdmission(t *testing.T) {
 	c.place(a[1])
 	c.s.topologyGangLeaseAdmitted[extra.UID] = topologyGroupKey(extra)
 	c.place(extra)
+}
+
+// Deleting a waiting member must not give the rack away before a replacement
+// can bind.
+func TestGangKeepsClaimWhenWaitingMemberDeleted(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	a, b := c.gang("a", 2, 1, 100), c.gang("b", 2, 1, 100)
+	c.place(a[0])
+	c.remove(a[1].Name)
+	assert.Empty(t, c.filter(b[0]), "the half placed gang still owns the rack")
+	replacement := c.pod("a-1-new", "a", 2, 1, 100)
+	c.place(replacement)
+}
+
+// A finished gang that loses one member must keep that place for the replacement.
+func TestGangKeepsPlaceForReplacement(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	a, b := c.gang("a", 2, 1, 100), c.gang("b", 2, 1, 100)
+	c.place(a[0])
+	c.place(a[1])
+	c.remove(a[1].Name)
+	assert.Empty(t, c.filter(b[0]), "the replacement still needs the claimed rack")
+	c.place(c.pod("a-1-new", "a", 2, 1, 100))
 }

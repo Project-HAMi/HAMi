@@ -85,6 +85,37 @@ func (s *topologyDomainLeaseStore) ForeignRemaining(gangKey, domainKey string) i
 	return claim.remaining
 }
 
+// topologyForeignClaim is one live Domain Lease claim owned by another gang.
+type topologyForeignClaim struct {
+	domain    string
+	gangKey   string
+	remaining int
+	nodes     []string
+}
+
+// ForeignClaims returns live claims owned by gangs other than gangKey.
+func (s *topologyDomainLeaseStore) ForeignClaims(gangKey string) []topologyForeignClaim {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	out := make([]topologyForeignClaim, 0, len(s.claims))
+	for domain, claim := range s.claims {
+		if claim.gangKey == gangKey || claim.remaining <= 0 {
+			continue
+		}
+		out = append(out, topologyForeignClaim{
+			domain:    domain,
+			gangKey:   claim.gangKey,
+			remaining: claim.remaining,
+			nodes:     append([]string(nil), claim.nodes...),
+		})
+	}
+	return out
+}
+
 // ReservedByDomain returns foreign remaining slots keyed by domain.
 func (s *topologyDomainLeaseStore) ReservedByDomain(gangKey string) map[string]int {
 	if s == nil {
@@ -347,8 +378,10 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 			m.claim.nodes = append([]string(nil), nodes...)
 		}
 		if existing := s.claims[m.to]; existing != nil && existing.gangKey != m.claim.gangKey {
-			// A foreign claim already occupies the remapped key; drop the stale one.
+			// Two half placed gangs landed in one domain after a rebuild.
+			// Keeping either exclusive claim would block both until the TTL.
 			klog.V(4).InfoS("Topology domain lease remap conflict after rebuild", "from", m.from, "to", m.to, "group", m.claim.gangKey)
+			delete(s.claims, m.to)
 			continue
 		}
 		s.claims[m.to] = m.claim

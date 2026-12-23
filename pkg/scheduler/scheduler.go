@@ -117,6 +117,10 @@ type Scheduler struct {
 	// topologyClaimsRestored is false until this replica rebuilt the claims of
 	// half placed gangs after it started or became leader.
 	topologyClaimsRestored atomic.Bool
+	// gangIgnoreUIDs are the victims a Preempt call is simulating away. Gang
+	// feasibility must ignore them the same way device usage already does.
+	// Guarded by allocLock.
+	gangIgnoreUIDs map[k8stypes.UID]struct{}
 	// Preempt reads PodDisruptionBudgets, and looks up pods by UID.
 	pdbLister  policylisters.PodDisruptionBudgetLister
 	pdbSynced  cache.InformerSynced
@@ -823,14 +827,70 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	if !hard {
 		return
 	}
-	bound, reserved, pending := s.topologyGangMemberCounts(pod, group)
+	bound, reserved, _ := s.topologyGangMemberCounts(pod, group)
 	if reserved > 0 {
 		return
 	}
-	if bound == 0 || (bound < size && pending == 0) {
+	if bound == 0 {
 		s.topologyDomainLease.Release(group)
 		s.clearTopologyGangBound(group)
 		s.clearTopologyGangLeaseAdmitted(group)
+		return
+	}
+	if bound < size {
+		// A deleted waiter or a dead member of a complete gang still leaves
+		// bound siblings. Keep the domain for the replacement instead of
+		// treating the gang as abandoned.
+		s.holdTopologyGangClaim(pod, group, size-bound)
+		return
+	}
+	s.topologyDomainLease.Release(group)
+	s.clearTopologyGangBound(group)
+	s.clearTopologyGangLeaseAdmitted(group)
+}
+
+// holdTopologyGangClaim refreshes or recreates the Domain Lease of a half
+// placed gang so a replacement member can still land in the same domain.
+// Caller must hold allocLock.
+func (s *Scheduler) holdTopologyGangClaim(pod *corev1.Pod, group string, remaining int) {
+	if s == nil || s.topologyDomainLease == nil || pod == nil || group == "" || remaining <= 0 {
+		return
+	}
+	view := s.topologySnapshot()
+	if view == nil || view.tree == nil {
+		return
+	}
+	index := topologyGangDomainNodeIndex(view.tree)
+	if owned := s.topologyDomainLease.OwnedDomains(group); len(owned) > 0 {
+		domain := owned[0]
+		s.topologyDomainLease.TryClaim(domain, group, remaining, topologyGangRelatedDomainsIndexed(index, domain), index[domain])
+		s.topologyDomainLease.Confirm(group)
+		return
+	}
+	placed, _, _, _ := s.topologyGroupPlacement(pod, group)
+	if pod.Spec.NodeName != "" && !slices.Contains(placed, pod.Spec.NodeName) {
+		placed = append(placed, pod.Spec.NodeName)
+	}
+	if len(placed) == 0 {
+		return
+	}
+	highest, _, ok := topologyRequirement(pod)
+	if !ok {
+		return
+	}
+	if highest == unlimitedTier {
+		highest = view.tree.MaxTier()
+	}
+	chain := view.tree.Chain(placed[0])
+	if highest >= len(chain) {
+		highest = len(chain) - 1
+	}
+	if highest < 0 || chain[highest] == nil {
+		return
+	}
+	domain := chain[highest].String()
+	if s.topologyDomainLease.TryClaim(domain, group, remaining, topologyGangRelatedDomainsIndexed(index, domain), index[domain]) {
+		s.topologyDomainLease.Confirm(group)
 	}
 }
 
@@ -852,6 +912,7 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 	}
 	placed := make(map[string]bool)
 	pending := make(map[string]*corev1.Pod)
+	boundPods := make(map[string]*corev1.Pod)
 	for _, pod := range pods {
 		group, _, hard := topologyHardGangLease(pod)
 		if !hard || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
@@ -859,6 +920,9 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		}
 		if _, reserved := s.podManager.GetPod(pod); reserved || pod.Spec.NodeName != "" {
 			placed[group] = true
+			if other := boundPods[group]; other == nil || pod.Name < other.Name {
+				boundPods[group] = pod
+			}
 		} else if other := pending[group]; len(pod.Spec.SchedulingGates) == 0 && (other == nil || pod.Name < other.Name) {
 			pending[group] = pod
 		}
@@ -869,9 +933,31 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		return
 	}
 	names := slices.Sorted(maps.Keys(nodes))
-	for _, group := range slices.Sorted(maps.Keys(pending)) {
+	restoreGroups := slices.Sorted(maps.Keys(pending))
+	for _, group := range slices.Sorted(maps.Keys(boundPods)) {
+		if _, ok := pending[group]; !ok {
+			restoreGroups = append(restoreGroups, group)
+		}
+	}
+	slices.Sort(restoreGroups)
+	restoreGroups = slices.Compact(restoreGroups)
+	for _, group := range restoreGroups {
 		pod := pending[group]
-		if !placed[group] {
+		if pod == nil {
+			pod = boundPods[group]
+		}
+		if pod == nil || !placed[group] {
+			continue
+		}
+		if pending[group] == nil {
+			_, size, _ := topologyHardGangLease(pod)
+			bound, _, _ := s.topologyGangMemberCounts(pod, group)
+			if pod.Spec.NodeName != "" {
+				bound++
+			}
+			if bound > 0 && bound < size {
+				s.holdTopologyGangClaim(pod, group, size-bound)
+			}
 			continue
 		}
 		requests, err := device.Resourcereqs(pod)
@@ -2487,7 +2573,10 @@ func (s *Scheduler) filterSimulation(args extenderv1.ExtenderArgs, resourceReqs 
 		"pod", klog.KObj(args.Pod),
 		"candidateNodes", len(*nodeUsage),
 		"failedNodes", len(failedNodes))
-	nodeScores, err := s.calcScoreWithOptions(nodeUsage, resourceReqs, args.Pod, failedNodes, false, true)
+	// Cluster autoscaler templates often lack topology labels. Hard topology
+	// would reject every simulated node and block scale-up, so simulation only
+	// checks device fit.
+	nodeScores, err := s.calcScoreFiltered(nodeUsage, resourceReqs, args.Pod, failedNodes, false, true, true)
 	if err != nil {
 		if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
 			return &extenderv1.ExtenderFilterResult{Error: waiting.Error()}, nil

@@ -531,6 +531,9 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 		klog.ErrorS(err, "Failed to build node usage for preemption", "pod", klog.KObj(pod), "node", nodeName)
 		return nil, false
 	}
+	prevIgnore := s.gangIgnoreUIDs
+	s.gangIgnoreUIDs = s.gangPreemptIgnoreUIDs(pod, gone)
+	defer func() { s.gangIgnoreUIDs = prevIgnore }()
 	scores, err := s.calcScoreWithOptions(usage, resourceReqs, pod, failedNodes, false, true)
 	if err != nil {
 		klog.ErrorS(err, "Failed to score node for preemption", "pod", klog.KObj(pod), "node", nodeName)
@@ -540,4 +543,27 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 		return nil, false
 	}
 	return scores.NodeList[0].Devices, true
+}
+
+// gangPreemptIgnoreUIDs adds lower priority Pods on other nodes. The first gang
+// member can fit only when its siblings can also preempt, and kube-scheduler
+// asks about one node at a time.
+func (s *Scheduler) gangPreemptIgnoreUIDs(pod *corev1.Pod, gone map[k8stypes.UID]struct{}) map[k8stypes.UID]struct{} {
+	out := make(map[k8stypes.UID]struct{}, len(gone))
+	for uid := range gone {
+		out[uid] = struct{}{}
+	}
+	if s == nil || pod == nil || topologyGangSize(pod) <= 1 || s.podManager == nil {
+		return out
+	}
+	priority := podPriority(pod)
+	for _, info := range s.podManager.ListPodsInfo() {
+		if info == nil || info.Pod == nil || info.UID == pod.UID {
+			continue
+		}
+		if podPriority(info.Pod) < priority {
+			out[info.UID] = struct{}{}
+		}
+	}
+	return out
 }

@@ -397,6 +397,22 @@ func TestTopologyDomainLeaseReconcileRemapsDomainKeys(t *testing.T) {
 		require.False(t, store.TryClaim(key, "gang-b", 1, nil, []string{"gang-a"}),
 			"the places left in the domain are still reserved")
 	})
+
+	t.Run("two remapped gangs that land in one domain drop both claims", func(t *testing.T) {
+		scheduler := topologyTestScheduler(t, gangFabric())
+		tree := scheduler.topologySnapshot().tree
+		nodes := append([]string(nil), tree.Chain("gang-a")[1].Nodes...)
+		store := scheduler.topologyDomainLease
+		store.claims["stale-a"] = &topologyDomainClaim{domainKey: "stale-a", gangKey: "gang-a", remaining: 1, expireAt: time.Now().Add(time.Minute), nodes: nodes}
+		store.claims["stale-b"] = &topologyDomainClaim{domainKey: "stale-b", gangKey: "gang-b", remaining: 1, expireAt: time.Now().Add(time.Minute), nodes: nodes}
+
+		scheduler.rebuildTopology(gangFabricRenamedSwitch("switch-1", "switch-1b"))
+		assert.Empty(t, store.OwnedDomains("gang-a"))
+		assert.Empty(t, store.OwnedDomains("gang-b"))
+		newKey := scheduler.topologySnapshot().tree.Chain("gang-a")[1].String()
+		require.True(t, store.TryClaim(newKey, "gang-a", 1, nil, scheduler.topologySnapshot().tree.Chain("gang-a")[1].Nodes),
+			"dropping both claims must let a gang reclaim the remapped domain")
+	})
 }
 
 // TestTopologyGangFeasibleNodesHonorsReservedCapacity verifies that Domain
@@ -507,8 +523,8 @@ func TestOnDelPodReleasesUntrackedHardGang(t *testing.T) {
 
 	scheduler.onDelPod(pending)
 
-	assert.Empty(t, scheduler.topologyDomainLease.OwnedDomains(group),
-		"deleting the untracked pending member must drop the claim the bound sibling can no longer complete")
+	assert.Equal(t, []string{domain}, scheduler.topologyDomainLease.OwnedDomains(group),
+		"deleting a waiting member must keep the claim while a bound sibling still needs a replacement")
 }
 
 func TestRollbackTopologyGangAdmission(t *testing.T) {

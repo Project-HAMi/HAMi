@@ -575,6 +575,10 @@ func (s *Scheduler) calcScore(nodes *map[string]*NodeUsage, resourceReqs device.
 }
 
 func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool) (*policy.NodeScoreList, error) {
+	return s.calcScoreFiltered(nodes, resourceReqs, task, failedNodes, recordEvents, detailedFailureReason, false)
+}
+
+func (s *Scheduler) calcScoreFiltered(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool, skipHardTopology bool) (*policy.NodeScoreList, error) {
 	deviceScoringWeights, err := util.GetDeviceScoringWeightsByPod(task)
 	if err != nil {
 		return nil, err
@@ -592,17 +596,21 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 		return nil, err
 	}
 
-	// Soft/hard topology rules for this pod. The plan is nil, and both calls
-	// then do nothing, unless the pod opted in and belongs to a group.
-	topoPlan := s.topologyPlanFor(task)
-	s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
-	// claimLease is separate from recordEvents inside the gang filter. Live
-	// Filter is currently the only caller with recordEvents=true; simulation
-	// and preemption keep both false so they never write Domain Lease claims.
-	if err := s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents); err != nil {
-		// Waiting for gang members is retryable. Returning it here keeps the
-		// candidate nodes out of FailedNodes.
-		return nil, err
+	var topoPlan *topologyPlan
+	if !skipHardTopology {
+		// Soft/hard topology rules for this pod. The plan is nil, and both calls
+		// then do nothing, unless the pod opted in and belongs to a group.
+		topoPlan = s.topologyPlanFor(task)
+		s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
+		// claimLease is separate from recordEvents inside the gang filter. Live
+		// Filter is currently the only caller with recordEvents=true; simulation
+		// and preemption keep both false so they never write Domain Lease claims.
+		if err := s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents); err != nil {
+			// Waiting for gang members is retryable. Returning it here keeps the
+			// candidate nodes out of FailedNodes.
+			return nil, err
+		}
+		s.applyTopologyGangHold(task, nodes, failedNodes, recordEvents)
 	}
 
 	wg := sync.WaitGroup{}
