@@ -1360,6 +1360,19 @@ func TestPatchNodeStatusCapacityEmptyResources(t *testing.T) {
 	assert.NilError(t, err)
 }
 
+func TestPatchNodeStatusCapacity_NilNode(t *testing.T) {
+	previousClient := client.KubeClient
+	client.KubeClient = fake.NewClientset()
+	t.Cleanup(func() { client.KubeClient = previousClient })
+
+	resList := corev1.ResourceList{
+		corev1.ResourceName("nvidia.com/gpumem"): *resource.NewQuantity(1024, resource.DecimalSI),
+	}
+
+	err := PatchNodeStatusCapacity(nil, resList)
+	assert.ErrorContains(t, err, "node is nil")
+}
+
 func TestPatchNodeStatusCapacityNilClient(t *testing.T) {
 	previousClient := client.KubeClient
 	client.KubeClient = nil
