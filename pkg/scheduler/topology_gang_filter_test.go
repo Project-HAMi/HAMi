@@ -650,3 +650,19 @@ func TestGangExtraPodIgnoresOldAdmission(t *testing.T) {
 	c.s.topologyGangLeaseAdmitted[extra.UID] = topologyGroupKey(extra)
 	c.place(extra)
 }
+
+func TestGangFilterInitBeforeSidecarFits(t *testing.T) {
+	nodes := cceTopologyNodes()[:1]
+	nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+	c := newGangCluster(t, nodes, 2)
+	first := c.pod("first", "init-order", 2, 1, 50)
+	c.pod("second", "init-order", 2, 1, 50, func(p *corev1.Pod) {
+		always := corev1.ContainerRestartPolicyAlways
+		cpu := func(q string) corev1.ResourceRequirements {
+			return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(q)}}
+		}
+		p.Spec.InitContainers = []corev1.Container{{Name: "init", Resources: cpu("4")}, {Name: "sidecar", RestartPolicy: &always, Resources: cpu("4")}}
+		p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	})
+	assert.NotEmpty(t, c.filter(first), "the later sidecar does not overlap the first init container")
+}

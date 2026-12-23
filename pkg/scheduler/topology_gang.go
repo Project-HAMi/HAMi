@@ -580,37 +580,25 @@ func topologyGangPodRequests(pod *corev1.Pod) corev1.ResourceList {
 	if pod == nil {
 		return corev1.ResourceList{}
 	}
-	var sidecars, inits []corev1.ResourceList
+	sidecars := corev1.ResourceList{}
+	peak := corev1.ResourceList{}
 	for i := range pod.Spec.InitContainers {
 		ctr := &pod.Spec.InitContainers[i]
 		if util.IsSidecarContainer(ctr) {
-			sidecars = append(sidecars, ctr.Resources.Requests)
+			sidecars = topologyGangAddRequests(sidecars, ctr.Resources.Requests)
+			peak = topologyGangMaxRequests(peak, sidecars)
 			continue
 		}
-		inits = append(inits, ctr.Resources.Requests)
+		trial := topologyGangAddRequests(cloneResourceList(sidecars), ctr.Resources.Requests)
+		peak = topologyGangMaxRequests(peak, trial)
 	}
 	base := corev1.ResourceList{}
 	for i := range pod.Spec.Containers {
 		base = topologyGangAddRequests(base, pod.Spec.Containers[i].Resources.Requests)
 	}
-	for _, req := range sidecars {
-		base = topologyGangAddRequests(base, req)
-	}
-	if pod.Spec.Overhead != nil {
-		base = topologyGangAddRequests(base, pod.Spec.Overhead)
-	}
-	best := base
-	for _, initReq := range inits {
-		trial := topologyGangAddRequests(nil, initReq)
-		for _, side := range sidecars {
-			trial = topologyGangAddRequests(trial, side)
-		}
-		if pod.Spec.Overhead != nil {
-			trial = topologyGangAddRequests(trial, pod.Spec.Overhead)
-		}
-		best = topologyGangMaxRequests(best, trial)
-	}
-	return best
+	base = topologyGangAddRequests(base, sidecars)
+	best := topologyGangMaxRequests(base, peak)
+	return topologyGangAddRequests(best, pod.Spec.Overhead)
 }
 
 func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {

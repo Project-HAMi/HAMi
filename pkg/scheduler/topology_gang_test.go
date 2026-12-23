@@ -775,3 +775,23 @@ func TestTopologyGangSearchNodesIncludesNominatedReservations(t *testing.T) {
 	assert.Equal(t, int64(1), usage.Used)
 	assert.Equal(t, int64(60), usage.Usedcores)
 }
+
+func TestTopologyGangNativeFitsInitBeforeSidecar(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	cpu := func(n string) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(n)}}
+	}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{
+			{Name: "init", Resources: cpu("4")},
+			{Name: "sidecar", RestartPolicy: &always, Resources: cpu("4")},
+		},
+		Containers: []corev1.Container{{Name: "app", Resources: cpu("1")}},
+	}}
+	node := &corev1.Node{Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")}}}
+	fit := (&Scheduler{}).topologyGangNodeAssignment("node", &NodeUsage{Node: node}, []topologyGangMember{{pod: pod}}, nil)
+	require.Equal(t, 1, fit.capacity, "init exits before the sidecar starts, so peak CPU is five")
+	pod.Spec.InitContainers[0], pod.Spec.InitContainers[1] = pod.Spec.InitContainers[1], pod.Spec.InitContainers[0]
+	fit = (&Scheduler{}).topologyGangNodeAssignment("node", &NodeUsage{Node: node}, []topologyGangMember{{pod: pod}}, nil)
+	require.Equal(t, 0, fit.capacity, "the sidecar stays running during a later init")
+}
