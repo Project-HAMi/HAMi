@@ -416,6 +416,57 @@ func refitTestRequestFor(allowed ...string) device.NumaRefitRequest {
 	}
 }
 
+func refitNominatedHoldFixture(t *testing.T, mode util.NumaAlignmentMode) (*Scheduler, *corev1.Pod) {
+	t.Helper()
+	s, pod := refitFixture(t, 40000)
+	pod.Annotations[util.NumaAlignmentAnnotationKey] = string(mode)
+	registerStubServerPod(pod)
+	stubRefitPatch(t, nil)
+
+	other := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "other-uid", Name: "other", Namespace: "default"}}
+	s.podManager.AddPod(other, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 15000, Usedcores: 10}}}})
+
+	priority := int32(100)
+	high := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "high-uid", Name: "high", Namespace: "default"},
+		Spec:       corev1.PodSpec{Priority: &priority},
+		Status:     corev1.PodStatus{NominatedNodeName: refitNode},
+	}
+	factory := informers.NewSharedInformerFactoryWithOptions(fake.NewClientset(), time.Hour)
+	indexer := factory.Core().V1().Pods().Informer().GetIndexer()
+	assert.NilError(t, indexer.Add(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: callerPodName, Namespace: devicePluginNamespace, UID: callerPodUID},
+		Spec:       corev1.PodSpec{NodeName: refitNode},
+	}))
+	assert.NilError(t, indexer.Add(high))
+	s.podLister = factory.Core().V1().Pods().Lister()
+	held := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 30000, Usedcores: 50}}}}
+	s.preemptionPlans = map[k8stypes.UID]*preemptionPlan{high.UID: {
+		pod: high, at: time.Now(), nodes: map[string]plannedDevices{refitNode: {devices: held}},
+	}}
+	return s, pod
+}
+
+// TestRefitNumaAllocationKeepsNominatedHold verifies that a strict refit counts
+// devices planned for a nominated pod, like Filter does.
+func TestRefitNumaAllocationKeepsNominatedHold(t *testing.T) {
+	s, _ := refitNominatedHoldFixture(t, util.NumaAlignmentStrict)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
+	assert.Equal(t, response.Succeeded, false, "GPU-b holds 30000 of its 40000 MiB for high")
+}
+
+// TestRefitNumaAllocationBestEffortIgnoresNominatedHold verifies that a
+// best-effort refit keeps its existing behavior when devices are planned for a
+// nominated pod.
+func TestRefitNumaAllocationBestEffortIgnoresNominatedHold(t *testing.T) {
+	s, _ := refitNominatedHoldFixture(t, util.NumaAlignmentBestEffort)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true)
+	assert.Equal(t, trackedUUID(t, s), "GPU-b")
+}
+
 func trackedUUID(t *testing.T, s *Scheduler) string {
 	t.Helper()
 	pi, ok := s.podManager.GetPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: refitPodUID}})
