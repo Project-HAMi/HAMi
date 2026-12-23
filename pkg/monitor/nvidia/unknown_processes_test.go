@@ -17,6 +17,7 @@ limitations under the License.
 package nvidia
 
 import (
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -323,10 +324,21 @@ func TestUnknownProcessCountsWithoutSupportedDevices(t *testing.T) {
 		{name: "MIG instance", devices: []*device.DeviceInfo{{ID: "MIG-instance"}}},
 		{name: "MPS", devices: []*device.DeviceInfo{{ID: "GPU-mps", Mode: nv.MpsMode}}},
 		{name: "remote", devices: []*device.DeviceInfo{{ID: "GPU-remote", Mode: nv.RemoteMode}}},
+		{name: "cgroup mps-v3", devices: []*device.DeviceInfo{{ID: "GPU-cgroup-mps", Mode: nv.CgroupMode,
+			CustomInfo: map[string]any{nv.CgroupComputeModeKey: nv.CgroupComputeMPSV3}}}},
 		{name: "unrecognized mode", devices: []*device.DeviceInfo{{ID: "GPU-typo", Mode: "hami-cor"}}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := serveNodeForTest(t, http.StatusOK, map[string]string{nv.RegisterAnnos: device.MarshalNodeDevices(tc.devices)})
+			// cgroup registrations keep CustomInfo, so encode them as the plugin does.
+			anno := device.MarshalNodeDevices(tc.devices)
+			if len(tc.devices) > 0 && tc.devices[0].Mode == nv.CgroupMode {
+				data, err := json.Marshal(tc.devices)
+				if err != nil {
+					t.Fatal(err)
+				}
+				anno = string(data)
+			}
+			l := serveNodeForTest(t, http.StatusOK, map[string]string{nv.RegisterAnnos: anno})
 			l.podListerSynced = func() bool {
 				t.Fatal("no supported devices should not require a Pod inventory")
 				return false
@@ -334,6 +346,39 @@ func TestUnknownProcessCountsWithoutSupportedDevices(t *testing.T) {
 			counts, err := l.UnknownProcessCounts()
 			if (err != nil) != tc.wantErr || len(counts) != 0 {
 				t.Fatalf("counts=%v err=%v", counts, err)
+			}
+		})
+	}
+}
+
+// TestUnknownProcessDevicesCgroupMode counts cgroup time-slicing GPUs like
+// hami-core, skips cgroup mps-v3 like MPS, and reports an unknown compute mode.
+func TestUnknownProcessDevicesCgroupMode(t *testing.T) {
+	cgroup := func(compute string) *device.DeviceInfo {
+		info := &device.DeviceInfo{Mode: nv.CgroupMode}
+		if compute != "" {
+			info.CustomInfo = map[string]any{nv.CgroupComputeModeKey: compute}
+		}
+		return info
+	}
+	for _, tc := range []struct {
+		name      string
+		dev       *device.DeviceInfo
+		supported bool
+		wantErr   string
+	}{
+		{name: "time-slicing", dev: cgroup(nv.CgroupComputeTimeSlicing), supported: true},
+		{name: "compute mode not recorded", dev: cgroup(""), supported: true},
+		{name: "mps-v3", dev: cgroup(nv.CgroupComputeMPSV3)},
+		{name: "unknown compute mode", dev: cgroup("mps-v4"), wantErr: "unrecognized cgroup compute mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			devices, err := unknownProcessDevices(map[string]*device.DeviceInfo{"GPU-cgroup": tc.dev})
+			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err=%v, want %q", err, tc.wantErr)
+			}
+			if _, ok := devices["GPU-cgroup"]; ok != tc.supported {
+				t.Fatalf("supported=%v, want %v", ok, tc.supported)
 			}
 		})
 	}
