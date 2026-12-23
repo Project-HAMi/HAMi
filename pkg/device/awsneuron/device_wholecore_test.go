@@ -617,3 +617,75 @@ func TestInitContainerMultipleAllocationsPreserveCoreMasks(t *testing.T) {
 	assert.Equal(t, got.Usedcores, int64(0b1111))
 	assert.Equal(t, got.Slots, int64(2))
 }
+
+func TestFitWholeCoreMutexReportsConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		wantCounts  map[string]int
+		wantAbsent  []string
+	}{
+		{
+			name: "used device under mutex reports ExclusiveDeviceAllocateConflict",
+			annotations: map[string]string{
+				util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String(),
+			},
+			wantCounts: map[string]int{
+				common.ExclusiveDeviceAllocateConflict: 1,
+				common.NumaNotFit:                      1,
+			},
+		},
+		{
+			name: "uuid-excluded used device does not double-count ExclusiveDeviceAllocateConflict",
+			annotations: map[string]string{
+				util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String(),
+				AWSNeuronNoUseUUID:                   "node1-AWSNeuron-0",
+			},
+			wantCounts: map[string]int{
+				common.CardUUIDMismatch: 1,
+				common.NumaNotFit:       1,
+			},
+			wantAbsent: []string{common.ExclusiveDeviceAllocateConflict},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := newNeuronBackend()
+			registered, err := dev.GetNodeDevices(newNeuronNode("node1", "inf1.6xlarge", 4, 16))
+			assert.NilError(t, err)
+
+			usages := make([]*device.DeviceUsage, len(registered))
+			for i, info := range registered {
+				usages[i] = &device.DeviceUsage{
+					ID: info.ID, Index: info.Index, Count: info.Count,
+					Totalcore: info.Devcore, Type: info.Type, Health: true,
+					CustomInfo: maps.Clone(info.CustomInfo),
+				}
+			}
+			usages[0].Used = 1
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "pod-mutex-test",
+					Annotations: tc.annotations,
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+						"aws.amazon.com/neuron": resource.MustParse("4"),
+					}},
+				}}},
+			}
+			req, err := dev.GenerateResourceRequests(&pod.Spec.Containers[0])
+			assert.NilError(t, err)
+
+			fit, _, reason := dev.Fit(usages, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+			assert.Assert(t, !fit)
+			parsed := common.ParseReason(reason)
+			for key, want := range tc.wantCounts {
+				assert.Equal(t, want, parsed[key], "unexpected %s count in reason %q", key, reason)
+			}
+			for _, key := range tc.wantAbsent {
+				assert.Equal(t, 0, parsed[key], "did not expect %s in reason %q", key, reason)
+			}
+		})
+	}
+}
