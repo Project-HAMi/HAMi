@@ -141,6 +141,12 @@ var (
 		"Container device memory buffer size in bytes",
 		[]string{"namespace", "pod", "container", "vdevice_index", "device_uuid"}, nil,
 	)
+
+	ctrDeviceMemoryLimitRefusalsDesc = prometheus.NewDesc(
+		"hami_vgpu_memory_limit_refusals_total",
+		"Container device memory allocations refused by the vGPU memory limit",
+		[]string{"namespace", "pod", "container", "vdevice_index", "device_uuid"}, nil,
+	)
 )
 
 // Legacy metric descriptors (populated only when --legacy-metrics is enabled).
@@ -226,6 +232,7 @@ func (cc ClusterManagerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- ctrDeviceMemoryContextDesc
 	ch <- ctrDeviceMemoryModuleDesc
 	ch <- ctrDeviceMemoryBufferDesc
+	ch <- ctrDeviceMemoryLimitRefusalsDesc
 
 	if cc.ClusterManager.LegacyMetrics {
 		ch <- legacyHostGPUdesc
@@ -604,6 +611,12 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 	return nil
 }
 
+// limitRefusalReader is implemented by usage that records allocations refused
+// by the memory limit (HAMi-core 1.3 and later).
+type limitRefusalReader interface {
+	DeviceMemoryLimitRefusals(idx int) (uint64, bool)
+}
+
 func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, pod *corev1.Pod, ctr corev1.Container, c *nvidia.ContainerUsage, nowSec int64) error {
 	// Validate inputs
 	if c == nil || c.Info == nil {
@@ -667,6 +680,14 @@ func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.M
 		if err := sendMetric(ch, ctrDeviceMemoryBufferDesc, prometheus.GaugeValue, float64(memoryBufferSize), labels...); err != nil {
 			klog.Errorf("Failed to send Device Memory buffer size metric: %v", err)
 			return err
+		}
+		if r, ok := c.Info.(limitRefusalReader); ok {
+			if refusals, recorded := r.DeviceMemoryLimitRefusals(i); recorded {
+				if err := sendMetric(ch, ctrDeviceMemoryLimitRefusalsDesc, prometheus.CounterValue, float64(refusals), labels...); err != nil {
+					klog.Errorf("Failed to send Device Memory limit refusals metric: %v", err)
+					return err
+				}
+			}
 		}
 
 		if lastKernelTime > 0 {
