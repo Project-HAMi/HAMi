@@ -274,19 +274,32 @@ func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	return g, err
 }
 
-// Percentage and static SM modes must never share a physical GPU: the driver
-// ignores active_thread_percentage once static partitioning is enabled.
-func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected device.ContainerDevices, cores int64, allocated *device.PodDevices) (int64, bool) {
-	strategy, sms, smPolicy, err := MPSV3Request(pod.Annotations)
+// mpsV3ModeFitsCard reports whether pod's MPS v3 compute mode is compatible
+// with dev's configured mode, independent of current usage or running pods.
+func mpsV3ModeFitsCard(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	strategy, sms, _, err := MPSV3Request(pod.Annotations)
 	if err != nil {
-		return 0, false
+		return false
 	}
 	if !UsesMPSV3Compute(dev) {
 		_, optedIn := pod.Annotations[MPSV3ComputeModeAnnotation]
-		return cores, sms == 0 && !optedIn
+		return sms == 0 && !optedIn
 	}
 	nodeStrategy, ok := dev.CustomInfo[MPSV3ComputeModeKey].(string)
-	if !ok || strategy != nodeStrategy {
+	return ok && strategy == nodeStrategy
+}
+
+// Percentage and static SM modes must never share a physical GPU: the driver
+// ignores active_thread_percentage once static partitioning is enabled.
+func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected device.ContainerDevices, cores int64, allocated *device.PodDevices) (int64, bool) {
+	if !mpsV3ModeFitsCard(pod, dev) {
+		return 0, false
+	}
+	if !UsesMPSV3Compute(dev) {
+		return cores, true
+	}
+	strategy, sms, smPolicy, err := MPSV3Request(pod.Annotations)
+	if err != nil {
 		return 0, false
 	}
 	if allocated != nil && !mpsV3FitsPreviousSets((*allocated)[NvidiaGPUDevice], dev.ID, count, selected) {
