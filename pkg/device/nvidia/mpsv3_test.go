@@ -880,3 +880,64 @@ func TestMPSV3ReservedSMsIsLargestPartitionWithCharge(t *testing.T) {
 		}
 	}
 }
+
+func TestMPSV3FitChecksCapacityAndMutexBeforeCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		used         int64
+		count        int64
+		incomingMode string
+		extraAnnos   map[string]string
+		wantReason   string
+	}{
+		{
+			name:         "full card still reports MPS v3 mode mismatch",
+			used:         4,
+			count:        4,
+			incomingMode: MPSV3ServerTimeslice,
+			wantReason:   common.GenReason(map[string]int{common.CardMPSV3Incompatible: 1}, 1),
+		},
+		{
+			name:         "exhausted slots report time-slicing exhausted before static SM compatibility",
+			used:         4,
+			count:        4,
+			incomingMode: MPSV3NamespaceCap,
+			wantReason:   common.GenReason(map[string]int{common.CardTimeSlicingExhausted: 1}, 1),
+		},
+		{
+			name:         "mutex reports conflict for used card before static SM compatibility",
+			used:         1,
+			count:        4,
+			incomingMode: MPSV3NamespaceCap,
+			extraAnnos:   map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
+			wantReason:   common.GenReason(map[string]int{common.ExclusiveDeviceAllocateConflict: 1}, 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+			existing := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:         "existing",
+					Annotations: map[string]string{MPSV3SMCountAnnotation: "32"},
+				},
+			}
+			dev.PodInfos = []*device.PodInfo{{Pod: existing}}
+			dev.Used = tc.used
+			dev.Count = tc.count
+
+			incoming := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:         "incoming",
+					Annotations: map[string]string{MPSV3ComputeModeAnnotation: tc.incomingMode},
+				},
+			}
+			maps.Copy(incoming.Annotations, tc.extraAnnos)
+
+			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
+			fit, allocation, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, incoming, &device.NodeInfo{}, nil)
+			require.False(t, fit, "Fit = true, want false; allocation = %+v", allocation)
+			require.Empty(t, allocation[NvidiaGPUDevice])
+			require.Equal(t, tc.wantReason, reason)
+		})
+	}
+}
