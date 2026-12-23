@@ -309,6 +309,29 @@ func TestGangBindRefusesExpiredClaim(t *testing.T) {
 	assert.Contains(t, c.bind(a[0], node), "lease expired")
 }
 
+func TestGangBindKeepsClaimWhenBindOutlastsTTL(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 3, 1, 100)
+	node := c.filter(a[0])
+	require.NotEmpty(t, node)
+
+	now := time.Now()
+	c.s.topologyDomainLease.now = func() time.Time { return now }
+	b := c.gang("b", 2, 1, 50)
+	c.api.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "binding" {
+			return false, nil, nil
+		}
+		now = now.Add(2 * defaultTopologyDomainLeaseTTL)
+		assert.Empty(t, c.filter(b[0]), "another gang must not enter the domain while Bind is still running")
+		assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
+		return false, nil, nil
+	})
+	require.Empty(t, c.bind(a[0], node))
+	assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])),
+		"the half placed gang must keep its claim after a Bind that outlasted the TTL")
+}
+
 // Ordinary Pods may use surplus cards, but not the last cards a half placed
 // gang still needs. After the claim expires the rack opens again.
 func TestGangClaimOfStuckGangExpires(t *testing.T) {

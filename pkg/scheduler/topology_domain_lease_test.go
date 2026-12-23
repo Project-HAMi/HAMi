@@ -337,12 +337,35 @@ func TestTopologyDomainLeaseProtectBindRejectsExpiredAdmission(t *testing.T) {
 
 	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, []string{"gang-a", "gang-b"}))
 	require.True(t, store.ProtectBind("gang-a"))
+	store.UnprotectBind("gang-a")
 
 	now = now.Add(time.Minute + time.Second)
 	require.False(t, store.ProtectBind("gang-a"),
 		"an expired unconfirmed claim must force a new Filter before Bind")
 	require.True(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, []string{"gang-a", "gang-b"}),
 		"another gang may claim after the expired admission is refused")
+}
+
+// TestTopologyDomainLeaseProtectBindOutlastsTTL keeps the claim while Bind is
+// still running after the Domain Lease TTL has elapsed.
+func TestTopologyDomainLeaseProtectBindOutlastsTTL(t *testing.T) {
+	now := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)
+	store := newTopologyDomainLeaseStore(time.Minute)
+	store.now = func() time.Time { return now }
+
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, []string{"gang-a", "gang-b"}))
+	require.True(t, store.ProtectBind("gang-a"))
+
+	now = now.Add(2 * time.Minute)
+	require.True(t, store.Owns("gang-a"), "an in-flight Bind must keep the claim past the TTL")
+	require.False(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, []string{"gang-a", "gang-b"}),
+		"another gang must not take the domain while Bind is still running")
+
+	store.UnprotectBind("gang-a")
+	require.True(t, store.Owns("gang-a"), "UnprotectBind renews the TTL after Bind returns")
+	now = now.Add(time.Minute + time.Second)
+	require.False(t, store.Owns("gang-a"))
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, []string{"gang-a", "gang-b"}))
 }
 
 // TestTopologyDomainLeaseReconcileRemapsDomainKeys keeps node protection when

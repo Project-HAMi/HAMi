@@ -2285,6 +2285,11 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 			}
 			return fail(fmt.Errorf("topology domain lease expired for group %s; reschedule required", group))
 		}
+		defer func() {
+			s.allocLock.Lock()
+			s.topologyDomainLease.UnprotectBind(group)
+			s.allocLock.Unlock()
+		}()
 	}
 
 	_, bindSpan := tracing.Tracer().Start(ctx, "bind pod")

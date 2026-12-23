@@ -45,6 +45,9 @@ type topologyDomainClaim struct {
 	// sticky marks a claim that has survived at least one successful Bind.
 	// ReleaseUnconfirmed keeps sticky claims for the members still to come.
 	sticky bool
+	// binds counts in-flight Bind calls that passed ProtectBind. gcLocked
+	// keeps the claim while a Bind is still running, even if the TTL elapses.
+	binds int
 	// nodes are the nodes this claim protected when it was created. They keep
 	// overlap checks correct across topology rebuilds that rename domain keys.
 	nodes []string
@@ -199,9 +202,10 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 	return true
 }
 
-// ProtectBind verifies gangKey still owns a live claim and extends its TTL
-// so Bind cannot race with garbage collection. Stale admissions must
-// re-Filter.
+// ProtectBind verifies gangKey still owns a live claim and pins it until
+// UnprotectBind. Bind can outlast the Domain Lease TTL; without the pin,
+// gcLocked would drop the claim while the API bind is still in flight and
+// another gang could take the domain. Stale admissions must re-Filter.
 func (s *topologyDomainLeaseStore) ProtectBind(gangKey string) bool {
 	if s == nil || gangKey == "" {
 		return false
@@ -215,9 +219,31 @@ func (s *topologyDomainLeaseStore) ProtectBind(gangKey string) bool {
 			continue
 		}
 		found = true
+		claim.binds++
 		claim.expireAt = s.now().Add(s.ttl)
 	}
 	return found
+}
+
+// UnprotectBind drops one in-flight Bind pin and renews the TTL so the claim
+// still covers the remaining members after Bind returns.
+func (s *topologyDomainLeaseStore) UnprotectBind(gangKey string) {
+	if s == nil || gangKey == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, claim := range s.claims {
+		if claim.gangKey != gangKey {
+			continue
+		}
+		if claim.binds > 0 {
+			claim.binds--
+		}
+		if claim.binds == 0 {
+			claim.expireAt = s.now().Add(s.ttl)
+		}
+	}
 }
 
 // Owns reports whether gangKey currently holds any live claim.
@@ -392,6 +418,9 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 func (s *topologyDomainLeaseStore) gcLocked() {
 	now := s.now()
 	for domain, claim := range s.claims {
+		if claim.binds > 0 {
+			continue
+		}
 		if !claim.expireAt.After(now) {
 			delete(s.claims, domain)
 			klog.V(4).InfoS("Topology domain lease expired", "domain", domain, "group", claim.gangKey)
