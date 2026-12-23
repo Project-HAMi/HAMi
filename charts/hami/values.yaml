@@ -597,7 +597,7 @@ mockDevicePlugin:
     # -- Image repository for the mock-device-plugin.
     repository: "projecthami/mock-device-plugin"
     # -- Image tag (required), pinned by digest; does not inherit `global.imageTag`.
-    tag: "latest@sha256:c0247d984d0c80425a9237a4a7712311efaf03d4c8c894c4548d17c94e302221"
+    tag: "1.0.2@sha256:62061d1e4e3851ff850876368a1505ad23eeca3ed0ca5638e286ab3debf03024"
     # -- Image pull policy: `Always`, `IfNotPresent`, or `Never`.
     pullPolicy: IfNotPresent
     # @ignored
