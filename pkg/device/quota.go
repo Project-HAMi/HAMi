@@ -331,8 +331,29 @@ func (q *QuotaManager) rmUsageLocked(namespace string, usage map[string]int64) {
 				qInfo.Used = 0
 			}
 		}
+		q.pruneLocked(namespace, idx)
 	}
 }
+
+// pruneLocked drops the entry of resourceName in namespace once nothing uses
+// it and no ResourceQuota limits it, and the namespace once it has no entries
+// left. fitQuotaLocked reads a missing entry the same way, but every namespace
+// that ever ran a device pod gets one, so keeping them would grow Quotas and
+// the quota metrics until the scheduler restarts. It requires q.mutex to be
+// held.
+func (q *QuotaManager) pruneLocked(namespace, resourceName string) {
+	dp := q.Quotas[namespace]
+	if dp == nil {
+		return
+	}
+	if quotaInfo, ok := (*dp)[resourceName]; ok && (quotaInfo == nil || (quotaInfo.Used == 0 && !quotaInfo.LimitSet)) {
+		delete(*dp, resourceName)
+	}
+	if len(*dp) == 0 {
+		delete(q.Quotas, namespace)
+	}
+}
+
 func (q *QuotaManager) ReplaceUsage(pod *corev1.Pod, oldDevices, newDevices PodDevices) {
 	oldUsage := countPodDevices(oldDevices)
 	newUsage := countPodDevices(newDevices)
@@ -457,6 +478,7 @@ func (q *QuotaManager) recalcLimitLocked(namespace, resourceName string) {
 	} else {
 		quotaInfo.Limit = 0
 		quotaInfo.LimitSet = false
+		q.pruneLocked(namespace, resourceName)
 	}
 }
 

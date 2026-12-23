@@ -279,21 +279,83 @@ func TestAddUsageAndRmUsage(t *testing.T) {
 	}
 
 	qm.RmUsage(pod, podDev)
-	if (*qm.Quotas[ns])[memName].Used != 0 {
-		t.Errorf("RmUsage: expected Used memory 0, got %d", (*qm.Quotas[ns])[memName].Used)
-	}
-	if (*qm.Quotas[ns])[coreName].Used != 0 {
-		t.Errorf("RmUsage: expected Used core 0, got %d", (*qm.Quotas[ns])[coreName].Used)
+	if _, ok := qm.Quotas[ns]; ok {
+		t.Errorf("RmUsage: expected namespace without usage or limits to be dropped, got %+v", *qm.Quotas[ns])
 	}
 
 	// remove more than tracked: Used must not go below zero
 	qm.RmUsage(pod, podDev)
-	if (*qm.Quotas[ns])[memName].Used < 0 {
-		t.Errorf("RmUsage: Used memory went negative: %d", (*qm.Quotas[ns])[memName].Used)
+	qm.AddUsage(pod, podDev)
+	if (*qm.Quotas[ns])[memName].Used != 1000 {
+		t.Errorf("RmUsage: expected Used memory 1000 after removing more than tracked, got %d", (*qm.Quotas[ns])[memName].Used)
 	}
-	if (*qm.Quotas[ns])[coreName].Used < 0 {
-		t.Errorf("RmUsage: Used core went negative: %d", (*qm.Quotas[ns])[coreName].Used)
+	if (*qm.Quotas[ns])[coreName].Used != 100 {
+		t.Errorf("RmUsage: expected Used core 100 after removing more than tracked, got %d", (*qm.Quotas[ns])[coreName].Used)
 	}
+	qm.RmUsage(pod, podDev)
+}
+
+// A namespace gets an entry when its first device pod is counted, quota or
+// not. Once its pods and quotas are gone the entry must go too, or Quotas and
+// the quota metrics keep every namespace that ever ran a device pod.
+func TestIdleNamespaceIsDropped(t *testing.T) {
+	initTest()
+	qm := NewQuotaManager()
+	qm.Reset()
+	t.Cleanup(qm.Reset)
+	memName := "nvidia.com/gpumem"
+	podDev := PodDevices{"NVIDIA": PodSingleDevice{{{UUID: "GPU0", Usedmem: 1000, Usedcores: 10}}}}
+	newQuota := func(ns string) *corev1.ResourceQuota {
+		return &corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu", Namespace: ns},
+			Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+				corev1.ResourceName("limits." + memName): *resource.NewQuantity(5000, resource.DecimalSI),
+			}},
+		}
+	}
+
+	t.Run("no quota", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ci-1", Name: "p"}}
+		qm.AddUsage(pod, podDev)
+		qm.RmUsage(pod, podDev)
+		if _, ok := qm.GetResourceQuota()["ci-1"]; ok {
+			t.Errorf("namespace without quota still tracked after its last pod: %+v", *qm.Quotas["ci-1"])
+		}
+	})
+
+	t.Run("quota deleted before the pod", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ci-2", Name: "p"}}
+		quota := newQuota("ci-2")
+		qm.AddQuota(quota)
+		qm.AddUsage(pod, podDev)
+		qm.DelQuota(quota)
+		if got := (*qm.Quotas["ci-2"])[memName]; got == nil || got.Used != 1000 || got.LimitSet {
+			t.Fatalf("expected usage 1000 without a limit while the pod runs, got %+v", got)
+		}
+		qm.RmUsage(pod, podDev)
+		if _, ok := qm.GetResourceQuota()["ci-2"]; ok {
+			t.Errorf("namespace still tracked after its quota and pod are gone: %+v", *qm.Quotas["ci-2"])
+		}
+	})
+
+	t.Run("pod deleted before the quota", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ci-3", Name: "p"}}
+		quota := newQuota("ci-3")
+		qm.AddQuota(quota)
+		qm.AddUsage(pod, podDev)
+		qm.RmUsage(pod, podDev)
+		got := (*qm.Quotas["ci-3"])[memName]
+		if got == nil || got.Used != 0 || !got.LimitSet || got.Limit != 5000 {
+			t.Fatalf("expected the quota limit to stay with no usage, got %+v", got)
+		}
+		if qm.FitQuotaForPod(pod, 6000, 0, "NVIDIA") {
+			t.Errorf("quota of 5000 admitted a request of 6000 after the namespace went idle")
+		}
+		qm.DelQuota(quota)
+		if _, ok := qm.GetResourceQuota()["ci-3"]; ok {
+			t.Errorf("namespace still tracked after its pod and quota are gone: %+v", *qm.Quotas["ci-3"])
+		}
+	})
 }
 
 func TestIsManagedQuota(t *testing.T) {
@@ -332,11 +394,8 @@ func TestAddQuotaAndDelQuota(t *testing.T) {
 	}
 
 	qm.DelQuota(rq)
-	if (*qm.Quotas[ns])[memName].Limit != 0 {
-		t.Errorf("DelQuota: expected memory limit 0, got %d", (*qm.Quotas[ns])[memName].Limit)
-	}
-	if (*qm.Quotas[ns])[coreName].Limit != 0 {
-		t.Errorf("DelQuota: expected core limit 0, got %d", (*qm.Quotas[ns])[coreName].Limit)
+	if _, ok := qm.Quotas[ns]; ok {
+		t.Errorf("DelQuota: expected namespace without usage or limits to be dropped, got %+v", *qm.Quotas[ns])
 	}
 }
 
@@ -450,15 +509,15 @@ func TestUpdateQuotaScalesMemoryLimit(t *testing.T) {
 
 	// Deleting the quota releases the scaled limit.
 	qm.DelQuota(quotaWith(200))
-	if got := (*qm.Quotas[ns])[memName]; got.Limit != 0 || got.LimitSet {
-		t.Errorf("memory limit = %d (set %v), want 0 and unset after delete", got.Limit, got.LimitSet)
+	if dq := qm.Quotas[ns]; dq != nil {
+		t.Errorf("namespace without usage or limits still tracked after delete: %+v", *dq)
 	}
 
 	// Updating a limit to one that overflows int64 once scaled drops it.
 	qm.AddQuota(old)
 	qm.UpdateQuota(old, quotaWith(40000000000000000))
-	if got := (*qm.Quotas[ns])[memName]; got.LimitSet {
-		t.Errorf("memory limit = %d, want unset once the scaled limit overflows", got.Limit)
+	if dq := qm.Quotas[ns]; dq != nil {
+		t.Errorf("namespace without usage or limits still tracked once the scaled limit overflows: %+v", *dq)
 	}
 }
 
@@ -581,8 +640,8 @@ func TestUpdateQuota(t *testing.T) {
 		t.Errorf("memory limit = %d, want 2000", got)
 	}
 	// A key the new quota no longer carries is released, not left at its old value.
-	if got := (*qm.Quotas[ns])["nvidia.com/gpucore"].Limit; got != 0 {
-		t.Errorf("core limit = %d, want 0 now that the new quota drops it", got)
+	if got := (*qm.Quotas[ns])["nvidia.com/gpucore"]; got != nil {
+		t.Errorf("core limit = %+v, want the unused entry dropped now that the new quota drops it", got)
 	}
 
 	// Usage already recorded survives an update.
@@ -726,13 +785,10 @@ func TestMultipleResourceQuotasEnforceMinLimit(t *testing.T) {
 		t.Errorf("expected core limit 200 after deleting strict, got %d", got)
 	}
 
-	// Deleting loose quota should clear limit
+	// Deleting loose quota should clear limit, and with no usage the entry
 	qm.DelQuota(loose)
-	if got := (*qm.Quotas[ns])[memName].Limit; got != 0 {
-		t.Errorf("expected memory limit 0 after deleting all quotas, got %d", got)
-	}
-	if (*qm.Quotas[ns])[memName].LimitSet {
-		t.Errorf("expected LimitSet false after deleting all quotas")
+	if dq := qm.Quotas[ns]; dq != nil {
+		t.Errorf("expected no entry after deleting all quotas with no usage, got %+v", *dq)
 	}
 }
 
@@ -759,11 +815,8 @@ func TestDelQuotaWithStaleSpec(t *testing.T) {
 	}
 	qm.DelQuota(staleDel)
 
-	if got := (*qm.Quotas[ns])[memName].Limit; got != 0 {
-		t.Errorf("expected limit 0 after deleting quota with empty spec, got %d", got)
-	}
-	if (*qm.Quotas[ns])[memName].LimitSet {
-		t.Errorf("expected LimitSet false after delete")
+	if dq := qm.Quotas[ns]; dq != nil {
+		t.Errorf("expected no entry after deleting quota with empty spec, got %+v", *dq)
 	}
 }
 
@@ -862,10 +915,10 @@ func TestScopedQuotaIgnored(t *testing.T) {
 		t.Errorf("expected memory limit 2000 after deleting scoped quotas, got %d", got)
 	}
 
-	// Deleting the unscoped quota restores state to 0
+	// Deleting the unscoped quota leaves no entry, as nothing uses it
 	qm.DelQuota(unscoped)
-	if got := (*qm.Quotas[ns])[memName].Limit; got != 0 {
-		t.Errorf("expected memory limit 0 after deleting unscoped quota, got %d", got)
+	if dq := qm.Quotas[ns]; dq != nil {
+		t.Errorf("expected no entry after deleting unscoped quota, got %+v", *dq)
 	}
 }
 
@@ -898,11 +951,8 @@ func TestEmptyScopeSelectorTreatedAsUnscoped(t *testing.T) {
 	}
 
 	qm.DelQuota(emptySelectorQuota)
-	if got := (*qm.Quotas[ns])[memName].Limit; got != 0 {
-		t.Errorf("expected memory limit 0 after deleting quota with empty ScopeSelector, got %d", got)
-	}
-	if (*qm.Quotas[ns])[memName].LimitSet {
-		t.Errorf("expected LimitSet false after delete")
+	if dq := qm.Quotas[ns]; dq != nil {
+		t.Errorf("expected no entry after deleting quota with empty ScopeSelector, got %+v", *dq)
 	}
 }
 
