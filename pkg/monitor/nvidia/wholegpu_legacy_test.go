@@ -19,10 +19,7 @@ package nvidia
 import (
 	"context"
 	"testing"
-	"time"
 
-	"github.com/NVIDIA/go-nvml/pkg/nvml"
-	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,48 +29,31 @@ import (
 	nv "github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
-const legacyTestGPU = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+// legacyAnnotationCases holds a whole GPU of newWholeGPUTestLister's registry
+// allocated to the app container, once in the layout written before v2.9.0,
+// which has no init container slot, and once in the current layout.
+var legacyAnnotationCases = func() []struct {
+	name   string
+	annots map[string]string
+} {
+	app := device.ContainerDevices{{UUID: "GPU-1", Type: nv.NvidiaGPUDevice, Usedmem: 8000, Usedcores: 100}}
+	return []struct {
+		name   string
+		annots map[string]string
+	}{
+		{name: "annotation written before v2.9.0", annots: wholeGPUAnnotation(app)},
+		{name: "current annotation layout", annots: wholeGPUAnnotation(device.ContainerDevices{}, app)},
+	}
+}()
 
-// legacyAnnotationCases holds one pod allocation written before v2.9.0, which
-// has no init container slot, and the same allocation in the current layout.
-var legacyAnnotationCases = []struct {
-	name       string
-	annotation string
-}{
-	{name: "annotation written before v2.9.0", annotation: legacyTestGPU + ",NVIDIA,81920,100:;"},
-	{name: "current annotation layout", annotation: ";" + legacyTestGPU + ",NVIDIA,81920,100:;"},
-}
-
-func legacyTestPod(annotation string) *corev1.Pod {
+func legacyTestPod(annots map[string]string) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "trainer",
-			Namespace:   "default",
-			UID:         "uid-legacy",
-			Annotations: map[string]string{nv.AllocatedDevicesAnnotation: annotation},
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "trainer", Namespace: "default", UID: "uid-legacy", Annotations: annots},
 		Spec: corev1.PodSpec{
 			NodeName:       "node-a",
 			InitContainers: []corev1.Container{{Name: "init"}},
 			Containers:     []corev1.Container{{Name: "app"}},
 		},
-	}
-}
-
-func legacyTestNVML() *mock.Interface {
-	gpu := &mock.Device{
-		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
-			return nvml.Memory{Total: 80 << 30, Used: 30 << 30}, nvml.SUCCESS
-		},
-		GetUtilizationRatesFunc: func() (nvml.Utilization, nvml.Return) {
-			return nvml.Utilization{Gpu: 77}, nvml.SUCCESS
-		},
-		IsMigDeviceHandleFunc: func() (bool, nvml.Return) { return false, nvml.SUCCESS },
-	}
-	return &mock.Interface{
-		InitFunc:                  func() nvml.Return { return nvml.SUCCESS },
-		ShutdownFunc:              func() nvml.Return { return nvml.SUCCESS },
-		DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return gpu, nvml.SUCCESS },
 	}
 }
 
@@ -87,23 +67,8 @@ func TestWholeGPULegacyAnnotationMapsToAppContainer(t *testing.T) {
 
 	for _, tc := range legacyAnnotationCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pod := legacyTestPod(tc.annotation)
-			l := &ContainerLister{
-				containerPath: t.TempDir(),
-				containers:    map[string]*ContainerUsage{},
-				podLister:     newTestPodLister(pod),
-				wholeGPU: &wholeGPUState{
-					nvmllib:         legacyTestNVML(),
-					nvmlInitialized: true,
-					verdicts:        make(map[string]wholeGPUVerdict),
-					firstSeenAt:     make(map[string]time.Time),
-					physTotalMiB:    func(string) (int64, bool) { return 81920, true },
-					getNodeDevices: func() (map[string]*device.DeviceInfo, error) {
-						return map[string]*device.DeviceInfo{legacyTestGPU: {ID: legacyTestGPU, Devmem: 81920, Devcore: 100}}, nil
-					},
-				},
-			}
-
+			pod := legacyTestPod(tc.annots)
+			l := newWholeGPUTestLister(t.TempDir(), pod)
 			assert.NilError(t, l.Update())
 
 			app, ok := l.containers[string(pod.UID)+"_app"]
@@ -121,13 +86,13 @@ func TestWholeGPUDryRunLegacyAnnotationMapsToAppContainer(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 		Name: "node-a",
 		Annotations: map[string]string{
-			nv.RegisterAnnos: device.MarshalNodeDevices([]*device.DeviceInfo{{ID: legacyTestGPU, Devmem: 81920, Devcore: 100}}),
+			nv.RegisterAnnos: device.MarshalNodeDevices([]*device.DeviceInfo{{ID: "GPU-1", Devmem: 8000, Devcore: 100}}),
 		},
 	}}
 	for _, tc := range legacyAnnotationCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pod := legacyTestPod(tc.annotation)
-			report, err := RunWholeGPUDryRun(context.Background(), fake.NewClientset(node, pod), legacyTestNVML(), "node-a", WholeGPUDryRunOptions{})
+			pod := legacyTestPod(tc.annots)
+			report, err := RunWholeGPUDryRun(context.Background(), fake.NewClientset(node, pod), successfulWholeGPUNVML("GPU-1"), "node-a", WholeGPUDryRunOptions{})
 			assert.NilError(t, err)
 			assert.Equal(t, len(report.Containers), 1)
 			assert.Equal(t, report.Containers[0].Container, "app")
