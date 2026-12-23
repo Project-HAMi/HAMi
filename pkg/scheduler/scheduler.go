@@ -441,7 +441,6 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	s.podManager.UpdatePod(newPod)
 	// Scope fields such as activeDeadlineSeconds can change on a running pod.
 	s.quotaManager.RefreshPodScopes(newPod)
 	if s.syncNodeLocked(newPod, pi, assignedNodeName) {
@@ -453,6 +452,7 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
+	s.podManager.UpdatePod(newPod)
 	s.releaseCompletedInitContainersLocked(newPod, pi, rawDevices)
 }
 

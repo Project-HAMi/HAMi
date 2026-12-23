@@ -242,6 +242,9 @@ func TestFilterKeepsOwnMoveOverOlderUpdates(t *testing.T) {
 	assert.Equal(t, trackedNode(s, pod), moveNodeY)
 	assert.DeepEqual(t, gpuUsedmem(t, s), map[string]int64{"node-x-gpu-0": 0, "node-y-gpu-0": 1000})
 	assert.Equal(t, len(s.filterWrites), 1)
+	pi, ok := s.podManager.GetPod(pod)
+	assert.Assert(t, ok)
+	assert.Equal(t, pi.Pod.Annotations[util.DeviceBindPhase], "")
 
 	// Its own patch ends the wait.
 	s.onUpdatePod(binding, onY)
