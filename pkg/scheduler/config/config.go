@@ -167,6 +167,16 @@ func InitDevicesWithConfig(config *Config) error {
 	device.DevicesMap = make(map[string]device.Devices)
 	device.DevicesToHandle = []string{}
 	var initErrors []error
+	registerDevice := func(dev device.Devices) bool {
+		commonWord := dev.CommonWord()
+		if _, exists := device.DevicesMap[commonWord]; exists {
+			initErrors = append(initErrors, fmt.Errorf("duplicate device commonWord %q", commonWord))
+			return false
+		}
+		device.DevicesMap[commonWord] = dev
+		device.DevicesToHandle = append(device.DevicesToHandle, commonWord)
+		return true
+	}
 
 	// Helper function to initialize devices and handle errors
 	initializeDevice := func(deviceType string, commonWord string, initFunc func(any) (device.Devices, error), config any) {
@@ -177,9 +187,9 @@ func InitDevicesWithConfig(config *Config) error {
 			initErrors = append(initErrors, fmt.Errorf("%s: %v", commonWord, err))
 			return
 		}
-		device.DevicesMap[dev.CommonWord()] = dev
-		device.DevicesToHandle = append(device.DevicesToHandle, dev.CommonWord())
-		klog.Infof("%s device initialized successfully", dev.CommonWord())
+		if registerDevice(dev) {
+			klog.Infof("%s device initialized successfully", dev.CommonWord())
+		}
 	}
 
 	// Wrapper for each device's initialization function to include type assertion check
@@ -325,17 +335,17 @@ func InitDevicesWithConfig(config *Config) error {
 	// Initialize Ascend devices
 	for _, dev := range ascend.InitDevices(config.VNPUs) {
 		commonWord := dev.CommonWord()
-		device.DevicesMap[commonWord] = dev
-		device.DevicesToHandle = append(device.DevicesToHandle, commonWord)
-		klog.Infof("Ascend device %s initialized", commonWord)
+		if registerDevice(dev) {
+			klog.Infof("Ascend device %s initialized", commonWord)
+		}
 	}
 
 	// Initialize Iluvatar devices
 	for _, dev := range iluvatar.InitIluvatarDevice(config.IluvatarConfig) {
 		commonWord := dev.CommonWord()
-		device.DevicesMap[commonWord] = dev
-		device.DevicesToHandle = append(device.DevicesToHandle, commonWord)
-		klog.Infof("Iluvatar device %s initialized", commonWord)
+		if registerDevice(dev) {
+			klog.Infof("Iluvatar device %s initialized", commonWord)
+		}
 	}
 
 	if len(initErrors) > 0 {
