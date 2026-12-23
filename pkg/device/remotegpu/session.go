@@ -27,6 +27,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
@@ -184,7 +185,7 @@ func stubNode(stub *corev1.Pod) string {
 // name itself while it fits both, unchanged from earlier stubs, and a hash of
 // it otherwise.
 func stubKey(node string) string {
-	if len(node) <= validation.LabelValueMaxLength && len(sessionStubPrefix)+len(node) <= validation.DNS1123SubdomainMaxLength {
+	if len(node) <= content.LabelValueMaxLength && len(sessionStubPrefix)+len(node) <= validation.DNS1123SubdomainMaxLength {
 		return node
 	}
 	sum := sha256.Sum256([]byte(node))

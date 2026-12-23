@@ -627,7 +627,7 @@ func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
 		if qty.IsZero() {
 			continue
 		}
-		next := dst[name].DeepCopy()
+		next := dst[name]
 		next.Add(qty)
 		dst[name] = next
 	}
@@ -635,24 +635,19 @@ func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
 }
 
 func topologyGangMaxRequests(left, right corev1.ResourceList) corev1.ResourceList {
-	out := corev1.ResourceList{}
-	for name, qty := range left {
-		out[name] = qty.DeepCopy()
-	}
+	out := cloneResourceList(left)
 	for name, qty := range right {
 		cur, ok := out[name]
 		if !ok || qty.Cmp(cur) > 0 {
-			out[name] = qty.DeepCopy()
+			out[name] = qty
 		}
 	}
 	return out
 }
 
 func cloneResourceList(in corev1.ResourceList) corev1.ResourceList {
-	out := corev1.ResourceList{}
-	for name, qty := range in {
-		out[name] = qty.DeepCopy()
-	}
+	out := make(corev1.ResourceList, len(in))
+	maps.Copy(out, in)
 	return out
 }
 
@@ -669,7 +664,7 @@ func topologyGangNativeFits(node *corev1.Node, used corev1.ResourceList, podCoun
 		if !ok || want.IsZero() {
 			continue
 		}
-		have := used[name].DeepCopy()
+		have := used[name]
 		have.Add(want)
 		if have.Cmp(alloc) > 0 {
 			return false
