@@ -1776,6 +1776,7 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 						HostPath: hostHookPath + "/vgpu/ld.so.preload",
 						ReadOnly: true},
 					)
+					response.Mounts = appendVulkanLayerMounts(response.Mounts)
 				}
 				_, err = os.Stat(fmt.Sprintf("%s/vgpu/license", hostHookPath))
 				if err == nil {
