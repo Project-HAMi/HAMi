@@ -1217,6 +1217,9 @@ func (s *Scheduler) Start() error {
 
 	// Preempt looks up the victims of a request by UID.
 	podInformer := informerFactory.Core().V1().Pods().Informer()
+	if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+		remote.SetPodLister(s.podLister, podInformer.HasSynced)
+	}
 	if err := podInformer.AddIndexers(cache.Indexers{podUIDIndex: indexPodByUID}); err != nil {
 		return fmt.Errorf("failed to index pods by UID: %w", err)
 	}
@@ -2133,10 +2136,13 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
 	}
 
+	// bound says the pod is, or may be, on its node, so a RemoteGPU booking
+	// must stay.
+	bound := false
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
-		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok && !bound {
 			remote.ReleaseReservation(current)
 		}
 		// Drop unconfirmed Domain Lease claims only when no other admitted
@@ -2170,7 +2176,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	// change). Validate it only after fail is available: rejection must release
 	// this Pod's short-lived pool booking just like every other bind failure.
 	remote, hasRemote := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
-	remoteReserved, bound := false, false
+	remoteReserved := false
 	if pi, reserved := s.podManager.GetPod(current); reserved && hasRemote {
 		if err := remote.ValidateReservedServer(current, pi.Devices); err != nil {
 			klog.ErrorS(err, "Reserved RemoteGPU server no longer matches pod selector", "pod", klog.KObj(current))
@@ -2226,7 +2232,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		bindSpan.End()
 		klog.ErrorS(err, "Failed to bind pod", "pod", args.PodName, "namespace", args.PodNamespace, "node", args.Node)
 		if remoteReserved {
-			remote.StopServer(context.Background(), current)
+			bound = remote.StopServer(context.Background(), current)
 		}
 		return fail(err)
 	}
