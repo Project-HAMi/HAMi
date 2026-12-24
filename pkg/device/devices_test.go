@@ -737,7 +737,7 @@ func Test_DecodeNodeDevices(t *testing.T) {
 				err error
 			}{
 				di:  nil,
-				err: nil,
+				err: errors.New("node annotation missing device separator"),
 			},
 		},
 		{

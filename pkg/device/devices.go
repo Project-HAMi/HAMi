@@ -373,7 +373,7 @@ func DecodeNodeDevices(str string) ([]*DeviceInfo, error) {
 	// An empty annotation reports an empty inventory, not a malformed one.
 	// EncodeNodeDevices writes "" for a node without devices, and device
 	// plugins such as the Hygon one publish "" when the node has no cards.
-	if strings.TrimSpace(str) == "" {
+	if str == "" {
 		return nil, nil
 	}
 	if !strings.Contains(str, OneContainerMultiDeviceSplitSymbol) {
