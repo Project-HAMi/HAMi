@@ -1,0 +1,102 @@
+/*
+Copyright 2026 The HAMi Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package scheduler
+
+import (
+	"testing"
+
+	"gotest.tools/v3/assert"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util"
+)
+
+// gpuPodOf1000MiB returns a superpod task pod asking for 1000 MiB and 1% of
+// the cores of one GPU, so memory alone decides how many copies fit.
+func gpuPodOf1000MiB() *corev1.Pod {
+	pod := makeGPUPod("pod", "default", "task-1", 1)
+	pod.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = *resource.NewQuantity(1, resource.BinarySI)
+	return pod
+}
+
+// reservingOn returns a reservation of mem MiB on gpu of node for another pod.
+func reservingOn(name, node, gpu string, mem int64) *gpuReservation {
+	return &gpuReservation{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: k8stypes.UID(name), CreationTimestamp: metav1.Now()},
+		Spec: gpuReservationSpec{
+			NodeName: node, Devices: []reservedDevice{{UUID: gpu, MemoryMiB: mem}},
+			PodUID: "someone-else", TTLSeconds: 60,
+		},
+	}
+}
+
+func TestSuperpodCapacityLeavesReservedDevices(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+	pod := gpuPodOf1000MiB()
+
+	// 8 copies of 1000 MiB fit on the 8000 MiB GPU.
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, pod)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(8))
+
+	withReservations(t, s, reservingOn("r", "n-sp1", "n-sp1-gpu0", 6000))
+	capacities, err = s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, pod)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(2), "Filter keeps 6000 MiB for the reservation")
+
+	own := reservingOn("own", "n-sp1", "n-sp1-gpu0", 6000)
+	own.Spec.PodUID = pod.UID
+	withReservations(t, s, own)
+	capacities, err = s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, pod)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(8), "the pod's own reservation is not held back from it")
+}
+
+func TestSuperpodFilterSkipsASuperpodWhoseRoomIsReserved(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	sp1 := map[string]string{util.SuperPodIDLabel: "sp-1"}
+	sp2 := map[string]string{util.SuperPodIDLabel: "sp-2"}
+	// sp-1 is the closest fit for 4 pods unless its reserved memory counts.
+	s.registerSuperpodNode("n-sp1", sp1, 1, 10)
+	s.registerSuperpodNode("n-sp2", sp2, 2, 10)
+	withReservations(t, s, reservingOn("r", "n-sp1", "n-sp1-gpu0", 6000))
+
+	pod := gpuPodOf1000MiB()
+	pod.Labels[util.TaskIDLabel] = "task-1"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
+	ctx := &superpodContext{
+		TaskID:          "task-1",
+		Superpods:       map[string]struct{}{},
+		PreferredRacks:  map[string]struct{}{},
+		RackFittingPods: make(map[string]map[string]int64),
+	}
+	nodes := map[string]*NodeUsage{
+		"n-sp1": makeNodeUsageWithPhysicalCount("n-sp1", sp1, 1, 10, 0),
+		"n-sp2": makeNodeUsageWithPhysicalCount("n-sp2", sp2, 2, 10, 0),
+	}
+	failed := map[string]string{}
+
+	assert.NilError(t, s.applySuperpodFilter(ctx, pod, &nodes, failed))
+	assert.Equal(t, failed["n-sp1"], common.SuperpodInsufficientCapacity, "2 of the 4 pods fit next to the reservation")
+	assert.Assert(t, nodes["n-sp2"] != nil)
+	assert.Equal(t, len(nodes), 1)
+}

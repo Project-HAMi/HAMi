@@ -945,8 +945,10 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 		return nil, fmt.Errorf("failed to calculate per-pod device requests: %w", err)
 	}
 	// Use the actual task so device usage reflects its policy, then apply the
-	// kube-scheduler hard filters before counting capacity.
-	_, overall, _, err := s.getNodesUsage(nil, currentTask)
+	// kube-scheduler hard filters before counting capacity. Devices held by a
+	// GPUReservation are taken, as Filter counts them.
+	podsInfo := append(s.podManager.ListPodsInfo(), s.reservedFrom(currentTask, nil)...)
+	_, overall, _, err := s.nodesUsageFrom(nil, currentTask, podsInfo, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to collect node usage: %w", err)
 	}
