@@ -841,7 +841,7 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 // restart or a leader change another gang could take the missing places first.
 // Caller must hold allocLock.
 func (s *Scheduler) restoreTopologyGangClaims() {
-	if s.topologySnapshot() == nil || s.podLister == nil || (s.namespaceSynced != nil && !s.namespaceSynced()) || !s.topologyClaimsRestored.CompareAndSwap(false, true) {
+	if s.topologySnapshot() == nil || s.podLister == nil || !s.topologyClaimsRestored.CompareAndSwap(false, true) {
 		return
 	}
 	// Claims of an earlier leadership may belong to gangs finished elsewhere.
@@ -2358,12 +2358,6 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
-
-	if !s.topologyClaimsRestored.Load() && s.topologySnapshot() != nil && s.namespaceSynced != nil && !s.namespaceSynced() {
-		if _, _, hard := topologyHardGangLease(pod); hard {
-			return &extenderv1.ExtenderFilterResult{Error: "waiting for namespace cache to restore topology gang claims"}, nil
-		}
-	}
 
 	if pi, ok := s.podManager.TakeAndDeletePod(pod); ok {
 		s.quotaManager.RmUsage(pod, pi.Devices)

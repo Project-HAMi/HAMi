@@ -267,8 +267,7 @@ func (s *Scheduler) topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool
 // topologyGangAntiAffinityTermApplies mirrors kube-scheduler namespace scoping
 // for PodAffinityTerm: empty Namespaces with a nil NamespaceSelector defaults
 // to the pod's own namespace; otherwise Namespaces and NamespaceSelector are
-// unioned. An unavailable namespace is treated as a possible match so gang
-// admission cannot approve a placement it has not verified.
+// unioned. An unavailable namespace is a non-match for a non-empty selector.
 func (s *Scheduler) topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, otherNS string) bool {
 	if len(term.Namespaces) == 0 && term.NamespaceSelector == nil {
 		return otherNS == podNS
@@ -280,18 +279,18 @@ func (s *Scheduler) topologyGangAntiAffinityTermApplies(term corev1.PodAffinityT
 		return false
 	}
 	selector, err := metav1.LabelSelectorAsSelector(term.NamespaceSelector)
-	if err != nil {
-		return true
-	}
-	if selector.Empty() {
+	if err == nil && selector.Empty() {
 		return true
 	}
 	if s.namespaceLister == nil || (s.namespaceSynced != nil && !s.namespaceSynced()) {
+		return false
+	}
+	if err != nil {
 		return true
 	}
 	namespace, err := s.namespaceLister.Get(otherNS)
 	if err != nil {
-		return true
+		return false
 	}
 	return selector.Matches(labels.Set(namespace.Labels))
 }
