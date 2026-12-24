@@ -92,6 +92,8 @@ type Scheduler struct {
 	informerFactory         informers.SharedInformerFactory
 	podLister               listerscorev1.PodLister
 	nodeLister              listerscorev1.NodeLister
+	namespaceLister         listerscorev1.NamespaceLister
+	namespaceSynced         cache.InformerSynced
 	quotaLister             listerscorev1.ResourceQuotaLister
 	leaseLister             coordinationv1.LeaseLister
 	replicaSetLister        appslisters.ReplicaSetLister
@@ -1246,6 +1248,15 @@ func (s *Scheduler) Start() error {
 	informerFactory.Start(s.stopCh)
 	informerFactory.WaitForCacheSync(s.stopCh)
 	cache.WaitForCacheSync(s.stopCh, podEventHandlerRegistration.HasSynced, nodeEventHandlerRegistration.HasSynced, resourceQuotaEventHandlerRegistration.HasSynced)
+
+	// Namespace labels are needed only for gang anti-affinity selectors. Do not
+	// delay scheduler startup if an older installation lacks namespace RBAC.
+	if config.TopologyTierLabels != "" {
+		namespaces := informerFactory.Core().V1().Namespaces()
+		s.namespaceLister = namespaces.Lister()
+		s.namespaceSynced = namespaces.Informer().HasSynced
+		informerFactory.Start(s.stopCh)
+	}
 
 	// Only Preempt reads PodDisruptionBudgets. Their informer starts here and
 	// is not waited for: without the RBAC rule it never syncs, and then only

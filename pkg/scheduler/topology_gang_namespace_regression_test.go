@@ -1,0 +1,103 @@
+/*
+Copyright 2026 The HAMi Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package scheduler
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
+
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
+)
+
+func TestGangNamespaceSelectorAntiAffinity(t *testing.T) {
+	for _, tc := range []struct {
+		name, namespaceTeam string
+		wantFit, absent     bool
+		unsynced            bool
+		explicitNamespace   bool
+	}{
+		{name: "selected namespace", namespaceTeam: "ml"},
+		{name: "unselected namespace", namespaceTeam: "other", wantFit: true},
+		{name: "namespace not yet observed", absent: true},
+		{name: "namespace cache not yet synced", namespaceTeam: "other", unsynced: true},
+		{name: "explicit namespace union", namespaceTeam: "other", explicitNamespace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:1], 2)
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", Labels: map[string]string{"team": tc.namespaceTeam}}}
+			_, err := c.api.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{})
+			require.NoError(t, err)
+			factory := informers.NewSharedInformerFactory(c.api, 0)
+			if !tc.absent {
+				require.NoError(t, factory.Core().V1().Namespaces().Informer().GetIndexer().Add(ns))
+			}
+			c.s.informerFactory = factory
+			c.s.namespaceLister = factory.Core().V1().Namespaces().Lister()
+			if tc.unsynced {
+				c.s.namespaceSynced = func() bool { return false }
+			}
+			affinity := func(p *corev1.Pod) {
+				p.Labels = map[string]string{"job": "train"}
+				p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+						TopologyKey:       corev1.LabelHostname,
+						LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"job": "train"}},
+						NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "ml"}},
+					}},
+				}}
+				if tc.explicitNamespace {
+					p.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].Namespaces = []string{"default"}
+				}
+			}
+			first := c.pod("first", "train", 2, 1, 50, affinity)
+			c.pod("second", "train", 2, 1, 50, affinity)
+			got := len(c.filter(first)) > 0
+			if got != tc.wantFit {
+				t.Fatalf("gang fit = %t, want %t", got, tc.wantFit)
+			}
+		})
+	}
+}
+
+func TestStartTopologyNamespaceInformer(t *testing.T) {
+	oldClient, oldTiers, oldLeader := client.KubeClient, config.TopologyTierLabels, config.LeaderElect
+	t.Cleanup(func() {
+		client.KubeClient, config.TopologyTierLabels, config.LeaderElect = oldClient, oldTiers, oldLeader
+	})
+	client.KubeClient = fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "team", Labels: map[string]string{"team": "ml"},
+	}})
+	config.TopologyTierLabels, config.LeaderElect = "example.com/rack", false
+	s := NewScheduler()
+	require.NoError(t, s.Start())
+	t.Cleanup(s.Stop)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.True(t, cache.WaitForCacheSync(ctx.Done(), s.namespaceSynced), "namespace cache did not sync")
+	ns, err := s.namespaceLister.Get("team")
+	require.NoError(t, err)
+	require.Equal(t, "ml", ns.Labels["team"])
+}
