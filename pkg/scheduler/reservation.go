@@ -200,6 +200,23 @@ func (s *Scheduler) activeReservations() []*gpuReservation {
 	return active
 }
 
+// room returns node with nothing free but one slot of each reserved device.
+func (r *gpuReservation) room(node *NodeUsage) *NodeUsage {
+	room := &NodeUsage{Node: node.Node, NodeInfo: node.NodeInfo}
+	for _, d := range r.Spec.Devices {
+		for _, entry := range node.Devices.DeviceLists {
+			if !matchesDevice(entry.Device, nvidia.NvidiaGPUDevice, d.UUID) {
+				continue
+			}
+			held := entry.Device.DeepCopy()
+			held.Count, held.Used = 1, 0
+			held.Usedmem, held.Usedcores = held.Totalmem-d.MemoryMiB, held.Totalcore-d.Cores
+			room.Devices.DeviceLists = append(room.Devices.DeviceLists, &policy.DeviceListsScore{Device: held})
+		}
+	}
+	return room
+}
+
 // reservationsAgainst returns the reservations that count for task next to
 // podsInfo. The members of a gang are no exception: their reservations keep each
 // other out.

@@ -19,6 +19,7 @@ package scheduler
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -128,6 +129,7 @@ func TestSuperpodCapacityCountsAReservedReplicaOnce(t *testing.T) {
 			for _, pod := range []*corev1.Pod{running, pending} {
 				pod.Labels[util.TaskIDLabel] = "b"
 				pod.Labels[util.SuperpodTotalRequestLabel] = fmt.Sprint(2 * tc.gpus)
+				delete(pod.Spec.Containers[0].Resources.Limits, "hami.io/gpucores")
 			}
 			s.podLister = newTestPodLister(t, running, pending)
 			var used device.ContainerDevices
@@ -146,4 +148,82 @@ func TestSuperpodCapacityCountsAReservedReplicaOnce(t *testing.T) {
 			assert.Equal(t, capacities["sp-1"], tc.want)
 		})
 	}
+}
+
+// reservedReplicas returns pending pods of task, each asking for 1000 MiB.
+func reservedReplicas(task string, total int) []*corev1.Pod {
+	var pods []*corev1.Pod
+	for i := range total {
+		pod := makeGPUPod(fmt.Sprintf("%s%d", task, i), "default", task, 1)
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(time.Second))
+		pod.Labels[util.TaskIDLabel] = task
+		pod.Labels[util.SuperpodTotalRequestLabel] = fmt.Sprint(total)
+		delete(pod.Spec.Containers[0].Resources.Limits, "hami.io/gpucores")
+		pods = append(pods, pod)
+	}
+	return pods
+}
+
+func TestSuperpodCapacityHasRoomForAFullyReservedTask(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+	pods := reservedReplicas("a", 8)
+	other := reservedReplicas("other", 1)[0]
+	s.podLister = newTestPodLister(t, append(pods, other)...)
+	var reservations []*gpuReservation
+	for _, pod := range pods {
+		r := reservingOn("r-"+pod.Name, "n-sp1", "n-sp1-gpu0", 1000)
+		r.Spec.PodUID = pod.UID
+		reservations = append(reservations, r)
+	}
+	withReservations(t, s, reservations...)
+
+	for _, pod := range pods {
+		capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, pod)
+		assert.NilError(t, err)
+		assert.Equal(t, capacities["sp-1"], int64(8), pod.Name)
+	}
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, other)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(0), "another task does not get the reserved room")
+}
+
+func TestSuperpodCapacityKeepsAnUncoveredReplicaOutstanding(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+	b := reservedReplicas("b", 2)
+	small := makeGPUPod("small", "default", "", 1)
+	s.podLister = newTestPodLister(t, b...)
+	use := func(pod *corev1.Pod, mem int64) {
+		s.podManager.AddPod(pod, "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: mem}}}})
+	}
+	use(b[0], 1000)
+	use(small, 500)
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 500)
+	r.Spec.PodUID = b[1].UID
+	withReservations(t, s, r)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(5), "500 MiB do not cover the 1000 MiB of the pending pod")
+}
+
+func TestSuperpodCapacityMatchesANamedPodBeforeASelector(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+	b := reservedReplicas("b", 3)
+	s.podLister = newTestPodLister(t, b...)
+	s.podManager.AddPod(b[0], "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}}})
+	b[1].Labels["reserved"], b[2].Labels["reserved"] = "yes", "yes"
+	selector := reservingOn("a-selector", "n-sp1", "n-sp1-gpu0", 1000)
+	selector.Spec.PodUID = ""
+	selector.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"reserved": "yes"}}
+	named := reservingOn("b-named", "n-sp1", "n-sp1-gpu0", 1000)
+	named.Spec.PodUID = b[1].UID
+	named.CreationTimestamp = metav1.NewTime(selector.CreationTimestamp.Add(time.Second))
+	withReservations(t, s, selector, named)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(5), "both pending pods have their reservation")
 }
