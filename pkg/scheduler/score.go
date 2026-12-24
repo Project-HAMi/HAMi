@@ -547,7 +547,7 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 	}
 	if cores := neuronReservedCores(task, score.Devices[awsneuron.AWSNeuronDevice]); cores > 0 &&
 		!s.quotaManager.FitQuotaForPod(task, 0, cores, awsneuron.AWSNeuronDevice) {
-		return nodeScoreResult{reason: "AWS NeuronCore quota exceeded"}
+		return nodeScoreResult{reason: common.GenReason(map[string]int{common.ResourceQuotaNotFit: 1}, 1)}
 	}
 
 	applyPeakUsage(node, appNodeCopy, peakUsage)

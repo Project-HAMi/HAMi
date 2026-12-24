@@ -4175,6 +4175,80 @@ func TestCalcScoreRecordsNodeInsufficientDeviceReason(t *testing.T) {
 	}
 }
 
+// A pod with no huawei.com/vnpu-mode annotation reaches Fit on a template node,
+// which cannot give each of two NPUs a partial template.
+func TestCalcScoreRecordsAscendMultiDeviceTemplateRejection(t *testing.T) {
+	fs := flag.NewFlagSet("ascend-multi-device-template", flag.ContinueOnError)
+	ascend.ParseConfig(fs)
+	assert.NilError(t, fs.Parse([]string{"--enable-ascend=true"}))
+	t.Cleanup(func() {
+		restore := flag.NewFlagSet("ascend-multi-device-template-restore", flag.ContinueOnError)
+		ascend.ParseConfig(restore)
+		_ = restore.Parse([]string{"--enable-ascend=false"})
+	})
+	assert.NilError(t, initTestDevices(t, &config.Config{VNPUs: ascend.VNPUs{Configs: []ascend.VNPUConfig{{
+		CommonWord:         "Ascend910B4",
+		ChipName:           "910B4",
+		ResourceName:       "huawei.com/Ascend910B4",
+		ResourceMemoryName: "huawei.com/Ascend910B4-memory",
+		MemoryAllocatable:  32768,
+		MemoryCapacity:     32768,
+		AICore:             20,
+		Templates: []ascend.Template{
+			{Name: "vir05_1c_8g", Memory: 8192, AICore: 5},
+			{Name: "vir10_3c_16g", Memory: 16384, AICore: 10},
+		},
+	}}}}))
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+	nodes := map[string]*NodeUsage{
+		"node1": {
+			Node:     node,
+			NodeInfo: &device.NodeInfo{ID: node.Name, Node: node},
+			Devices: policy.DeviceUsageList{
+				Policy: util.GPUSchedulerPolicyBinpack.String(),
+				DeviceLists: []*policy.DeviceListsScore{
+					{Device: &device.DeviceUsage{
+						ID: "npu-0", Index: 0, Type: "Ascend910B4", Health: true,
+						Count: 7, Totalcore: 100, Totalmem: 32768,
+					}},
+					{Device: &device.DeviceUsage{
+						ID: "npu-1", Index: 1, Type: "Ascend910B4", Health: true,
+						Count: 7, Totalcore: 100, Totalmem: 32768,
+					}},
+				},
+			},
+		},
+	}
+	requests := device.PodDeviceRequests{
+		{
+			"Ascend910B4": device.ContainerDeviceRequest{Nums: 2, Type: "Ascend910B4", Memreq: 8192},
+		},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "two-partial-vnpus", Namespace: "default",
+	}}
+
+	recorder := record.NewFakeRecorder(10)
+	s := &Scheduler{eventRecorder: recorder}
+	failedNodes := map[string]string{}
+
+	result, err := s.calcScoreWithOptions(&nodes, requests, pod, failedNodes, true, false)
+
+	assert.NilError(t, err)
+	assert.Equal(t, len(result.NodeList), 0)
+	assert.Equal(t, failedNodes["node1"], common.GenReason(map[string]int{common.ModeNotFit: 2}, 2))
+
+	select {
+	case event := <-recorder.Events:
+		assert.Assert(t, strings.Contains(event, EventReasonFilteringFailed), "event %q", event)
+		assert.Assert(t, strings.Contains(event, common.ModeNotFit), "event %q", event)
+		assert.Assert(t, strings.Contains(event, "node1"), "event %q", event)
+	default:
+		t.Fatalf("no %s event recorded naming %s", EventReasonFilteringFailed, common.ModeNotFit)
+	}
+}
+
 func newDeviceScoringWeightTestNodes() *map[string]*NodeUsage {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
 	return &map[string]*NodeUsage{

@@ -283,7 +283,7 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 		node := s.currentNode(nodeID, usage.Node)
 		spid, ok := node.Labels[util.SuperPodIDLabel]
 		if !ok || spid == "" {
-			failedNodes[nodeID] = common.SuperpodNodeOutside
+			failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodNodeOutside: 1}, 1)
 			klog.V(5).InfoS(common.SuperpodNodeOutside,
 				"pod", klog.KObj(task), "node", nodeID,
 				"taskid", ctx.TaskID,
@@ -294,7 +294,7 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 		}
 		if ctx.TaskAnchored {
 			if _, inTask := ctx.Superpods[spid]; !inTask {
-				failedNodes[nodeID] = common.SuperpodMismatch
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodMismatch: 1}, 1)
 				klog.V(5).InfoS(common.SuperpodMismatch,
 					"pod", klog.KObj(task), "node", nodeID,
 					"taskid", ctx.TaskID,
@@ -309,7 +309,7 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 			if ctx.AdmittedTotal == 0 && ctx.demandPods > 0 {
 				capacity := ctx.superpodCapacities[spid]
 				if capacity < ctx.demandPods {
-					failedNodes[nodeID] = common.SuperpodInsufficientCapacity
+					failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodInsufficientCapacity: 1}, 1)
 					klog.V(5).InfoS(common.SuperpodInsufficientCapacity,
 						"pod", klog.KObj(task), "node", nodeID,
 						"taskid", ctx.TaskID,
@@ -333,7 +333,7 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 					reason = common.SuperpodNotBestFit
 				}
 				if reason != "" {
-					failedNodes[nodeID] = reason
+					failedNodes[nodeID] = common.GenReason(map[string]int{reason: 1}, 1)
 					klog.V(5).InfoS(reason,
 						"pod", klog.KObj(task), "node", nodeID,
 						"taskid", ctx.TaskID,

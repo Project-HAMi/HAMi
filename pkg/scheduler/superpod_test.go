@@ -497,7 +497,7 @@ func TestCountFittingPods(t *testing.T) {
 		ctx := &superpodContext{totalPods: 4, superpodCapacities: map[string]int64{"sp-1": capacity}}
 		(&Scheduler{}).rejectNodesBySuperpod(ctx, pod, &nodes, failed)
 		assert.Equal(t, capacity, int64(3))
-		assert.Equal(t, failed["n1"], common.SuperpodInsufficientCapacity)
+		assert.Equal(t, 1, common.ParseReason(failed["n1"])[common.SuperpodInsufficientCapacity])
 	})
 
 	t.Run("rejects aggregate shares that cannot satisfy one complete pod", func(t *testing.T) {
@@ -683,7 +683,7 @@ func TestFilterSuperpodEphemeralStorage(t *testing.T) {
 
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
 	assert.NilError(t, err)
-	assert.Equal(t, result.FailedNodes[node.Name], common.SuperpodInsufficientCapacity)
+	assert.Equal(t, 1, common.ParseReason(result.FailedNodes[node.Name])[common.SuperpodInsufficientCapacity])
 	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 	_, reserved := s.podManager.GetPod(pod)
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
@@ -722,7 +722,7 @@ func TestFilterSuperpodPodLimit(t *testing.T) {
 
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
 	assert.NilError(t, err)
-	assert.Equal(t, result.FailedNodes[node.Name], common.SuperpodInsufficientCapacity)
+	assert.Equal(t, 1, common.ParseReason(result.FailedNodes[node.Name])[common.SuperpodInsufficientCapacity])
 	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 	_, reserved := s.podManager.GetPod(pod)
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
@@ -1166,7 +1166,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp1"] != nil)
-		assert.Equal(t, common.SuperpodNodeOutside, failed["node-plain"])
+		assert.Equal(t, 1, common.ParseReason(failed["node-plain"])[common.SuperpodNodeOutside])
 	})
 
 	t.Run("anchored rejects nodes in different superpod", func(t *testing.T) {
@@ -1183,7 +1183,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp1"] != nil)
-		assert.Equal(t, common.SuperpodMismatch, failed["node-sp2"])
+		assert.Equal(t, 1, common.ParseReason(failed["node-sp2"])[common.SuperpodMismatch])
 	})
 
 	t.Run("anchored keeps nodes in task superpod", func(t *testing.T) {
@@ -1218,7 +1218,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp2"] != nil)
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["node-sp1"])
+		assert.Equal(t, 1, common.ParseReason(failed["node-sp1"])[common.SuperpodInsufficientCapacity])
 	})
 
 	t.Run("unanchored keeps superpod with sufficient capacity", func(t *testing.T) {
@@ -1261,8 +1261,8 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Assert(t, nodes["node-best-fit"] != nil)
 		assert.Assert(t, nodes["node-too-small"] == nil)
 		assert.Assert(t, nodes["node-larger"] == nil)
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["node-too-small"])
-		assert.Equal(t, common.SuperpodNotBestFit, failed["node-larger"])
+		assert.Equal(t, 1, common.ParseReason(failed["node-too-small"])[common.SuperpodInsufficientCapacity])
+		assert.Equal(t, 1, common.ParseReason(failed["node-larger"])[common.SuperpodNotBestFit])
 	})
 
 	t.Run("spread keeps all superpods that fit", func(t *testing.T) {
@@ -1304,7 +1304,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 0, len(nodes))
-		assert.Equal(t, common.SuperpodNodeOutside, failed["node-plain"])
+		assert.Equal(t, 1, common.ParseReason(failed["node-plain"])[common.SuperpodNodeOutside])
 	})
 
 	t.Run("unanchored with zero totalPods keeps all superpod nodes", func(t *testing.T) {
@@ -2161,14 +2161,14 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 
 		// sp-1 is too small for the whole task: its node is rejected.
 		assert.Assert(t, nodes["n-sp1"] == nil, "node of a superpod with insufficient capacity should be rejected")
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["n-sp1"])
+		assert.Equal(t, 1, common.ParseReason(failed["n-sp1"])[common.SuperpodInsufficientCapacity])
 		// sp-2 can hold the whole task: both of its nodes survive.
 		assert.Assert(t, nodes["n-sp2a"] != nil, "node of a sufficient superpod should survive")
 		assert.Assert(t, nodes["n-sp2b"] != nil, "node of a sufficient superpod should survive")
 		// The plain node (no superpod label) is rejected: superpod-aware
 		// scheduling only considers nodes carrying a superpod label.
 		assert.Assert(t, nodes["n-plain"] == nil, "plain node should be rejected under the superpod policy")
-		assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+		assert.Equal(t, 1, common.ParseReason(failed["n-plain"])[common.SuperpodNodeOutside])
 		assert.Equal(t, 2, len(nodes))
 	})
 
@@ -2318,7 +2318,7 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 		// capacity for four new-task replicas.
 		assert.Equal(t, int64(4), ctx.superpodCapacities["sp-1"])
 		assert.Assert(t, nodes["n-sp1"] == nil, "new task must not consume capacity reserved for the anchored task")
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["n-sp1"])
+		assert.Equal(t, 1, common.ParseReason(failed["n-sp1"])[common.SuperpodInsufficientCapacity])
 	})
 
 	t.Run("empty superpod set returns an empty capacity map", func(t *testing.T) {
@@ -2409,7 +2409,7 @@ func TestApplySuperpodFilter_JobSizedByOutstandingCompletions(t *testing.T) {
 			}
 			assert.Equal(t, len(tt.wantKept), len(nodes))
 			for name, reason := range tt.wantReason {
-				assert.Equal(t, reason, failed[name])
+				assert.Equal(t, 1, common.ParseReason(failed[name])[reason])
 			}
 		})
 	}
@@ -2443,8 +2443,8 @@ func TestApplySuperpodFilter_AnchoredRejectsOtherSuperpods(t *testing.T) {
 	// Only sp-1 node should survive.
 	assert.Equal(t, 1, len(nodes))
 	assert.Assert(t, nodes["n-sp1"] != nil)
-	assert.Equal(t, common.SuperpodMismatch, failed["n-sp2"])
-	assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+	assert.Equal(t, 1, common.ParseReason(failed["n-sp2"])[common.SuperpodMismatch])
+	assert.Equal(t, 1, common.ParseReason(failed["n-plain"])[common.SuperpodNodeOutside])
 }
 
 // The hand-written inventory fixtures use the NVIDIA registration format and

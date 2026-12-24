@@ -946,7 +946,9 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 		k.Memreq = trimmedMem
 	}
 	if vnpuMode == "" && !nodeSupportHamiCore && k.Nums > 1 && k.Memreq > 0 && k.Memreq != npu.config.MemoryAllocatable {
-		return false, nil, "vNPU not supported for multiple devices"
+		reason[common.ModeNotFit] += len(devices)
+		klog.V(4).InfoS("Node filtered: template mode cannot split memory across multiple vNPUs", "pod", klog.KObj(pod), "nums", k.Nums, "memreq", k.Memreq)
+		return false, nil, common.GenReason(reason, len(devices))
 	}
 	effectiveMode := vnpuMode
 	if effectiveMode == "" {

@@ -29,6 +29,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
@@ -179,7 +180,7 @@ func TestNeuronInitReservationQuota(t *testing.T) {
 				util.NodeSchedulerPolicyBinpack.String(), nil, util.DeviceScoringWeights{})
 			require.Equal(t, tc.fit, result.score != nil, "reason: %s", result.reason)
 			if !tc.fit {
-				require.Equal(t, "AWS NeuronCore quota exceeded", result.reason)
+				require.Equal(t, common.GenReason(map[string]int{common.ResourceQuotaNotFit: 1}, 1), result.reason)
 			}
 		})
 	}

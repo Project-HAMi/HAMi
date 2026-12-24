@@ -266,7 +266,7 @@ func TestReview3830ValidReservationStillProtectsOtherNamespace(t *testing.T) {
 	r, _ := review3830Reservations(t, s)
 	got := review3830Filter(t, s, incoming)
 	t.Logf("valid outstanding reservation=%d; other namespace failed=%v", r, got.FailedNodes)
-	if r != 1 || got.FailedNodes["n1"] != common.SuperpodInsufficientCapacity {
+	if r != 1 || common.ParseReason(got.FailedNodes["n1"])[common.SuperpodInsufficientCapacity] != 1 {
 		t.Errorf("valid reservation was lost or namespaces conflated: r=%d result=%+v", r, got)
 	}
 }
@@ -397,7 +397,7 @@ func TestReview3830PodWithoutDevicesDoesNotLowerDemand(t *testing.T) {
 			incoming := review3830Pod("incoming", "team-a", "job", "3", "superpod")
 			s := review3830Scheduler(t, helper, incoming)
 			got := review3830Filter(t, s, incoming)
-			if got.FailedNodes["n1"] != common.SuperpodInsufficientCapacity {
+			if common.ParseReason(got.FailedNodes["n1"])[common.SuperpodInsufficientCapacity] != 1 {
 				t.Errorf("3 pods were admitted to 2 free GPUs: %+v", got)
 			}
 		})
