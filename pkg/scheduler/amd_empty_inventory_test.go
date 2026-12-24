@@ -30,6 +30,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
@@ -77,7 +78,7 @@ func TestRegisterAMDZeroInventoryRemovesCachedDevices(t *testing.T) {
 	candidates := []string{node.Name}
 	_, _, failed, err := s.nodesUsageFrom(&candidates, &corev1.Pod{}, nil, nil)
 	require.NoError(t, err)
-	require.Equal(t, "node unregistered", failed[node.Name])
+	require.Equal(t, singleNodeReason(common.NodeUnregistered), failed[node.Name])
 
 	node = node.DeepCopy()
 	node.Annotations[amd.RegisterAnnos] = inventory

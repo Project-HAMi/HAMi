@@ -67,6 +67,8 @@ const (
 	AllocatedCardsInsufficientRequest = "AllocatedCardsInsufficientRequest"
 	NodeUnfitPod                      = "NodeUnfitPod"
 	NodeFitPod                        = "NodeFitPod"
+	NodeUnregistered                  = "NodeUnregistered"
+	NodeUsageUnavailable              = "NodeUsageUnavailable"
 	ResourceQuotaNotFit               = "ResourceQuotaNotFit"
 	ModeNotFit                        = "ModeNotFit"
 	SuperpodNodeOutside               = "SuperpodNodeOutside"

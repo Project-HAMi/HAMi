@@ -35,6 +35,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
@@ -3406,11 +3407,13 @@ func TestDevices_ModeAgnosticMemoryIsResolvedPerCandidateNode(t *testing.T) {
 	hamiCoreAllocation := allocation
 
 	for _, test := range []struct {
-		name string
-		node *device.NodeInfo
-		want bool
+		name       string
+		node       *device.NodeInfo
+		want       bool
+		wantReason string
 	}{
-		{name: "template node rejects a fractional multi-device request", node: templateNode, want: false},
+		{name: "template node rejects a fractional multi-device request", node: templateNode, want: false,
+			wantReason: common.GenReason(map[string]int{common.ModeNotFit: 2}, 2)},
 		{name: "hami-core node accepts an exact multi-device request", node: hamiCoreNode, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -3427,6 +3430,7 @@ func TestDevices_ModeAgnosticMemoryIsResolvedPerCandidateNode(t *testing.T) {
 			})
 			fit, result, reason := dev.Fit(multiDevices, multiRequest, pod, test.node, &device.PodDevices{})
 			assert.Equal(t, fit, test.want, reason)
+			assert.Equal(t, reason, test.wantReason)
 			if test.want {
 				assert.Equal(t, len(result[dev.CommonWord()]), 2)
 				assert.Equal(t, result[dev.CommonWord()][0].Usedmem, int64(8000))
