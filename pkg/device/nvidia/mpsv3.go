@@ -39,11 +39,14 @@ const (
 	MPSV3SMMaxChunksAnnotation = "hami.io/mps-sm-max-chunks"
 )
 
-func requestsMPSV3(annotations map[string]string) bool {
-	if MatchesOperatingMode(annotations[AllocateMode], MpsV3Mode) {
+// MPSV3RequestAnnotations are the annotations MPSV3Request reads.
+var MPSV3RequestAnnotations = []string{MPSV3ComputeModeAnnotation, MPSV3SMCountAnnotation, MPSV3SMShareableAnnotation, MPSV3SMMaxChunksAnnotation}
+
+func requestsCgroupBackend(annotations map[string]string) bool {
+	if MatchesOperatingMode(annotations[AllocateMode], CgroupMode) {
 		return true
 	}
-	for _, key := range []string{MPSV3ComputeModeAnnotation, MPSV3SMCountAnnotation, MPSV3SMShareableAnnotation, MPSV3SMMaxChunksAnnotation} {
+	for _, key := range MPSV3RequestAnnotations {
 		if _, ok := annotations[key]; ok {
 			return true
 		}
@@ -51,11 +54,30 @@ func requestsMPSV3(annotations map[string]string) bool {
 	return false
 }
 
+const (
+	mpsV3MemoryEnvPrefix = "NVIDIA_GPU_MEMORY_"
+	mpsV3CUDAEnvPrefix   = "CUDA_MPS_"
+)
+
+func reservedMPSV3EnvName(name string) bool {
+	return strings.HasPrefix(name, mpsV3MemoryEnvPrefix) || strings.HasPrefix(name, mpsV3CUDAEnvPrefix)
+}
+
 // ValidateMPSV3Environment rejects explicit overrides of the MPS and CDI hook settings.
+// envFrom prefixes that already start with a reserved name are rejected because
+// kubelet injects prefix+key after admission, which a ctr.Env-only check misses.
 func ValidateMPSV3Environment(ctr *corev1.Container) error {
+	if ctr == nil {
+		return nil
+	}
 	for _, env := range ctr.Env {
-		if strings.HasPrefix(env.Name, "NVIDIA_GPU_MEMORY_") || strings.HasPrefix(env.Name, "CUDA_MPS_") {
+		if reservedMPSV3EnvName(env.Name) {
 			return fmt.Errorf("container %q sets reserved MPS environment variable %s", ctr.Name, env.Name)
+		}
+	}
+	for _, source := range ctr.EnvFrom {
+		if reservedMPSV3EnvName(source.Prefix) {
+			return fmt.Errorf("container %q envFrom prefix %s can inject reserved MPS environment variables", ctr.Name, source.Prefix)
 		}
 	}
 	return nil
@@ -213,6 +235,32 @@ func (g MPSV3Geometry) reservedSMs(percent int64) int64 {
 	return largest
 }
 
+// wholeChunksOnly reports whether some partition is charged percent and every
+// such partition uses whole chunks. One charge can match a whole-chunk size and
+// a size that takes the remainder. g must be valid for Partition.
+func (g MPSV3Geometry) wholeChunksOnly(percent int64) bool {
+	sms := g.reservedSMs(percent)
+	if p, err := g.Percent(sms); err != nil || p != percent || sms%g.Chunk != 0 {
+		return false
+	}
+	if rem := g.SMs % g.Chunk; rem != 0 {
+		p, err := g.Percent(sms - g.Chunk + rem)
+		return err != nil || p != percent
+	}
+	return true
+}
+
+// takesRemainder reports whether a partition charged percent may take the
+// remainder. A placed pod's SM annotation can change, so sms is used only when
+// its charge is percent. g must be valid for Partition.
+func (g MPSV3Geometry) takesRemainder(sms, percent int64) bool {
+	if p, err := g.Percent(sms); err == nil && p == percent {
+		_, remainder, _ := g.Partition(sms)
+		return remainder
+	}
+	return !g.wholeChunksOnly(percent)
+}
+
 func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	var g MPSV3Geometry
 	data, err := json.Marshal(info[MPSV3GeometryKey])
@@ -226,19 +274,32 @@ func MPSV3DeviceGeometry(info map[string]any) (MPSV3Geometry, error) {
 	return g, err
 }
 
+// mpsV3ModeFitsCard reports whether pod's MPS v3 compute mode is compatible
+// with dev's configured mode, independent of current usage or running pods.
+func mpsV3ModeFitsCard(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	strategy, sms, _, err := MPSV3Request(pod.Annotations)
+	if err != nil {
+		return false
+	}
+	if !UsesMPSV3Compute(dev) {
+		_, optedIn := pod.Annotations[MPSV3ComputeModeAnnotation]
+		return sms == 0 && !optedIn
+	}
+	nodeStrategy, ok := dev.CustomInfo[MPSV3ComputeModeKey].(string)
+	return ok && strategy == nodeStrategy
+}
+
 // Percentage and static SM modes must never share a physical GPU: the driver
 // ignores active_thread_percentage once static partitioning is enabled.
 func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected device.ContainerDevices, cores int64, allocated *device.PodDevices) (int64, bool) {
-	strategy, sms, smPolicy, err := MPSV3Request(pod.Annotations)
-	if err != nil {
+	if !mpsV3ModeFitsCard(pod, dev) {
 		return 0, false
 	}
-	if dev.Mode != MpsV3Mode {
-		_, optedIn := pod.Annotations[MPSV3ComputeModeAnnotation]
-		return cores, sms == 0 && !optedIn
+	if !UsesMPSV3Compute(dev) {
+		return cores, true
 	}
-	nodeStrategy, ok := dev.CustomInfo[MPSV3ComputeModeKey].(string)
-	if !ok || strategy != nodeStrategy {
+	strategy, sms, smPolicy, err := MPSV3Request(pod.Annotations)
+	if err != nil {
 		return 0, false
 	}
 	if allocated != nil && !mpsV3FitsPreviousSets((*allocated)[NvidiaGPUDevice], dev.ID, count, selected) {
@@ -272,10 +333,13 @@ func mpsV3Fits(pod *corev1.Pod, dev *device.DeviceUsage, count int64, selected d
 			}
 			for _, p := range dev.PodInfos {
 				otherSMs, _ := MPSV3RequestedSMs(p.Annotations)
-				_, otherRemainder, _ := g.Partition(otherSMs)
-				sets, err := mpsV3PodGPUSet(p)
-				if err != nil || (otherRemainder && mpsV3GPUSetsContain(sets, dev.ID)) {
-					return 0, false
+				sets, _ := mpsV3PodGPUSet(p)
+				for _, set := range sets {
+					for _, d := range set {
+						if d.UUID == dev.ID && g.takesRemainder(otherSMs, d.Usedcores) {
+							return 0, false
+						}
+					}
 				}
 			}
 		}

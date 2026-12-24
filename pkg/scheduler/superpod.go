@@ -36,6 +36,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	schedulerpolicy "github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -108,7 +109,7 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 				nodeName = podInfo.NodeID
 			}
 		}
-		if nodeName == "" {
+		if nodeName == "" && !s.reservationReleased(p) {
 			nodeName = p.Annotations[util.AssignedNodeAnnotations]
 		}
 		if nodeName == "" {
@@ -334,6 +335,8 @@ type devicePodDemand struct {
 
 // countFittingPods estimates capacity arithmetically from device slots,
 // per-device memory/core headroom, and the node's remaining host resources.
+// Multi-GPU cgroup pods are counted only among cards that would receive the
+// same hard memory limit, matching NVIDIA Fit.
 func (s *Scheduler) countFittingPods(
 	node *NodeUsage,
 	pod *corev1.Pod,
@@ -360,8 +363,19 @@ func (s *Scheduler) countFittingPods(
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
-		var availableSlots int64
-		deviceCapacities := make([]int64, 0, len(node.Devices.DeviceLists))
+		type capacityPool struct {
+			deviceCapacities []int64
+			availableSlots   int64
+		}
+		pools := map[string]*capacityPool{}
+		poolFor := func(key string) *capacityPool {
+			pool := pools[key]
+			if pool == nil {
+				pool = &capacityPool{deviceCapacities: make([]int64, 0, len(node.Devices.DeviceLists))}
+				pools[key] = pool
+			}
+			return pool
+		}
 		for _, ds := range node.Devices.DeviceLists {
 			if ds == nil || ds.Device == nil || !ds.Device.Health ||
 				ds.Device.DeviceVendor != deviceType ||
@@ -392,17 +406,34 @@ func (s *Scheduler) countFittingPods(
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
 			coresPerSlot := ceilDiv(demand.cores, demand.slots)
-			if coresPerSlot > 0 {
+			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
+			// MPS v3 still charges cores, so keep the core constraint there.
+			timeSlicing := usage.Mode == nvidia.CgroupMode && !nvidia.UsesMPSV3Compute(usage)
+			if coresPerSlot > 0 && !timeSlicing {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalcore-usage.Usedcores, 0)/coresPerSlot)
 			}
 			if deviceCapacity > 0 {
-				deviceCapacities = append(deviceCapacities, deviceCapacity)
+				// A multi-GPU cgroup container has one hard memory limit, so
+				// cards that would receive different limits cannot share a pod.
+				key := ""
+				if demand.minDevices > 1 && usage.Mode == nvidia.CgroupMode {
+					key = "cgroup:" + strconv.FormatInt(memoryPerSlot, 10)
+					if nvidia.UsesMPSV3Compute(usage) {
+						key += "/" + strconv.FormatInt(coresPerSlot, 10)
+					}
+				}
+				pool := poolFor(key)
+				pool.deviceCapacities = append(pool.deviceCapacities, deviceCapacity)
+				pool.availableSlots = saturatingAdd(pool.availableSlots, deviceCapacity)
 			}
-			availableSlots = saturatingAdd(availableSlots, deviceCapacity)
 		}
-		fittingPods = min(fittingPods, countPodsWithDistinctDevices(
-			deviceCapacities, availableSlots, demand.slots, demand.minDevices))
+		var typeFit int64
+		for _, pool := range pools {
+			typeFit = saturatingAdd(typeFit, countPodsWithDistinctDevices(
+				pool.deviceCapacities, pool.availableSlots, demand.slots, demand.minDevices))
+		}
+		fittingPods = min(fittingPods, typeFit)
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
 }
@@ -590,26 +621,10 @@ func saturatingMultiply(a, b int64) int64 {
 
 // existingPodRequests accounts for resources still allocated during an in-place resize.
 func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
-	// Pod-level status totals already include overhead, unlike container requests.
-	statusIncludesOverhead := len(pod.Spec.Overhead) > 0 && pod.Status.Resources != nil &&
-		len(pod.Status.AllocatedResources) > 0 && resourcehelper.IsPodLevelRequestsSet(pod)
-	used := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{
+	return resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{
 		UseStatusResources: true,
 		InPlacePodLevelResourcesVerticalScalingEnabled: true,
-		ExcludeOverhead: statusIncludesOverhead,
 	})
-	if !statusIncludesOverhead || resourcehelper.IsPodResizeInfeasible(pod) {
-		return used
-	}
-
-	// Compare the full desired request (including overhead) with the status
-	// total for each resource. CPU and memory can resize in opposite directions.
-	for name, desired := range resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}) {
-		if desired.Cmp(used[name]) > 0 {
-			used[name] = desired
-		}
-	}
-	return used
 }
 
 func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage) (map[string]int64, error) {
@@ -1045,13 +1060,13 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 			key.taskID == currentTask.Labels[util.TaskIDLabel] {
 			continue
 		}
-		for podKey, pod := range group {
+		for _, pod := range group {
 			nodeName := ""
 			podInfo, cached := s.podManager.GetPod(pod)
 			if cached {
 				nodeName = podInfo.NodeID
 			}
-			if nodeName == "" && pod.Annotations != nil {
+			if nodeName == "" && pod.Annotations != nil && !s.reservationReleased(pod) {
 				nodeName = pod.Annotations[util.AssignedNodeAnnotations]
 			}
 			if nodeName == "" {
@@ -1071,10 +1086,6 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 				accountedPodsByTask[key] = make(map[string]struct{})
 			}
 			anchoredSuperpods[key][spid] = struct{}{}
-			// An init-only replica still occupies its host slot after leaving device PodInfos.
-			if cached && podInfo.InitContainerResourceReleased {
-				accountedPodsByTask[key][podKey] = struct{}{}
-			}
 		}
 	}
 

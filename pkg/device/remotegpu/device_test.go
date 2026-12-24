@@ -29,10 +29,10 @@ import (
 	"gotest.tools/v3/assert/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
@@ -1538,7 +1538,7 @@ func TestPatchAnnotations_ListsTheVisibleCards(t *testing.T) {
 	assert.Assert(t, !ok)
 	for key := range got {
 		if strings.HasPrefix(key, VisibleDevicesAnnoPrefix) {
-			assert.Equal(t, len(validation.IsQualifiedName(key)), 0, key)
+			assert.Equal(t, len(content.IsLabelKey(key)), 0, key)
 		}
 	}
 	u := dev.pool.usage("gpu-a/GPU-2", "")

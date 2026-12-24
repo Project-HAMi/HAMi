@@ -61,6 +61,7 @@ const (
 	CardNotFoundCustomFilterRule      = "CardNotFoundCustomFilterRule"
 	CardMigTopologyInfeasible         = "CardMigTopologyInfeasible"
 	CardMPSV3Incompatible             = "CardMPSV3Incompatible"
+	CardCgroupMemoryMismatch          = "CardCgroupMemoryMismatch"
 	NodeInsufficientDevice            = "NodeInsufficientDevice"
 	NodeRequiresAllDevices            = "NodeRequiresAllDevices"
 	AllocatedCardsInsufficientRequest = "AllocatedCardsInsufficientRequest"
@@ -73,6 +74,7 @@ const (
 	SuperpodInsufficientCapacity      = "SuperpodInsufficientCapacity"
 	SuperpodNotBestFit                = "SuperpodNotBestFit"
 	HyperNodeTierNotFit               = "HyperNodeTierNotFit"
+	GangTopologyNotFit                = "GangTopologyNotFit"
 )
 
 func GenReason(reasons map[string]int, cards int) string {

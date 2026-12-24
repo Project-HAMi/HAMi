@@ -248,6 +248,13 @@ func AllNonSidecarInitContainersSucceeded(pod *corev1.Pod) bool {
 }
 
 func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
+	return PatchPodAnnotationsAndDelete(pod, annotations)
+}
+
+// PatchPodAnnotationsAndDelete patches pod annotations with a JSON merge patch,
+// removing any keys listed in deleteKeys by encoding them as null. Keys present
+// in annotations take precedence over deleteKeys.
+func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string, deleteKeys ...string) error {
 	if pod == nil {
 		return fmt.Errorf("pod is nil")
 	}
@@ -257,9 +264,9 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 		// pod can land on a different pod that later took the same name.
 		// Kubernetes rejects an update that changes the UID, so a mismatch
 		// fails the request instead of writing to the wrong object.
-		UID         k8stypes.UID      `json:"uid,omitempty"`
-		Annotations map[string]string `json:"annotations,omitempty"`
-		Labels      map[string]string `json:"labels,omitempty"`
+		UID         k8stypes.UID       `json:"uid,omitempty"`
+		Annotations map[string]*string `json:"annotations,omitempty"`
+		Labels      map[string]string  `json:"labels,omitempty"`
 	}
 	type patchPod struct {
 		Metadata patchMetadata `json:"metadata"`
@@ -267,7 +274,18 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 
 	p := patchPod{}
 	p.Metadata.UID = pod.UID
-	p.Metadata.Annotations = annotations
+	if len(annotations) > 0 || len(deleteKeys) > 0 {
+		patchAnnos := make(map[string]*string, len(annotations))
+		for k, v := range annotations {
+			patchAnnos[k] = &v
+		}
+		for _, k := range deleteKeys {
+			if _, exists := annotations[k]; !exists {
+				patchAnnos[k] = nil
+			}
+		}
+		p.Metadata.Annotations = patchAnnos
+	}
 	label := make(map[string]string)
 	if v, ok := annotations[AssignedNodeAnnotations]; ok && v != "" {
 		label[AssignedNodeAnnotations] = v
@@ -351,6 +369,11 @@ func PatchNodeLabelsWithContext(ctx context.Context, node *corev1.Node, labels m
 
 // RemoveNodeLabels deletes the named labels from the node via a merge patch.
 func RemoveNodeLabels(node *corev1.Node, labelKeys ...string) error {
+	return RemoveNodeLabelsWithContext(context.Background(), node, labelKeys...)
+}
+
+// RemoveNodeLabelsWithContext allows callers to cancel a label removal on shutdown.
+func RemoveNodeLabelsWithContext(ctx context.Context, node *corev1.Node, labelKeys ...string) error {
 	if node == nil {
 		return fmt.Errorf("node is nil")
 	}
@@ -372,7 +395,7 @@ func RemoveNodeLabels(node *corev1.Node, labelKeys ...string) error {
 		return fmt.Errorf("kubernetes client is not initialized")
 	}
 	_, err = c.CoreV1().Nodes().
-		Patch(context.Background(), node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
+		Patch(ctx, node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
 	if err != nil {
 		klog.InfoS("remove node labels failed", "node", node.Name, "labelKeys", labelKeys, "err", err)
 	}

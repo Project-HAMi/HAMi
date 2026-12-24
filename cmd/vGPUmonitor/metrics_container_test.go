@@ -109,6 +109,121 @@ func TestCollectContainerMetrics(t *testing.T) {
 	}
 }
 
+type refusalStubInfo struct {
+	*stubInfo
+	refusals []uint64
+}
+
+func (s *refusalStubInfo) DeviceMemoryLimitRefusals(idx int) (uint64, bool) {
+	if s.refusals == nil {
+		return 0, false
+	}
+	return slot(s.refusals, idx), true
+}
+
+func TestCollectContainerMetricsLimitRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		refusals []uint64
+		want     int
+	}{
+		{"recorded", []uint64{5}, 1},
+		{"recorded zero", []uint64{0}, 1},
+		{"not recorded", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cu := &nvidia.ContainerUsage{Info: &refusalStubInfo{stubInfo: &stubInfo{uuids: []string{testUUID}}, refusals: tc.refusals}}
+			metrics, err := collectContainer(t, cu, 160)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := 0
+			for _, m := range metrics {
+				if m.Desc() != ctrDeviceMemoryLimitRefusalsDesc {
+					continue
+				}
+				found++
+				var d dto.Metric
+				if err := m.Write(&d); err != nil {
+					t.Fatal(err)
+				}
+				if d.GetCounter() == nil || d.GetCounter().GetValue() != float64(tc.refusals[0]) {
+					t.Errorf("refusals = %v, want counter %d", d.GetCounter(), tc.refusals[0])
+				}
+				if len(d.GetLabel()) != 5 {
+					t.Errorf("refusals has labels %v, want the 5 container labels", d.GetLabel())
+				}
+			}
+			if found != tc.want {
+				t.Errorf("got %d refusal metrics, want %d", found, tc.want)
+			}
+		})
+	}
+}
+
+// Each GPU's refusal count must come from its own slot and carry its own
+// device_uuid and vdevice_index, so a collector reading one slot for every
+// GPU, or pairing a count with another GPU's labels, fails here.
+func TestCollectContainerMetricsLimitRefusalsPerDevice(t *testing.T) {
+	const otherUUID = "GPU-87654321-4321-4321-4321-210987654321"
+	notReady := string([]byte{0}) + otherUUID[1:]
+	type want struct {
+		index string
+		uuid  string
+		value float64
+	}
+	for _, tc := range []struct {
+		name     string
+		uuids    []string
+		refusals []uint64
+		want     []want
+	}{
+		{"two GPUs", []string{testUUID, otherUUID}, []uint64{5, 9},
+			[]want{{"0", testUUID, 5}, {"1", otherUUID, 9}}},
+		{"zero on one GPU", []string{testUUID, otherUUID}, []uint64{0, 9},
+			[]want{{"0", testUUID, 0}, {"1", otherUUID, 9}}},
+		{"first UUID not ready", []string{notReady, otherUUID}, []uint64{5, 9},
+			[]want{{"1", otherUUID, 9}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cu := &nvidia.ContainerUsage{Info: &refusalStubInfo{stubInfo: &stubInfo{uuids: tc.uuids}, refusals: tc.refusals}}
+			metrics, err := collectContainer(t, cu, 160)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []want
+			for _, m := range metrics {
+				if m.Desc() != ctrDeviceMemoryLimitRefusalsDesc {
+					continue
+				}
+				var d dto.Metric
+				if err := m.Write(&d); err != nil {
+					t.Fatal(err)
+				}
+				if d.GetCounter() == nil {
+					t.Fatalf("refusals is not a counter: %v", &d)
+				}
+				labels := map[string]string{}
+				for _, p := range d.GetLabel() {
+					labels[p.GetName()] = p.GetValue()
+				}
+				if labels["namespace"] != "team-a" || labels["pod"] != "trainer-0" || labels["container"] != "worker" {
+					t.Errorf("refusals has container labels %v", labels)
+				}
+				got = append(got, want{labels["vdevice_index"], labels["device_uuid"], d.GetCounter().GetValue()})
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got refusal metrics %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("refusal metric %d = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestCollectContainerMetricsNoKernelActivity(t *testing.T) {
 	cu := &nvidia.ContainerUsage{Info: &stubInfo{uuids: []string{testUUID}}}
 	metrics, err := collectContainer(t, cu, 160)

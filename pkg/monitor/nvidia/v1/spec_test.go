@@ -17,6 +17,7 @@ limitations under the License.
 package v1
 
 import (
+	"encoding/binary"
 	"reflect"
 	"sync"
 	"testing"
@@ -68,6 +69,46 @@ func TestSharedRegionTLayoutMatchesCABI(t *testing.T) {
 		}
 	}
 	assert.Equal(t, int(unsafe.Sizeof(s)), 2008952)
+}
+
+// TestLimitRefusalsLayoutMatchesC locks the offset of HAMi-core 1.3's
+// limit_refusals array: after shared_region_t of 1.2 (2008952 bytes) and the
+// 8-byte reserved_tail.
+func TestLimitRefusalsLayoutMatchesC(t *testing.T) {
+	assert.Equal(t, int(limitRefusalsOffset), 2008960)
+}
+
+func TestDeviceMemoryLimitRefusals(t *testing.T) {
+	newSize := int(limitRefusalsOffset) + maxDevices*8
+
+	for _, size := range []int{MinSize(), MinSize() + 1, newSize - 1} {
+		data := make([]byte, size)
+		_, ok := CastSpec(data).DeviceMemoryLimitRefusals(0)
+		assert.Assert(t, !ok, "a %d-byte file has no refusal counters", size)
+	}
+
+	// A distinct count in every slot, so reading one slot for all devices or
+	// the wrong stride gives a wrong value for some device.
+	data := make([]byte, newSize+1)
+	for i := range maxDevices {
+		binary.LittleEndian.PutUint64(data[int(limitRefusalsOffset)+i*8:], uint64(100+i))
+	}
+	spec := CastSpec(data)
+	for name, s := range map[string]Spec{
+		"cast":             spec,
+		"snapshot":         spec.Snapshot(),
+		"withoutProcesses": spec.WithoutProcesses([]int32{1}),
+	} {
+		for i := range maxDevices {
+			got, ok := s.DeviceMemoryLimitRefusals(i)
+			assert.Assert(t, ok, "%s device %d", name, i)
+			assert.Equal(t, got, uint64(100+i), "%s device %d", name, i)
+		}
+	}
+	for _, idx := range []int{-1, maxDevices} {
+		_, ok := spec.DeviceMemoryLimitRefusals(idx)
+		assert.Assert(t, !ok, "device %d is out of range", idx)
+	}
 }
 
 func Test_CastSpec(t *testing.T) {

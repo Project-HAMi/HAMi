@@ -18,6 +18,7 @@ package enflame
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"math"
 	"strings"
@@ -33,6 +34,13 @@ import (
 )
 
 func TestEnflameDevices_CheckHealth(t *testing.T) {
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"enflame-health-none", "enflame-health-count-only", "enflame-health-mem", "enflame-health-core"} {
+		device.ForgetRegisteredDevices(EnflameVGCUCommonWord, name)
+		t.Cleanup(func() { device.ForgetRegisteredDevices(EnflameVGCUCommonWord, name) })
+	}
 	InitEnflameDevice(EnflameConfig{
 		ResourceNameDRSGCU: "enflame.com/drs-gcu",
 		ResourceNameMemory: "enflame.com/gcu-memory",
@@ -730,6 +738,72 @@ func Test_GenerateResourceRequests_CoresValidation(t *testing.T) {
 			} else {
 				assert.Equal(t, req.Nums, int64(0))
 			}
+		})
+	}
+}
+
+func Test_GenerateResourceRequests_InvalidDRSAndMemoryFailClosed(t *testing.T) {
+	dev := InitEnflameDevice(EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu",
+		ResourceNameMemory: "enflame.com/gcu-memory",
+		ResourceNameCore:   "enflame.com/gcu-core",
+	})
+
+	tests := []struct {
+		name    string
+		limits  corev1.ResourceList
+		wantQty string
+	}{
+		{
+			name: "negative drs-gcu count",
+			limits: corev1.ResourceList{
+				"enflame.com/drs-gcu": resource.MustParse("-1"),
+			},
+			wantQty: "-1",
+		},
+		{
+			name: "zero gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("0"),
+			},
+			wantQty: "0",
+		},
+		{
+			name: "negative gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("-1"),
+			},
+			wantQty: "-1",
+		},
+		{
+			name: "fractional gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("500m"),
+			},
+			wantQty: "500m",
+		},
+		{
+			name: "int64-overflow gcu-memory",
+			limits: corev1.ResourceList{
+				"enflame.com/gcu-memory": resource.MustParse("1e19"),
+			},
+			wantQty: "10e18",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "worker",
+				Resources: corev1.ResourceRequirements{
+					Limits: tt.limits,
+				},
+			}
+			req, err := dev.GenerateResourceRequests(ctr)
+			var invalidErr *device.ErrInvalidDeviceRequest
+			assert.Assert(t, errors.As(err, &invalidErr), "expected ErrInvalidDeviceRequest, got %v", err)
+			assert.Assert(t, strings.Contains(invalidErr.Reason, tt.wantQty), "expected %q in reason %q", tt.wantQty, invalidErr.Reason)
+			assert.Equal(t, req.Nums, int64(0))
 		})
 	}
 }

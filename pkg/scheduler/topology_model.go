@@ -25,11 +25,12 @@ import (
 )
 
 // topologyView is one immutable snapshot of the cluster interconnect hierarchy
-// built from node labels. Soft scoring and hard filtering consume this view;
-// gang admission lands in a later PR.
+// built from node labels. Soft scoring, hard filtering, and gang admission
+// consume this view. domainNodes indexes every domain key once per rebuild.
 type topologyView struct {
-	tree  *topology.Tree
-	tiers []topology.Tier
+	tree        *topology.Tree
+	tiers       []topology.Tier
+	domainNodes map[string][]string
 }
 
 // rebuildTopology replaces the cached hierarchy with one built from nodes. It
@@ -47,7 +48,15 @@ func (s *Scheduler) rebuildTopology(nodes []*corev1.Node) {
 		s.topology.Store(nil)
 		return
 	}
-	s.topology.Store(&topologyView{tree: topology.Build(nodes, tiers), tiers: tiers})
+	tree := topology.Build(nodes, tiers)
+	s.topology.Store(&topologyView{
+		tree:        tree,
+		tiers:       tiers,
+		domainNodes: topologyGangDomainNodeIndex(tree),
+	})
+	if s.topologyDomainLease != nil {
+		s.topologyDomainLease.Reconcile(tree)
+	}
 }
 
 // topologySnapshot returns the cached hierarchy, nil when the feature is off.

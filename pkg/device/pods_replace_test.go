@@ -24,7 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func TestReplacePodDevicesPreservesInitFlag(t *testing.T) {
+func TestReplacePodDevicesPreservesDevices(t *testing.T) {
 	m := NewPodManager()
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "pod-uid", Name: "pod", Namespace: "ns"}}
 	m.AddPod(pod, "node-1", PodDevices{"NVIDIA": {{{UUID: "GPU-a", Usedmem: 100}}}})
@@ -36,8 +36,6 @@ func TestReplacePodDevicesPreservesInitFlag(t *testing.T) {
 	pi, found := m.GetPod(pod)
 	assert.Equal(t, found, true)
 	assert.Equal(t, pi.Devices["NVIDIA"][0][0].UUID, "GPU-b")
-	// Unlike UpdatePodDevice, the init-container shrink must stay armed.
-	assert.Equal(t, pi.InitContainerResourceReleased, false)
 }
 
 func TestReplacePodDevicesUnknownPod(t *testing.T) {

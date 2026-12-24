@@ -297,6 +297,17 @@ func (sdev *MetaxSDevices) ScoreNode(node *corev1.Node, podDevices device.PodSin
 // and Spread-policy sign inversion.
 func (sdev *MetaxSDevices) PolicyNeutralScore() {}
 
+// PlacedRequestAnnotations are read from the pods already on a device: the
+// app class decides which pods may share it, and the QoS policy sets the
+// policy a new pod has to match.
+func (sdev *MetaxSDevices) PlacedRequestAnnotations() []string {
+	return []string{MetaxSGPUAppClass, MetaxSGPUQosPolicy}
+}
+
+func (sdev *MetaxSDevices) PlacedRequestLabels() []string {
+	return nil
+}
+
 func (sdev *MetaxSDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
 	n.Usedcores += ctr.Usedcores
@@ -345,21 +356,6 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 			continue
 		}
 
-		appClass := pod.GetAnnotations()[MetaxSGPUAppClass]
-		if !checkAppClass(appClass, *dev) {
-			reason[CardAppClassMismatch]++
-			klog.V(5).InfoS(CardAppClassMismatch, "pod", klog.KObj(pod), "device", dev.ID, "appClass request", appClass)
-			continue
-		}
-
-		if appClass != Online {
-			if !mats.checkDeviceQos(pod.GetAnnotations()[MetaxSGPUQosPolicy], *dev, request) {
-				reason[CardQosPolicyMismatch]++
-				klog.V(5).InfoS(CardQosPolicyMismatch, "pod", klog.KObj(pod), "device", dev.ID, "qos request", pod.GetAnnotations()[MetaxSGPUQosPolicy])
-				continue
-			}
-		}
-
 		if !device.CheckUUID(pod.GetAnnotations(), dev.ID, MetaxUseUUID, MetaxNoUseUUID, mats.CommonWord()) {
 			reason[common.CardUUIDMismatch]++
 			klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", dev.ID, "current device info is:", *dev)
@@ -375,6 +371,21 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 			reason[common.ExclusiveDeviceAllocateConflict]++
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
+		}
+
+		appClass := pod.GetAnnotations()[MetaxSGPUAppClass]
+		if !checkAppClass(appClass, *dev) {
+			reason[CardAppClassMismatch]++
+			klog.V(5).InfoS(CardAppClassMismatch, "pod", klog.KObj(pod), "device", dev.ID, "appClass request", appClass)
+			continue
+		}
+
+		if appClass != Online {
+			if !mats.checkDeviceQos(pod.GetAnnotations()[MetaxSGPUQosPolicy], *dev, request) {
+				reason[CardQosPolicyMismatch]++
+				klog.V(5).InfoS(CardQosPolicyMismatch, "pod", klog.KObj(pod), "device", dev.ID, "qos request", pod.GetAnnotations()[MetaxSGPUQosPolicy])
+				continue
+			}
 		}
 
 		memreq := int64(0)

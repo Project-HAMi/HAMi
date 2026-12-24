@@ -923,6 +923,106 @@ func TestMIGAllocateDoesNotListLivePods(t *testing.T) {
 	}
 }
 
+// TestMIGAllocateAcrossProfileRename verifies that an instance cached under an
+// old profile name is reused only after its previous Pod released it.
+func TestMIGAllocateAcrossProfileRename(t *testing.T) {
+	placement := nvml.GpuInstancePlacement{Start: 0, Size: 8}
+	oldKey, newKey := allocationKey(0, "7g.79gb", placement), allocationKey(0, "7g.80gb", placement)
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name     string
+		phase    corev1.PodPhase
+		deleting *metav1.Time
+		gone     bool
+		listErr  error
+		// failLater makes Allocate fail after the instance was released.
+		failLater bool
+		// failPublish makes Allocate fail after the instance got its new name.
+		failPublish bool
+		// deferred leaves MIG initialization incomplete.
+		deferred bool
+		wantErr  string
+	}{
+		{name: "old pod deleted before cleanup", gone: true},
+		{name: "old pod finished before cleanup", phase: corev1.PodSucceeded},
+		{name: "old pod running", phase: corev1.PodRunning, wantErr: "overlaps Active MIG allocation"},
+		{name: "old pod terminating", phase: corev1.PodRunning, deleting: &now, wantErr: "overlaps Active MIG allocation"},
+		{name: "release not confirmed", gone: true, listErr: errors.New("Pod LIST unavailable"), wantErr: "overlaps Active MIG allocation"},
+		{name: "later failure returns the instance", gone: true, failLater: true, wantErr: "device number not matched"},
+		{name: "failure after the rename returns the instance", gone: true, failPublish: true, wantErr: "dynamic MIG CDI handler is unavailable"},
+		{name: "initialization deferred", gone: true, deferred: true, wantErr: "overlaps Active MIG allocation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupInRequestDevices(t)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "replacement", Namespace: "default", Annotations: map[string]string{
+					"hami.io/vgpu-devices-to-allocate": device.EncodePodSingleDevice(device.PodSingleDevice{{cd("GPU-test", "NVIDIA", 1024, 20)}}),
+					nvidia.MigAllocationsAnnotation:    `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-test","profile":"7g.80gb","placement":{"start":0,"size":8}}]`,
+				}},
+				Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "gpu"}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}
+			oldPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: "default", DeletionTimestamp: tc.deleting, Annotations: map[string]string{
+					nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-test","profile":"7g.79gb","placement":{"start":0,"size":8},"migUUID":"MIG-old","gpuInstanceID":1,"computeInstanceID":2}]`,
+				}},
+				Status: corev1.PodStatus{Phase: tc.phase},
+			}
+			mockAllocateGlobals(t, pod)
+			previousClient := client.KubeClient
+			client.KubeClient = fake.NewSimpleClientset(pod.DeepCopy())
+			t.Cleanup(func() { client.KubeClient = previousClient })
+			manager, dev := mockMigRecoveryDevice(t)
+			dev.GetGpuInstanceProfileInfoFunc = func(int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+				return nvml.GpuInstanceProfileInfo{}, nvml.SUCCESS
+			}
+			manager.byAllocation[oldKey] = &migInstance{MigUUID: "MIG-old", GIID: 1, CIID: 2, Profile: oldKey.Profile, Placement: placement, State: migInstanceActive}
+			manager.byAllocationMigUUID["MIG-old"] = oldKey
+			plugin := newTestPlugin(t)
+			plugin.operatingMode, plugin.migMgr, plugin.migPrimed = nvidia.MigMode, manager, !tc.deferred
+			plugin.config.Flags.Plugin.DeviceIDStrategy = ptr(v1.DeviceIDStrategyUUID)
+			// The cache already misses the old Pod, so only the live list protects it.
+			plugin.listNodePods = func() ([]*corev1.Pod, error) { return []*corev1.Pod{pod.DeepCopy()}, nil }
+			plugin.listLiveNodePods = func() ([]*corev1.Pod, error) {
+				if tc.gone {
+					return []*corev1.Pod{pod.DeepCopy()}, tc.listErr
+				}
+				return []*corev1.Pod{pod.DeepCopy(), oldPod}, tc.listErr
+			}
+			if tc.failPublish {
+				strategies, err := v1.NewDeviceListStrategies([]string{"cdi-cri"})
+				require.NoError(t, err)
+				plugin.deviceListStrategies = strategies
+			}
+			ids := []string{"GPU-test-0"}
+			if tc.failLater {
+				ids = append(ids, "GPU-test-1")
+			}
+			response, err := plugin.Allocate(t.Context(), &kubeletdevicepluginv1beta1.AllocateRequest{
+				ContainerRequests: []*kubeletdevicepluginv1beta1.ContainerAllocateRequest{{DevicesIds: ids}},
+			})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				wantKey, wantState := oldKey, migInstanceActive
+				if tc.failLater || tc.failPublish {
+					wantState = migInstanceIdle
+				}
+				if tc.failPublish {
+					wantKey = newKey
+				}
+				require.Len(t, manager.byAllocation, 1)
+				require.Equal(t, wantState, manager.byAllocation[wantKey].State)
+				require.Equal(t, wantKey, manager.byAllocationMigUUID["MIG-old"])
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "MIG-old", response.ContainerResponses[0].Envs["NVIDIA_VISIBLE_DEVICES"])
+			require.Equal(t, migInstanceActive, manager.byAllocation[newKey].State)
+			require.NotContains(t, manager.byAllocation, oldKey)
+		})
+	}
+}
+
 // TestMIGAllocateChecksRegisteredProfile verifies Allocate refuses a MIG slice
 // whose profile the node did not register for that card (issue #3077).
 func TestMIGAllocateChecksRegisteredProfile(t *testing.T) {

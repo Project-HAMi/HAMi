@@ -321,6 +321,8 @@ func Test_PatchAnnotations(t *testing.T) {
 }
 
 func Test_GenerateResourceRequests(t *testing.T) {
+	// Set the resource name here too, so the test passes when run alone.
+	InitVastaiDevice(VastaiConfig{ResourceCountName: "vastaitech.com/va"})
 	tests := []struct {
 		name string
 		args *corev1.Container

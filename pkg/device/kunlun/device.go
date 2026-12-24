@@ -62,22 +62,22 @@ func (dev *KunlunDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) 
 	}
 	// Other malformed counts are rejected when the request is read.
 	if n, isInt := count.AsInt64(); isInt && n > 0 {
-		if err := checkXPUCount(n); err != nil {
+		if err := checkXPUCount(KunlunResourceCount, n); err != nil {
 			return true, fmt.Errorf("container %q: %w", ctr.Name, err)
 		}
 	}
 	return true, nil
 }
 
-// checkXPUCount rejects a whole-card request that the topology selection can
+// checkXPUCount rejects an XPU or vXPU request that the topology selection can
 // never place. graghSelect only allocates 1, 2, 4 or 8 cards, so any other
 // count would stay pending forever with a NumaNotFit reason.
-func checkXPUCount(n int64) error {
+func checkXPUCount(resourceName string, n int64) error {
 	switch n {
 	case 1, 2, 4, 8:
 		return nil
 	}
-	return fmt.Errorf("%s request must be 1, 2, 4 or 8, got %d", KunlunResourceCount, n)
+	return fmt.Errorf("%s request must be 1, 2, 4 or 8, got %d", resourceName, n)
 }
 
 func (dev *KunlunDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) {
@@ -173,7 +173,7 @@ func (dev *KunlunDevices) GenerateResourceRequests(ctr *corev1.Container) (devic
 				klog.ErrorS(nil, "kunlun device count request is out of range", "container", ctr.Name, "request", n)
 				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: fmt.Sprintf("device count %d is out of range", n)}
 			}
-			if err := checkXPUCount(n); err != nil {
+			if err := checkXPUCount(KunlunResourceCount, n); err != nil {
 				klog.ErrorS(err, "kunlun device count request is not supported", "container", ctr.Name, "request", n)
 				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: err.Error()}
 			}

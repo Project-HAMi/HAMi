@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	appslisters "k8s.io/client-go/listers/apps/v1"
@@ -101,13 +102,29 @@ type Scheduler struct {
 	superpodInformersSynced bool
 	superpodInformerTimeout time.Duration
 	// topology caches the interconnect hierarchy rebuilt from node labels.
-	// Placement that consumes it lands in later PRs; this field only keeps the
-	// model warm.
 	topology atomic.Pointer[topologyView]
+	// topologyDomainLease keeps Domain Lease claims so two topology gangs
+	// cannot both pass a read-only capacity check and then strand each other.
+	topologyDomainLease *topologyDomainLeaseStore
+	// topologyGangBound records hard-gang members that Bound successfully on
+	// this replica before the informer reflects Spec.NodeName. Guarded by
+	// allocLock. Values are topology group keys.
+	topologyGangBound map[k8stypes.UID]string
+	// topologyGangLeaseAdmitted records hard-gang Pods whose live Filter
+	// created a Domain Lease claim. Bind uses this when the topology view is
+	// cleared (for example after leadership loss) so ProtectBind is not
+	// skipped for an expired admission. Guarded by allocLock.
+	topologyGangLeaseAdmitted map[k8stypes.UID]string
+	// topologyClaimsRestored is false until this replica rebuilt the claims of
+	// half placed gangs after it started or became leader.
+	topologyClaimsRestored atomic.Bool
 	// Preempt reads PodDisruptionBudgets, and looks up pods by UID.
 	pdbLister  policylisters.PodDisruptionBudgetLister
 	pdbSynced  cache.InformerSynced
 	podIndexer cache.Indexer
+	// GPUReservations, nil unless config.GPUReservations is set.
+	reservationLister cache.GenericLister
+	dynamicClient     dynamic.Interface
 	//Node Overview
 	overviewstatus map[string]*NodeUsage
 	// printedLog records the nodes whose devices have already been logged at
@@ -124,9 +141,8 @@ type Scheduler struct {
 	lastSyncSuccessTime atomic.Int64
 
 	// allocLock serializes reservation mutations between Filter, the NUMA
-	// refit (RefitNumaAllocation), pod adds/updates that release init-container
-	// usage, and removals of tracked pods, so these paths cannot observe or
-	// produce half-applied accounting.
+	// refit (RefitNumaAllocation), and pod adds/updates/removals, so these
+	// paths cannot observe or produce half-applied accounting.
 	allocLock sync.Mutex
 
 	// refitWrites keeps the last NUMA refit this replica made for each pod,
@@ -184,6 +200,9 @@ func NewScheduler() *Scheduler {
 	}
 	s.nodeManager = newNodeManager()
 	s.podManager = device.NewPodManager()
+	s.topologyDomainLease = newTopologyDomainLeaseStore(defaultTopologyDomainLeaseTTL)
+	s.topologyGangBound = make(map[k8stypes.UID]string)
+	s.topologyGangLeaseAdmitted = make(map[k8stypes.UID]string)
 	s.quotaManager = device.NewQuotaManager()
 	s.leaderManager = leaderelection.NewDummyLeaderManager(true)
 	if config.LeaderElect {
@@ -207,6 +226,7 @@ func (s *Scheduler) onStoppedLeading() {
 	defer s.lock.Unlock()
 	s.overviewstatus = make(map[string]*NodeUsage)
 	s.topology.Store(nil)
+	s.topologyClaimsRestored.Store(false)
 	s.synced.Store(false)
 }
 
@@ -380,10 +400,6 @@ func (s *Scheduler) onAddPodLocked(pod *corev1.Pod, assignedNodeName string) {
 	if s.podManager.AddPodWithRawDevices(pod, assignedNodeName, effectiveDevices, rawDevices) {
 		s.quotaManager.AddUsage(pod, effectiveDevices)
 	}
-	// Initial informer sync can replay a pod after its init containers have
-	// already finished. Restore the same usage and release flag as an update,
-	// without waiting for another pod event to free the completed init usage.
-	s.releaseCompletedInitContainersLocked(pod, nil, rawDevices)
 }
 
 func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
@@ -410,10 +426,9 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	// RefitNumaAllocation reads the release flag, devices, and quota as one
-	// accounting snapshot. Keep the normal update and the one-time init-usage
-	// transition in the same critical section so a refit cannot commit from a
-	// stale pre-release snapshot after this handler records steady-state usage.
+	// RefitNumaAllocation reads devices and quota as one accounting snapshot.
+	// Serialize pod updates with refits so a refit cannot observe or commit
+	// from a stale snapshot.
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
 
@@ -441,19 +456,14 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 
-	s.podManager.UpdatePod(newPod)
 	// Scope fields such as activeDeadlineSeconds can change on a running pod.
 	s.quotaManager.RefreshPodScopes(newPod)
 	if s.syncNodeLocked(newPod, pi, assignedNodeName) {
 		return
 	}
+	s.podManager.UpdatePod(newPod)
 
-	rawDevices, current := s.syncAllocationLocked(oldObj, newPod, pi)
-	if !current {
-		return
-	}
-
-	s.releaseCompletedInitContainersLocked(newPod, pi, rawDevices)
+	s.syncAllocationLocked(oldObj, newPod)
 }
 
 // filterWriteSettle is how long the replica that ran a Filter skips updates
@@ -551,16 +561,13 @@ func allocationRewritten(oldPod, newPod *corev1.Pod) bool {
 //
 // The replica that did the refit has already updated its cache. Updates that
 // still show the old devices are older than the refit, so for up to a minute
-// they are skipped, also for the init release.
-//
-// It returns the decoded allocation (nil if not needed), and false if the
-// update must be skipped. Callers hold allocLock.
-func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *device.PodInfo) (device.PodDevices, bool) {
+// they are skipped. Callers hold allocLock.
+func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod) {
 	oldPod, _ := oldObj.(*corev1.Pod)
 	rewritten := oldPod != nil && allocationRewritten(oldPod, newPod)
 	write, pending := s.refitWrites[newPod.UID]
 	if !rewritten && !pending {
-		return nil, true
+		return
 	}
 
 	rawDevices, err := device.DecodePodDevices(device.SupportDevices, newPod.Annotations)
@@ -572,7 +579,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 			}
 			klog.ErrorS(err, "failed to decode updated pod devices, keeping the cached allocation", "pod", klog.KObj(newPod))
 		}
-		return nil, false
+		return
 	}
 	if pending {
 		if write.predates(rawDevices) {
@@ -580,7 +587,7 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 			// still shows the old devices after a minute means another
 			// replica moved the container back, so follow it.
 			if time.Since(write.at) < refitWriteSettle {
-				return nil, false
+				return
 			}
 			rewritten = true
 		}
@@ -590,10 +597,10 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 	// after comparing with it.
 	device.AlignLegacyInitSlots(newPod, rawDevices)
 	if !rewritten {
-		return rawDevices, true
+		return
 	}
 
-	effective := effectivePodDeviceUsage(newPod, rawDevices, pi.InitContainerResourceReleased)
+	effective := device.CollapseInitContainerUsage(newPod, rawDevices)
 	if oldDevices, ok := s.podManager.ReplacePodDevices(newPod, effective, rawDevices); ok {
 		s.quotaManager.ReplaceUsage(newPod, oldDevices, effective)
 		klog.InfoS("Pod allocation rewritten, rebuilt devices from annotations",
@@ -602,7 +609,6 @@ func (s *Scheduler) syncAllocationLocked(oldObj any, newPod *corev1.Pod, pi *dev
 			"newDevices", effective,
 		)
 	}
-	return rawDevices, true
 }
 
 // observeAllocateResult counts the device plugin result once, when bind-phase leaves allocating.
@@ -716,46 +722,6 @@ func (s *Scheduler) observeAllocateTimeouts(now time.Time) {
 	}
 }
 
-// releaseCompletedInitContainersLocked releases init usage once with allocLock held.
-// Callers can reuse a snapshot obtained under that lock and decoded allocations.
-// Missing inputs are loaded only when needed for the transition.
-func (s *Scheduler) releaseCompletedInitContainersLocked(pod *corev1.Pod, pi *device.PodInfo, rawDevices device.PodDevices) {
-	if (pi != nil && pi.InitContainerResourceReleased) || !util.AllNonSidecarInitContainersSucceeded(pod) {
-		return
-	}
-	if pi == nil {
-		var exists bool
-		pi, exists = s.podManager.GetPod(pod)
-		if !exists || pi.InitContainerResourceReleased {
-			return
-		}
-	}
-	if rawDevices == nil {
-		var err error
-		rawDevices, err = device.DecodePodDevices(device.SupportDevices, pod.Annotations)
-		if err != nil {
-			if pod.Spec.NodeName != "" {
-				s.recordAllocationDecodeFailureEvent(pod, pod.Spec.NodeName, err)
-			}
-			klog.ErrorS(err, "failed to decode pod devices during shrink", "pod", klog.KObj(pod), "assignedNode", pod.Annotations[util.AssignedNodeAnnotations], "nodeName", pod.Spec.NodeName)
-			return
-		}
-		device.AlignLegacyInitSlots(pod, rawDevices)
-	}
-
-	steadyStateDevices := device.SteadyStateDeviceUsage(pod, rawDevices)
-
-	oldDevices, ok := s.podManager.UpdatePodDevice(pod, steadyStateDevices)
-	if ok {
-		s.quotaManager.ReplaceUsage(pod, oldDevices, steadyStateDevices)
-		klog.InfoS("Non-sidecar init containers completed, shrunk usage to steady state",
-			"pod", klog.KObj(pod),
-			"oldUsage", oldDevices,
-			"newUsage", steadyStateDevices,
-		)
-	}
-}
-
 func (s *Scheduler) onDelPod(obj any) {
 	var pod *corev1.Pod
 	var ok bool
@@ -780,6 +746,20 @@ func (s *Scheduler) onDelPod(obj any) {
 	// allocation, keyed by the immutable UID, is the cleanup source of truth.
 	s.clearAllocateTimeout(pod)
 	s.clearFilterFailure(pod)
+	// A pending gang sibling may never have entered podManager. Reconcile
+	// that case before taking allocLock, and skip the lock entirely when the
+	// deleted Pod is not a hard gang. Still drop the reservation-release
+	// marker: removePodAllocation is the usual place, but that path is
+	// skipped for untracked pods.
+	if _, tracked := s.podManager.GetPod(pod); !tracked {
+		s.forgetReleasedReservation(pod.UID)
+		if _, _, hard := topologyHardGangLease(pod); hard {
+			s.allocLock.Lock()
+			s.reconcileTopologyGangLease(pod)
+			s.allocLock.Unlock()
+		}
+		return
+	}
 	s.removePodAllocation(pod)
 }
 
@@ -799,7 +779,308 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 		s.quotaManager.RmUsage(pod, pi.Devices)
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
+		delete(s.topologyGangBound, pod.UID)
+		delete(s.topologyGangLeaseAdmitted, pod.UID)
+		// Removal watch objects can omit annotations; use the cached admission
+		// Pod so hard-gang lease cleanup still sees the group metadata.
+		cached := pi.Pod
+		if cached == nil {
+			cached = pod
+		}
+		s.reconcileTopologyGangLease(cached)
 	}
+}
+
+// rollbackTopologyGangAdmission drops the Domain Lease admission recorded for
+// pod when Filter fails after claiming, for example when the annotation patch
+// fails. The podManager reservation is removed by the caller first. A shared
+// unconfirmed claim stays while another admitted sibling still has to bind,
+// and a sticky claim from an earlier bind is left in place.
+// Caller must hold allocLock.
+func (s *Scheduler) rollbackTopologyGangAdmission(pod *corev1.Pod) {
+	if s == nil || pod == nil || s.topologyDomainLease == nil {
+		return
+	}
+	group, _, hard := topologyHardGangLease(pod)
+	if !hard || s.topologyGangLeaseAdmitted[pod.UID] != group {
+		return
+	}
+	delete(s.topologyGangLeaseAdmitted, pod.UID)
+	if s.topologyGangHasOutstandingAdmission(pod, group) {
+		return
+	}
+	bound, reserved, _ := s.topologyGangMemberCounts(pod, group)
+	if bound > 0 || reserved > 0 {
+		return
+	}
+	s.topologyDomainLease.ReleaseUnconfirmed(group)
+}
+
+// reconcileTopologyGangLease drops Domain Lease claims when a gang can no
+// longer complete. Filter reservations are not treated as successful binds:
+// while any admitted sibling can still Bind, the claim is retained.
+func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
+	if s == nil || s.topologyDomainLease == nil || pod == nil {
+		return
+	}
+	group, size, hard := topologyHardGangLease(pod)
+	if !hard {
+		return
+	}
+	bound, reserved, pending := s.topologyGangMemberCounts(pod, group)
+	if reserved > 0 {
+		return
+	}
+	if bound == 0 || (bound < size && pending == 0) {
+		s.topologyDomainLease.Release(group)
+		s.clearTopologyGangBound(group)
+		s.clearTopologyGangLeaseAdmitted(group)
+	}
+}
+
+// restoreTopologyGangClaims claims a domain for every half placed gang before
+// this replica answers its first Filter. Claims live in memory, so after a
+// restart or a leader change another gang could take the missing places first.
+// Caller must hold allocLock.
+func (s *Scheduler) restoreTopologyGangClaims() {
+	if s.topologySnapshot() == nil || s.podLister == nil || !s.topologyClaimsRestored.CompareAndSwap(false, true) {
+		return
+	}
+	// Claims of an earlier leadership may belong to gangs finished elsewhere.
+	s.topologyDomainLease.Clear()
+	clear(s.topologyGangLeaseAdmitted)
+	pods, err := s.podLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list pods to restore topology gang claims")
+		return
+	}
+	placed := make(map[string]bool)
+	pending := make(map[string]*corev1.Pod)
+	for _, pod := range pods {
+		group, _, hard := topologyHardGangLease(pod)
+		if !hard || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
+			continue
+		}
+		if _, reserved := s.podManager.GetPod(pod); reserved || pod.Spec.NodeName != "" {
+			placed[group] = true
+		} else if other := pending[group]; len(pod.Spec.SchedulingGates) == 0 && (other == nil || pod.Name < other.Name) {
+			pending[group] = pod
+		}
+	}
+	nodes, err := s.ListNodes()
+	if err != nil {
+		klog.ErrorS(err, "Failed to list nodes to restore topology gang claims")
+		return
+	}
+	names := slices.Sorted(maps.Keys(nodes))
+	for _, group := range slices.Sorted(maps.Keys(pending)) {
+		pod := pending[group]
+		if !placed[group] {
+			continue
+		}
+		requests, err := device.Resourcereqs(pod)
+		if err != nil {
+			continue
+		}
+		held := append(s.nominatedReservations(pod), s.reservedFrom(pod, nil)...)
+		usage, _, failed, err := s.nodesUsageFrom(&names, pod, append(s.podManager.ListPodsInfo(), held...), nil)
+		if err != nil {
+			continue
+		}
+		plan := s.topologyPlanFor(pod)
+		s.applyTopologyFilter(plan, pod, usage, failed, false)
+		if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {
+			continue
+		}
+		// The Pod itself still has to pass Filter before it may bind.
+		delete(s.topologyGangLeaseAdmitted, pod.UID)
+		s.topologyDomainLease.Confirm(group)
+	}
+}
+
+// recordTopologyGangBound remembers a successful Bind before the informer
+// shows Spec.NodeName. Caller must hold allocLock.
+func (s *Scheduler) recordTopologyGangBound(uid k8stypes.UID, group string) {
+	if s == nil || uid == "" || group == "" {
+		return
+	}
+	if s.topologyGangBound == nil {
+		s.topologyGangBound = make(map[k8stypes.UID]string)
+	}
+	s.topologyGangBound[uid] = group
+}
+
+// markTopologyGangLeaseAdmitted records that Filter claimed a Domain Lease for
+// this Pod. Caller must hold allocLock.
+func (s *Scheduler) markTopologyGangLeaseAdmitted(uid k8stypes.UID, group string) {
+	if s == nil || uid == "" || group == "" {
+		return
+	}
+	if s.topologyGangLeaseAdmitted == nil {
+		s.topologyGangLeaseAdmitted = make(map[k8stypes.UID]string)
+	}
+	s.topologyGangLeaseAdmitted[uid] = group
+}
+
+// clearTopologyGangBound drops every recorded Bind for group. Caller must hold
+// allocLock.
+func (s *Scheduler) clearTopologyGangBound(group string) {
+	if s == nil || group == "" || len(s.topologyGangBound) == 0 {
+		return
+	}
+	for uid, g := range s.topologyGangBound {
+		if g == group {
+			delete(s.topologyGangBound, uid)
+		}
+	}
+}
+
+// clearTopologyGangLeaseAdmitted drops Filter admission markers for group.
+// Caller must hold allocLock.
+func (s *Scheduler) clearTopologyGangLeaseAdmitted(group string) {
+	if s == nil || group == "" || len(s.topologyGangLeaseAdmitted) == 0 {
+		return
+	}
+	for uid, g := range s.topologyGangLeaseAdmitted {
+		if g == group {
+			delete(s.topologyGangLeaseAdmitted, uid)
+		}
+	}
+}
+
+// completeTopologyGangBind records a successful Bind toward Domain Lease
+// completion. Caller must hold allocLock. Returns false when the admission is
+// no longer tracked, so a Bind/delete race cannot inflate gang completion.
+func (s *Scheduler) completeTopologyGangBind(pod *corev1.Pod, group string, gangSize int) bool {
+	if s == nil || pod == nil || group == "" || gangSize <= 1 {
+		return false
+	}
+	if _, tracked := s.podManager.GetPod(pod); !tracked {
+		return false
+	}
+	s.recordTopologyGangBound(pod.UID, group)
+	bound, reserved, pending := s.topologyGangMemberCounts(pod, group)
+	if bound+1+s.topologyFinishedMembers(pod, group, gangSize, bound, reserved+pending) >= gangSize {
+		s.topologyDomainLease.Release(group)
+		s.clearTopologyGangBound(group)
+		s.clearTopologyGangLeaseAdmitted(group)
+	} else {
+		s.topologyDomainLease.Confirm(group)
+	}
+	return true
+}
+
+// topologyGangHasOutstandingAdmission reports whether another gang member
+// still holds a Filter reservation or an in-flight Bind that has not yet made
+// the claim sticky. Shared unconfirmed claims must stay until every such
+// admission binds (Confirm) or fails.
+func (s *Scheduler) topologyGangHasOutstandingAdmission(task *corev1.Pod, group string) bool {
+	if s == nil || s.podManager == nil || task == nil || group == "" {
+		return false
+	}
+	for _, info := range s.podManager.ListPodsInfo() {
+		if info == nil || info.Pod == nil || info.UID == task.UID {
+			continue
+		}
+		if info.Namespace != task.Namespace || info.DeletionTimestamp != nil {
+			continue
+		}
+		if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if !topologyGroupMember(task, info.Pod, group) {
+			continue
+		}
+		// Any podManager reservation (NodeID set) means this sibling still
+		// depends on the shared claim: either Filter-admitted and unbound, or
+		// Bind succeeded and Confirm has not yet run under allocLock.
+		if info.NodeID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// topologyGangMemberCounts separates successful binds from Filter reservations
+// and still-pending siblings for lease completion and abandon cleanup.
+// Caller must hold allocLock when mutating topologyGangBound via this path.
+func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bound, reserved, pending int) {
+	if s == nil || task == nil || group == "" {
+		return 0, 0, 0
+	}
+	boundUIDs := make(map[k8stypes.UID]struct{})
+	reservedUIDs := make(map[k8stypes.UID]struct{})
+	pendingUIDs := make(map[k8stypes.UID]struct{})
+	if s.podLister != nil {
+		pods, err := s.podLister.Pods(task.Namespace).List(labels.Everything())
+		if err != nil {
+			klog.ErrorS(err, "Failed to list pods for topology gang counts", "namespace", task.Namespace)
+		}
+		for _, pod := range pods {
+			if pod == nil || pod.UID == task.UID || pod.DeletionTimestamp != nil {
+				continue
+			}
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			if !topologyGroupMember(task, pod, group) {
+				continue
+			}
+			if pod.Spec.NodeName != "" {
+				boundUIDs[pod.UID] = struct{}{}
+				delete(s.topologyGangBound, pod.UID)
+				continue
+			}
+			pendingUIDs[pod.UID] = struct{}{}
+		}
+	}
+	for uid, g := range s.topologyGangBound {
+		if g != group || uid == task.UID {
+			continue
+		}
+		boundUIDs[uid] = struct{}{}
+		delete(pendingUIDs, uid)
+		delete(reservedUIDs, uid)
+	}
+	if s.podManager != nil {
+		for _, info := range s.podManager.ListPodsInfo() {
+			if info == nil || info.Pod == nil || info.UID == task.UID || info.Namespace != task.Namespace {
+				continue
+			}
+			if info.DeletionTimestamp != nil {
+				continue
+			}
+			if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			if !topologyGroupMember(task, info.Pod, group) {
+				continue
+			}
+			if info.Spec.NodeName != "" {
+				boundUIDs[info.UID] = struct{}{}
+				delete(pendingUIDs, info.UID)
+				delete(reservedUIDs, info.UID)
+				delete(s.topologyGangBound, info.UID)
+				continue
+			}
+			if _, alreadyBound := boundUIDs[info.UID]; alreadyBound {
+				// Lister (or a recorded Bind) already counted this sibling as
+				// bound; do not also treat a lagging PodManager NodeID as a
+				// live Filter reservation.
+				delete(pendingUIDs, info.UID)
+				continue
+			}
+			if info.NodeID != "" {
+				reservedUIDs[info.UID] = struct{}{}
+				delete(pendingUIDs, info.UID)
+				continue
+			}
+			if _, ok := boundUIDs[info.UID]; !ok {
+				pendingUIDs[info.UID] = struct{}{}
+			}
+		}
+	}
+	return len(boundUIDs), len(reservedUIDs), len(pendingUIDs)
 }
 
 // onDelNode handles node delete events. It removes any in-memory per-node
@@ -978,6 +1259,20 @@ func (s *Scheduler) Start() error {
 	s.pdbLister = pdbInformer.Lister()
 	s.pdbSynced = pdbInformer.Informer().HasSynced
 	informerFactory.Start(s.stopCh)
+
+	if config.GPUReservations {
+		restConfig, err := client.LoadKubeConfig()
+		if err != nil {
+			return fmt.Errorf("failed to start GPU reservations: %w", err)
+		}
+		dynamicClient, err := dynamic.NewForConfig(restConfig)
+		if err != nil {
+			return fmt.Errorf("failed to start GPU reservations: %w", err)
+		}
+		if err := s.startReservations(dynamicClient); err != nil {
+			return fmt.Errorf("failed to start GPU reservations: %w", err)
+		}
+	}
 
 	if config.LeaderElect {
 		leaseInformerFactory := informers.NewSharedInformerFactoryWithOptions(s.kubeClient, defaultResync, informers.WithNamespace(config.LeaderElectResourceNamespace))
@@ -1249,6 +1544,12 @@ func (s *Scheduler) updateSchedulerLabel() {
 		klog.V(4).InfoS("Scheduler pod not available in cache", "pod", klog.KRef(namespace, podName), "err", err)
 		return
 	}
+	// A pod that is shutting down keeps running during its preStop sleep.
+	// Without leader election it still sees itself as leader, so it must not
+	// take the label back from its replacement.
+	if util.IsPodTerminating(self) {
+		return
+	}
 	const instanceLabel = "app.kubernetes.io/instance"
 	schedulerSelector := labels.Set{util.HAMiComponentLabel: util.HAMiComponentScheduler}.AsSelector()
 	instance := self.Labels[instanceLabel]
@@ -1261,53 +1562,73 @@ func (s *Scheduler) updateSchedulerLabel() {
 		return
 	}
 
+	// The scheduler Service sends webhook calls to the pod labeled leader.
+	// Label this pod first and only then demote the others, so the old leader
+	// keeps getting traffic until this one can take it. If the patch fails,
+	// leave the others alone and try again on the next round.
+	if self.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueLeader {
+		err := util.PatchPodLabels(
+			namespace,
+			podName,
+			map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueLeader},
+		)
+		if err != nil {
+			klog.ErrorS(err, "Failed to patch the leader label to hami scheduler pod",
+				"namespace", namespace,
+				"pod", podName,
+			)
+			return
+		}
+		klog.V(4).InfoS("Successfully patched leader label to hami scheduler pod",
+			"namespace", namespace,
+			"pod", podName,
+		)
+	}
+
+	// The Service only sends traffic to ready pods. Until this pod is ready,
+	// keep the old leader labeled so the webhook still has an endpoint.
+	if !isPodReady(self) {
+		klog.V(4).InfoS("Scheduler pod is not ready yet, keeping the other pods labeled",
+			"namespace", namespace,
+			"pod", podName,
+		)
+		return
+	}
+
 	for idx := range schedulerPods {
 		pod := schedulerPods[idx]
-		if pod.Labels[instanceLabel] != instance {
+		if pod.Name == podName || pod.Labels[instanceLabel] != instance {
 			continue
 		}
-		if pod.Name == podName {
-			// The pod is leader, apply the leader role label to it.
-			if pod.Labels == nil || pod.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueLeader {
-				err := util.PatchPodLabels(
-					pod.Namespace,
-					pod.Name,
-					map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueLeader},
-				)
-				if err != nil {
-					klog.ErrorS(err, "Failed to patch the leader label to hami scheduler pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				} else {
-					klog.V(4).InfoS("Successfully patched leader label to hami scheduler pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				}
-			}
+		if pod.Labels[util.HAMiRoleLabel] == util.HAMiRoleLabelValueFollower {
+			continue
+		}
+		err := util.PatchPodLabels(
+			pod.Namespace,
+			pod.Name,
+			map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueFollower},
+		)
+		if err != nil {
+			klog.ErrorS(err, "Failed to patch leader label from pod",
+				"namespace", pod.Namespace,
+				"pod", pod.Name,
+			)
 		} else {
-			// The pod is not the leader, apply the follower role label to it.
-			if pod.Labels == nil || pod.Labels[util.HAMiRoleLabel] != util.HAMiRoleLabelValueFollower {
-				err := util.PatchPodLabels(
-					pod.Namespace,
-					pod.Name,
-					map[string]string{util.HAMiRoleLabel: util.HAMiRoleLabelValueFollower},
-				)
-				if err != nil {
-					klog.ErrorS(err, "Failed to patch leader label from pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				} else {
-					klog.V(4).InfoS("Successfully patched follower label to hami scheduler pod",
-						"namespace", pod.Namespace,
-						"pod", pod.Name,
-					)
-				}
-			}
+			klog.V(4).InfoS("Successfully patched follower label to hami scheduler pod",
+				"namespace", pod.Namespace,
+				"pod", pod.Name,
+			)
 		}
 	}
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // IsSynced returns true when the scheduler's internal node/device cache has
@@ -1818,6 +2139,16 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
 			remote.ReleaseReservation(current)
 		}
+		// Drop unconfirmed Domain Lease claims only when no other admitted
+		// sibling can still bind. Serialize with Filter's claim/reservation
+		// publication under allocLock. Sticky claims stay until Release.
+		if group, _, hard := s.topologyHardGangNeedsLease(current); hard {
+			s.allocLock.Lock()
+			if !s.topologyGangHasOutstandingAdmission(current, group) {
+				s.topologyDomainLease.ReleaseUnconfirmed(group)
+			}
+			s.allocLock.Unlock()
+		}
 		span.AddEvent("reservation released")
 		reason := metrics.FailureReasonBind
 		if e != nil {
@@ -1876,6 +2207,19 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		}
 	}
 
+	group, gangSize, hardGang := s.topologyHardGangNeedsLease(current)
+	if hardGang {
+		s.allocLock.Lock()
+		ok := s.topologyDomainLease.ProtectBind(group)
+		s.allocLock.Unlock()
+		if !ok {
+			if remoteReserved {
+				remote.StopServer(context.Background(), current)
+			}
+			return fail(fmt.Errorf("topology domain lease expired for group %s; reschedule required", group))
+		}
+	}
+
 	_, bindSpan := tracing.Tracer().Start(ctx, "bind pod")
 	if err = s.kubeClient.CoreV1().Pods(args.PodNamespace).Bind(context.Background(), binding, metav1.CreateOptions{}); err != nil {
 		tracing.SetError(bindSpan, err.Error())
@@ -1889,6 +2233,11 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	bindSpan.End()
 	bound = true
 
+	if hardGang {
+		s.allocLock.Lock()
+		s.completeTopologyGangBind(current, group, gangSize)
+		s.allocLock.Unlock()
+	}
 	s.GetAllocationMetrics().ObserveAllocation("bind", s.podAllocationType(current))
 	s.recordScheduleBindingResultEvent(current, EventReasonBindingSucceed, []string{args.Node}, nil)
 	klog.InfoS("Successfully bound pod to node", tracing.WithTraceID(span, "pod", args.PodName, "namespace", args.PodNamespace, "node", args.Node)...)
@@ -2023,8 +2372,10 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		delete(s.refitWrites, pod.UID)
 		delete(s.filterWrites, pod.UID)
 	}
-	// Devices held back for nominated pods count as taken.
+	s.restoreTopologyGangClaims()
+	// Devices held back for nominated pods and by reservations count as taken.
 	podsInfo := append(s.podManager.ListPodsInfoForNodes(args.NodeNames), s.nominatedReservations(pod)...)
+	podsInfo = append(podsInfo, s.reservedFrom(pod, nil)...)
 	nodeUsage, _, failedNodes, err := s.nodesUsageFrom(args.NodeNames, pod, podsInfo, nil)
 	if err != nil {
 		s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonInternal)
@@ -2042,6 +2393,13 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	}
 	nodeScores, err := s.calcScore(nodeUsage, resourceReqs, pod, failedNodes)
 	if err != nil {
+		if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
+			// Leave FailedNodes empty. kube-scheduler retries an extender Error
+			// and would otherwise park this Pod as Unschedulable until a
+			// sibling that can already see the whole gang binds alone.
+			klog.InfoS("topology gang waiting for members", "pod", klog.KObj(pod), "have", waiting.have, "need", waiting.need)
+			return &extenderv1.ExtenderFilterResult{Error: waiting.Error()}, nil
+		}
 		err := fmt.Errorf("calcScore failed %v for pod %v", err, pod.Name)
 		s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonInternal)
 		s.recordFilterFailure(start, pod, resourceReqs, len(*args.NodeNames), failedNodes, metrics.FailureReasonInternal, err.Error())
@@ -2050,6 +2408,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	}
 	if len((*nodeScores).NodeList) == 0 {
 		klog.V(4).InfoS("No available nodes meet the required scores", "pod", pod.Name)
+		s.rollbackTopologyGangAdmission(pod)
 		if hasRGPU && requestsDevice(resourceReqs, remotegpu.RemoteGPUCommonWord) {
 			rgpu.WaitForFleet(pod, fleetRev)
 		}
@@ -2091,12 +2450,24 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	rawDevices := m.Devices
 	effectiveDevices := device.CollapseInitContainerUsage(pod, rawDevices)
 	if args.Nodes == nil {
-		added := s.podManager.AddPodWithRawDevices(pod, m.NodeID, effectiveDevices, rawDevices)
+		// Cache a copy with the newly written annotations so usage checks run
+		// before the informer catches up see the pod's current reservations.
+		cachedPod := pod.DeepCopy()
+		if cachedPod.Annotations == nil {
+			cachedPod.Annotations = make(map[string]string, len(annotations))
+		}
+		delete(cachedPod.Annotations, nvidia.MigAllocationsAnnotation)
+		maps.Copy(cachedPod.Annotations, annotations)
+		added := s.podManager.AddPodWithRawDevices(cachedPod, m.NodeID, effectiveDevices, rawDevices)
 		if added {
 			s.quotaManager.AddUsage(pod, effectiveDevices) // use collapsed
 		}
 		s.podManager.SetTraceparent(pod, annotations[tracing.TraceparentAnnotation])
-		err = util.PatchPodAnnotations(pod, annotations)
+		var deleteAnnotations []string
+		if _, hasMig := annotations[nvidia.MigAllocationsAnnotation]; !hasMig {
+			deleteAnnotations = append(deleteAnnotations, nvidia.MigAllocationsAnnotation)
+		}
+		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
 		if err != nil {
 			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonAnnotationPatch)
 			tracing.SetFailure(span, string(metrics.FailureReasonAnnotationPatch), err.Error())
@@ -2108,6 +2479,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			if hasRGPU {
 				rgpu.ReleaseReservation(pod)
 			}
+			s.rollbackTopologyGangAdmission(pod)
 			return nil, err
 		}
 		s.recordFilterWrite(pod.UID, annotations)
@@ -2137,6 +2509,9 @@ func (s *Scheduler) filterSimulation(args extenderv1.ExtenderArgs, resourceReqs 
 		"failedNodes", len(failedNodes))
 	nodeScores, err := s.calcScoreWithOptions(nodeUsage, resourceReqs, args.Pod, failedNodes, false, true)
 	if err != nil {
+		if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
+			return &extenderv1.ExtenderFilterResult{Error: waiting.Error()}, nil
+		}
 		return nil, fmt.Errorf("calcScore failed %v for pod %v", err, args.Pod.Name)
 	}
 	if len(nodeScores.NodeList) == 0 {

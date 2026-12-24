@@ -17,17 +17,22 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
 func TestGetNodesUsageRestoresMigAllocationByProfileAndPlacement(t *testing.T) {
@@ -110,6 +115,38 @@ func TestGetNodesUsageRestoresUnconsumedMigReservations(t *testing.T) {
 	allocations := deviceUsage.MigAllocationsInUse
 	if len(allocations) != 2 || allocations[0].Placement != (device.MigPlacement{Start: 6, Size: 1}) || allocations[1].Placement != (device.MigPlacement{Start: 5, Size: 1}) {
 		t.Fatalf("restored allocations: %+v", allocations)
+	}
+}
+
+// TestApplyPeakUsagePreservesMigAllocations covers successive scoreNode calls
+// on a shared NodeUsage (topology gang simulation): Used alone is not enough
+// when MIG placements are fragmented.
+func TestApplyPeakUsagePreservesMigAllocations(t *testing.T) {
+	placement := device.MigAllocation{
+		Profile:   "1g.5gb",
+		Placement: device.MigPlacement{Start: 6, Size: 1},
+	}
+	node := &NodeUsage{Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{{
+		Device: &device.DeviceUsage{ID: "GPU-a", Count: 7, Totalmem: 40960, Totalcore: 100, Mode: nvidia.MigMode},
+	}}}}
+	app := &NodeUsage{Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{{
+		Device: &device.DeviceUsage{
+			ID: "GPU-a", Count: 7, Used: 1, Usedmem: 5120, Usedcores: 14,
+			Totalmem: 40960, Totalcore: 100, Mode: nvidia.MigMode,
+			MigAllocationsInUse: []device.MigAllocation{placement},
+		},
+	}}}}
+
+	peak := snapshotPeakUsage(node.Devices)
+	updatePeakUsage(peak, app)
+	applyPeakUsage(node, app, peak)
+
+	got := node.Devices.DeviceLists[0].Device
+	if got.Used != 1 || got.Usedmem != 5120 || got.Usedcores != 14 {
+		t.Fatalf("usage after applyPeakUsage = used=%d mem=%d cores=%d", got.Used, got.Usedmem, got.Usedcores)
+	}
+	if len(got.MigAllocationsInUse) != 1 || got.MigAllocationsInUse[0] != placement {
+		t.Fatalf("MigAllocationsInUse after applyPeakUsage = %+v, want %+v", got.MigAllocationsInUse, placement)
 	}
 }
 
@@ -261,5 +298,284 @@ func TestFitInDevicesRetainsPhysicalCountCheckForNonMigGPU(t *testing.T) {
 	fit, reason := fitInDevices(&node, requests, pod, node.NodeInfo, &allocated, util.DefaultDeviceScoringWeights())
 	if fit || common.ParseReason(reason)[common.NodeInsufficientDevice] != 1 {
 		t.Fatalf("fitInDevices() = %v, reason = %q, devices = %+v; want physical-device-count rejection", fit, reason, allocated)
+	}
+}
+
+func newTestMigFilterScheduler(t *testing.T, nodeName string, dev device.DeviceInfo) (*Scheduler, *fake.Clientset) {
+	t.Helper()
+	if err := initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
+		ResourceCoreName: "nvidia.com/gpucores", DefaultGPUNum: 1,
+	}}); err != nil {
+		t.Fatalf("initTestDevices() failed: %v", err)
+	}
+
+	s := NewScheduler()
+	s.quotaManager = &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}
+	kubeClient := fake.NewClientset()
+	oldClient := client.KubeClient
+	client.KubeClient = kubeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+	s.kubeClient = kubeClient
+
+	s.addNode(nodeName, &device.NodeInfo{
+		ID:      nodeName,
+		Node:    &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {dev}},
+	})
+	return s, kubeClient
+}
+
+func TestFilterCachesPatchedMigAnnotations(t *testing.T) {
+	s, _ := newTestMigFilterScheduler(t, "node1", device.DeviceInfo{
+		ID: "GPU-node1", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+		MIGProfiles: []device.MigProfile{{
+			Name: "1g.5gb", MemoryMB: 5120, Core: 14,
+			Placements: []device.MigPlacement{{Start: 5, Size: 1}, {Start: 6, Size: 1}},
+		}},
+	})
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "mig-pod-1", Name: "mig-pod-1", Namespace: "default"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	seedPods(t, s, pod)
+
+	nodeNames := []string{"node1"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node1" {
+		t.Fatalf("Filter() NodeNames = %v, want [node1]", res.NodeNames)
+	}
+
+	// Before the pod informer delivers Filter's patch, the cached pod must
+	// still carry the MIG reservation so getNodesUsage keeps the GPU healthy.
+	usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+	if err != nil {
+		t.Fatalf("getNodesUsage() failed: %v", err)
+	}
+	dev := (*usage)["node1"].Devices.DeviceLists[0].Device
+	if !dev.Health {
+		t.Fatalf("MIG GPU marked unhealthy right after Filter before informer sync")
+	}
+	if len(dev.MigAllocationsInUse) != 1 {
+		t.Fatalf("MigAllocationsInUse len = %d, want 1", len(dev.MigAllocationsInUse))
+	}
+	if pod.Annotations[nvidia.MigAllocationsAnnotation] != "" {
+		t.Fatalf("Filter mutated caller's pod.Annotations")
+	}
+}
+
+func TestFilterReplacesStaleMigAnnotationsInCache(t *testing.T) {
+	s, _ := newTestMigFilterScheduler(t, "node2", device.DeviceInfo{
+		ID: "GPU-node2", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+		MIGProfiles: []device.MigProfile{{
+			Name: "1g.5gb", MemoryMB: 5120, Core: 14,
+			Placements: []device.MigPlacement{{Start: 5, Size: 1}, {Start: 6, Size: 1}},
+		}},
+	})
+
+	// Simulate a pod re-filtered onto node2 whose incoming object still carries
+	// node1's stale MIG annotation from a previous failed bind.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "mig-pod-2", Name: "mig-pod-2", Namespace: "default",
+			Annotations: map[string]string{
+				nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-node1","profile":"1g.5gb","placement":{"start":6,"size":1}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	seedPods(t, s, pod)
+
+	nodeNames := []string{"node2"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node2" {
+		t.Fatalf("Filter() NodeNames = %v, want [node2]", res.NodeNames)
+	}
+
+	usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+	if err != nil {
+		t.Fatalf("getNodesUsage() failed: %v", err)
+	}
+	dev := (*usage)["node2"].Devices.DeviceLists[0].Device
+	if !dev.Health {
+		t.Fatalf("node2 MIG GPU marked unhealthy due to stale node1 MIG annotation in cache")
+	}
+	if len(dev.MigAllocationsInUse) != 1 {
+		t.Fatalf("MigAllocationsInUse len = %d, want 1", len(dev.MigAllocationsInUse))
+	}
+}
+
+func TestFilterDeletesStaleMigAnnotationOnNonMigPlacement(t *testing.T) {
+	s, kubeClient := newTestMigFilterScheduler(t, "node-core", device.DeviceInfo{
+		ID: "GPU-core", Count: 10, Devmem: 40960, Devcore: 100, Mode: nvidia.HamiCoreMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+	})
+
+	// Simulate a pod previously placed on a MIG node being re-filtered onto a
+	// hami-core node. The stale MIG annotation must be removed from both the
+	// cache copy and the live API pod.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "mig-to-core", Name: "mig-to-core", Namespace: "default",
+			Annotations: map[string]string{
+				nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-mig","profile":"1g.5gb","placement":{"start":6,"size":1}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	seedPods(t, s, pod)
+
+	nodeNames := []string{"node-core"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node-core" {
+		t.Fatalf("Filter() NodeNames = %v, want [node-core]", res.NodeNames)
+	}
+
+	live, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), "mig-to-core", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get() failed: %v", err)
+	}
+	if _, exists := live.Annotations[nvidia.MigAllocationsAnnotation]; exists {
+		t.Fatalf("stale %s remained on API pod after non-MIG Filter: %q", nvidia.MigAllocationsAnnotation, live.Annotations[nvidia.MigAllocationsAnnotation])
+	}
+	pi, ok := s.podManager.GetPod(pod)
+	if !ok {
+		t.Fatalf("expected pod in podManager")
+	}
+	if _, exists := pi.Annotations[nvidia.MigAllocationsAnnotation]; exists {
+		t.Fatalf("stale %s remained on cached pod after non-MIG Filter", nvidia.MigAllocationsAnnotation)
+	}
+}
+
+func TestFilterDeletesStaleMigAnnotationWhenListerLags(t *testing.T) {
+	s, kubeClient := newTestMigFilterScheduler(t, "node-core", device.DeviceInfo{
+		ID: "GPU-core", Count: 10, Devmem: 40960, Devcore: 100, Mode: nvidia.HamiCoreMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+	})
+
+	// Incoming pod (and lister copy) does not have the MIG annotation yet,
+	// while the live API server pod already carries the stale MIG annotation.
+	apiPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: "mig-lag", Name: "mig-lag", Namespace: "default",
+			Annotations: map[string]string{
+				nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-mig","profile":"1g.5gb","placement":{"start":6,"size":1}}]`,
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	listerPod := apiPod.DeepCopy()
+	delete(listerPod.Annotations, nvidia.MigAllocationsAnnotation)
+	s.podLister = newTestPodLister(t, listerPod)
+	seedPods(t, s, apiPod)
+
+	nodeNames := []string{"node-core"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: listerPod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node-core" {
+		t.Fatalf("Filter() NodeNames = %v, want [node-core]", res.NodeNames)
+	}
+
+	live, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), "mig-lag", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get() failed: %v", err)
+	}
+	if _, exists := live.Annotations[nvidia.MigAllocationsAnnotation]; exists {
+		t.Fatalf("stale %s remained on API pod when lister lagged: %q", nvidia.MigAllocationsAnnotation, live.Annotations[nvidia.MigAllocationsAnnotation])
+	}
+}
+
+func TestOnUpdatePodSkipsStaleUpdateBeforeSyncNodeLocked(t *testing.T) {
+	s, _ := newTestMigFilterScheduler(t, "node1", device.DeviceInfo{
+		ID: "GPU-node1", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+		MIGProfiles: []device.MigProfile{{
+			Name: "1g.5gb", MemoryMB: 5120, Core: 14,
+			Placements: []device.MigPlacement{{Start: 5, Size: 1}, {Start: 6, Size: 1}},
+		}},
+	})
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "mig-late-update", Name: "mig-late-update", Namespace: "default"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("5120"),
+			}},
+		}}},
+	}
+	seedPods(t, s, pod)
+
+	nodeNames := []string{"node1"}
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+	if err != nil {
+		t.Fatalf("Filter() failed: %v", err)
+	}
+	if res.NodeNames == nil || len(*res.NodeNames) != 1 || (*res.NodeNames)[0] != "node1" {
+		t.Fatalf("Filter() NodeNames = %v, want [node1]", res.NodeNames)
+	}
+
+	// Simulate a late informer update from before Filter's patch: it carries
+	// an assigned node so onUpdatePod reaches syncNodeLocked, but lacks the
+	// new AllocationID and MigAllocationsAnnotation. syncNodeLocked must reject
+	// it without overwriting the cached pod copy.
+	stalePod := pod.DeepCopy()
+	stalePod.Annotations = map[string]string{
+		util.AssignedNodeAnnotations: "node-old",
+	}
+	s.onUpdatePod(pod, stalePod)
+
+	pi, ok := s.podManager.GetPod(pod)
+	if !ok {
+		t.Fatalf("expected pod in podManager")
+	}
+	if pi.Annotations[nvidia.MigAllocationsAnnotation] == "" {
+		t.Fatalf("stale update overwrote cached %s annotation", nvidia.MigAllocationsAnnotation)
+	}
+
+	usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+	if err != nil {
+		t.Fatalf("getNodesUsage() failed: %v", err)
+	}
+	dev := (*usage)["node1"].Devices.DeviceLists[0].Device
+	if !dev.Health {
+		t.Fatalf("MIG GPU marked unhealthy after stale onUpdatePod")
+	}
+	if len(dev.MigAllocationsInUse) != 1 {
+		t.Fatalf("MigAllocationsInUse len = %d, want 1", len(dev.MigAllocationsInUse))
 	}
 }

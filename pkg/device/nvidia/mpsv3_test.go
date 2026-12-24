@@ -5,6 +5,7 @@ package nvidia
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"testing"
@@ -21,7 +22,7 @@ import (
 
 func TestMPSV3AdmissionRejectsReservedEnvironment(t *testing.T) {
 	dev := &NvidiaGPUDevices{config: NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AllocateMode: MpsV3Mode}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AllocateMode: CgroupMode}}}
 	ctr := &corev1.Container{Name: "worker"}
 	for _, name := range []string{"CUDA_MPS_PIPE_DIRECTORY", "NVIDIA_GPU_MEMORY_LIMIT"} {
 		ctr.Env = []corev1.EnvVar{{Name: name}}
@@ -35,6 +36,41 @@ func TestMPSV3AdmissionRejectsReservedEnvironment(t *testing.T) {
 	pod.Annotations[AllocateMode] = HamiCoreMode
 	_, err := dev.MutateAdmission(ctr, pod)
 	require.NoError(t, err)
+	pod.Annotations = nil
+	_, err = dev.MutateAdmission(ctr, pod)
+	require.NoError(t, err)
+}
+
+func TestMPSV3AdmissionRejectsReservedEnvFrom(t *testing.T) {
+	dev := &NvidiaGPUDevices{config: NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AllocateMode: CgroupMode}}}
+	gpu := corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
+
+	for _, prefix := range []string{"NVIDIA_GPU_MEMORY_", "CUDA_MPS_"} {
+		ctr := &corev1.Container{
+			Name: "worker",
+			EnvFrom: []corev1.EnvFromSource{{
+				Prefix:       prefix,
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+			}},
+			Resources: corev1.ResourceRequirements{Limits: gpu},
+		}
+		_, err := dev.MutateAdmission(ctr, pod)
+		require.ErrorContains(t, err, prefix)
+	}
+
+	for _, prefix := range []string{"", "APP_"} {
+		ctr := &corev1.Container{
+			Name: "worker",
+			EnvFrom: []corev1.EnvFromSource{{
+				Prefix:       prefix,
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-limits"}},
+			}},
+			Resources: corev1.ResourceRequirements{Limits: gpu},
+		}
+		_, err := dev.MutateAdmission(ctr, pod)
+		require.NoError(t, err)
+	}
 }
 
 func TestMPSV3FitReportsIncompatibleStrategy(t *testing.T) {
@@ -72,19 +108,19 @@ func TestMPSV3RequestAndMode(t *testing.T) {
 	n, err := MPSV3RequestedSMs(nil)
 	require.NoError(t, err)
 	require.Zero(t, n)
-	require.True(t, MatchesOperatingMode("mps-v3", MpsV3Mode))
-	require.False(t, MatchesOperatingMode("mps-v3", MpsMode))
-	require.False(t, MatchesOperatingMode("mps", MpsV3Mode))
-	require.True(t, MatchesOperatingMode("hami-core, mps-v3", MpsV3Mode))
+	require.True(t, MatchesOperatingMode("cgroup", CgroupMode))
+	require.False(t, MatchesOperatingMode("mps-v3", CgroupMode))
+	require.False(t, MatchesOperatingMode("cgroup", MpsMode))
+	require.True(t, MatchesOperatingMode("hami-core, cgroup", CgroupMode))
 }
 func TestMPSV3Scheduling(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "2"}}}
-	info := map[string]any{MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{72, 2}}
+	info := map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{72, 2}}
 	// Registration goes through JSON, so the scheduler receives maps/numbers.
 	data, err := json.Marshal(info)
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(data, &info))
-	dev := &device.DeviceUsage{ID: "GPU-a", Mode: MpsV3Mode, CustomInfo: info}
+	dev := &device.DeviceUsage{ID: "GPU-a", Mode: CgroupMode, CustomInfo: info}
 	p, ok := mpsV3Fits(pod, dev, 1, nil, 0, nil)
 	require.True(t, ok)
 	require.Equal(t, int64(3), p)
@@ -93,7 +129,7 @@ func TestMPSV3Scheduling(t *testing.T) {
 	dev.Mode = HamiCoreMode
 	_, ok = mpsV3Fits(pod, dev, 1, nil, 0, nil)
 	require.False(t, ok)
-	dev.Mode = MpsV3Mode
+	dev.Mode = CgroupMode
 	// Node ownership can outlast the Pod. Let Allocate reclaim a stale owner
 	// of the same GPU set, while still rejecting live incompatible Pods.
 	info[MPSV3GPUSetKey] = []string{"GPU-a"}
@@ -119,7 +155,7 @@ func TestMPSV3Scheduling(t *testing.T) {
 
 func TestMPSV3DoesNotExtendExistingGPUSet(t *testing.T) {
 	pod := &corev1.Pod{}
-	candidate := &device.DeviceUsage{ID: "GPU-c", Mode: MpsV3Mode, CustomInfo: map[string]any{MPSV3ComputeModeKey: MPSV3NamespaceCap}}
+	candidate := &device.DeviceUsage{ID: "GPU-c", Mode: CgroupMode, CustomInfo: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap}}
 	selected := device.ContainerDevices{{UUID: "GPU-a", CustomInfo: map[string]any{MPSV3GPUSetKey: []string{"GPU-a", "GPU-b"}}}}
 	_, ok := mpsV3Fits(pod, candidate, 2, selected, 25, nil)
 	require.False(t, ok)
@@ -128,9 +164,9 @@ func TestMPSV3DoesNotExtendExistingGPUSet(t *testing.T) {
 func TestMPSV3TimesliceScheduling(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3ComputeModeAnnotation: MPSV3ServerTimeslice}}}
 	usage := &device.DeviceUsage{
-		ID: "GPU-a", Type: "NVIDIA A10", Mode: MpsV3Mode, Health: true, Count: 10, Used: 1,
+		ID: "GPU-a", Type: "NVIDIA A10", Mode: CgroupMode, Health: true, Count: 10, Used: 1,
 		Totalcore: 100, Usedcores: 25, Totalmem: 8192,
-		CustomInfo: map[string]any{MPSV3ComputeModeKey: MPSV3ServerTimeslice},
+		CustomInfo: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3ServerTimeslice},
 	}
 	nv := &NvidiaGPUDevices{}
 	req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024, Coresreq: 75}
@@ -221,7 +257,7 @@ func TestMPSV3FitRetriesCompatibleMemoryGroup(t *testing.T) {
 		if i == 2 {
 			memory *= 2
 		}
-		devices = append(devices, &device.DeviceUsage{ID: id, Type: "NVIDIA", Mode: MpsV3Mode, Health: true, Count: 10, Totalcore: 100, Totalmem: memory, CustomInfo: map[string]any{MPSV3ComputeModeKey: MPSV3NamespaceCap}})
+		devices = append(devices, &device.DeviceUsage{ID: id, Type: "NVIDIA", Mode: CgroupMode, Health: true, Count: 10, Totalcore: 100, Totalmem: memory, CustomInfo: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap}})
 	}
 	nv := &NvidiaGPUDevices{}
 	request := device.ContainerDeviceRequest{Nums: 2, Type: NvidiaGPUDevice, MemPercentagereq: 50, Coresreq: 25}
@@ -244,10 +280,10 @@ func TestMPSV3RejectsPartialOverlapInEitherOrder(t *testing.T) {
 func TestMPSV3SMRemainderCanOnlyBeClaimedOnce(t *testing.T) {
 	request := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "12"}}}
 	previous := request.DeepCopy()
-	dev := &device.DeviceUsage{ID: "GPU-a", Mode: MpsV3Mode, CustomInfo: map[string]any{
-		MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{SMs: 188, Chunk: 8},
+	dev := &device.DeviceUsage{ID: "GPU-a", Mode: CgroupMode, CustomInfo: map[string]any{
+		CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{SMs: 188, Chunk: 8},
 	}}
-	set := device.PodSingleDevice{{{UUID: dev.ID}}}
+	set := device.PodSingleDevice{{{UUID: dev.ID, Usedcores: 7}}}
 	prior := device.PodDevices{NvidiaGPUDevice: set}
 
 	_, ok := mpsV3Fits(request, dev, 1, nil, 0, &prior)
@@ -257,9 +293,57 @@ func TestMPSV3SMRemainderCanOnlyBeClaimedOnce(t *testing.T) {
 	require.False(t, ok, "an existing Pod already claims the remainder")
 
 	previous.Annotations[MPSV3SMCountAnnotation] = "16"
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.False(t, ok, "the recorded 12-SM partition still uses the remainder")
+
+	set[0][0].Usedcores = 9 // A 16-SM partition.
+	previous.Annotations[MPSV3SMCountAnnotation] = "12"
 	charge, ok := mpsV3Fits(request, dev, 1, nil, 0, nil)
-	require.True(t, ok, "the existing partition uses whole chunks")
+	require.True(t, ok, "the recorded 16-SM partition uses whole chunks")
 	require.EqualValues(t, 7, charge)
+
+	set[0][0] = device.ContainerDevice{UUID: "GPU-b", Usedcores: 7}
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.True(t, ok, "the 12-SM partition is on another GPU")
+}
+
+// On 218 SMs in 8-SM chunks, 24 and 26 SMs are both charged 12.
+func TestMPSV3SMRemainderWithSharedCharge(t *testing.T) {
+	request := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{MPSV3SMCountAnnotation: "26"}}}
+	previous := request.DeepCopy()
+	dev := &device.DeviceUsage{ID: "GPU-a", Mode: CgroupMode, CustomInfo: map[string]any{
+		CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GeometryKey: MPSV3Geometry{SMs: 218, Chunk: 8},
+	}}
+	set := device.PodDevices{NvidiaGPUDevice: device.PodSingleDevice{{{UUID: dev.ID, Usedcores: 12}}}}
+	dev.PodInfos = []*device.PodInfo{{Pod: previous, Devices: set, RawDevices: set}}
+
+	previous.Annotations[MPSV3SMCountAnnotation] = "24"
+	_, ok := mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.True(t, ok, "the annotation matches the charge of a 24-SM partition")
+
+	previous.Annotations[MPSV3SMCountAnnotation] = "26"
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.False(t, ok, "the annotation matches the charge of a 26-SM partition")
+
+	previous.Annotations[MPSV3SMCountAnnotation] = "16"
+	_, ok = mpsV3Fits(request, dev, 1, nil, 0, nil)
+	require.False(t, ok, "the charge alone cannot rule out the remainder")
+}
+
+// wholeChunksOnly must agree with a search over every partition size.
+func TestMPSV3WholeChunksOnly(t *testing.T) {
+	for _, g := range []MPSV3Geometry{{SMs: 34, Chunk: 2}, {SMs: 72, Chunk: 2}, {SMs: 188, Chunk: 8}, {SMs: 205, Chunk: 2}, {SMs: 218, Chunk: 8}} {
+		whole := map[int64]bool{}
+		for sms := int64(1); sms <= g.SMs; sms++ {
+			if charge, err := g.Percent(sms); err == nil {
+				w, seen := whole[charge]
+				whole[charge] = (w || !seen) && sms%g.Chunk == 0
+			}
+		}
+		for charge := int64(-1); charge <= 101; charge++ {
+			require.Equal(t, whole[charge], g.wholeChunksOnly(charge), "%+v charged %d", g, charge)
+		}
+	}
 }
 
 func TestMPSV3RegistrationPreservesSchedulingMetadata(t *testing.T) {
@@ -268,9 +352,9 @@ func TestMPSV3RegistrationPreservesSchedulingMetadata(t *testing.T) {
 	for _, mode := range []string{MPSV3NamespaceCap, MPSV3ServerTimeslice} {
 		t.Run(mode, func(t *testing.T) {
 			registered := &device.DeviceInfo{
-				ID: gpu, Mode: MpsV3Mode, Health: true,
+				ID: gpu, Mode: CgroupMode, Health: true,
 				CustomInfo: map[string]any{
-					MPSV3ComputeModeKey: mode, MPSV3GeometryKey: MPSV3Geometry{SMs: 72, Chunk: 2},
+					CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: mode, MPSV3GeometryKey: MPSV3Geometry{SMs: 72, Chunk: 2},
 					MPSV3GPUSetKey: []string{gpu},
 				},
 			}
@@ -287,7 +371,7 @@ func TestMPSV3RegistrationPreservesSchedulingMetadata(t *testing.T) {
 			if mode == MPSV3NamespaceCap {
 				pod.Annotations[MPSV3SMCountAnnotation] = "16"
 			}
-			_, ok := mpsV3Fits(pod, &device.DeviceUsage{ID: gpu, Mode: MpsV3Mode, CustomInfo: decoded[0].CustomInfo}, 1, nil, 0, nil)
+			_, ok := mpsV3Fits(pod, &device.DeviceUsage{ID: gpu, Mode: CgroupMode, CustomInfo: decoded[0].CustomInfo}, 1, nil, 0, nil)
 			require.True(t, ok)
 		})
 	}
@@ -301,8 +385,8 @@ func TestMPSV3FitRetriesCompatibleExistingGPUSet(t *testing.T) {
 			set = []string{"GPU-c", "GPU-d"}
 		}
 		d := &device.DeviceUsage{
-			ID: id, Type: "NVIDIA", Mode: MpsV3Mode, Health: true, Count: 10, Totalcore: 100, Totalmem: 24576,
-			CustomInfo: map[string]any{MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GPUSetKey: set},
+			ID: id, Type: "NVIDIA", Mode: CgroupMode, Health: true, Count: 10, Totalcore: 100, Totalmem: 24576,
+			CustomInfo: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap, MPSV3GPUSetKey: set},
 		}
 		if id == "GPU-b" {
 			d.Usedcores = 90
@@ -323,7 +407,7 @@ func TestMPSV3FitsUsesPerContainerSets(t *testing.T) {
 	previous := &corev1.Pod{}
 	raw := device.PodDevices{NvidiaGPUDevice: {{a, b}, {c}}}
 	dev := &device.DeviceUsage{
-		ID: b.UUID, Mode: MpsV3Mode, CustomInfo: map[string]any{MPSV3ComputeModeKey: MPSV3NamespaceCap},
+		ID: b.UUID, Mode: CgroupMode, CustomInfo: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap},
 		PodInfos: []*device.PodInfo{{
 			Pod: previous, RawDevices: raw, Devices: device.CollapseInitContainerUsage(previous, raw),
 		}},
@@ -338,11 +422,12 @@ func mpsV3TestGPUs(mode string, ids ...string) []*device.DeviceUsage {
 	devices := make([]*device.DeviceUsage, 0, len(ids))
 	for i, id := range ids {
 		devices = append(devices, &device.DeviceUsage{
-			ID: id, Index: uint(i), Type: NvidiaGPUDevice, Mode: MpsV3Mode,
+			ID: id, Index: uint(i), Type: NvidiaGPUDevice, Mode: CgroupMode,
 			Health: true, Count: 10, Totalcore: 100, Totalmem: 24576,
 			CustomInfo: map[string]any{
-				MPSV3ComputeModeKey: mode,
-				MPSV3GeometryKey:    MPSV3Geometry{SMs: 72, Chunk: 2},
+				CgroupComputeModeKey: CgroupComputeMPSV3,
+				MPSV3ComputeModeKey:  mode,
+				MPSV3GeometryKey:     MPSV3Geometry{SMs: 72, Chunk: 2},
 			},
 		})
 	}
@@ -519,12 +604,12 @@ func TestMPSV3SchedulingRequiresNodeStrategy(t *testing.T) {
 	}{
 		{name: "no metadata"},
 		{name: "missing strategy", info: map[string]any{}},
-		{name: "null strategy", info: map[string]any{MPSV3ComputeModeKey: nil}},
-		{name: "empty strategy", info: map[string]any{MPSV3ComputeModeKey: ""}},
-		{name: "invalid type", info: map[string]any{MPSV3ComputeModeKey: 1}},
-		{name: "unknown strategy", info: map[string]any{MPSV3ComputeModeKey: "unknown"}},
-		{name: "namespace cap", info: map[string]any{MPSV3ComputeModeKey: MPSV3NamespaceCap}},
-		{name: "server timeslice", info: map[string]any{MPSV3ComputeModeKey: MPSV3ServerTimeslice}},
+		{name: "null strategy", info: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: nil}},
+		{name: "empty strategy", info: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: ""}},
+		{name: "invalid type", info: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: 1}},
+		{name: "unknown strategy", info: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: "unknown"}},
+		{name: "namespace cap", info: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3NamespaceCap}},
+		{name: "server timeslice", info: map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3, MPSV3ComputeModeKey: MPSV3ServerTimeslice}},
 	} {
 		for _, requested := range []string{"", MPSV3NamespaceCap, MPSV3ServerTimeslice} {
 			t.Run(tc.name+"/pod="+requested, func(t *testing.T) {
@@ -540,7 +625,8 @@ func TestMPSV3SchedulingRequiresNodeStrategy(t *testing.T) {
 				want := valid && nodeStrategy == strategy
 				devices := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a", "GPU-b")
 				for _, d := range devices {
-					d.CustomInfo = tc.info
+					d.CustomInfo = map[string]any{CgroupComputeModeKey: CgroupComputeMPSV3}
+					maps.Copy(d.CustomInfo, tc.info)
 				}
 				_, fits := mpsV3Fits(pod, devices[0], 2, nil, 25, nil)
 				require.Equal(t, want, fits)
@@ -792,5 +878,66 @@ func TestMPSV3ReservedSMsIsLargestPartitionWithCharge(t *testing.T) {
 			require.NoError(t, err, "%+v charged %d", g, charge)
 			require.Equal(t, charge, got, "%+v charged %d", g, charge)
 		}
+	}
+}
+
+func TestMPSV3FitChecksCapacityAndMutexBeforeCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		used         int64
+		count        int64
+		incomingMode string
+		extraAnnos   map[string]string
+		wantReason   string
+	}{
+		{
+			name:         "full card still reports MPS v3 mode mismatch",
+			used:         4,
+			count:        4,
+			incomingMode: MPSV3ServerTimeslice,
+			wantReason:   common.GenReason(map[string]int{common.CardMPSV3Incompatible: 1}, 1),
+		},
+		{
+			name:         "exhausted slots report time-slicing exhausted before static SM compatibility",
+			used:         4,
+			count:        4,
+			incomingMode: MPSV3NamespaceCap,
+			wantReason:   common.GenReason(map[string]int{common.CardTimeSlicingExhausted: 1}, 1),
+		},
+		{
+			name:         "mutex reports conflict for used card before static SM compatibility",
+			used:         1,
+			count:        4,
+			incomingMode: MPSV3NamespaceCap,
+			extraAnnos:   map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
+			wantReason:   common.GenReason(map[string]int{common.ExclusiveDeviceAllocateConflict: 1}, 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := mpsV3TestGPUs(MPSV3NamespaceCap, "GPU-a")[0]
+			existing := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:         "existing",
+					Annotations: map[string]string{MPSV3SMCountAnnotation: "32"},
+				},
+			}
+			dev.PodInfos = []*device.PodInfo{{Pod: existing}}
+			dev.Used = tc.used
+			dev.Count = tc.count
+
+			incoming := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID:         "incoming",
+					Annotations: map[string]string{MPSV3ComputeModeAnnotation: tc.incomingMode},
+				},
+			}
+			maps.Copy(incoming.Annotations, tc.extraAnnos)
+
+			req := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 1024}
+			fit, allocation, reason := (&NvidiaGPUDevices{}).Fit([]*device.DeviceUsage{dev}, req, incoming, &device.NodeInfo{}, nil)
+			require.False(t, fit, "Fit = true, want false; allocation = %+v", allocation)
+			require.Empty(t, allocation[NvidiaGPUDevice])
+			require.Equal(t, tc.wantReason, reason)
+		})
 	}
 }

@@ -95,11 +95,10 @@ func allocatedProcessOwners(pods []*corev1.Pod) (map[string]map[string]string, e
 		if pod.Annotations[nv.AllocatedDevicesAnnotation] == "" {
 			continue
 		}
-		allocations, err := device.DecodePodDevices(nvidiaDeviceChecklist, pod.Annotations)
+		allocations, err := decodeNvidiaAllocations(pod)
 		if err != nil {
 			return nil, fmt.Errorf("decode GPU allocation: %w", err)
 		}
-		device.AlignLegacyInitSlots(pod, allocations)
 		statuses := append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
 		for index, devices := range allocations[nv.NvidiaGPUDevice] {
 			if len(devices) == 0 {
@@ -260,6 +259,19 @@ func unknownProcessDevices(devices map[string]*device.DeviceInfo) (map[string]*d
 		switch registered.Mode {
 		case nv.MigMode, nv.MpsMode, nv.RemoteMode:
 			continue
+		case nv.CgroupMode:
+			// cgroup time-slicing processes run in their own containers, as
+			// under hami-core. mps-v3 clients run through a host MPS server,
+			// whose ownership is unsupported as in MPS mode.
+			compute, _ := registered.CustomInfo[nv.CgroupComputeModeKey].(string)
+			switch compute {
+			case nv.CgroupComputeMPSV3:
+				continue
+			case "", nv.CgroupComputeTimeSlicing:
+			default:
+				errs = append(errs, fmt.Errorf("GPU %s: unrecognized cgroup compute mode %q", uuid, compute))
+				continue
+			}
 		case "", nv.HamiCoreMode:
 			// Empty mode preserves compatibility with older registrations.
 		default:

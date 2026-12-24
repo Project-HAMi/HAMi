@@ -23,6 +23,7 @@ updates:
           - "k8s.io/api"
           - "k8s.io/apimachinery"
           - "k8s.io/client-go"
+          - "k8s.io/component-helpers"
           - "k8s.io/kube-scheduler"
           - "k8s.io/kubelet"
           - "k8s.io/apiextensions-apiserver"

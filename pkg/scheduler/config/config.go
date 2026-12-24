@@ -28,8 +28,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v2"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -120,6 +120,9 @@ var (
 	LeaderElect                  bool
 	LeaderElectResourceName      string
 	LeaderElectResourceNamespace string
+
+	// GPUReservations makes the scheduler honor GPUReservation objects.
+	GPUReservations bool
 
 	// DevicePluginNamespace and DevicePluginServiceAccount identify the
 	// device-plugin's bound ServiceAccount. The /refit endpoint authenticates
@@ -428,7 +431,7 @@ func validateRegisteredDevices(devices map[string]device.Devices) error {
 			// A malformed name is reported rather than rejected: it cannot
 			// match a node resource, but it is the operator's name to choose
 			// and failing startup over it would be a breaking change.
-			if reasons := validation.IsQualifiedName(named.value); len(reasons) > 0 {
+			if reasons := content.IsLabelKey(named.value); len(reasons) > 0 {
 				klog.ErrorS(nil, "Device resource name is not a valid Kubernetes qualified name and can never match a node resource",
 					"device", commonWord, "field", named.field, "value", named.value, "reason", strings.Join(reasons, "; "))
 			}

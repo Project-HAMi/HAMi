@@ -215,24 +215,21 @@ func (cdi *cdiHandler) CreateSpecFile() error {
 		var spec nvcdispec.Interface
 		var err error
 		if class == "gpu" && cdi.dynamicMIGMode {
-			count, ret := cdi.nvmllib.DeviceGetCount()
-			if ret != nvml.SUCCESS {
-				return fmt.Errorf("list parent GPUs for CDI: %s", nvml.ErrorString(ret))
-			}
-			if count == 0 {
-				return fmt.Errorf("dynamic MIG CDI requires at least one parent GPU")
-			}
-			ids := make([]string, 0, count)
-			for i := 0; i < count; i++ {
-				gpu, ret := cdi.nvmllib.DeviceGetHandleByIndex(i)
-				if ret != nvml.SUCCESS {
-					return fmt.Errorf("get parent GPU %d for CDI: %s", i, nvml.ErrorString(ret))
-				}
+			// devicelib skips a GPU that is lost or needs a reset.
+			var ids []string
+			err = cdi.devicelib.VisitDevices(func(_ int, gpu device.Device) error {
 				id, ret := gpu.GetUUID()
 				if ret != nvml.SUCCESS {
 					return fmt.Errorf("get parent GPU UUID for CDI: %s", nvml.ErrorString(ret))
 				}
 				ids = append(ids, id)
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("list parent GPUs for CDI: %w", err)
+			}
+			if len(ids) == 0 {
+				return fmt.Errorf("dynamic MIG CDI requires at least one parent GPU")
 			}
 			spec, err = cdilib.GetSpec(ids...)
 		} else {

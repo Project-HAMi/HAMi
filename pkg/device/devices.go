@@ -247,6 +247,15 @@ type ScoringResourceRequests interface {
 	ScoringResources(dev *DeviceUsage, request ContainerDeviceRequest) (memory, cores int64)
 }
 
+// PlacedRequestReader is implemented by backends that read the annotations or
+// labels of pods already on a device, to decide which pods may join it or what
+// to allocate. They are part of a placed pod's request, so they must not
+// change once the scheduler has placed the pod.
+type PlacedRequestReader interface {
+	PlacedRequestAnnotations() []string
+	PlacedRequestLabels() []string
+}
+
 // CordonAware is implemented by backends that exclude cordoned devices.
 type CordonAware interface {
 	CordonedDevices(annotations map[string]string) map[string]struct{}

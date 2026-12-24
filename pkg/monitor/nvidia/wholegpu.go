@@ -309,7 +309,7 @@ func (l *ContainerLister) prefetchWholeGPUInputs(pods []*corev1.Pod) *wholeGPUIn
 		if len(pod.Annotations) == 0 {
 			continue
 		}
-		podDevices, err := device.DecodePodDevices(nvidiaDeviceChecklist, pod.Annotations)
+		podDevices, err := decodeNvidiaAllocations(pod)
 		if err != nil {
 			klog.Warningf("wholegpu: failed to decode device annotations for pod %s/%s: %v", pod.Namespace, pod.Name, err)
 			continue
@@ -584,7 +584,21 @@ func evaluateContainerWholeGPU(ctrDevs device.ContainerDevices, nodeDevs map[str
 	return confirmedWholeGPU, causeNotIndeterminate
 }
 
-// containerNameByIndex maps a ContainerDevices slot from device.DecodePodDevices
+// decodeNvidiaAllocations decodes the pod's NVIDIA allocation annotation into
+// the current slot layout, so its indices can be passed to containerNameByIndex.
+// Annotations written before v2.9.0 have no init container slots and are
+// aligned first; without that, an app container's devices map to an init
+// container.
+func decodeNvidiaAllocations(pod *corev1.Pod) (device.PodDevices, error) {
+	podDevices, err := device.DecodePodDevices(nvidiaDeviceChecklist, pod.Annotations)
+	if err != nil {
+		return nil, err
+	}
+	device.AlignLegacyInitSlots(pod, podDevices)
+	return podDevices, nil
+}
+
+// containerNameByIndex maps a ContainerDevices slot from decodeNvidiaAllocations
 // back to the pod's container name. Init containers occupy the leading
 // indices, matching the encoding order in the device plugin's Allocate path.
 func containerNameByIndex(pod *corev1.Pod, idx int) (string, bool) {

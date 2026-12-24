@@ -110,7 +110,7 @@ func RunWholeGPUDryRun(ctx context.Context, client kubernetes.Interface, nvmllib
 			continue
 		}
 		report.ScannedPods++
-		podDevices, err := device.DecodePodDevices(nvidiaDeviceChecklist, pod.Annotations)
+		podDevices, err := decodeNvidiaAllocations(pod)
 		if err != nil {
 			report.Diagnostics = append(report.Diagnostics, WholeGPUDiagnostic{Namespace: pod.Namespace, Pod: pod.Name, Status: "annotation-error", Message: err.Error()})
 			continue

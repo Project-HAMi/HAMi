@@ -122,6 +122,14 @@ type NvidiaDevicePlugin struct {
 	cdiAnnotationPrefix string
 
 	operatingMode string
+	// cgroupCompute is time-slicing or mps-v3 when operatingMode is cgroup.
+	// Empty for every other mode.
+	cgroupCompute string
+	// cgroupStartup is published only after Start registers with kubelet.
+	cgroupStartup nvidia.CgroupStartup
+	// cgroupCDIRoot is the directory that receives time-slicing CDI specs.
+	// Empty uses /var/run/cdi.
+	cgroupCDIRoot string
 	mpsV3         *mpsV3Manager
 	// Protected by applyMutex; only UUIDs of successfully destroyed instances.
 	pendingCDIRemovals          map[string]struct{}
@@ -187,6 +195,12 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 			sConfig.MPSV3 = defaults.MPSV3
 			defaults.MPSV3 = nil
 		}
+		// Select the cgroup policy as a unit so a later entry cannot inherit
+		// a compute mode or fallback flag from an earlier one.
+		if defaults.Cgroup != nil {
+			sConfig.Cgroup = defaults.Cgroup
+			defaults.Cgroup = nil
+		}
 		if err := mergo.Merge(&sConfig.NodeDefaultConfig, defaults, mergo.WithOverride); err != nil {
 			return "", err
 		}
@@ -202,7 +216,20 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		}
 		klog.Infof("FilterDevice: %v", val.FilterDevice)
 	}
+	if !knownOperatingMode(mode) {
+		return "", fmt.Errorf("unknown operatingmode %q (want %s, %s, %s, or %s)",
+			mode, nvidia.HamiCoreMode, nvidia.MigMode, nvidia.RemoteMode, nvidia.CgroupMode)
+	}
 	return mode, nil
+}
+
+func knownOperatingMode(mode string) bool {
+	switch mode {
+	case nvidia.HamiCoreMode, nvidia.MigMode, nvidia.RemoteMode, nvidia.CgroupMode:
+		return true
+	default:
+		return false
+	}
 }
 
 // selectNodeConfigs returns the nodeconfig entries for this node: every entry
@@ -297,6 +324,7 @@ func LoadNvidiaDevicePluginConfig() (*config.Config, string, error) {
 	if err := syncLupineServerLabel(mode, node); err != nil {
 		return nil, "", fmt.Errorf("sync %s for mode %q: %w", remotegpu.LupineServerLabel, mode, err)
 	}
+	clearCgroupStatusLabels(mode, node)
 	return sConfig, mode, nil
 }
 
@@ -438,6 +466,7 @@ func (plugin *NvidiaDevicePlugin) initialize() {
 	plugin.runCtx, plugin.cancelRun = context.WithCancel(parent)
 	plugin.deviceCache = ""
 	plugin.topologyScoreCache = ""
+	plugin.cgroupStartup = nvidia.CgroupStartup{}
 	plugin.health = make(chan *rm.Device)
 	plugin.stop = make(chan any)
 	plugin.disableHealthChecks = make(chan bool, 1)
@@ -469,8 +498,12 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		return fmt.Errorf("device plugin is already started")
 	}
 	plugin.initialize()
+	cgroupAttempted := plugin.operatingMode == nvidia.CgroupMode
 	defer func() {
 		if resultErr != nil {
+			if cgroupAttempted {
+				plugin.clearCgroupComputeLabel()
+			}
 			resultErr = errors.Join(resultErr, plugin.stopLocked())
 		}
 	}()
@@ -514,12 +547,22 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		return fmt.Errorf("remove MIG apply lock: %w", err)
 	}
 
+	if plugin.operatingMode == nvidia.CgroupMode {
+		if err := plugin.prepareCgroup(); err != nil {
+			return err
+		}
+	}
+
 	if err = plugin.applyStartupMigMode(deviceNumbers, deviceNames); err != nil {
 		return err
 	}
 
-	if plugin.operatingMode == nvidia.MpsV3Mode {
+	if plugin.cgroupUsesMPS() {
 		if err := plugin.startMPSV3(); err != nil {
+			return err
+		}
+	} else if plugin.operatingMode == nvidia.CgroupMode {
+		if err := plugin.startCgroupCDI(); err != nil {
 			return err
 		}
 	}
@@ -563,9 +606,15 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		}()
 	}
 
-	if plugin.operatingMode == nvidia.MpsV3Mode {
+	if plugin.cgroupUsesMPS() {
 		plugin.workers.Add(1)
 		go func() { defer plugin.workers.Done(); plugin.runMPSV3Reconciler() }()
+	} else if plugin.operatingMode == nvidia.CgroupMode {
+		plugin.workers.Add(1)
+		go func() { defer plugin.workers.Done(); plugin.runCgroupCDIReconciler() }()
+	}
+	if plugin.operatingMode == nvidia.CgroupMode {
+		plugin.publishCgroupStatus(plugin.cgroupStartup)
 	}
 	return nil
 }
@@ -732,7 +781,7 @@ func (plugin *NvidiaDevicePlugin) reconcileActiveMigAllocationsLocked() error {
 				return fmt.Errorf("load dynamic MIG ownership: %w", err)
 			}
 		}
-		if err := plugin.migMgr.RestoreAllocations(plugin.migResetDeviceCount, inUse, owned, plugin.schedulerConfig.AdoptExistingMIGInstances); err != nil {
+		if err := plugin.migMgr.RestoreAllocations(plugin.migResetDeviceCount, inUse, plugin.servedGPUIndices(), owned, plugin.schedulerConfig.AdoptExistingMIGInstances); err != nil {
 			return fmt.Errorf("restore MIG instances during initialization: %w", err)
 		}
 		if err := plugin.persistTrackedMIGOwnership(); err != nil {
@@ -803,6 +852,38 @@ func (plugin *NvidiaDevicePlugin) prepareMigAllocationsLocked() error {
 		return err
 	}
 	return plugin.primeMigManagerFromPods(pods)
+}
+
+// releaseRenamedMigAllocationsLocked marks an instance idle when pod reserves
+// its placement under another name of the same profile and the API server shows
+// no live Pod holding the old name. The caller holds applyMutex.
+func (plugin *NvidiaDevicePlugin) releaseRenamedMigAllocationsLocked(pod *corev1.Pod) error {
+	if !plugin.migPrimed {
+		// Cached recovery could adopt the old name again from a stale Pod.
+		return nil
+	}
+	reserved, err := plugin.activeMigAllocationKeys([]*corev1.Pod{pod})
+	if err != nil {
+		return err
+	}
+	renamed := plugin.migMgr.renamedActiveAllocations(reserved)
+	if len(renamed) == 0 {
+		return nil
+	}
+	pods, err := plugin.listLiveNodePodSnapshot()
+	if err != nil {
+		return err
+	}
+	active, err := plugin.activeMigAllocationKeys(pods)
+	if err != nil {
+		return err
+	}
+	for uuid, key := range renamed {
+		if _, held := active[key]; !held {
+			plugin.migMgr.MarkIdle(uuid)
+		}
+	}
+	return nil
 }
 
 // listLiveNodePodSnapshot confirms Pod state for destructive MIG operations.
@@ -977,15 +1058,16 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 	}
 	// Already non-MIG hardware needs no Pod lookup or mode mutation. In
 	// particular, a delayed informer must not block ordinary HamiCore startup.
-	needsDisable, err := plugin.migMgr.needsMigDisable(deviceNumbers)
+	served := plugin.servedGPUIndices()
+	needsDisable, err := plugin.migMgr.needsMigDisable(deviceNumbers, served)
 	if err != nil {
 		return fmt.Errorf("inspect MIG state for %s: %w", plugin.operatingMode, err)
 	}
 	if !needsDisable {
 		return nil
 	}
-	if plugin.operatingMode == nvidia.MpsV3Mode {
-		return fmt.Errorf("mps-v3 requires MIG disabled with no pending MIG transition; drain and configure the node before enabling this backend")
+	if plugin.operatingMode == nvidia.CgroupMode {
+		return fmt.Errorf("cgroup requires MIG disabled with no pending MIG transition; drain and configure the node before enabling this backend")
 	}
 	pods, detectErr := plugin.listLiveNodePodSnapshot()
 	var inUse map[int]struct{}
@@ -1004,7 +1086,7 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 			inUse[i] = struct{}{}
 		}
 	}
-	disabled, err := plugin.migMgr.DisableIdleGPUs(deviceNumbers, inUse)
+	disabled, err := plugin.migMgr.DisableIdleGPUs(deviceNumbers, inUse, served)
 	if err != nil {
 		if errors.Is(err, errMigModeNeedsReset) {
 			klog.ErrorS(err, "MIG disable needs manual operator action",
@@ -1017,6 +1099,19 @@ func (plugin *NvidiaDevicePlugin) applyStartupMigMode(deviceNumbers int, deviceN
 		"inUseGPUs", sortedIntSetKeys(inUse),
 		"disabledGPUs", disabled)
 	return nil
+}
+
+// servedGPUIndices returns the NVML indices of the GPUs in the resource map,
+// which kubelet is told about. A MIG device index "gpu:mig" counts its parent.
+func (plugin *NvidiaDevicePlugin) servedGPUIndices() map[int]struct{} {
+	served := map[int]struct{}{}
+	for _, d := range plugin.rm.Devices() {
+		parent, _, _ := strings.Cut(d.Index, ":")
+		if i, err := strconv.Atoi(parent); err == nil {
+			served[i] = struct{}{}
+		}
+	}
+	return served
 }
 
 // operationContext belongs to one start cycle; ctx remains the parent.
@@ -1435,9 +1530,16 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 	plugin.migAllocationGeneration++
 	allocationCompleted := false
 	var mpsRollback []string
+	var cgroupRollback []string
 	defer func() {
-		if !allocationCompleted && len(mpsRollback) > 0 {
+		if allocationCompleted {
+			return
+		}
+		if len(mpsRollback) > 0 {
 			plugin.rollbackMPSV3(mpsRollback)
+		}
+		if len(cgroupRollback) > 0 {
+			plugin.rollbackCgroupCDI(cgroupRollback)
 		}
 	}()
 	nodename := os.Getenv(util.NodeNameEnvName)
@@ -1450,6 +1552,12 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 		return &responses, err
 	}
 	klog.Infof("Allocate pod name is %s/%s, annotation is %+v", current.Namespace, current.Name, current.Annotations)
+	if plugin.operatingMode == nvidia.CgroupMode && !plugin.cgroupUsesMPS() {
+		if err := rejectMPSV3OnTimeSlicing(current); err != nil {
+			PodAllocationFailed(nodename, current, NodeLockNvidia)
+			return &responses, err
+		}
+	}
 	ctx, span := startAllocateSpan(ctx, current, nodename)
 	defer func() {
 		if err != nil {
@@ -1464,6 +1572,10 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 		if err := plugin.prepareMigAllocationsLocked(); err != nil {
 			PodAllocationFailed(nodename, current, NodeLockNvidia)
 			return nil, fmt.Errorf("recover MIG allocations before allocation: %w", err)
+		}
+		if err := plugin.releaseRenamedMigAllocationsLocked(current); err != nil {
+			// The old name stays active, so EnsureAllocation refuses the placement.
+			klog.ErrorS(err, "failed to confirm the release of renamed MIG allocations", "pod", klog.KObj(current))
 		}
 		plugin.migMgr.mu.Lock()
 		before := make(map[string]migInstanceState, len(plugin.migMgr.byAllocationMigUUID))
@@ -1597,10 +1709,20 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 				return nil, fmt.Errorf("failed to get allocate response: %v", err)
 			}
 
-			if plugin.operatingMode == nvidia.MpsV3Mode {
+			if plugin.cgroupUsesMPS() {
 				key, created, err := plugin.allocateMPSV3(ctx, current, &currentCtr, devreq, response)
 				if created {
 					mpsRollback = append(mpsRollback, key)
+				}
+				if err != nil {
+					PodAllocationFailed(nodename, current, NodeLockNvidia)
+					return nil, err
+				}
+			} else if plugin.operatingMode == nvidia.CgroupMode {
+				// time-slicing: hard memory limit only. Do not start MPS and do not mount libvgpu.
+				name, created, err := plugin.allocateCgroup(current, &currentCtr, devreq, response)
+				if created {
+					cgroupRollback = append(cgroupRollback, name)
 				}
 				if err != nil {
 					PodAllocationFailed(nodename, current, NodeLockNvidia)

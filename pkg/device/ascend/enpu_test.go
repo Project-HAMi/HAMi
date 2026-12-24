@@ -18,6 +18,7 @@ package ascend
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"testing"
 
@@ -417,6 +418,77 @@ func TestENPUFitIgnoresMissingPodInfo(t *testing.T) {
 			}
 			if !fit && (len(allocation[Ascend910CType]) != 0 || reason != common.GenReason(map[string]int{common.ModeNotFit: 1}, 1)) {
 				t.Fatalf("unexpected rejection: allocation = %+v, reason = %s", allocation, reason)
+			}
+		})
+	}
+}
+
+func TestENPUFitChecksConflictBeforeModeCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		incomingMode   string
+		existingMode   string
+		existingPolicy string
+		extraAnnos     map[string]string
+		used           int64
+		count          int64
+		wantReason     string
+	}{
+		{
+			name:           "mutex reports conflict for used card with different ENPU policy",
+			incomingMode:   VNPUModeENPU,
+			existingMode:   VNPUModeENPU,
+			existingPolicy: "fixed-share",
+			extraAnnos:     map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
+			used:           1,
+			count:          4,
+			wantReason:     common.GenReason(map[string]int{common.ExclusiveDeviceAllocateConflict: 1}, 1),
+		},
+		{
+			name:         "mutex reports conflict for used card with different soft-slice mode",
+			incomingMode: VNPUModeENPU,
+			existingMode: VNPUModeHamiCore,
+			extraAnnos:   map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
+			used:         1,
+			count:        4,
+			wantReason:   common.GenReason(map[string]int{common.ExclusiveDeviceAllocateConflict: 1}, 1),
+		},
+		{
+			name:           "uuid exclusion reports uuid mismatch before mode check",
+			incomingMode:   VNPUModeENPU,
+			existingMode:   VNPUModeENPU,
+			existingPolicy: "fixed-share",
+			extraAnnos:     map[string]string{"huawei.com/no-use-ascend910c": "occupied"},
+			used:           1,
+			count:          4,
+			wantReason:     common.GenReason(map[string]int{common.CardUUIDMismatch: 1}, 1),
+		},
+		{
+			name:           "exhausted slots report time-slicing exhausted before mode check",
+			incomingMode:   VNPUModeENPU,
+			existingMode:   VNPUModeENPU,
+			existingPolicy: "fixed-share",
+			used:           4,
+			count:          4,
+			wantReason:     common.GenReason(map[string]int{common.CardTimeSlicingExhausted: 1}, 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := enpuTestDevice()
+			dev.noUseUUIDAnno = "huawei.com/no-use-ascend910c"
+			incoming := enpuTestPod(tc.incomingMode, "elastic")
+			maps.Copy(incoming.Annotations, tc.extraAnnos)
+			existing := enpuTestPod(tc.existingMode, tc.existingPolicy)
+			usage := enpuTestUsage("occupied", existing)
+			usage.Used = tc.used
+			usage.Count = tc.count
+
+			fit, allocation, reason := dev.Fit([]*device.DeviceUsage{usage}, enpuTestRequest(tc.incomingMode), incoming, enpuTestNode(true, true), nil)
+			if fit {
+				t.Fatalf("Fit = true, want false; allocation = %+v", allocation)
+			}
+			if len(allocation[Ascend910CType]) != 0 || reason != tc.wantReason {
+				t.Fatalf("got allocation = %+v, reason = %q; want empty allocation and reason %q", allocation, reason, tc.wantReason)
 			}
 		})
 	}

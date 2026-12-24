@@ -80,7 +80,7 @@ func TestMIGRecoveryCleansOrphanGPUInstance(t *testing.T) {
 			}
 			manager := initializedLazyMIGManager(t, dev)
 
-			err := manager.RestoreAllocations(1, nil, nil, true)
+			err := manager.RestoreAllocations(1, nil, nil, nil, true)
 			if tc.wantError {
 				require.ErrorContains(t, err, "destroy orphan GI")
 			} else {
@@ -120,7 +120,7 @@ func TestMIGRecoveryPreservesGPUInstanceWhenComputeInspectionIsUnsupported(t *te
 	}
 	manager := initializedLazyMIGManager(t, dev)
 
-	err := manager.RestoreAllocations(1, nil, nil, true)
+	err := manager.RestoreAllocations(1, nil, nil, nil, true)
 	require.ErrorContains(t, err, "no supported compute instance profile could be inspected")
 	require.Empty(t, gi.DestroyCalls())
 	require.Empty(t, manager.byAllocation)
@@ -170,7 +170,7 @@ func TestMIGRecoveryPreservesUnownedInstanceByDefault(t *testing.T) {
 	}
 	manager := initializedLazyMIGManager(t, dev)
 
-	require.NoError(t, manager.RestoreAllocations(1, nil, nil, false))
+	require.NoError(t, manager.RestoreAllocations(1, nil, nil, nil, false))
 	require.Empty(t, manager.byAllocation)
 	require.Empty(t, gi.DestroyCalls())
 	require.Empty(t, ci.DestroyCalls())
@@ -226,9 +226,10 @@ func TestMIGRecoveryRestoresPersistedHAMiInstanceByDefault(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, manager.RestoreAllocations(1, nil, owned, false))
+	require.NoError(t, manager.RestoreAllocations(1, nil, nil, owned, false))
 	key := allocationKey(0, "1g.5gb", placement)
 	require.Equal(t, migInstanceIdle, manager.byAllocation[key].State)
+	require.Equal(t, "1g.5gb", manager.byAllocation[key].Profile)
 
 	result, err := manager.EnsureAllocation(0, "1g.5gb", placement)
 	require.NoError(t, err)
@@ -287,7 +288,7 @@ func TestMIGRecoveryRejectsOwnershipThatDoesNotMatchNVML(t *testing.T) {
 		},
 	}
 
-	err := manager.RestoreAllocations(1, nil, owned, false)
+	err := manager.RestoreAllocations(1, nil, nil, owned, false)
 	require.ErrorContains(t, err, "does not match the live NVML geometry")
 	require.Empty(t, manager.byAllocation)
 }
@@ -326,7 +327,7 @@ func TestMIGRecoveryPreservesOrphanOnBusyGPU(t *testing.T) {
 	}
 	manager := initializedLazyMIGManager(t, dev)
 
-	require.NoError(t, manager.RestoreAllocations(1, map[int]struct{}{0: {}}, nil, true))
+	require.NoError(t, manager.RestoreAllocations(1, map[int]struct{}{0: {}}, nil, nil, true))
 	require.Empty(t, manager.byAllocation)
 	require.Empty(t, gi.DestroyCalls())
 }

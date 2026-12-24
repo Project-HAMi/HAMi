@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -355,16 +356,6 @@ func Test_MutateAdmission_CoresValidation(t *testing.T) {
 
 func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 	ptr := func(v int64) *int64 { return &v }
-	clone := func(in corev1.ResourceList) corev1.ResourceList {
-		if in == nil {
-			return nil
-		}
-		out := corev1.ResourceList{}
-		for k, v := range in {
-			out[k] = v.DeepCopy()
-		}
-		return out
-	}
 
 	defaultConfig := NvidiaConfig{
 		ResourceCountName:            "nvidia.com/gpu",
@@ -486,8 +477,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
-					Limits:   clone(tt.limits),
-					Requests: clone(tt.requests),
+					Limits:   maps.Clone(tt.limits),
+					Requests: maps.Clone(tt.requests),
 				},
 			}
 			dev := &NvidiaGPUDevices{config: tt.config}
@@ -1491,7 +1482,11 @@ func TestFitQuota(t *testing.T) {
 	device.DevicesMap = make(map[string]device.Devices)
 	device.DevicesMap[NvidiaGPUDevice] = dev
 
+	// The quota manager is shared by the whole package. Leave it empty, or
+	// later Fit calls in the default namespace hit this 2048 MiB quota.
 	qm := device.NewQuotaManager()
+	qm.Reset()
+	t.Cleanup(qm.Reset)
 	qm.AddQuota(&corev1.ResourceQuota{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",
@@ -1765,6 +1760,11 @@ func TestAssertNuma(t *testing.T) {
 
 func TestCheckHealth(t *testing.T) {
 	config := NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}
+
+	// InitNvidiaDevice sets the shared annotation maps only on its first call.
+	// Make that call before swapping util.HandshakeAnnos, or the nvidia key
+	// goes into the copy below and is lost when the test restores the map.
+	InitNvidiaDevice(config)
 
 	oldHandshakeAnnos := util.HandshakeAnnos
 	defer func() { util.HandshakeAnnos = oldHandshakeAnnos }()

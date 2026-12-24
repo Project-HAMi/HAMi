@@ -74,9 +74,15 @@ func (dev *KunlunVDevices) CommonWord() string {
 }
 
 func (dev *KunlunVDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
-	_, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVCount)]
+	count, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVCount)]
 	if !ok {
 		return false, nil
+	}
+	// Other malformed counts are rejected when the request is read.
+	if n, isInt := count.AsInt64(); isInt && n > 0 {
+		if err := checkXPUCount(KunlunResourceVCount, n); err != nil {
+			return true, fmt.Errorf("container %q: %w", ctr.Name, err)
+		}
 	}
 	memory, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
 	if ok {
@@ -171,6 +177,10 @@ func (dev *KunlunVDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 			if n < 0 {
 				klog.ErrorS(nil, "kunlun vdevice count request is out of range", "container", ctr.Name, "request", n)
 				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: fmt.Sprintf("device count %d is out of range", n)}
+			}
+			if err := checkXPUCount(KunlunResourceVCount, n); err != nil {
+				klog.ErrorS(err, "kunlun vdevice count request is not supported", "container", ctr.Name, "request", n)
+				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: err.Error()}
 			}
 			memnum := 0
 			mem, ok := ctr.Resources.Limits[xpuResourceMem]
@@ -271,7 +281,7 @@ func (dev *KunlunVDevices) Fit(devices []*device.DeviceUsage, request device.Con
 				klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", d.ID, "health", d.Health)
 				continue
 			}
-			if isMutex && d.Used > 0 && FitVXPU(d, request) {
+			if isMutex && d.Used > 0 {
 				failures[common.ExclusiveDeviceAllocateConflict]++
 				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
 				continue

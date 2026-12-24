@@ -267,6 +267,7 @@ func TestApplyStartupMigModeDisableRequiresReset(t *testing.T) {
 	p := &NvidiaDevicePlugin{
 		ctx:           context.Background(),
 		operatingMode: nvidia.HamiCoreMode,
+		rm:            &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return nil }},
 		migMgr:        newMigInstanceManager(lib),
 		schedulerConfig: nvidia.NvidiaConfig{
 			MigProfileAllowlist: []device.AllowedMigProfiles{{

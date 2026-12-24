@@ -230,6 +230,24 @@ func TestGetAPIDevicesSkipsOnPerDeviceNVMLFailures(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:            "GetMigMode needs a reset",
+			getHandleReturn: nvml.SUCCESS,
+			device: &nvmlmock.Device{
+				GetIndexFunc: func() (int, nvml.Return) {
+					return 0, nvml.SUCCESS
+				},
+				GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
+					return nvml.Memory{Total: 8 * 1024 * 1024 * 1024}, nvml.SUCCESS
+				},
+				GetNameFunc: func() (string, nvml.Return) {
+					return "NVIDIA A100-SXM4-80GB", nvml.SUCCESS
+				},
+				GetMigModeFunc: func() (int, int, nvml.Return) {
+					return 0, 0, nvml.ERROR_RESET_REQUIRED
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -267,6 +285,9 @@ func TestGetAPIDevicesRegistersHealthyDevice(t *testing.T) {
 			},
 			GetNameFunc: func() (string, nvml.Return) {
 				return "Tesla T4", nvml.SUCCESS
+			},
+			GetMigModeFunc: func() (int, int, nvml.Return) {
+				return 0, 0, nvml.ERROR_NOT_SUPPORTED
 			},
 			GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) {
 				return nvml.PciInfo{}, nvml.ERROR_UNKNOWN
@@ -407,6 +428,7 @@ func TestRegisterInAnnotationReconcilesInventory(t *testing.T) {
 			GetIndexFunc:      func() (int, nvml.Return) { return 0, nvml.SUCCESS },
 			GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
 			GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
+			GetMigModeFunc:    func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 			GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
 		}, nvml.SUCCESS
 	}
@@ -480,6 +502,7 @@ func fakeT4Handle(uuid string) (nvml.Device, nvml.Return) {
 		GetIndexFunc:      func() (int, nvml.Return) { return index, nvml.SUCCESS },
 		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
 		GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
+		GetMigModeFunc:    func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 		GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
 	}, nvml.SUCCESS
 }
@@ -646,6 +669,7 @@ func TestRegisterInAnnotationSkipsUnchangedMultiGPUNode(t *testing.T) {
 			GetIndexFunc:      func() (int, nvml.Return) { return idx, nvml.SUCCESS },
 			GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS },
 			GetNameFunc:       func() (string, nvml.Return) { return "Tesla T4", nvml.SUCCESS },
+			GetMigModeFunc:    func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 			GetPciInfoFunc:    func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_UNKNOWN },
 		}, nvml.SUCCESS
 	}
@@ -849,7 +873,8 @@ func TestRegisterInAnnotationReportNodeCapacity(t *testing.T) {
 		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
 			return nvml.Memory{Total: 32768 * 1024 * 1024}, nvml.SUCCESS
 		},
-		GetNameFunc: func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS },
+		GetNameFunc:    func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS },
+		GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 		GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) {
 			return nvml.PciInfo{BusId: [32]int8{'0', '0', '0', '0', ':', '0', '0', ':', '0', '0', '.', '0'}}, nvml.SUCCESS
 		},
@@ -957,7 +982,8 @@ func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
 		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
 			return nvml.Memory{Total: 32768 * 1024 * 1024}, nvml.SUCCESS
 		},
-		GetNameFunc: func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS },
+		GetNameFunc:    func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS },
+		GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 		GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) {
 			return nvml.PciInfo{BusId: [32]int8{'0', '0', '0', '0', ':', '0', '0', ':', '0', '0', '.', '0'}}, nvml.SUCCESS
 		},
@@ -1071,7 +1097,8 @@ func TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError(t *testing.
 		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
 			return nvml.Memory{Total: 32768 * 1024 * 1024}, nvml.SUCCESS
 		},
-		GetNameFunc: func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS },
+		GetNameFunc:    func() (string, nvml.Return) { return "NVIDIA A100", nvml.SUCCESS },
+		GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 		GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) {
 			return nvml.PciInfo{BusId: [32]int8{'0', '0', '0', '0', ':', '0', '0', ':', '0', '0', '.', '0'}}, nvml.SUCCESS
 		},
@@ -1159,6 +1186,7 @@ func TestRegisterMPSV3SchedulingMetadata(t *testing.T) {
 				return nvml.Memory{Total: 24 * 1024 * 1024 * 1024}, nvml.SUCCESS
 			},
 			GetNameFunc:    func() (string, nvml.Return) { return "NVIDIA A10", nvml.SUCCESS },
+			GetMigModeFunc: func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_NOT_SUPPORTED },
 			GetPciInfoFunc: func() (nvml.PciInfo, nvml.Return) { return nvml.PciInfo{}, nvml.ERROR_NOT_SUPPORTED },
 		}, nvml.SUCCESS
 	}
@@ -1174,7 +1202,7 @@ func TestRegisterMPSV3SchedulingMetadata(t *testing.T) {
 			manager.allocations[a.Namespace] = a
 			require.NoError(t, manager.save())
 			plugin := &NvidiaDevicePlugin{
-				operatingMode: nvidia.MpsV3Mode, mpsV3: manager,
+				operatingMode: nvidia.CgroupMode, cgroupCompute: nvidia.CgroupComputeMPSV3, mpsV3: manager,
 				rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
 					return rm.Devices{"GPU-a": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-a", Health: "Healthy"}}}
 				}},
@@ -1188,6 +1216,8 @@ func TestRegisterMPSV3SchedulingMetadata(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, decoded, 1)
 			require.True(t, decoded[0].Health)
+			require.Equal(t, nvidia.CgroupMode, decoded[0].Mode)
+			require.Equal(t, nvidia.CgroupComputeMPSV3, decoded[0].CustomInfo[nvidia.CgroupComputeModeKey])
 			require.Equal(t, mode, decoded[0].CustomInfo[nvidia.MPSV3ComputeModeKey])
 			geometry, err := nvidia.MPSV3DeviceGeometry(decoded[0].CustomInfo)
 			require.NoError(t, err)

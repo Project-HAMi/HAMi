@@ -1349,6 +1349,120 @@ func TestMetaxSDevices_Fit(t *testing.T) {
 			wantDevIDs: []string{},
 			wantReason: "1/1 ExclusiveDeviceAllocateConflict",
 		},
+		{
+			name: "mutex policy reports a used card of another app class as a conflict",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-0", Index: 0, Used: 1, Count: 100, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true,
+					PodInfos: []*device.PodInfo{{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other"}}}},
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+				MetaxSGPUAppClass:              Online,
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 ExclusiveDeviceAllocateConflict",
+		},
+		{
+			name: "mutex policy reports a used card of another qos policy as a conflict",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-0", Index: 0, Used: 1, Count: 100, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true, CustomInfo: map[string]any{"QosPolicy": BestEffort},
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+				MetaxSGPUQosPolicy:             FixedShare,
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 ExclusiveDeviceAllocateConflict",
+		},
+		{
+			name: "mutex policy still reports a used card the pod excludes by uuid as a uuid mismatch",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-0", Index: 0, Used: 1, Count: 100, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true,
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+				MetaxNoUseUUID:                 "dev-0",
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardUuidMismatch",
+		},
+		{
+			name: "mutex policy reports a used card with no free slices as exhausted slices",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-0", Index: 0, Used: 2, Count: 2, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true,
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				"hami.io/gpu-scheduler-policy": "mutex",
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardTimeSlicingExhausted",
+		},
+		{
+			name: "used card of another qos policy is a qos mismatch",
+			devices: []*device.DeviceUsage{
+				{
+					ID: "dev-qos", Index: 0, Used: 1, Count: 100, Totalmem: 128, Usedmem: 16, Totalcore: 100, Usedcores: 10,
+					Type: MetaxSGPUDevice, Health: true, CustomInfo: map[string]any{"QosPolicy": BestEffort},
+				},
+			},
+			request: device.ContainerDeviceRequest{
+				Nums:     1,
+				Memreq:   32,
+				Coresreq: 50,
+				Type:     MetaxSGPUDevice,
+			},
+			annos: map[string]string{
+				MetaxSGPUQosPolicy: FixedShare,
+			},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 CardQosPolicyMismatch",
+		},
 	}
 
 	for _, test := range tests {

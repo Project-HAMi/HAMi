@@ -37,6 +37,13 @@ import (
 )
 
 func TestCheckHealth(t *testing.T) {
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"iluvatar-health-count", "iluvatar-health-mem", "iluvatar-health-core"} {
+		device.ForgetRegisteredDevices("MR-V100", name)
+		t.Cleanup(func() { device.ForgetRegisteredDevices("MR-V100", name) })
+	}
 	dev := &IluvatarDevices{
 		config: IluvatarConfig{
 			CommonWord:         "MR-V100",

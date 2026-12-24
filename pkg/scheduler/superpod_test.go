@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -587,6 +588,54 @@ func TestCountFittingPods(t *testing.T) {
 
 		assert.Equal(t, int64(0), count(t, node, pod))
 	})
+
+	t.Run("cgroup time-slicing ignores gpucores when estimating capacity", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{
+				ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+				Count: 10, Totalmem: 8192, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode,
+				CustomInfo: map[string]any{nvidia.CgroupComputeModeKey: nvidia.CgroupComputeTimeSlicing},
+			},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		limits["hami.io/gpumem"] = resource.MustParse("1024")
+		limits["hami.io/gpucores"] = resource.MustParse("100")
+
+		assert.Equal(t, int64(8), count(t, node, pod))
+	})
+
+	t.Run("cgroup mps-v3 still counts gpucores when estimating capacity", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{
+				ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+				Count: 10, Totalmem: 8192, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode,
+				CustomInfo: map[string]any{nvidia.CgroupComputeModeKey: nvidia.CgroupComputeMPSV3},
+			},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		limits["hami.io/gpumem"] = resource.MustParse("1024")
+		limits["hami.io/gpucores"] = resource.MustParse("100")
+
+		assert.Equal(t, int64(1), count(t, node, pod))
+	})
+
+	t.Run("cgroup multi-GPU pods only count equal memory cards", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Count: 1, Totalmem: 24 * 1024, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode},
+			{ID: "n1-gpu1", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Count: 1, Totalmem: 48 * 1024, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 2)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		delete(limits, "hami.io/gpumem")
+		limits["hami.io/gpumem-percentage"] = resource.MustParse("50")
+
+		assert.Equal(t, int64(0), count(t, node, pod))
+
+		node.Devices.DeviceLists[1].Device.Totalmem = 24 * 1024
+		assert.Equal(t, int64(1), count(t, node, pod))
+	})
 }
 
 func TestFilterSuperpodEphemeralStorage(t *testing.T) {
@@ -679,7 +728,7 @@ func TestFilterSuperpodPodLimit(t *testing.T) {
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
 }
 
-func TestSuperpodReleasedInitReservation(t *testing.T) {
+func TestSuperpodRetainsInitReservation(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	for _, tc := range []struct {
 		name, total string
@@ -715,10 +764,7 @@ func TestSuperpodReleasedInitReservation(t *testing.T) {
 				nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10)},
 			}})
 			raw := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "gpu0", Usedmem: 1000, Usedcores: 30}}, nil}}
-			s.podManager.AddPod(running, "n", raw)
-			s.releaseCompletedInitContainersLocked(running, nil, raw)
-			info, ok := s.podManager.GetPod(running)
-			assert.Assert(t, ok && info.InitContainerResourceReleased)
+			s.podManager.AddPod(running, "n", device.CollapseInitContainerUsage(running, raw))
 
 			incoming := makeGPUPod("incoming", "default", "b", 1)
 			incoming.Labels[util.TaskIDLabel] = "b"
@@ -728,7 +774,9 @@ func TestSuperpodReleasedInitReservation(t *testing.T) {
 			assert.Equal(t, tc.wantFree, capacity["sp"])
 
 			// A zero capacity alone could hide an extra reservation after clamping.
-			reserved, err := s.collectAnchoredTaskReservations(spids, map[string]*NodeUsage{"n": {Node: node}}, incoming)
+			_, overall, _, err := s.getNodesUsage(nil, nil)
+			assert.NilError(t, err)
+			reserved, err := s.collectAnchoredTaskReservations(spids, *overall, incoming)
 			assert.NilError(t, err)
 			assert.Equal(t, 1-tc.wantFree, reserved["sp"])
 		})
@@ -2445,4 +2493,80 @@ func TestFilterSuperpodRejectsUnhealthyCapacity(t *testing.T) {
 		assert.Assert(t, ok, "replica %s has no reservation", replica.Name)
 		assert.Equal(t, pi.NodeID, good.Name)
 	}
+}
+
+func TestSuperpodReleasedAllocationDoesNotAnchorOrReserve(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	resetQuotaManager(t)
+
+	newTaskPod := func(name, taskID string) *corev1.Pod {
+		pod := makeGPUPod(name, "default", taskID, 1)
+		pod.UID = types.UID(name + "-uid")
+		pod.Labels[util.TaskIDLabel] = taskID
+		pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+		pod.Annotations = map[string]string{
+			util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String(),
+		}
+		return pod
+	}
+
+	a0 := newTaskPod("a-0", "task-a")
+	a1 := newTaskPod("a-1", "task-a")
+	b0 := newTaskPod("b-0", "task-b")
+
+	s := schedulerWithPods(t, a0, b0)
+	t.Cleanup(s.Stop)
+	previousClient := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("110")}
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode("n1", &device.NodeInfo{
+		ID:   "n1",
+		Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {
+				makeGPUDeviceInfo("n1-gpu0", 0, 1),
+				makeGPUDeviceInfo("n1-gpu1", 1, 1),
+			},
+		},
+	})
+	names := []string{"n1"}
+
+	// a-0 passes Filter on n1, then kube-scheduler gives up the cycle.
+	got, err := s.Filter(extenderv1.ExtenderArgs{Pod: a0, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Assert(t, got.NodeNames != nil && len(*got.NodeNames) == 1)
+
+	filtered, err := s.kubeClient.CoreV1().Pods("default").Get(context.Background(), "a-0", metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(a0, filtered)
+	failed := withSchedulingFailure(filtered, "Permit timeout")
+	s.onUpdatePod(filtered, failed)
+
+	// Keep the stale assigned-node annotation in the pod lister, simulating the
+	// window before the cleanup patch reaches the informer.
+	s.podLister = newTestPodLister(t, failed, b0)
+
+	_, held := s.podManager.GetPod(failed)
+	assert.Assert(t, !held, "allocation of a-0 should be released")
+	assert.Assert(t, s.reservationReleased(failed))
+	assert.Equal(t, "n1", failed.Annotations[util.AssignedNodeAnnotations])
+
+	_, overall, _, err := s.getNodesUsage(nil, nil)
+	assert.NilError(t, err)
+	reservations, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, b0)
+	assert.NilError(t, err)
+	assert.Equal(t, int64(0), reservations["sp-1"])
+
+	got, err = s.Filter(extenderv1.ExtenderArgs{Pod: b0, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Assert(t, got.NodeNames != nil && len(*got.NodeNames) == 1, "b-0 should fit in sp-1 after a-0 was released, failed nodes: %v", got.FailedNodes)
+
+	ctx := s.prepareSuperpodContext(a1, util.NodeSchedulerPolicySuperpod.String())
+	assert.Assert(t, ctx != nil)
+	assert.Assert(t, !ctx.TaskAnchored, "task-a should not be anchored by a released allocation, got superpods %v", ctx.Superpods)
 }
