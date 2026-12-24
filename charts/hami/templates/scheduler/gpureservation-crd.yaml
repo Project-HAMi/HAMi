@@ -1,0 +1,119 @@
+{{- if .Values.scheduler.gpuReservations.enabled }}
+{{- if semverCompare "<1.25-0" .Capabilities.KubeVersion.Version }}
+{{- fail "scheduler.gpuReservations needs Kubernetes 1.25 or later, older API servers drop the validation rules of its CRD" }}
+{{- end }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gpureservations.hami.io
+  labels:
+    app.kubernetes.io/component: "hami-scheduler"
+    {{- include "hami-vgpu.labels" . | nindent 4 }}
+spec:
+  group: hami.io
+  scope: Namespaced
+  names:
+    kind: GPUReservation
+    listKind: GPUReservationList
+    plural: gpureservations
+    singular: gpureservation
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - {name: Node, type: string, jsonPath: .spec.nodeName}
+        - {name: Phase, type: string, jsonPath: .status.phase}
+        - {name: Message, type: string, jsonPath: .status.message}
+        - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Holds shares of GPUs back for one Pod in the same namespace. Not for the members of a topology gang, their reservations would keep each other out.
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [nodeName, devices, ttlSeconds]
+              x-kubernetes-validations:
+                - rule: self == oldSelf
+                  message: spec cannot be changed
+                - rule: has(self.podUID) != has(self.podSelector)
+                  message: set either podUID or podSelector
+              properties:
+                nodeName:
+                  type: string
+                  minLength: 1
+                devices:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [uuid]
+                  items:
+                    type: object
+                    required: [uuid, memoryMiB]
+                    properties:
+                      uuid:
+                        type: string
+                        description: UUID of an NVIDIA GPU that is not in MIG or MPS mode.
+                        minLength: 1
+                      memoryMiB:
+                        type: integer
+                        format: int64
+                        minimum: 1
+                        maximum: 16777216
+                      cores:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                        maximum: 100
+                podUID:
+                  type: string
+                  description: The Pod the devices are for.
+                  minLength: 1
+                podSelector:
+                  type: object
+                  description: Labels of the Pod the devices are for, when it does not exist yet. Older Pods and an empty selector do not count.
+                  x-kubernetes-map-type: atomic
+                  properties:
+                    matchLabels:
+                      type: object
+                      additionalProperties:
+                        type: string
+                    matchExpressions:
+                      type: array
+                      items:
+                        type: object
+                        required: [key, operator]
+                        properties:
+                          key:
+                            type: string
+                          operator:
+                            type: string
+                          values:
+                            type: array
+                            items:
+                              type: string
+                takesOver:
+                  type: array
+                  description: UIDs of running Pods whose share of the devices passes to the reservation when they end.
+                  maxItems: 64
+                  items:
+                    type: string
+                ttlSeconds:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  maximum: 3600
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum: [Held, Released]
+                message:
+                  type: string
+{{- end }}

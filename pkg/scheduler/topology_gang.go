@@ -978,10 +978,11 @@ func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, task *corev1.Pod
 		podsInfo = append(podsInfo, s.podManager.ListPodsInfo()...)
 	}
 	// Anchor nodes already carry the caller's usage snapshot. Sibling nodes
-	// are loaded here, so they must include the same nominated reservations
+	// are loaded here, so they must include the same reservations
 	// live Filter appends before it scores.
 	if task != nil {
 		podsInfo = append(podsInfo, s.nominatedReservations(task)...)
+		podsInfo = append(podsInfo, s.reservedFrom(task, nil)...)
 	}
 	extra, _, _, err := s.nodesUsageFrom(&need, task, podsInfo, nil)
 	if err != nil || extra == nil {

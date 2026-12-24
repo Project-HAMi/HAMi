@@ -187,6 +187,9 @@ spec:
               {{- $first = false -}}
               {{- end -}}
             {{- end }}
+            {{- if .Values.scheduler.gpuReservations.enabled }}
+            - --gpu-reservations=true
+            {{- end }}
             {{- if .Values.legacyMetrics }}
             - --legacy-metrics=true
             {{- end }}

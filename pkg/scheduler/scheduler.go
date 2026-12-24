@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	appslisters "k8s.io/client-go/listers/apps/v1"
@@ -121,6 +122,9 @@ type Scheduler struct {
 	pdbLister  policylisters.PodDisruptionBudgetLister
 	pdbSynced  cache.InformerSynced
 	podIndexer cache.Indexer
+	// GPUReservations, nil unless config.GPUReservations is set.
+	reservationLister cache.GenericLister
+	dynamicClient     dynamic.Interface
 	//Node Overview
 	overviewstatus map[string]*NodeUsage
 	// printedLog records the nodes whose devices have already been logged at
@@ -878,7 +882,8 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		if err != nil {
 			continue
 		}
-		usage, _, failed, err := s.nodesUsageFrom(&names, pod, append(s.podManager.ListPodsInfo(), s.nominatedReservations(pod)...), nil)
+		held := append(s.nominatedReservations(pod), s.reservedFrom(pod, nil)...)
+		usage, _, failed, err := s.nodesUsageFrom(&names, pod, append(s.podManager.ListPodsInfo(), held...), nil)
 		if err != nil {
 			continue
 		}
@@ -1254,6 +1259,20 @@ func (s *Scheduler) Start() error {
 	s.pdbLister = pdbInformer.Lister()
 	s.pdbSynced = pdbInformer.Informer().HasSynced
 	informerFactory.Start(s.stopCh)
+
+	if config.GPUReservations {
+		restConfig, err := client.LoadKubeConfig()
+		if err != nil {
+			return fmt.Errorf("failed to start GPU reservations: %w", err)
+		}
+		dynamicClient, err := dynamic.NewForConfig(restConfig)
+		if err != nil {
+			return fmt.Errorf("failed to start GPU reservations: %w", err)
+		}
+		if err := s.startReservations(dynamicClient); err != nil {
+			return fmt.Errorf("failed to start GPU reservations: %w", err)
+		}
+	}
 
 	if config.LeaderElect {
 		leaseInformerFactory := informers.NewSharedInformerFactoryWithOptions(s.kubeClient, defaultResync, informers.WithNamespace(config.LeaderElectResourceNamespace))
@@ -2354,8 +2373,9 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		delete(s.filterWrites, pod.UID)
 	}
 	s.restoreTopologyGangClaims()
-	// Devices held back for nominated pods count as taken.
+	// Devices held back for nominated pods and by reservations count as taken.
 	podsInfo := append(s.podManager.ListPodsInfoForNodes(args.NodeNames), s.nominatedReservations(pod)...)
+	podsInfo = append(podsInfo, s.reservedFrom(pod, nil)...)
 	nodeUsage, _, failedNodes, err := s.nodesUsageFrom(args.NodeNames, pod, podsInfo, nil)
 	if err != nil {
 		s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonInternal)
