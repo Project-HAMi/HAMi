@@ -193,6 +193,7 @@ func (plugin *NvidiaDevicePlugin) requestNumaRefit(ctx context.Context, pod *cor
 		return nil, fmt.Errorf("authenticated refit requires HTTPS, endpoint scheme is %q", parsedURL.Scheme)
 	}
 
+	mode, _ := util.GetNumaAlignmentModeByPod(pod)
 	payload, err := json.Marshal(device.NumaRefitRequest{
 		PodUID:             string(pod.UID),
 		PodNamespace:       pod.Namespace,
@@ -202,6 +203,7 @@ func (plugin *NvidiaDevicePlugin) requestNumaRefit(ctx context.Context, pod *cor
 		ContainerName:      podContainerNameAt(pod, containerIndex),
 		DeviceType:         nvidia.NvidiaGPUDevice,
 		AllowedDeviceUUIDs: allowedUUIDs,
+		Strict:             mode == util.NumaAlignmentStrict,
 	})
 	if err != nil {
 		return nil, err
