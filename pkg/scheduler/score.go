@@ -17,6 +17,7 @@ package scheduler
 
 import (
 	"fmt"
+	"maps"
 	"math/bits"
 	"slices"
 	"sort"
@@ -587,9 +588,21 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 		NodeList: make([]*policy.NodeScore, 0),
 	}
 
+	failureReason := make(map[string][]string)
 	superpodCtx := s.prepareSuperpodContext(task, userNodePolicy)
+	candidates := slices.Collect(maps.Keys(*nodes))
 	if err := s.applySuperpodFilter(superpodCtx, task, nodes, failedNodes); err != nil {
 		return nil, err
+	}
+	// The superpod filter rejects nodes before scoreNode runs, so add its
+	// reasons here to have them in the FilteringFailed event too.
+	for _, nodeID := range candidates {
+		if _, kept := (*nodes)[nodeID]; kept {
+			continue
+		}
+		for reasonType := range common.ParseReason(failedNodes[nodeID]) {
+			failureReason[reasonType] = append(failureReason[reasonType], nodeID)
+		}
 	}
 	if superpodCtx != nil {
 		res.SuperpodTotal = superpodCtx.totalPods
@@ -611,7 +624,6 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	wg := sync.WaitGroup{}
 	fitNodesMutex := sync.Mutex{}
 	failedNodesMutex := sync.Mutex{}
-	failureReason := make(map[string][]string)
 	errCh := make(chan error, len(*nodes))
 
 	for nodeID, node := range *nodes {

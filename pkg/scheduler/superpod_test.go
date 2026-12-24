@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	listerscorev1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -725,12 +727,21 @@ func TestFilterSuperpodPodLimit(t *testing.T) {
 	assert.Assert(t, ok, "resident was not reserved: %v", first.FailedNodes)
 	assert.Equal(t, reservation.NodeID, node.Name)
 
+	recorder := record.NewFakeRecorder(10)
+	s.eventRecorder = recorder
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
 	assert.NilError(t, err)
 	assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), result.FailedNodes[node.Name])
 	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 	_, reserved := s.podManager.GetPod(pod)
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
+	// The pod's event names the superpod reason and the node it rejected.
+	want := fmt.Sprintf("1 nodes %s(%s)", common.SuperpodInsufficientCapacity, node.Name)
+	found := false
+	for len(recorder.Events) > 0 {
+		found = strings.Contains(<-recorder.Events, want) || found
+	}
+	assert.Assert(t, found, "no FilteringFailed event with %q", want)
 }
 
 func TestSuperpodRetainsInitReservation(t *testing.T) {
