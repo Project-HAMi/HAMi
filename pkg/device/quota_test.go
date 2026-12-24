@@ -92,6 +92,8 @@ type PodDeviceInfo struct {
 type TestPodDevices map[string]map[string][]PodDeviceInfo
 
 func initTest() {
+	// The quota manager is shared, so a previous test may have left entries.
+	NewQuotaManager().Reset()
 	DevicesMap = make(map[string]Devices)
 	DevicesMap["NVIDIA"] = &MockDevices{
 		resourceNames: ResourceNames{
