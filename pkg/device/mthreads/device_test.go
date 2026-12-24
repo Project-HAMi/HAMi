@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -520,6 +521,51 @@ func Test_PatchAnnotations(t *testing.T) {
 				device.SupportDevices[MthreadsGPUDevice]: "test1,Mthreads,1000,1:;",
 				"mthreads.com/gpu-index":                 "0",
 				"mthreads.com/predicate-node":            "",
+			},
+		},
+		{
+			name: "multi-container preserves all gpu indices",
+			args: struct {
+				annoinput *map[string]string
+				pd        device.PodDevices
+			}{
+				annoinput: &map[string]string{
+					util.AssignedNodeAnnotations: "node-1",
+				},
+				pd: device.PodDevices{
+					MthreadsGPUDevice: device.PodSingleDevice{
+						device.ContainerDevices{
+							{
+								Idx:       0,
+								UUID:      "test0",
+								Type:      MthreadsGPUDevice,
+								Usedmem:   int64(1024),
+								Usedcores: int64(8),
+							},
+						},
+						device.ContainerDevices{
+							{
+								Idx:       1,
+								UUID:      "test1",
+								Type:      MthreadsGPUDevice,
+								Usedmem:   int64(1024),
+								Usedcores: int64(8),
+							},
+							{
+								Idx:       2,
+								UUID:      "test2",
+								Type:      MthreadsGPUDevice,
+								Usedmem:   int64(1024),
+								Usedcores: int64(8),
+							},
+						},
+					},
+				},
+			},
+			want: map[string]string{
+				device.SupportDevices[MthreadsGPUDevice]: "test0,Mthreads,1024,8:;test1,Mthreads,1024,8:test2,Mthreads,1024,8:;",
+				"mthreads.com/gpu-index":                 "0,1,2",
+				"mthreads.com/predicate-node":            "node-1",
 			},
 		},
 	}
@@ -1602,6 +1648,48 @@ func TestGenerateResourceRequests_UnevenCoresFailsClosed(t *testing.T) {
 	result, err := dev.GenerateResourceRequests(ctr)
 	assert.DeepEqual(t, device.ContainerDeviceRequest{}, result)
 	assert.ErrorContains(t, err, "does not divide evenly")
+}
+
+func TestGenerateResourceRequests_MultiCardMemoryDivision(t *testing.T) {
+	config := MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	}
+	InitMthreadsDevice(config)
+	dev := MthreadsDevices{}
+
+	t.Run("uneven memory across cards fails closed instead of truncating", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"mthreads.com/vgpu":        resource.MustParse("3"),
+					"mthreads.com/sgpu-memory": resource.MustParse("2"),
+					"mthreads.com/sgpu-core":   resource.MustParse("48"),
+				},
+			},
+		}
+		result, err := dev.GenerateResourceRequests(ctr)
+		assert.DeepEqual(t, device.ContainerDeviceRequest{}, result)
+		assert.ErrorContains(t, err, "does not divide evenly")
+	})
+
+	t.Run("even memory across cards divides without truncation", func(t *testing.T) {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"mthreads.com/vgpu":        resource.MustParse("2"),
+					"mthreads.com/sgpu-memory": resource.MustParse("4"),
+					"mthreads.com/sgpu-core":   resource.MustParse("32"),
+				},
+			},
+		}
+		result, err := dev.GenerateResourceRequests(ctr)
+		assert.NilError(t, err)
+		assert.Equal(t, result.Nums, int64(2))
+		assert.Equal(t, result.Memreq, int64(2*MemoryFactor))
+		assert.Equal(t, result.Coresreq, int64(16))
+	})
 }
 
 // TestGenerateResourceRequests_MultiCardCoresPerCard makes sure that with

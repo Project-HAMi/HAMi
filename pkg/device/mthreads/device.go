@@ -325,20 +325,17 @@ func (dev *MthreadsDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[str
 	devlist, ok := pd[MthreadsGPUDevice]
 	if ok && len(devlist) > 0 {
 		(*annoinput)[device.SupportDevices[MthreadsGPUDevice]] = device.EncodePodSingleDevice(devlist)
+		var indices []string
 		for _, dp := range devlist {
-			if len(dp) > 0 {
-				value := ""
-				for _, val := range dp {
-					value = value + fmt.Sprint(val.Idx) + ","
-				}
-				if len(value) > 0 {
-					(*annoinput)[MthreadsAssignedGPUIndex] = strings.TrimRight(value, ",")
-					//(*annoinput)[MthreadsAssignedNode]=
-					tmp := strconv.FormatInt(time.Now().UnixNano(), 10)
-					(*annoinput)[MthreadsPredicateTime] = tmp
-					(*annoinput)[MthreadsAssignedNode] = (*annoinput)[util.AssignedNodeAnnotations]
-				}
+			for _, val := range dp {
+				indices = append(indices, fmt.Sprint(val.Idx))
 			}
+		}
+		if len(indices) > 0 {
+			(*annoinput)[MthreadsAssignedGPUIndex] = strings.Join(indices, ",")
+			tmp := strconv.FormatInt(time.Now().UnixNano(), 10)
+			(*annoinput)[MthreadsPredicateTime] = tmp
+			(*annoinput)[MthreadsAssignedNode] = (*annoinput)[util.AssignedNodeAnnotations]
 		}
 	}
 	klog.Infoln("annoinput", (*annoinput))
@@ -408,7 +405,7 @@ func (dev *MthreadsDevices) GenerateResourceRequests(ctr *corev1.Container) (dev
 			if n < 0 {
 				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "mthreads", Reason: fmt.Sprintf("device count %d is out of range", n)}
 			}
-			memnum := 0
+			memnum := int64(0)
 			mem, ok := ctr.Resources.Limits[mthreadsResourceMem]
 			if !ok {
 				mem, ok = ctr.Resources.Requests[mthreadsResourceMem]
@@ -420,7 +417,11 @@ func (dev *MthreadsDevices) GenerateResourceRequests(ctr *corev1.Container) (dev
 						"container", ctr.Name)
 					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "mthreads", Reason: fmt.Sprintf("memory request %s is not a non-negative integer or overflows after applying the memory factor", mem.String())}
 				}
-				memnum = int(memnums) * MemoryFactor
+				if n > 1 && memnums%n != 0 {
+					klog.ErrorS(nil, "mthreads memory request does not divide evenly across the requested devices", "container", ctr.Name, "request", mem.String(), "devices", n)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "mthreads", Reason: fmt.Sprintf("memory request %d does not divide evenly across %d devices", memnums, n)}
+				}
+				memnum = (memnums / n) * int64(MemoryFactor)
 				klog.InfoS("Memory allocation calculated",
 					"container", ctr.Name,
 					"requestedMem", memnums,
@@ -472,7 +473,7 @@ func (dev *MthreadsDevices) GenerateResourceRequests(ctr *corev1.Container) (dev
 			return device.ContainerDeviceRequest{
 				Nums:             n,
 				Type:             MthreadsGPUDevice,
-				Memreq:           int64(memnum) / n,
+				Memreq:           memnum,
 				MemPercentagereq: int64(mempnum),
 				Coresreq:         corenum,
 			}, nil
