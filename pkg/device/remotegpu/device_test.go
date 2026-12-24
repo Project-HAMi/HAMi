@@ -36,6 +36,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
 func testConfig() RemoteGPUConfig {
@@ -1623,4 +1624,63 @@ func TestFit_SkipsServerOverMemoryQuota(t *testing.T) {
 	assert.Assert(t, !fit && len(allocated) == 0)
 	assert.Equal(t, common.ParseReason(reason)[common.ResourceQuotaNotFit], 2)
 	assert.Equal(t, (*qm.GetResourceQuota()[pod.Namespace])[RemoteGPUResourceMemory].Used, int64(0))
+}
+
+func mutexPod(uid string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: uid, UID: types.UID(uid),
+		Annotations: map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
+	}}
+}
+
+// A mutex pod only gets cards that no other pod uses, as on the local
+// backends, even when it asks for a memory share.
+func TestFit_MutexSkipsCardsOtherPodsUse(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000), gpu("GPU-2", 40000)})},
+		[]corev1.Pod{holderPod("uid-a", "gpu-a/GPU-1", 20000, 0)}, nil)
+	dev := InitRemoteGPUDevice(testConfig())
+	dev.pool.snapshot(context.Background())
+	devices := []*device.DeviceUsage{shareCard("gpu-a", "GPU-1", 40000, 10), shareCard("gpu-a", "GPU-2", 40000, 10)}
+
+	fit, allocated, reason := dev.Fit(devices, request(1, 5000), mutexPod("uid-b"), nil, nil)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, allocated[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-2")
+
+	fit, allocated, reason = dev.Fit(devices, request(1, 5000), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "c", UID: "uid-c"}}, nil, nil)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, allocated[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-1", "without mutex the pod still shares the used card")
+}
+
+func TestFit_MutexRefusesTheOnlyUsedCard(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})},
+		[]corev1.Pod{holderPod("uid-a", "gpu-a/GPU-1", 20000, 0)}, nil)
+	dev := InitRemoteGPUDevice(testConfig())
+	dev.pool.snapshot(context.Background())
+	devices := []*device.DeviceUsage{shareCard("gpu-a", "GPU-1", 40000, 10)}
+
+	fit, _, reason := dev.Fit(devices, request(1, 5000), mutexPod("uid-b"), nil, nil)
+	assert.Equal(t, fit, false)
+	assert.Equal(t, common.ParseReason(reason)[common.ExclusiveDeviceAllocateConflict], 1, reason)
+}
+
+// The pod's own earlier containers are not other users: on a server with one
+// card, a later container of a mutex pod stays on the card its pod holds.
+func TestFit_MutexPodSharesItsOwnCard(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	dev := InitRemoteGPUDevice(testConfig())
+	dev.pool.snapshot(context.Background())
+	devices := []*device.DeviceUsage{shareCard("gpu-a", "GPU-1", 40000, 10)}
+	pod := mutexPod("uid-b")
+	pod.Spec.Containers = []corev1.Container{requestingContainer("first", 1, 5000), requestingContainer("second", 1, 5000)}
+
+	fit, first, reason := dev.Fit(devices, request(1, 5000), pod, nil, nil)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, first[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-1")
+	devices[0].Used = 1
+	devices[0].Usedmem = 5000
+	allocated := &device.PodDevices{RemoteGPUCommonWord: device.PodSingleDevice{first[RemoteGPUCommonWord]}}
+
+	fit, second, reason := dev.Fit(devices, request(1, 5000), pod, nil, allocated)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, second[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-1")
 }

@@ -732,6 +732,8 @@ type cardState struct {
 	// pod hold, which the request may share without limit on users.
 	others cardUsage
 	own    share
+	// mutex is set when the pod runs under the mutex GPU scheduler policy.
+	mutex bool
 }
 
 func (c cardState) usedMem() int64 {
@@ -749,6 +751,8 @@ func (c cardState) check(request device.ContainerDeviceRequest) (reason string, 
 	case !c.d.Health:
 		return common.CardNotHealth, false
 	case c.others.foreign:
+		return common.ExclusiveDeviceAllocateConflict, true
+	case c.mutex && c.others.users > 0:
 		return common.ExclusiveDeviceAllocateConflict, true
 	case request.Memreq > 0 && c.d.Totalmem < request.Memreq:
 		return common.CardInsufficientMemory, false
@@ -839,6 +843,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 		picked []int // the cards this container gets
 		usable int   // cards that could serve it
 	}
+	isMutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 	candidates := make([]candidate, 0, len(servers))
 	for _, server := range servers {
 		if !whole[server] {
@@ -855,7 +860,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 			cur.Index, cur.Count, cur.Totalmem, cur.Totalcore = lc.Index, lc.Count, lc.Devmem, lc.Devcore
 			cur.Health = d.Health && lc.Health
 			d = &cur
-			st := cardState{d: d, others: holders[d.ID], own: own[d.ID]}
+			st := cardState{d: d, others: holders[d.ID], own: own[d.ID], mutex: isMutex}
 			// The node's usage view covers pods on this client node, which the
 			// pool counts too, plus this pod's earlier containers. Taking the
 			// larger of the two views never counts a pod twice.

@@ -173,11 +173,9 @@ func apiListPods(ctx context.Context) ([]corev1.Pod, error) {
 	if c == nil {
 		return nil, errNoClient
 	}
-	// ponytail: full pod list, filtered client side, served from the watch
-	// cache. Annotations are not selectable server side. Swap for the
-	// scheduler's own pod informer if this ever runs on a cluster where
-	// listing every pod every poolTTL is too expensive; pkg/device cannot
-	// reach that lister today.
+	// Full pod list, filtered client side, served from the watch cache.
+	// Annotations are not selectable server side. With setPodLister it only
+	// runs to confirm bookings that are due to expire.
 	list, err := c.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{ResourceVersion: "0"})
 	if err != nil {
 		return nil, err

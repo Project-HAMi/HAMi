@@ -1754,7 +1754,7 @@ func buildTransientNodeInfo(node *corev1.Node) (*device.NodeInfo, error) {
 		}
 	}
 	if len(nodeInfo.Devices) == 0 {
-		return nil, fmt.Errorf("node unregistered")
+		return nil, errors.New(common.GenReason(map[string]int{common.NodeUnregistered: 1}, 1))
 	}
 	return nodeInfo, nil
 }
@@ -1816,7 +1816,7 @@ func (s *Scheduler) nodesUsageFrom(nodes *[]string, task *corev1.Pod, podsInfo [
 			if !ok {
 				// The identified node does not have a gpu device, so the log here has no practical meaning,increase log priority.
 				klog.V(5).InfoS("node unregistered", "node", nodeID)
-				failedNodes[nodeID] = "node unregistered"
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.NodeUnregistered: 1}, 1)
 				continue
 			}
 			// ListNodes drops entries whose Node is nil, but GetNodes retains
@@ -1825,7 +1825,7 @@ func (s *Scheduler) nodesUsageFrom(nodes *[]string, task *corev1.Pod, podsInfo [
 			// path dereferences, so apply the same filter here.
 			if node == nil || node.Node == nil {
 				klog.V(5).InfoS("node usage not found in snapshot", "node", nodeID)
-				failedNodes[nodeID] = "node usage unavailable"
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.NodeUsageUnavailable: 1}, 1)
 				continue
 			}
 			usage := buildNodeUsage(node, task)
