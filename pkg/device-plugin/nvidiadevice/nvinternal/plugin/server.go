@@ -1772,10 +1772,12 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 					}
 				}
 				if !found {
-					response.Mounts = append(response.Mounts, &kubeletdevicepluginv1beta1.Mount{ContainerPath: "/etc/ld.so.preload",
-						HostPath: hostHookPath + "/vgpu/ld.so.preload",
-						ReadOnly: true},
-					)
+					if needsCUDAPreload(currentCtr.Env) {
+						response.Mounts = append(response.Mounts, &kubeletdevicepluginv1beta1.Mount{ContainerPath: "/etc/ld.so.preload",
+							HostPath: hostHookPath + "/vgpu/ld.so.preload",
+							ReadOnly: true},
+						)
+					}
 					response.Mounts = appendVulkanLayerMounts(response.Mounts)
 				}
 				_, err = os.Stat(fmt.Sprintf("%s/vgpu/license", hostHookPath))

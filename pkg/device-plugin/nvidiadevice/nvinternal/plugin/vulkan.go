@@ -18,7 +18,9 @@ package plugin
 
 import (
 	"os"
+	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/info"
@@ -64,4 +66,29 @@ func appendVulkanLayerMounts(mounts []*kubeletdevicepluginv1beta1.Mount) []*kube
 			ReadOnly:      true,
 		},
 	)
+}
+
+// needsCUDAPreload reports whether the container may load libcuda, judging by
+// NVIDIA_DRIVER_CAPABILITIES in the pod spec. Unset or empty means the
+// toolkit default, which includes compute. Containers that only ask for
+// graphics or other non-compute capabilities get no libcuda, so they are not
+// given libvgpu.so through ld.so.preload; the Vulkan layer loads HAMi-core on
+// its own to enforce the memory limit.
+func needsCUDAPreload(env []corev1.EnvVar) bool {
+	caps := ""
+	for _, e := range env {
+		if e.Name == "NVIDIA_DRIVER_CAPABILITIES" {
+			caps = e.Value
+		}
+	}
+	if strings.TrimSpace(caps) == "" {
+		return true
+	}
+	for _, t := range strings.Split(caps, ",") {
+		switch strings.TrimSpace(t) {
+		case "all", "compute":
+			return true
+		}
+	}
+	return false
 }

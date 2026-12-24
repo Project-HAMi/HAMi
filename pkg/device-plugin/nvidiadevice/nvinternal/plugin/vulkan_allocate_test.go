@@ -85,6 +85,15 @@ func TestAllocate_VulkanLayer(t *testing.T) {
 		require.Equal(t, "3000m", resp.Envs["CUDA_DEVICE_MEMORY_LIMIT_0"])
 	})
 
+	t.Run("graphics-only container gets the layer without preload", func(t *testing.T) {
+		resp := allocateVulkanContainer(t, []corev1.EnvVar{
+			{Name: "NVIDIA_DRIVER_CAPABILITIES", Value: "graphics,utility"},
+		})
+		require.False(t, hasLdSoPreloadMount(resp.Mounts))
+		require.True(t, hasMount(resp.Mounts, vulkanManifestContainerPath))
+		require.True(t, hasMount(resp.Mounts, hostHookPath+"/vgpu/libvgpu_vk.so"))
+		require.Equal(t, "3000m", resp.Envs["CUDA_DEVICE_MEMORY_LIMIT_0"])
+	})
 
 	t.Run("CUDA_DISABLE_CONTROL skips preload and layer", func(t *testing.T) {
 		resp := allocateVulkanContainer(t, []corev1.EnvVar{
@@ -93,4 +102,24 @@ func TestAllocate_VulkanLayer(t *testing.T) {
 		require.False(t, hasLdSoPreloadMount(resp.Mounts))
 		require.False(t, hasMount(resp.Mounts, vulkanManifestContainerPath))
 	})
+}
+
+func TestNeedsCUDAPreload(t *testing.T) {
+	cases := map[string]bool{
+		"":                         true,
+		"  ":                       true,
+		"all":                      true,
+		"compute":                  true,
+		"utility, compute":         true,
+		"compute,utility,graphics": true,
+		"graphics":                 false,
+		"graphics,utility":         false,
+		"utility,graphics,display": false,
+		"video":                    false,
+	}
+	for caps, want := range cases {
+		env := []corev1.EnvVar{{Name: "NVIDIA_DRIVER_CAPABILITIES", Value: caps}}
+		require.Equal(t, want, needsCUDAPreload(env), "capabilities %q", caps)
+	}
+	require.True(t, needsCUDAPreload(nil), "unset capabilities")
 }
