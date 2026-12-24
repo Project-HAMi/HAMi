@@ -164,8 +164,6 @@ func InitDevicesWithConfig(config *Config) error {
 
 	klog.Info("Initializing devices with configuration")
 
-	device.DevicesMap = make(map[string]device.Devices)
-	device.DevicesToHandle = []string{}
 	var initErrors []error
 	registerDevice := func(dev device.Devices) bool {
 		commonWord := dev.CommonWord()
@@ -326,6 +324,37 @@ func InitDevicesWithConfig(config *Config) error {
 			return remotegpu.InitRemoteGPUDevice(remoteGPUConfig), nil
 		}, config.RemoteGPUConfig},
 	}
+
+	// Check configured identifiers before any initializer changes global mappings.
+	seen := make(map[string]struct{}, len(deviceInitializers))
+	checkWord := func(word string) error {
+		if _, exists := seen[word]; exists {
+			return fmt.Errorf("duplicate device commonWord %q", word)
+		}
+		seen[word] = struct{}{}
+		return nil
+	}
+	for _, initializer := range deviceInitializers {
+		if err := checkWord(initializer.commonWord); err != nil {
+			return err
+		}
+	}
+	if ascend.Enabled() {
+		for _, cfg := range config.VNPUs.Configs {
+			if err := checkWord(cfg.CommonWord); err != nil {
+				return err
+			}
+		}
+	}
+	if iluvatar.Enabled() {
+		for _, cfg := range config.IluvatarConfig {
+			if err := checkWord(cfg.CommonWord); err != nil {
+				return err
+			}
+		}
+	}
+	device.DevicesMap = make(map[string]device.Devices)
+	device.DevicesToHandle = []string{}
 
 	// Initialize all devices using the wrapped functions
 	for _, initializer := range deviceInitializers {

@@ -1,3 +1,51 @@
+{{- /* Validate the same device definitions and enable flags the scheduler receives. */ -}}
+{{- $deviceConfig := dict "vnpus" (dict "configs" .Values.devices.ascend.configs) "iluvatars" .Values.devices.iluvatar.configs -}}
+{{- if and (index .Values "device-config") (index .Values "device-config" "content") -}}
+  {{- $deviceConfig = (index .Values "device-config" "content") | fromYaml -}}
+{{- else if .Files.Glob "files/device-config.yaml" -}}
+  {{- $deviceConfig = .Files.Get "files/device-config.yaml" | fromYaml -}}
+{{- end -}}
+{{- if hasKey $deviceConfig "Error" -}}
+  {{- fail (printf "invalid device-config.yaml: %s" $deviceConfig.Error) -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range (list "NVIDIA" "MLU" "HCU" "GCU" "Enflame" "Mthreads" "Metax-GPU" "Metax-SGPU" "kunlun" "XPU" "AWSNeuron" "AMD" "Vastai" "Biren" "Tecorigin" "GoogleTPU" "RemoteGPU") -}}
+  {{- $_ := set $seen . true -}}
+{{- end -}}
+{{- $enabled := dict "ascend" .Values.devices.ascend.enabled "iluvatar" .Values.devices.iluvatar.enabled -}}
+{{- $endFlags := false -}}
+{{- range .Values.scheduler.extender.extraArgs -}}
+  {{- if eq . "--" -}}
+    {{- $endFlags = true -}}
+  {{- else if and (not $endFlags) (regexMatch "^--enable-(ascend|iluvatar)(=.*)?$" .) -}}
+    {{- $parts := splitn "=" 2 . -}}
+    {{- $vendor := regexReplaceAll "^--enable-" $parts._0 "" -}}
+    {{- $value := true -}}
+    {{- if contains "=" . -}}
+      {{- $raw := $parts._1 -}}
+      {{- if has $raw (list "0" "f" "F" "false" "FALSE" "False") -}}
+        {{- $value = false -}}
+      {{- else if not (has $raw (list "1" "t" "T" "true" "TRUE" "True")) -}}
+        {{- fail (printf "invalid boolean flag %q" .) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $enabled $vendor $value -}}
+  {{- end -}}
+{{- end -}}
+{{- $configured := list -}}
+{{- if $enabled.ascend -}}
+  {{- $configured = concat $configured ((default dict $deviceConfig.vnpus).configs | default list) -}}
+{{- end -}}
+{{- if $enabled.iluvatar -}}
+  {{- $configured = concat $configured ($deviceConfig.iluvatars | default list) -}}
+{{- end -}}
+{{- range $configured -}}
+  {{- $word := .commonWord | default "" -}}
+  {{- if hasKey $seen $word -}}
+    {{- fail (printf "duplicate device commonWord %q" $word) -}}
+  {{- end -}}
+  {{- $_ := set $seen $word true -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
