@@ -74,6 +74,11 @@ func TestGangNamespaceSelectorAntiAffinity(t *testing.T) {
 			}
 			first := c.pod("first", "train", 2, 1, 50, affinity)
 			c.pod("second", "train", 2, 1, 50, affinity)
+			if tc.unsynced {
+				_, msg := c.result(first)
+				require.Contains(t, msg, "waiting for namespace cache")
+				return
+			}
 			got := len(c.filter(first)) > 0
 			if got != tc.wantFit {
 				t.Fatalf("gang fit = %t, want %t", got, tc.wantFit)
@@ -100,4 +105,55 @@ func TestStartTopologyNamespaceInformer(t *testing.T) {
 	ns, err := s.namespaceLister.Get("team")
 	require.NoError(t, err)
 	require.Equal(t, "ml", ns.Labels["team"])
+}
+
+func TestGangClaimRestorationWaitsForNamespaceCache(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", Labels: map[string]string{"team": "other"}}}
+	factory := informers.NewSharedInformerFactory(c.api, 0)
+	require.NoError(t, factory.Core().V1().Namespaces().Informer().GetIndexer().Add(ns))
+	c.s.namespaceLister = factory.Core().V1().Namespaces().Lister()
+	synced := true
+	c.s.namespaceSynced = func() bool { return synced }
+	affinity := func(p *corev1.Pod) {
+		p.Labels = map[string]string{"job": "a"}
+		p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				TopologyKey:       corev1.LabelHostname,
+				LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"job": "a"}},
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "ml"}},
+			}},
+		}}
+	}
+	a := []*corev1.Pod{c.pod("a-0", "a", 3, 1, 100, affinity), c.pod("a-1", "a", 3, 1, 100, affinity), c.pod("a-2", "a", 3, 1, 100, affinity)}
+	b := c.gang("b", 2, 1, 100)
+	c.place(a[0])
+	view := c.s.topology.Load()
+	c.s.onStoppedLeading()
+	c.s.topologyDomainLease.Clear()
+	c.s.topology.Store(view)
+	c.s.synced.Store(true)
+	synced = false
+	c.s.allocLock.Lock()
+	c.s.restoreTopologyGangClaims()
+	c.s.allocLock.Unlock()
+	require.False(t, c.s.topologyClaimsRestored.Load())
+	_, msg := c.result(b[0])
+	require.NotEmpty(t, msg, "competing gang must retry while claims cannot be restored")
+	require.False(t, c.s.topologyClaimsRestored.Load())
+	synced = true
+	assertNode, msg := c.result(b[0])
+	require.Empty(t, msg)
+	require.Empty(t, assertNode, "restored gang must protect its domain")
+	require.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
+	c.place(a[1])
+	c.place(a[2])
+}
+
+func TestGangInvalidNamespaceSelectorFailsClosed(t *testing.T) {
+	s := &Scheduler{}
+	term := corev1.PodAffinityTerm{NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "team", Operator: "invalid"}}}}
+	require.True(t, s.topologyGangAntiAffinityTermApplies(term, "default", "default"))
+	term.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"team": "ml"}}
+	require.True(t, s.topologyGangAntiAffinityTermApplies(term, "default", "default"), "missing namespace cache must fail closed")
 }
