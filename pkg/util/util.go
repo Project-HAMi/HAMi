@@ -190,6 +190,9 @@ func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) e
 
 // PatchNodeStatusCapacityWithContext patches capacity and allocatable resources using ctx.
 func PatchNodeStatusCapacityWithContext(ctx context.Context, node *corev1.Node, resources corev1.ResourceList) error {
+	if node == nil {
+		return fmt.Errorf("node is nil")
+	}
 	if len(resources) == 0 {
 		return nil
 	}
