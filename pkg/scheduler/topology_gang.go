@@ -661,7 +661,13 @@ func topologyGangNativeFits(node *corev1.Node, used corev1.ResourceList, podCoun
 	req := topologyGangPodRequests(pod)
 	for name, want := range req {
 		alloc, ok := node.Status.Allocatable[name]
-		if !ok || want.IsZero() {
+		if want.IsZero() {
+			continue
+		}
+		if !ok {
+			if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) {
+				return false
+			}
 			continue
 		}
 		have := used[name]
