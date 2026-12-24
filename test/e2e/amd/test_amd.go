@@ -206,21 +206,22 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 
 	ginkgo.It("slices memory and cores", func() {
 		skipWithoutPlugin(mock)
-		// The second allocation fits the limit alone but not next to the first.
+		// The second allocation fits the limit alone but not next to the first,
+		// and both together still fit the memory of a small GPU.
 		create(newCmdPod("amd-slice", gpus(corev1.ResourceList{
-			"amd.com/gpumem":   resource.MustParse("2048"),
+			"amd.com/gpumem":   resource.MustParse("1024"),
 			"amd.com/gpucores": resource.MustParse("25"),
-		}), nil, printEnv+hipProbeCmd(1024, 1536)))
+		}), nil, printEnv+hipProbeCmd(512, 768)))
 		waitFor("amd-slice", corev1.PodSucceeded)
 		out := logs("amd-slice")
 		gomega.Expect(out).To(gomega.ContainSubstring("HSA_CU_MASK="))
 		// older plugin builds name the variable without the device index
-		gomega.Expect(out).To(gomega.MatchRegexp(`HIP_DEVICE_MEMORY_LIMIT(_0)?=2048m`))
+		gomega.Expect(out).To(gomega.MatchRegexp(`HIP_DEVICE_MEMORY_LIMIT(_0)?=1024m`))
 		gomega.Expect(out).To(gomega.ContainSubstring("LD_AUDIT="))
 
 		probe, err := parseHipProbe(out)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(probe.Total).To(gomega.BeEquivalentTo(2048 << 20))
+		gomega.Expect(probe.Total).To(gomega.BeEquivalentTo(1024 << 20))
 		gomega.Expect(probe.Hold).To(gomega.Equal(hipSuccess), "an allocation below the limit must succeed")
 		gomega.Expect(probe.More).To(gomega.Equal(hipErrorOutOfMemory), "an allocation past the limit must be refused")
 		gomega.Expect(probe.Kernel).To(gomega.Equal(1), "the kernel must run on the GPU")
@@ -511,7 +512,7 @@ func cuMaskOverlap(a, b map[int]struct{}) int {
 	return n
 }
 
-var memoryScalingFlag = regexp.MustCompile(`-device_memory_scaling[= ]([0-9.]+)`)
+var memoryScalingFlag = regexp.MustCompile(`-device_memory_scaling[= ](\S+)`)
 
 // memoryScaling returns the factor amd-device-plugin multiplies the registered
 // memory with, read from the arguments of its pod among the pods of the node.

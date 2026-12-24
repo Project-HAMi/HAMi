@@ -84,7 +84,9 @@ func TestMemoryScaling(t *testing.T) {
 		{nil, 1},
 		{[]corev1.Pod{pod("-split_count=10")}, 1},
 		{[]corev1.Pod{pod("sleep"), pod("-split_count=10", "-device_memory_scaling=1.5")}, 1.5},
-		{[]corev1.Pod{pod("--device_memory_scaling", "2")}, 2},
+		{[]corev1.Pod{pod("--device_memory_scaling", "2", "-v=4")}, 2},
+		{[]corev1.Pod{pod("-device_memory_scaling=1e1")}, 10},
+		{[]corev1.Pod{pod("-device_memory_scaling=x")}, 1},
 	} {
 		if got := memoryScaling(tt.pods); got != tt.want {
 			t.Fatalf("scaling = %v, want %v", got, tt.want)
