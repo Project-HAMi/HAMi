@@ -72,3 +72,30 @@ done
 # whatever runtime directory the chart passes in.
 printf '%s/libvgpu.so\n' "$DEST_DIR" > "$DEST_DIR/ld.so.preload"
 echo "Updated: $DEST_DIR/ld.so.preload -> $DEST_DIR/libvgpu.so"
+
+# The Vulkan implicit-layer manifest is generated for the same reason: its
+# library_path must point at the runtime directory. The device plugin mounts
+# the library at $DEST_DIR/libvgpu_vk.so inside the container, and the layer
+# only loads when the container sets HAMI_VULKAN_ENABLE=1.
+VULKAN_MANIFEST="$DEST_DIR/vulkan/implicit_layer.d/hami.json"
+if ls "$SOURCE_DIR"/libvgpu_vk.so* >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$VULKAN_MANIFEST")"
+    cat > "$VULKAN_MANIFEST" <<EOF
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_HAMI_vgpu",
+    "type": "INSTANCE",
+    "library_path": "$DEST_DIR/libvgpu_vk.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "HAMi Vulkan vGPU limiter",
+    "enable_environment": { "HAMI_VULKAN_ENABLE": "1" },
+    "disable_environment": { "HAMI_VULKAN_DISABLE": "1" }
+  }
+}
+EOF
+    echo "Updated: $VULKAN_MANIFEST -> $DEST_DIR/libvgpu_vk.so"
+else
+    rm -f "$VULKAN_MANIFEST"
+fi
