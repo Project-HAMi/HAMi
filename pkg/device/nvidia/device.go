@@ -1134,14 +1134,24 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			reason[common.CardMPSV3Incompatible]++
 			continue
 		}
-		if dev.Count <= dev.Used {
+		var queuedCount, queuedMem, queuedCores int64
+		if dev.Mode == MigMode {
+			for _, existing := range tmpDevs[k.Type] {
+				if existing.UUID == dev.ID {
+					queuedCount++
+					queuedMem += existing.Usedmem
+					queuedCores += existing.Usedcores
+				}
+			}
+		}
+		if dev.Count <= dev.Used+queuedCount {
 			reason[common.CardTimeSlicingExhausted]++
-			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used)
+			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used+queuedCount)
 			continue
 		}
-		if isMutex && dev.Used > 0 {
+		if isMutex && (dev.Used > 0 || queuedCount > 0) {
 			reason[common.ExclusiveDeviceAllocateConflict]++
-			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
+			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used+queuedCount)
 			continue
 		}
 		selected := tmpDevs[k.Type]
@@ -1211,28 +1221,28 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", coresreq)
 			continue
 		}
-		if dev.Totalmem-dev.Usedmem < memreq {
+		if dev.Totalmem-(dev.Usedmem+queuedMem) < usedmem {
 			reason[common.CardInsufficientMemory]++
-			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
+			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem+queuedMem, "request memory", usedmem)
 			continue
 		}
-		insufficientCore := dev.Totalcore-dev.Usedcores < coresreq
+		insufficientCore := dev.Totalcore-(dev.Usedcores+queuedCores) < usedcores
 		if fits, static := mpsV3StaticSMsFit(pod, dev, allocated); static {
 			insufficientCore = !fits
 		}
 		if insufficientCore {
 			reason[common.CardInsufficientCore]++
-			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coresreq)
+			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores+queuedCores, "request cores", usedcores)
 			continue
 		}
 		// Coresreq=100 indicates it want this card exclusively
-		if dev.Totalcore == 100 && coresreq == 100 && dev.Used > 0 {
+		if dev.Totalcore == 100 && usedcores == 100 && (dev.Used > 0 || queuedCount > 0) {
 			reason[common.ExclusiveDeviceAllocateConflict]++
-			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
+			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used+queuedCount)
 			continue
 		}
 		// You can't allocate core=0 job to an already full GPU
-		if dev.Totalcore != 0 && dev.Usedcores == dev.Totalcore && coresreq == 0 {
+		if dev.Totalcore != 0 && dev.Usedcores+queuedCores == dev.Totalcore && usedcores == 0 {
 			reason[common.CardComputeUnitsExhausted]++
 			klog.V(5).InfoS(common.CardComputeUnitsExhausted, "pod", klog.KObj(pod), "device", dev.ID, "device index", i)
 			continue
@@ -1351,7 +1361,8 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			}
 			if originReq == 1 {
 				if len(tmpDevs[k.Type]) >= 1 {
-					lowestDevices := computeWorstSingleCard(nodeInfo, request, tmpDevs)
+					candidates := map[string]device.ContainerDevices{k.Type: distinctCardCandidates(tmpDevs[k.Type])}
+					lowestDevices := computeWorstSingleCard(nodeInfo, request, candidates)
 					if !fitQuotaForDevices(pod, lowestDevices, allocated, k.Type) {
 						reason[common.ResourceQuotaNotFit]++
 						return false, tmpDevs, common.GenReason(reason, len(devices))

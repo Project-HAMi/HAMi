@@ -4486,3 +4486,66 @@ func TestFit_TopologyWithNumaBindingMIGSameCardFallback(t *testing.T) {
 	assert.Equal(t, result[NvidiaGPUDevice][0].UUID, "dev-0")
 	assert.Equal(t, result[NvidiaGPUDevice][1].UUID, "dev-0")
 }
+
+func TestFit_MigRespectsCountAndCumulativeCapacity(t *testing.T) {
+	nv := migTopologyDevice()
+
+	t.Run("respects device Count across same-card MIG retries", func(t *testing.T) {
+		devices := migTopologyDevices("dev-0")
+		devices[0].Count = 2 // 7 placements exist, but only 2 slices are permitted.
+
+		req := device.ContainerDeviceRequest{Nums: 3, Memreq: 10240, Coresreq: 10, Type: NvidiaGPUDevice}
+		fit, _, reason := nv.Fit(devices, req, &corev1.Pod{}, migTopologyNodeInfo("dev-0"), &device.PodDevices{})
+		assert.Equal(t, fit, false)
+		assert.Assert(t, strings.Contains(reason, common.CardTimeSlicingExhausted), "got reason %q", reason)
+	})
+
+	t.Run("checks cumulative profile memory and cores on same-card MIG retries", func(t *testing.T) {
+		devices := migTopologyDevices("dev-0")
+		// 2 slices of 1g.10gb need 20480 MiB and 28 cores; cap Totalmem below 2*10240.
+		devices[0].Totalmem = 15000
+
+		req := device.ContainerDeviceRequest{Nums: 2, Memreq: 5000, Coresreq: 10, Type: NvidiaGPUDevice}
+		fit, _, reason := nv.Fit(devices, req, &corev1.Pod{}, migTopologyNodeInfo("dev-0"), &device.PodDevices{})
+		assert.Equal(t, fit, false)
+		assert.Assert(t, strings.Contains(reason, common.CardInsufficientMemory), "got reason %q", reason)
+
+		devices = migTopologyDevices("dev-0")
+		// 2 slices of 1g.10gb need 28 cores; cap Totalcore below 28.
+		devices[0].Totalcore = 20
+
+		fit, _, reason = nv.Fit(devices, req, &corev1.Pod{}, migTopologyNodeInfo("dev-0"), &device.PodDevices{})
+		assert.Equal(t, fit, false)
+		assert.Assert(t, strings.Contains(reason, common.CardInsufficientCore), "got reason %q", reason)
+	})
+}
+
+func TestFit_TopologyWithNumaBindingMigSingleCardDeduplicates(t *testing.T) {
+	nv := migTopologyDevice()
+	devices := migTopologyDevices("dev-0", "dev-1", "dev-2")
+	// dev-0 has 7 free slots while dev-1 and dev-2 have 1 free slot each.
+	// True pair totals: dev-0=160, dev-1=100, dev-2=100 (worst is dev-1 or dev-2).
+	// Without deduplication, dev-1 and dev-2 would sum dev-0 seven times (580),
+	// wrongly making dev-0 (160) look like the worst-connected card.
+	devices[1].Count = 1
+	devices[2].Count = 1
+	nodeInfo := &device.NodeInfo{
+		Devices: map[string][]device.DeviceInfo{
+			NvidiaGPUDevice: {
+				{ID: "dev-0", DevicePairScore: device.DevicePairScore{Scores: map[string]int{"dev-1": 80, "dev-2": 80}}},
+				{ID: "dev-1", DevicePairScore: device.DevicePairScore{Scores: map[string]int{"dev-0": 80, "dev-2": 20}}},
+				{ID: "dev-2", DevicePairScore: device.DevicePairScore{Scores: map[string]int{"dev-0": 80, "dev-1": 20}}},
+			},
+		},
+	}
+
+	req := device.ContainerDeviceRequest{Nums: 1, Memreq: 10240, Coresreq: 10, Type: NvidiaGPUDevice}
+	pod := migTopologyPod()
+	pod.Annotations[NumaBind] = "true"
+
+	fit, result, msg := nv.Fit(devices, req, pod, nodeInfo, &device.PodDevices{})
+	assert.Equal(t, fit, true, msg)
+	assert.Equal(t, len(result[NvidiaGPUDevice]), 1)
+	assert.Assert(t, result[NvidiaGPUDevice][0].UUID != "dev-0",
+		"expected least-connected card (dev-1 or dev-2), got %s", result[NvidiaGPUDevice][0].UUID)
+}
