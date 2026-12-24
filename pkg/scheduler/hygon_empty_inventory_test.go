@@ -37,6 +37,7 @@ func TestRegisterHygonEmptyInventoryRemovesCachedDevices(t *testing.T) {
 	oldDevices, oldClient, oldCount := device.DevicesMap, client.KubeClient, hygon.HygonResourceCount
 	t.Cleanup(func() {
 		device.DevicesMap, client.KubeClient, hygon.HygonResourceCount = oldDevices, oldClient, oldCount
+		device.ForgetRegisteredDevices(hygon.HygonHCUDevice, "hygon-node")
 	})
 	t.Setenv("POD_NAMESPACE", "")
 	device.DevicesMap = map[string]device.Devices{hygon.HygonHCUDevice: &hygon.HCUDevices{}}
