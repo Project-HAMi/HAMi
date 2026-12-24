@@ -109,26 +109,113 @@ func (r *gpuReservation) expired() bool {
 	return time.Since(r.CreationTimestamp.Time) >= time.Duration(r.Spec.TTLSeconds)*time.Second
 }
 
-// entry returns a pod cache entry that holds the devices of the reservation,
-// less what the pods it takes over still use of them.
-func (r *gpuReservation) entry(podsInfo []*device.PodInfo) *device.PodInfo {
-	var held device.ContainerDevices
-	for _, d := range r.Spec.Devices {
-		memory, cores := d.MemoryMiB, d.Cores
-		for _, pi := range podsInfo {
-			if pi.NodeID != r.Spec.NodeName || !slices.Contains(r.Spec.TakesOver, pi.UID) {
-				continue
-			}
-			for _, ctr := range pi.Devices[nvidia.NvidiaGPUDevice] {
-				for _, used := range ctr {
-					if used.UUID == d.UUID {
-						memory, cores = memory-used.Usedmem, cores-used.Usedcores
-					}
+type takeoverKey struct {
+	node string
+	pod  k8stypes.UID
+	gpu  string
+}
+
+// A vertex represents either a running pod's unused share or a reservation.
+// Forward edges allow a reservation to use a pod. Reverse edges record how
+// much of that pod's share the reservation could move to another source.
+type takeoverVertex struct {
+	free  int64
+	edges map[*takeoverVertex]int64
+}
+
+// uncovered matches the new demand without reducing any earlier reservation's
+// credit. Each shortest augmenting path moves a whole bottleneck amount, not
+// one MiB or core at a time. The graph lasts for one accounting pass.
+func uncovered(demand int64, sources []*takeoverVertex) int64 {
+	if demand == 0 || len(sources) == 0 {
+		return demand
+	}
+	// A single uncontested source needs no matching graph.
+	if len(sources) == 1 && len(sources[0].edges) == 0 {
+		amount := min(demand, sources[0].free)
+		sources[0].free -= amount
+		return demand - amount
+	}
+	claim := &takeoverVertex{edges: make(map[*takeoverVertex]int64, len(sources))}
+	for _, src := range sources {
+		claim.edges[src] = demand
+	}
+	for demand > 0 {
+		parent := map[*takeoverVertex]*takeoverVertex{claim: nil}
+		queue := []*takeoverVertex{claim}
+		for len(queue) > 0 && queue[0].free == 0 {
+			v := queue[0]
+			queue = queue[1:]
+			for next, capacity := range v.edges {
+				if _, seen := parent[next]; capacity > 0 && !seen {
+					parent[next] = v
+					queue = append(queue, next)
 				}
 			}
 		}
+		if len(queue) == 0 {
+			break
+		}
+		end := queue[0]
+		amount := min(demand, end.free)
+		for v := end; v != claim; v = parent[v] {
+			amount = min(amount, parent[v].edges[v])
+		}
+		for v := end; v != claim; v = parent[v] {
+			u := parent[v]
+			u.edges[v] -= amount
+			if v.edges == nil {
+				v.edges = make(map[*takeoverVertex]int64)
+			}
+			v.edges[u] += amount
+		}
+		end.free -= amount
+		demand -= amount
+	}
+	return demand
+}
+
+type takeoverShare struct {
+	memory, cores takeoverVertex
+}
+
+type takeoverShares map[takeoverKey]*takeoverShare
+
+func remainingShares(podsInfo []*device.PodInfo, gone map[k8stypes.UID]struct{}) takeoverShares {
+	shares := make(takeoverShares)
+	for _, pi := range podsInfo {
+		if _, removed := gone[pi.UID]; removed {
+			continue
+		}
+		for _, ctr := range pi.Devices[nvidia.NvidiaGPUDevice] {
+			for _, used := range ctr {
+				key := takeoverKey{pi.NodeID, pi.UID, used.UUID}
+				if shares[key] == nil {
+					shares[key] = &takeoverShare{}
+				}
+				shares[key].memory.free += used.Usedmem
+				shares[key].cores.free += used.Usedcores
+			}
+		}
+	}
+	return shares
+}
+
+// Each reservation holds its own slot. Memory and cores can transfer
+// independently, but only on the same node and GPU.
+func (r *gpuReservation) entry(shares takeoverShares) *device.PodInfo {
+	var held device.ContainerDevices
+	for _, d := range r.Spec.Devices {
+		var memory, cores []*takeoverVertex
+		for _, uid := range r.Spec.TakesOver {
+			if share := shares[takeoverKey{r.Spec.NodeName, uid, d.UUID}]; share != nil {
+				memory = append(memory, &share.memory)
+				cores = append(cores, &share.cores)
+			}
+		}
 		held = append(held, device.ContainerDevice{
-			UUID: d.UUID, Type: nvidia.NvidiaGPUDevice, Usedmem: max(memory, 0), Usedcores: max(cores, 0),
+			UUID: d.UUID, Type: nvidia.NvidiaGPUDevice,
+			Usedmem: uncovered(d.MemoryMiB, memory), Usedcores: uncovered(d.Cores, cores),
 		})
 	}
 	devices := device.PodDevices{nvidia.NvidiaGPUDevice: {held}}
@@ -221,9 +308,9 @@ func (s *Scheduler) reservedFrom(task *corev1.Pod, gone map[k8stypes.UID]struct{
 		return nil
 	}
 	var held []*device.PodInfo
-	staying := without(s.podManager.ListPodsInfo(), gone)
+	shares := remainingShares(s.podManager.ListPodsInfo(), gone)
 	for _, r := range reservations {
-		held = append(held, r.entry(staying))
+		held = append(held, r.entry(shares))
 	}
 	return held
 }
@@ -248,13 +335,6 @@ func (r *gpuReservation) covers(pod *corev1.Pod, node string, devices device.Pod
 		}
 	}
 	return true
-}
-
-func without(podsInfo []*device.PodInfo, gone map[k8stypes.UID]struct{}) []*device.PodInfo {
-	return slices.DeleteFunc(slices.Clone(podsInfo), func(pi *device.PodInfo) bool {
-		_, ok := gone[pi.UID]
-		return ok
-	})
 }
 
 // syncReservations writes the phase of every reservation that changed. Only
@@ -337,12 +417,12 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 		gone[uid] = struct{}{}
 	}
 	// Another reservation may take over the same pods, their share is there once.
-	staying := without(podsInfo, gone)
+	shares := remainingShares(podsInfo, gone)
 	all := s.podManager.ListPodsInfo()
 	beside := []*gpuReservation{r}
 	for _, other := range counted {
 		if !other.consumed(all) {
-			entries = append(entries, other.entry(staying))
+			entries = append(entries, other.entry(shares))
 			beside = append(beside, other)
 		}
 	}

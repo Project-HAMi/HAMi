@@ -23,6 +23,7 @@ import (
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -194,6 +195,93 @@ func Test_syncReservations_TakesAShareOverOnce(t *testing.T) {
 	assert.Equal(t, phase, reservationHeld, message)
 	phase, _ = sync("b")
 	assert.Equal(t, phase, reservationReleased)
+}
+
+func TestOverlappingTakeoverSources(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		reverseReservations, reverseSources bool
+	}{
+		{"A first, X first", false, false},
+		{"A first, Y first", false, true},
+		{"B first, X first", true, false},
+		{"B first, Y first", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := asking("other", 0, 2000)
+			other.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = resource.MustParse("40")
+			s := nominationScheduler(t, other)
+			for _, uid := range []string{"x", "y"} {
+				pi := holding(trackedOn(moveNodeX, uid, 0), 3000)
+				pi.Devices[nvidia.NvidiaGPUDevice][0][0].Usedcores = 30
+				track(t, s, pi)
+			}
+
+			a := reserving("a", "first", 3000, "x", "y")
+			b := reserving("b", "second", 3000, "x")
+			a.Spec.Devices[0].Cores = 30
+			b.Spec.Devices[0].Cores = 30
+			if tc.reverseSources {
+				a.Spec.TakesOver = []k8stypes.UID{"y", "x"}
+			}
+			first := a
+			if tc.reverseReservations {
+				first = b
+			}
+			first.CreationTimestamp = metav1.NewTime(time.Now().Add(-10 * time.Second))
+			sync := withReservations(t, s, a, b)
+			for _, name := range []string{"a", "b"} {
+				phase, message := sync(name)
+				assert.Equal(t, phase, reservationHeld, message)
+			}
+
+			// A can take Y so that B can take X, leaving 2192 MiB and 40 cores.
+			assert.Equal(t, gpuUsedWith(t, s, other), int64(6000))
+			assert.Assert(t, filterOn(t, s, other, moveNodeX))
+		})
+	}
+}
+
+func TestSharedTakeoverAccounting(t *testing.T) {
+	// Two replacements split the share of a running pod and need another
+	// 2000 MiB and 20 cores between them. Both fit on the 8192 MiB GPU.
+	setup := func(t *testing.T, extra ...*gpuReservation) (*Scheduler, *corev1.Pod, *corev1.Pod, func(string) (string, string)) {
+		t.Helper()
+		other := asking("other", 0, 2000)
+		s := nominationScheduler(t, other)
+		leaving := holding(trackedOn(moveNodeX, "leaving", 0), 5000)
+		leaving.Devices[nvidia.NvidiaGPUDevice][0][0].Usedcores = 50
+		track(t, s, leaving)
+		a := reserving("a", "first", 3000, "leaving")
+		b := reserving("b", "second", 4000, "leaving")
+		a.CreationTimestamp = metav1.NewTime(time.Now().Add(-10 * time.Second))
+		b.CreationTimestamp = a.CreationTimestamp
+		a.Spec.Devices[0].Cores = 30
+		b.Spec.Devices[0].Cores = 40
+		sync := withReservations(t, s, append([]*gpuReservation{a, b}, extra...)...)
+		for _, name := range []string{"a", "b"} {
+			phase, message := sync(name)
+			assert.Equal(t, phase, reservationHeld, message)
+		}
+		return s, leaving.Pod, other, sync
+	}
+
+	t.Run("Filter", func(t *testing.T) {
+		s, leaving, other, _ := setup(t)
+		assert.Assert(t, !filterOn(t, s, other, moveNodeX), "only 1192 MiB should be free before the handover")
+		assert.Equal(t, gpuUsedWith(t, s, other), int64(7000))
+		s.podManager.DelPod(leaving)
+		assert.Equal(t, gpuUsedWith(t, s, other), int64(7000))
+	})
+
+	t.Run("sync", func(t *testing.T) {
+		c := reserving("c", "third", 1000)
+		c.Spec.Devices[0].Cores = 31
+		_, _, _, sync := setup(t, c)
+		phase, message := sync("c")
+		assert.Equal(t, phase, reservationReleased, "only 30 cores should be free")
+		assert.Equal(t, message, "GPU "+reservedGPU+" has no room")
+	})
 }
 
 // Between Filter and Bind the owner has devices and no node.
