@@ -827,21 +827,23 @@ func (s *Scheduler) reconcileTopologyGangLease(pod *corev1.Pod) {
 	if !hard {
 		return
 	}
-	bound, reserved, _ := s.topologyGangMemberCounts(pod, group)
+	bound, reserved, pending := s.topologyGangMemberCounts(pod, group)
 	if reserved > 0 {
 		return
 	}
+	finished := s.topologyGangFinishedCount(pod, group, size, bound, pending)
 	if bound == 0 {
 		s.topologyDomainLease.Release(group)
 		s.clearTopologyGangBound(group)
 		s.clearTopologyGangLeaseAdmitted(group)
 		return
 	}
-	if bound < size {
+	if bound+finished < size {
 		// A deleted waiter or a dead member of a complete gang still leaves
 		// bound siblings. Keep the domain for the replacement instead of
-		// treating the gang as abandoned.
-		s.holdTopologyGangClaim(pod, group, size-bound)
+		// treating the gang as abandoned. A succeeded member already filled
+		// its slot, so it does not keep a replacement claim.
+		s.holdTopologyGangClaim(pod, group, size-bound-finished)
 		return
 	}
 	s.topologyDomainLease.Release(group)
@@ -952,11 +954,12 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		if pending[group] == nil {
 			_, size, _ := topologyHardGangLease(pod)
 			bound, _, _ := s.topologyGangMemberCounts(pod, group)
+			finished := s.topologyGangFinishedCount(pod, group, size, bound, 0)
 			if pod.Spec.NodeName != "" {
 				bound++
 			}
-			if bound > 0 && bound < size {
-				s.holdTopologyGangClaim(pod, group, size-bound)
+			if bound > 0 && bound+finished < size {
+				s.holdTopologyGangClaim(pod, group, size-bound-finished)
 			}
 			continue
 		}
@@ -1162,6 +1165,73 @@ func (s *Scheduler) topologyGangMemberCounts(task *corev1.Pod, group string) (bo
 		}
 	}
 	return len(boundUIDs), len(reservedUIDs), len(pendingUIDs)
+}
+
+// topologyGangFinishedCount is how many gang slots are already filled by
+// succeeded members. topologyFinishedMembers skips the task itself, so a
+// succeeded task still has to be counted when its allocation is removed.
+// The cached Pod passed from removePodAllocation can still show the phase
+// from before the success update, so the current lister object is checked
+// as well. A live sample with no other bound sibling also misses succeeded
+// members unless they share a controller or a StartTime, which lease cleanup
+// cannot require.
+func (s *Scheduler) topologyGangFinishedCount(pod *corev1.Pod, group string, size, bound, pending int) int {
+	if s == nil || pod == nil {
+		return 0
+	}
+	finished := s.topologyFinishedMembers(pod, group, size, bound, pending)
+	if s.topologyGangPodSucceeded(pod) {
+		finished++
+	} else if finished == 0 {
+		missing := size - 1 - bound - pending
+		if missing > 0 {
+			finished = s.topologyGangSucceededSiblings(pod, group)
+			if finished > missing {
+				finished = 0
+			}
+		}
+	}
+	if finished > size-bound {
+		return size - bound
+	}
+	if finished < 0 {
+		return 0
+	}
+	return finished
+}
+
+func (s *Scheduler) topologyGangPodSucceeded(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if pod.Status.Phase == corev1.PodSucceeded {
+		return true
+	}
+	if s == nil || s.podLister == nil || pod.Namespace == "" || pod.Name == "" {
+		return false
+	}
+	live, err := s.podLister.Pods(pod.Namespace).Get(pod.Name)
+	return err == nil && live != nil && live.UID == pod.UID && live.Status.Phase == corev1.PodSucceeded
+}
+
+func (s *Scheduler) topologyGangSucceededSiblings(task *corev1.Pod, group string) int {
+	if s == nil || s.podLister == nil || task == nil || group == "" {
+		return 0
+	}
+	pods, err := s.podLister.Pods(task.Namespace).List(labels.Everything())
+	if err != nil {
+		return 0
+	}
+	finished := 0
+	for _, pod := range pods {
+		if pod == nil || pod.UID == task.UID || pod.Status.Phase != corev1.PodSucceeded {
+			continue
+		}
+		if topologyGroupMember(task, pod, group) {
+			finished++
+		}
+	}
+	return finished
 }
 
 // onDelNode handles node delete events. It removes any in-memory per-node

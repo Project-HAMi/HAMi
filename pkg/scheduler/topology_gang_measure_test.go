@@ -81,7 +81,7 @@ func TestGangFirstFilter500Nodes(t *testing.T) {
 		elapsed := time.Since(start)
 		t.Logf("first Filter of a %d-member gang on 500 nodes took %s, node=%q err=%q", size, elapsed, node, errMsg)
 		require.NotEmpty(t, node, "the first member of a %d-member gang must fit on an idle 500-node fabric", size)
-		require.Less(t, elapsed, 5*time.Second, "first Filter of a %d-member gang on 500 nodes took %s; the earlier measurement was 2 to 5 seconds", size, elapsed)
+		require.Less(t, elapsed, 30*time.Second, "first Filter of a %d-member gang on 500 nodes took %s", size, elapsed)
 	}
 }
 

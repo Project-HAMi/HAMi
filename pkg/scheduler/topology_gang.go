@@ -967,9 +967,17 @@ func (s *Scheduler) applyTopologyGangHold(task *corev1.Pod, nodes *map[string]*N
 		return
 	}
 	usage := s.topologyGangHoldUsage(task, *nodes, claims)
+	liveDemand := make(map[string]topologyGangHoldDemand, len(claims))
+	for _, claim := range claims {
+		if _, ok := liveDemand[claim.gangKey]; ok {
+			continue
+		}
+		byType, known := s.topologyClaimLiveDeviceDemandByType(claim.gangKey)
+		liveDemand[claim.gangKey] = topologyGangHoldDemand{byType: byType, known: known}
+	}
 	rejected := make([]string, 0)
 	for nodeID := range *nodes {
-		if s.topologyGangHoldAllows(view.tree, usage, claims, nodeID, need) {
+		if s.topologyGangHoldAllows(view.tree, usage, claims, liveDemand, task, nodeID) {
 			continue
 		}
 		delete(*nodes, nodeID)
@@ -1024,21 +1032,48 @@ func (s *Scheduler) topologyGangHoldUsage(task *corev1.Pod, candidates map[strin
 	return usage
 }
 
-func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string]*NodeUsage, claims []topologyForeignClaim, nodeID string, need int) bool {
+type topologyGangHoldDemand struct {
+	byType map[string]int
+	known  bool
+}
+
+func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string]*NodeUsage, claims []topologyForeignClaim, liveDemand map[string]topologyGangHoldDemand, task *corev1.Pod, nodeID string) bool {
+	consumed := topologyGangHoldConsumed(usage[nodeID], task)
 	for _, claim := range claims {
 		if !topologyClaimCoversNode(tree, claim, nodeID) {
 			continue
 		}
+		freeByType := map[string]int{}
 		free := 0
 		for _, domainNode := range topologyClaimNodes(tree, claim) {
-			free += topologyGangFreeExclusiveDevices(usage[domainNode])
+			for typ, count := range topologyGangFreeExclusiveByType(usage[domainNode]) {
+				freeByType[typ] += count
+				free += count
+			}
 		}
+		remainingByType := map[string]int{}
 		remaining := claim.remaining
-		if live, known := s.topologyClaimLiveDeviceDemand(claim.gangKey); known {
-			remaining = live
+		if live, ok := liveDemand[claim.gangKey]; ok && live.known {
+			remainingByType = live.byType
+			remaining = 0
+			for _, count := range remainingByType {
+				remaining += count
+			}
 		}
-		if free-need < remaining {
-			return false
+		if len(remainingByType) == 0 {
+			need := 0
+			for _, count := range consumed {
+				need += count
+			}
+			if free-need < remaining {
+				return false
+			}
+			continue
+		}
+		for typ, need := range remainingByType {
+			if freeByType[typ]-consumed[typ] < need {
+				return false
+			}
 		}
 	}
 	return true
@@ -1050,12 +1085,24 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 // false when the live gang cannot be inspected; the stored member count is
 // then kept as a conservative fallback.
 func (s *Scheduler) topologyClaimLiveDeviceDemand(group string) (int, bool) {
-	if s == nil || group == "" || s.podLister == nil {
+	byType, known := s.topologyClaimLiveDeviceDemandByType(group)
+	if !known {
 		return 0, false
+	}
+	demand := 0
+	for _, count := range byType {
+		demand += count
+	}
+	return demand, true
+}
+
+func (s *Scheduler) topologyClaimLiveDeviceDemandByType(group string) (map[string]int, bool) {
+	if s == nil || group == "" || s.podLister == nil {
+		return nil, false
 	}
 	pods, err := s.podLister.List(labels.Everything())
 	if err != nil {
-		return 0, false
+		return nil, false
 	}
 	var sample *corev1.Pod
 	for _, pod := range pods {
@@ -1068,17 +1115,24 @@ func (s *Scheduler) topologyClaimLiveDeviceDemand(group string) (int, bool) {
 		}
 	}
 	if sample == nil {
-		return 0, false
+		return nil, false
 	}
 	_, size, hard := topologyHardGangLease(sample)
 	if !hard {
-		return 0, false
+		return nil, false
 	}
 	placed := 0
 	unbound := 0
-	demand := 0
-	typical := 1
+	typical := map[string]int{}
+	pending := make([]map[string]int, 0)
 	seen := make(map[k8stypes.UID]struct{})
+	addTypical := func(demand map[string]int) {
+		for typ, count := range demand {
+			if count > typical[typ] {
+				typical[typ] = count
+			}
+		}
+	}
 	for _, pod := range pods {
 		if pod == nil || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
 			continue
@@ -1090,10 +1144,8 @@ func (s *Scheduler) topologyClaimLiveDeviceDemand(group string) (int, bool) {
 			continue
 		}
 		seen[pod.UID] = struct{}{}
-		need := topologyPodDeviceNums(pod)
-		if need > typical {
-			typical = need
-		}
+		need := topologyPodDeviceDemand(pod)
+		addTypical(need)
 		if pod.Spec.NodeName != "" {
 			placed++
 			continue
@@ -1105,7 +1157,7 @@ func (s *Scheduler) topologyClaimLiveDeviceDemand(group string) (int, bool) {
 			}
 		}
 		unbound++
-		demand += need
+		pending = append(pending, need)
 	}
 	if s.podManager != nil {
 		for _, info := range s.podManager.ListPodsInfo() {
@@ -1120,19 +1172,56 @@ func (s *Scheduler) topologyClaimLiveDeviceDemand(group string) (int, bool) {
 			}
 			seen[info.UID] = struct{}{}
 			placed++
-			if need := topologyPodDeviceNums(info.Pod); need > typical {
-				typical = need
-			}
+			addTypical(topologyPodDeviceDemand(info.Pod))
 		}
 	}
-	if placed >= size {
-		return 0, true
+	boundOthers, pendingOthers := placed, unbound
+	if sample.Spec.NodeName != "" || topologyGangPodReserved(s, sample) {
+		boundOthers--
+	} else {
+		pendingOthers--
 	}
-	missing := size - placed - unbound
-	if missing > 0 {
-		demand += missing * typical
+	finished := s.topologyGangFinishedCount(sample, group, size, boundOthers, pendingOthers)
+	slotsLeft := size - placed - finished
+	if slotsLeft <= 0 {
+		return map[string]int{}, true
+	}
+	slices.SortFunc(pending, func(a, b map[string]int) int {
+		return topologyGangDemandTotal(b) - topologyGangDemandTotal(a)
+	})
+	demand := map[string]int{}
+	take := min(len(pending), slotsLeft)
+	for _, need := range pending[:take] {
+		for typ, count := range need {
+			demand[typ] += count
+		}
+	}
+	for missing := slotsLeft - take; missing > 0; missing-- {
+		if len(typical) == 0 {
+			demand[nvidia.NvidiaGPUDevice]++
+			continue
+		}
+		for typ, count := range typical {
+			demand[typ] += count
+		}
 	}
 	return demand, true
+}
+
+func topologyGangPodReserved(s *Scheduler, pod *corev1.Pod) bool {
+	if s == nil || s.podManager == nil || pod == nil {
+		return false
+	}
+	info, reserved := s.podManager.GetPod(pod)
+	return reserved && info != nil && info.NodeID != ""
+}
+
+func topologyGangDemandTotal(demand map[string]int) int {
+	total := 0
+	for _, count := range demand {
+		total += count
+	}
+	return total
 }
 
 func topologyClaimCoversNode(tree *topology.Tree, claim topologyForeignClaim, nodeID string) bool {
@@ -1164,36 +1253,175 @@ func topologyClaimNodes(tree *topology.Tree, claim topologyForeignClaim) []strin
 }
 
 func topologyGangFreeExclusiveDevices(usage *NodeUsage) int {
-	if usage == nil {
-		return 0
-	}
 	free := 0
+	for _, count := range topologyGangFreeExclusiveByType(usage) {
+		free += count
+	}
+	return free
+}
+
+func topologyGangFreeExclusiveByType(usage *NodeUsage) map[string]int {
+	free := map[string]int{}
+	if usage == nil {
+		return free
+	}
 	for _, item := range usage.Devices.DeviceLists {
 		if item == nil || item.Device == nil || !item.Device.Health {
 			continue
 		}
 		if item.Device.Used == 0 && item.Device.Usedcores == 0 && item.Device.Usedmem == 0 {
-			free++
+			free[item.Device.Type]++
 		}
 	}
 	return free
 }
 
 func topologyPodDeviceNums(pod *corev1.Pod) int {
+	return topologyGangDemandTotal(topologyPodDeviceDemand(pod))
+}
+
+// topologyPodDeviceDemand is the concurrent device need of a Pod, by type.
+// Init containers run before the app containers, so their requests overlap
+// with later work only through sidecars.
+func topologyPodDeviceDemand(pod *corev1.Pod) map[string]int {
+	demand := map[string]int{}
 	if pod == nil {
-		return 0
+		return demand
 	}
 	reqs, err := device.Resourcereqs(pod)
 	if err != nil {
-		return 0
+		return demand
 	}
-	need := 0
-	for _, containers := range reqs {
+	initNeed := map[string]int{}
+	appNeed := map[string]int{}
+	initCount := len(pod.Spec.InitContainers)
+	for i, containers := range reqs {
+		target := appNeed
+		sidecar := false
+		if i < initCount {
+			policy := pod.Spec.InitContainers[i].RestartPolicy
+			sidecar = policy != nil && *policy == corev1.ContainerRestartPolicyAlways
+			if !sidecar {
+				target = initNeed
+			}
+		}
+		containerNeed := map[string]int{}
 		for _, req := range containers {
-			need += int(req.Nums)
+			containerNeed[req.Type] += int(req.Nums)
+		}
+		if i < initCount && !sidecar {
+			for typ, count := range containerNeed {
+				if count > target[typ] {
+					target[typ] = count
+				}
+			}
+			continue
+		}
+		for typ, count := range containerNeed {
+			target[typ] += count
 		}
 	}
-	return need
+	for typ, count := range appNeed {
+		demand[typ] = count
+	}
+	for typ, count := range initNeed {
+		if count > demand[typ] {
+			demand[typ] = count
+		}
+	}
+	return demand
+}
+
+func topologyGangHoldConsumed(usage *NodeUsage, task *corev1.Pod) map[string]int {
+	demand := topologyPodDeviceDemand(task)
+	if topologyGangCanShareUsedDevices(usage, task, demand) {
+		return map[string]int{}
+	}
+	return demand
+}
+
+// topologyGangCanShareUsedDevices reports whether task can take its devices
+// from cards that are already in use. Such an allocation does not reduce the
+// free exclusive cards a remaining gang member still needs.
+func topologyGangCanShareUsedDevices(usage *NodeUsage, task *corev1.Pod, demand map[string]int) bool {
+	if usage == nil || task == nil || len(demand) == 0 {
+		return false
+	}
+	reqs, err := device.Resourcereqs(task)
+	if err != nil {
+		return false
+	}
+	shareable := map[string]int{}
+	for _, containers := range reqs {
+		for _, req := range containers {
+			if req.Nums <= 0 {
+				continue
+			}
+			if topologyGangRequestExclusive(req) {
+				return false
+			}
+		}
+	}
+	for _, item := range usage.Devices.DeviceLists {
+		if item == nil || item.Device == nil || !item.Device.Health {
+			continue
+		}
+		if item.Device.Used == 0 && item.Device.Usedcores == 0 && item.Device.Usedmem == 0 {
+			continue
+		}
+		if !device.CheckUUID(task.GetAnnotations(), item.Device.ID, nvidia.GPUUseUUID, nvidia.GPUNoUseUUID, nvidia.NvidiaGPUDevice) {
+			continue
+		}
+		if topologyGangUsedDeviceCanShare(item.Device, reqs) {
+			shareable[item.Device.Type]++
+		}
+	}
+	for typ, need := range demand {
+		if shareable[typ] < need {
+			return false
+		}
+	}
+	return true
+}
+
+func topologyGangRequestExclusive(req device.ContainerDeviceRequest) bool {
+	if req.Coresreq >= 100 {
+		return true
+	}
+	if req.MemPercentagereq == 100 && req.Coresreq == 0 {
+		return true
+	}
+	return req.Coresreq == 0 && req.Memreq == 0 && req.MemPercentagereq == 0
+}
+
+func topologyGangUsedDeviceCanShare(dev *device.DeviceUsage, reqs device.PodDeviceRequests) bool {
+	if dev == nil {
+		return false
+	}
+	for _, containers := range reqs {
+		for _, req := range containers {
+			if req.Nums <= 0 || req.Type != "" && req.Type != dev.Type {
+				continue
+			}
+			if topologyGangRequestExclusive(req) {
+				return false
+			}
+			if req.Coresreq > 0 && dev.Totalcore-dev.Usedcores < req.Coresreq {
+				return false
+			}
+			memreq := req.Memreq
+			if req.MemPercentagereq > 0 && req.MemPercentagereq != 101 && req.Memreq == 0 {
+				memreq = dev.Totalmem * req.MemPercentagereq / 100
+			}
+			if memreq > 0 && dev.Totalmem-dev.Usedmem < memreq {
+				return false
+			}
+			if dev.Count <= dev.Used {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // topologyGangSearchNodes expands the extender candidate set with other nodes

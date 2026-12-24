@@ -532,7 +532,7 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 		return nil, false
 	}
 	prevIgnore := s.gangIgnoreUIDs
-	s.gangIgnoreUIDs = s.gangPreemptIgnoreUIDs(pod, gone)
+	s.gangIgnoreUIDs = s.gangPreemptIgnoreUIDs(pod, gone, nodeName)
 	defer func() { s.gangIgnoreUIDs = prevIgnore }()
 	scores, err := s.calcScoreWithOptions(usage, resourceReqs, pod, failedNodes, false, true)
 	if err != nil {
@@ -548,8 +548,11 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 // gangPreemptIgnoreUIDs adds Pods on other nodes that a pending sibling can
 // preempt. The first gang member can fit only when those siblings can also
 // free their nodes, and kube-scheduler asks about one node at a time. A
-// blocker stays visible when no sibling is eligible to evict it.
-func (s *Scheduler) gangPreemptIgnoreUIDs(pod *corev1.Pod, gone map[k8stypes.UID]struct{}) map[k8stypes.UID]struct{} {
+// blocker stays visible when no sibling is eligible to evict it. Occupants of
+// the candidate node stay visible unless this plan already selected them:
+// hiding a restored occupant would return a victim set that live Filter later
+// rejects.
+func (s *Scheduler) gangPreemptIgnoreUIDs(pod *corev1.Pod, gone map[k8stypes.UID]struct{}, candidateNode string) map[k8stypes.UID]struct{} {
 	out := make(map[k8stypes.UID]struct{}, len(gone))
 	for uid := range gone {
 		out[uid] = struct{}{}
@@ -566,6 +569,9 @@ func (s *Scheduler) gangPreemptIgnoreUIDs(pod *corev1.Pod, gone map[k8stypes.UID
 			continue
 		}
 		if _, already := out[info.UID]; already {
+			continue
+		}
+		if candidateNode != "" && info.NodeID == candidateNode {
 			continue
 		}
 		if s.topologyGangSiblingCanPreempt(siblings, info) {
@@ -634,6 +640,9 @@ func (s *Scheduler) topologyGangSiblingCanPreempt(siblings []*corev1.Pod, occupa
 	}
 	for _, sibling := range siblings {
 		if sibling == nil || podPriority(occupant.Pod) >= podPriority(sibling) {
+			continue
+		}
+		if sibling.Spec.PreemptionPolicy != nil && *sibling.Spec.PreemptionPolicy == corev1.PreemptNever {
 			continue
 		}
 		if topologyGangMemberMatchesNode(sibling, node) {
