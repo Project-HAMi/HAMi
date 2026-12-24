@@ -432,7 +432,12 @@ func (s *Scheduler) nominatedBeside(task *corev1.Pod, reservations []*gpuReserva
 			continue
 		}
 		live, err := s.podLister.Pods(plan.pod.Namespace).Get(plan.pod.Name)
-		if err != nil || live.UID != uid || live.Spec.NodeName != "" || util.IsPodTerminating(live) || util.IsPodInTerminatedState(live) {
+		if err != nil {
+			// The informer can be behind the live lookup of Preempt. The plan of
+			// a deleted pod holds nothing back and times out.
+			continue
+		}
+		if live.UID != uid || live.Spec.NodeName != "" || util.IsPodTerminating(live) || util.IsPodInTerminatedState(live) {
 			delete(s.preemptionPlans, uid)
 			continue
 		}

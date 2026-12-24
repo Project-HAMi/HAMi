@@ -131,6 +131,7 @@ func TestSuperpodCapacityCountsAReservedReplicaOnce(t *testing.T) {
 				pod.Labels[util.SuperpodTotalRequestLabel] = fmt.Sprint(2 * tc.gpus)
 				delete(pod.Spec.Containers[0].Resources.Limits, "hami.io/gpucores")
 			}
+			running.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}
 			s.podLister = newTestPodLister(t, running, pending)
 			var used device.ContainerDevices
 			for i := range tc.gpus {
@@ -155,7 +156,7 @@ func reservedReplicas(task string, total int) []*corev1.Pod {
 	var pods []*corev1.Pod
 	for i := range total {
 		pod := makeGPUPod(fmt.Sprintf("%s%d", task, i), "default", task, 1)
-		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(time.Second))
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(time.Hour))
 		pod.Labels[util.TaskIDLabel] = task
 		pod.Labels[util.SuperpodTotalRequestLabel] = fmt.Sprint(total)
 		delete(pod.Spec.Containers[0].Resources.Limits, "hami.io/gpucores")
@@ -197,6 +198,7 @@ func TestSuperpodCapacityKeepsAnUncoveredReplicaOutstanding(t *testing.T) {
 	use := func(pod *corev1.Pod, mem int64) {
 		s.podManager.AddPod(pod, "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: mem}}}})
 	}
+	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}
 	use(b[0], 1000)
 	use(small, 500)
 	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 500)
@@ -212,6 +214,7 @@ func TestSuperpodCapacityMatchesANamedPodBeforeASelector(t *testing.T) {
 	s := newSuperpodTestScheduler()
 	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
 	b := reservedReplicas("b", 3)
+	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "3"}
 	s.podLister = newTestPodLister(t, b...)
 	s.podManager.AddPod(b[0], "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}}})
 	b[1].Labels["reserved"], b[2].Labels["reserved"] = "yes", "yes"

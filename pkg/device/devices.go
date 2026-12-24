@@ -370,6 +370,12 @@ func GetDevices() map[string]Devices {
 }
 
 func DecodeNodeDevices(str string) ([]*DeviceInfo, error) {
+	// An empty annotation reports an empty inventory, not a malformed one.
+	// EncodeNodeDevices writes "" for a node without devices, and device
+	// plugins such as the Hygon one publish "" when the node has no cards.
+	if str == "" {
+		return nil, nil
+	}
 	if !strings.Contains(str, OneContainerMultiDeviceSplitSymbol) {
 		return nil, fmt.Errorf("node annotation missing device separator")
 	}

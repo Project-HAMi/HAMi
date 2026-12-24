@@ -741,6 +741,7 @@ func TestSuperpodRetainsInitReservation(t *testing.T) {
 			running := makeGPUPod("running", "default", "a", 1)
 			running.Labels[util.TaskIDLabel] = "a"
 			running.Labels[util.SuperpodTotalRequestLabel] = tc.total
+			running.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: tc.total}
 			running.Spec.InitContainers = running.Spec.Containers
 			running.Spec.Containers = []corev1.Container{{Name: "app", Image: "busybox"}}
 			pods := []*corev1.Pod{running}
@@ -2285,6 +2286,7 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 		anchored := makeGPUPod("anchored", "default", "task-anchored", 1)
 		anchored.Labels[util.TaskIDLabel] = "task-anchored"
 		anchored.Labels[util.SuperpodTotalRequestLabel] = "4"
+		anchored.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "4"}
 		anchored.Spec.NodeName = "n-sp1"
 		scheduling := makeGPUPod("scheduling", "default", "task-new", 1)
 		scheduling.Labels[util.TaskIDLabel] = "task-new"
