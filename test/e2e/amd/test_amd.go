@@ -23,6 +23,9 @@ import (
 	"io"
 	"maps"
 	"os"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,8 +103,7 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 		})
 	})
 
-	// newPod prints the environment the GPU shows up with and exits.
-	newPod := func(name string, limits corev1.ResourceList, annotations map[string]string) *corev1.Pod {
+	newCmdPod := func(name string, limits corev1.ResourceList, annotations map[string]string, cmd string) *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Annotations: annotations},
 			Spec: corev1.PodSpec{
@@ -111,11 +113,16 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 					Name:            "rocm",
 					Image:           envOr("AMD_E2E_IMAGE", "rocm/dev-ubuntu-24.04:7.2.4"),
 					ImagePullPolicy: corev1.PullIfNotPresent,
-					Command:         []string{"sh", "-c", "env | grep -E '^(HSA_CU_MASK|HIP_DEVICE_MEMORY_LIMIT[_0-9]*|LD_AUDIT)=' ; sleep 2"},
+					Command:         []string{"sh", "-c", cmd},
 					Resources:       corev1.ResourceRequirements{Limits: limits},
 				}},
 			},
 		}
+	}
+	const printEnv = "env | grep -E '^(HSA_CU_MASK|HIP_DEVICE_MEMORY_LIMIT[_0-9]*|LD_AUDIT)=' ; "
+	// newPod prints the environment the GPU shows up with and exits.
+	newPod := func(name string, limits corev1.ResourceList, annotations map[string]string) *corev1.Pod {
+		return newCmdPod(name, limits, annotations, printEnv+"sleep 2")
 	}
 	gpus := func(extra corev1.ResourceList) corev1.ResourceList {
 		limits := corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}
@@ -179,25 +186,45 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 
 	ginkgo.It("runs a whole-GPU pod without a CU mask or memory limit", func() {
 		skipWithoutPlugin(mock)
-		create(newPod("amd-whole", gpus(nil), nil))
+		pin := map[string]string{"amd.com/use-gpu-uuid": gpu.ID}
+		create(newCmdPod("amd-whole", gpus(nil), pin, printEnv+hipProbeCmd(0, 0)))
 		waitFor("amd-whole", corev1.PodSucceeded)
 		out := logs("amd-whole")
 		gomega.Expect(out).NotTo(gomega.ContainSubstring("HIP_DEVICE_MEMORY_LIMIT"))
 		gomega.Expect(out).NotTo(gomega.ContainSubstring("LD_AUDIT"))
+
+		probe, err := parseHipProbe(out)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		// HIP reports the physical memory, the registration the scaled one.
+		pods, err := clientSet.CoreV1().Pods("").List(context.TODO(), metav1.ListOptions{FieldSelector: "spec.nodeName=" + nodeName})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		physical := float64(int64(gpu.Devmem)<<20) / memoryScaling(pods.Items)
+		gomega.Expect(probe.Total).To(gomega.BeNumerically("~", physical, physical*0.05))
+		gomega.Expect(probe.Hold).To(gomega.Equal(hipSuccess), "a whole-GPU pod must be able to allocate most of the memory")
+		gomega.Expect(probe.Kernel).To(gomega.Equal(1), "the kernel must run on the GPU")
 	})
 
 	ginkgo.It("slices memory and cores", func() {
 		skipWithoutPlugin(mock)
-		create(newPod("amd-slice", gpus(corev1.ResourceList{
-			"amd.com/gpumem":   resource.MustParse("2048"),
+		// The second allocation fits the limit alone but not next to the first,
+		// and both together still fit the memory of a small GPU.
+		create(newCmdPod("amd-slice", gpus(corev1.ResourceList{
+			"amd.com/gpumem":   resource.MustParse("1024"),
 			"amd.com/gpucores": resource.MustParse("25"),
-		}), nil))
+		}), nil, printEnv+hipProbeCmd(512, 768)))
 		waitFor("amd-slice", corev1.PodSucceeded)
 		out := logs("amd-slice")
 		gomega.Expect(out).To(gomega.ContainSubstring("HSA_CU_MASK="))
 		// older plugin builds name the variable without the device index
-		gomega.Expect(out).To(gomega.MatchRegexp(`HIP_DEVICE_MEMORY_LIMIT(_0)?=2048m`))
+		gomega.Expect(out).To(gomega.MatchRegexp(`HIP_DEVICE_MEMORY_LIMIT(_0)?=1024m`))
 		gomega.Expect(out).To(gomega.ContainSubstring("LD_AUDIT="))
+
+		probe, err := parseHipProbe(out)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(probe.Total).To(gomega.BeEquivalentTo(1024 << 20))
+		gomega.Expect(probe.Hold).To(gomega.Equal(hipSuccess), "an allocation below the limit must succeed")
+		gomega.Expect(probe.More).To(gomega.Equal(hipErrorOutOfMemory), "an allocation past the limit must be refused")
+		gomega.Expect(probe.Kernel).To(gomega.Equal(1), "the kernel must run on the GPU")
 
 		pod, err := clientSet.CoreV1().Pods(namespace).Get(context.TODO(), "amd-slice", metav1.GetOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -209,6 +236,45 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 		create(newPod("amd-percentage", gpus(corev1.ResourceList{"amd.com/gpumem-percentage": resource.MustParse("25")}), nil))
 		waitFor("amd-percentage", corev1.PodSucceeded)
 		gomega.Expect(logs("amd-percentage")).To(gomega.MatchRegexp(fmt.Sprintf(`HIP_DEVICE_MEMORY_LIMIT(_0)?=%dm`, gpu.Devmem*25/100)))
+	})
+
+	ginkgo.It("gives two concurrent sliced pods disjoint CU masks", func() {
+		skipWithoutPlugin(mock)
+		if gpu.Count < 2 {
+			ginkgo.Skip("the GPU is not shared")
+		}
+		names := []string{"amd-disjoint-a", "amd-disjoint-b"}
+		for _, name := range names {
+			pod := newCmdPod(name, gpus(corev1.ResourceList{
+				"amd.com/gpumem":   resource.MustParse("1024"),
+				"amd.com/gpucores": resource.MustParse("25"),
+			}), map[string]string{"amd.com/use-gpu-uuid": gpu.ID}, printEnv+hipProbeCmd(256, 0)+" && exec sleep 600")
+			pod.Spec.TerminationGracePeriodSeconds = new(int64)
+			create(pod)
+		}
+
+		masks := make([]map[int]struct{}, len(names))
+		want := int(gpu.Devcore) * 25 / 100
+		for i, name := range names {
+			waitFor(name, corev1.PodRunning)
+			var probe hipProbe
+			gomega.Eventually(func() (err error) {
+				probe, err = parseHipProbe(logs(name))
+				return err
+			}, 2*time.Minute, 3*time.Second).Should(gomega.Succeed())
+			gomega.Expect(probe.Kernel).To(gomega.Equal(1), "the kernel must run on the GPU")
+
+			var err error
+			masks[i], err = parseCUMask(logs(name))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(len(masks[i])).To(gomega.BeNumerically(">=", want))
+			gomega.Expect(len(masks[i])).To(gomega.BeNumerically("<=", want+1))
+		}
+		// A finished pod frees its CUs, so the masks only compare while both run.
+		for _, name := range names {
+			gomega.Expect(phaseOf(name)).To(gomega.Equal(corev1.PodRunning))
+		}
+		gomega.Expect(cuMaskOverlap(masks[0], masks[1])).To(gomega.BeZero(), "both slices of GPU %s hold the same CUs", gpu.ID)
 	})
 
 	// allocation waits for the scheduler to write the pod's device allocation and returns one entry per device.
@@ -341,4 +407,125 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// hipError_t values the specs check.
+const (
+	hipSuccess          = 0
+	hipErrorOutOfMemory = 2
+)
+
+// hipProbeCmd builds and runs a HIP program that allocates holdMiB (0 means 80%
+// of the memory HIP reports), then moreMiB while still holding it, and checks
+// the values a kernel computed on the GPU.
+func hipProbeCmd(holdMiB, moreMiB int64) string {
+	return fmt.Sprintf(`cat <<'EOF' > /tmp/probe.cpp
+#include <hip/hip_runtime.h>
+#include <cstdio>
+
+__global__ void square(int *p) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    p[i] = i * i;
+}
+
+int main() {
+    size_t avail = 0, total = 0, hold = %dULL << 20, more = %dULL << 20;
+    if (hipMemGetInfo(&avail, &total) != hipSuccess) total = 0;
+    if (hold == 0) hold = total / 5 * 4;
+    int *a = nullptr, *b = nullptr;
+    int holdRC = hipMalloc((void **)&a, hold);
+    int moreRC = hipMalloc((void **)&b, more);
+    static int out[1024];
+    int kernel = 0;
+    if (holdRC == hipSuccess) {
+        square<<<16, 64>>>(a);
+        kernel = hipMemcpy(out, a, sizeof(out), hipMemcpyDeviceToHost) == hipSuccess;
+        for (int i = 0; i < 1024; i++) kernel = kernel && out[i] == i * i;
+    }
+    printf("PROBE total=%%zu hold=%%d more=%%d kernel=%%d\n", total, holdRC, moreRC, kernel);
+}
+EOF
+hipcc --offload-arch=native /tmp/probe.cpp -o /tmp/probe && /tmp/probe`, holdMiB, moreMiB)
+}
+
+// hipProbe is what hipProbeCmd prints: the memory HIP reports, the return codes
+// of both allocations, and 1 when the kernel computed the right values.
+type hipProbe struct {
+	Total              int64
+	Hold, More, Kernel int
+}
+
+func parseHipProbe(out string) (hipProbe, error) {
+	var p hipProbe
+	for line := range strings.SplitSeq(out, "\n") {
+		if !strings.HasPrefix(line, "PROBE ") {
+			continue
+		}
+		_, err := fmt.Sscanf(line, "PROBE total=%d hold=%d more=%d kernel=%d", &p.Total, &p.Hold, &p.More, &p.Kernel)
+		return p, err
+	}
+	return p, fmt.Errorf("no probe result in %q", out)
+}
+
+// parseCUMask reads the CUs of device 0 from the HSA_CU_MASK line of a pod log,
+// such as "HSA_CU_MASK=0:0-3,8".
+func parseCUMask(out string) (map[int]struct{}, error) {
+	for line := range strings.SplitSeq(out, "\n") {
+		list, ok := strings.CutPrefix(line, "HSA_CU_MASK=0:")
+		if !ok {
+			continue
+		}
+		cus := make(map[int]struct{})
+		for part := range strings.SplitSeq(list, ",") {
+			first, last, isRange := strings.Cut(part, "-")
+			if !isRange {
+				last = first
+			}
+			from, err := strconv.Atoi(first)
+			if err != nil {
+				return nil, err
+			}
+			to, err := strconv.Atoi(last)
+			if err != nil {
+				return nil, err
+			}
+			if to < from {
+				return nil, fmt.Errorf("CU range %q runs backwards", part)
+			}
+			for cu := from; cu <= to; cu++ {
+				cus[cu] = struct{}{}
+			}
+		}
+		return cus, nil
+	}
+	return nil, fmt.Errorf("no HSA_CU_MASK for device 0 in %q", out)
+}
+
+func cuMaskOverlap(a, b map[int]struct{}) int {
+	n := 0
+	for cu := range a {
+		if _, ok := b[cu]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+var memoryScalingFlag = regexp.MustCompile(`-device_memory_scaling[= ](\S+)`)
+
+// memoryScaling returns the factor amd-device-plugin multiplies the registered
+// memory with, read from the arguments of its pod among the pods of the node.
+func memoryScaling(pods []corev1.Pod) float64 {
+	for _, pod := range pods {
+		for _, c := range pod.Spec.Containers {
+			m := memoryScalingFlag.FindStringSubmatch(strings.Join(append(slices.Clone(c.Command), c.Args...), " "))
+			if m == nil {
+				continue
+			}
+			if scale, err := strconv.ParseFloat(m[1], 64); err == nil && scale > 0 {
+				return scale
+			}
+		}
+	}
+	return 1
 }
