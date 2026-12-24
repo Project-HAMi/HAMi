@@ -858,6 +858,10 @@ func (plugin *NvidiaDevicePlugin) prepareMigAllocationsLocked() error {
 // its placement under another name of the same profile and the API server shows
 // no live Pod holding the old name. The caller holds applyMutex.
 func (plugin *NvidiaDevicePlugin) releaseRenamedMigAllocationsLocked(pod *corev1.Pod) error {
+	if !plugin.migPrimed {
+		// Cached recovery could adopt the old name again from a stale Pod.
+		return nil
+	}
 	reserved, err := plugin.activeMigAllocationKeys([]*corev1.Pod{pod})
 	if err != nil {
 		return err

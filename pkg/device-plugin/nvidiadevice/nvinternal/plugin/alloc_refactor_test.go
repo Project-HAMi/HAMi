@@ -937,7 +937,11 @@ func TestMIGAllocateAcrossProfileRename(t *testing.T) {
 		listErr  error
 		// failLater makes Allocate fail after the instance was released.
 		failLater bool
-		wantErr   string
+		// failPublish makes Allocate fail after the instance got its new name.
+		failPublish bool
+		// deferred leaves MIG initialization incomplete.
+		deferred bool
+		wantErr  string
 	}{
 		{name: "old pod deleted before cleanup", gone: true},
 		{name: "old pod finished before cleanup", phase: corev1.PodSucceeded},
@@ -945,6 +949,8 @@ func TestMIGAllocateAcrossProfileRename(t *testing.T) {
 		{name: "old pod terminating", phase: corev1.PodRunning, deleting: &now, wantErr: "overlaps Active MIG allocation"},
 		{name: "release not confirmed", gone: true, listErr: errors.New("Pod LIST unavailable"), wantErr: "overlaps Active MIG allocation"},
 		{name: "later failure returns the instance", gone: true, failLater: true, wantErr: "device number not matched"},
+		{name: "failure after the rename returns the instance", gone: true, failPublish: true, wantErr: "dynamic MIG CDI handler is unavailable"},
+		{name: "initialization deferred", gone: true, deferred: true, wantErr: "overlaps Active MIG allocation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupInRequestDevices(t)
@@ -973,7 +979,7 @@ func TestMIGAllocateAcrossProfileRename(t *testing.T) {
 			manager.byAllocation[oldKey] = &migInstance{MigUUID: "MIG-old", GIID: 1, CIID: 2, Profile: oldKey.Profile, Placement: placement, State: migInstanceActive}
 			manager.byAllocationMigUUID["MIG-old"] = oldKey
 			plugin := newTestPlugin(t)
-			plugin.operatingMode, plugin.migMgr, plugin.migPrimed = nvidia.MigMode, manager, true
+			plugin.operatingMode, plugin.migMgr, plugin.migPrimed = nvidia.MigMode, manager, !tc.deferred
 			plugin.config.Flags.Plugin.DeviceIDStrategy = ptr(v1.DeviceIDStrategyUUID)
 			// The cache already misses the old Pod, so only the live list protects it.
 			plugin.listNodePods = func() ([]*corev1.Pod, error) { return []*corev1.Pod{pod.DeepCopy()}, nil }
@@ -982,6 +988,11 @@ func TestMIGAllocateAcrossProfileRename(t *testing.T) {
 					return []*corev1.Pod{pod.DeepCopy()}, tc.listErr
 				}
 				return []*corev1.Pod{pod.DeepCopy(), oldPod}, tc.listErr
+			}
+			if tc.failPublish {
+				strategies, err := v1.NewDeviceListStrategies([]string{"cdi-cri"})
+				require.NoError(t, err)
+				plugin.deviceListStrategies = strategies
 			}
 			ids := []string{"GPU-test-0"}
 			if tc.failLater {
@@ -992,12 +1003,16 @@ func TestMIGAllocateAcrossProfileRename(t *testing.T) {
 			})
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
-				wantState := migInstanceActive
-				if tc.failLater {
+				wantKey, wantState := oldKey, migInstanceActive
+				if tc.failLater || tc.failPublish {
 					wantState = migInstanceIdle
 				}
-				require.Equal(t, wantState, manager.byAllocation[oldKey].State)
-				require.NotContains(t, manager.byAllocation, newKey)
+				if tc.failPublish {
+					wantKey = newKey
+				}
+				require.Len(t, manager.byAllocation, 1)
+				require.Equal(t, wantState, manager.byAllocation[wantKey].State)
+				require.Equal(t, wantKey, manager.byAllocationMigUUID["MIG-old"])
 				return
 			}
 			require.NoError(t, err)
