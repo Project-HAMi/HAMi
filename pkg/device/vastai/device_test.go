@@ -252,6 +252,69 @@ func Test_checkType(t *testing.T) {
 			want2: false,
 			want3: false,
 		},
+		{
+			name: "use-va matches card type",
+			args: struct {
+				annos map[string]string
+				d     device.DeviceUsage
+				n     device.ContainerDeviceRequest
+			}{
+				annos: map[string]string{
+					VastaiInUse: "VA10",
+				},
+				d: device.DeviceUsage{
+					Type: "Vastai-VA10",
+				},
+				n: device.ContainerDeviceRequest{
+					Type: "Vastai",
+				},
+			},
+			want1: true,
+			want2: true,
+			want3: false,
+		},
+		{
+			name: "use-va rejects non-matching card type",
+			args: struct {
+				annos map[string]string
+				d     device.DeviceUsage
+				n     device.ContainerDeviceRequest
+			}{
+				annos: map[string]string{
+					VastaiInUse: "VA10",
+				},
+				d: device.DeviceUsage{
+					Type: "Vastai-VA1",
+				},
+				n: device.ContainerDeviceRequest{
+					Type: "Vastai",
+				},
+			},
+			want1: true,
+			want2: false,
+			want3: false,
+		},
+		{
+			name: "nouse-va rejects excluded card type",
+			args: struct {
+				annos map[string]string
+				d     device.DeviceUsage
+				n     device.ContainerDeviceRequest
+			}{
+				annos: map[string]string{
+					VastaiNoUse: "VA1",
+				},
+				d: device.DeviceUsage{
+					Type: "Vastai-VA1",
+				},
+				n: device.ContainerDeviceRequest{
+					Type: "Vastai",
+				},
+			},
+			want1: true,
+			want2: false,
+			want3: false,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

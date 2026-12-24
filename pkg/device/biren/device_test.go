@@ -252,6 +252,69 @@ func Test_checkType(t *testing.T) {
 			want2: false,
 			want3: false,
 		},
+		{
+			name: "use-biren matches card type",
+			args: struct {
+				annos map[string]string
+				d     device.DeviceUsage
+				n     device.ContainerDeviceRequest
+			}{
+				annos: map[string]string{
+					BirenInUse: "BR104",
+				},
+				d: device.DeviceUsage{
+					Type: "Biren-BR104",
+				},
+				n: device.ContainerDeviceRequest{
+					Type: "Biren",
+				},
+			},
+			want1: true,
+			want2: true,
+			want3: false,
+		},
+		{
+			name: "use-biren rejects non-matching card type",
+			args: struct {
+				annos map[string]string
+				d     device.DeviceUsage
+				n     device.ContainerDeviceRequest
+			}{
+				annos: map[string]string{
+					BirenInUse: "BR104",
+				},
+				d: device.DeviceUsage{
+					Type: "Biren-BR100",
+				},
+				n: device.ContainerDeviceRequest{
+					Type: "Biren",
+				},
+			},
+			want1: true,
+			want2: false,
+			want3: false,
+		},
+		{
+			name: "nouse-biren rejects excluded card type",
+			args: struct {
+				annos map[string]string
+				d     device.DeviceUsage
+				n     device.ContainerDeviceRequest
+			}{
+				annos: map[string]string{
+					BirenNoUse: "BR100",
+				},
+				d: device.DeviceUsage{
+					Type: "Biren-BR100",
+				},
+				n: device.ContainerDeviceRequest{
+					Type: "Biren",
+				},
+			},
+			want1: true,
+			want2: false,
+			want3: false,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

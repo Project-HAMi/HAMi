@@ -115,7 +115,7 @@ func (dev *BirenDevices) NodeCleanUp(nn string) error {
 
 func (dev *BirenDevices) checkType(annos map[string]string, d device.DeviceUsage, n device.ContainerDeviceRequest) (bool, bool, bool) {
 	if n.Type == BirenDevice {
-		return true, true, false
+		return true, device.CheckType(annos, d.Type, BirenInUse, BirenNoUse), false
 	}
 	return false, false, false
 }
