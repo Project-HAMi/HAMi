@@ -809,3 +809,52 @@ func TestCommonWordAndResourceNames(t *testing.T) {
 	assert.Equal(t, dev.CommonWord(), TecoCommonWord)
 	assert.Equal(t, dev.GetResourceNames().ResourceCountName, "tecorigin.com/gpucore")
 }
+
+func TestFitChecksUUIDBeforeCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		wantReason  string
+	}{
+		{
+			name:        "excluded full card reports CardUUIDMismatch",
+			annotations: map[string]string{TecoNoUseUUID: "teco-0"},
+			wantReason:  common.GenReason(map[string]int{common.CardUUIDMismatch: 1}, 1),
+		},
+		{
+			name:        "use-uuid mismatch on full card reports CardUUIDMismatch",
+			annotations: map[string]string{TecoUseUUID: "teco-1"},
+			wantReason:  common.GenReason(map[string]int{common.CardUUIDMismatch: 1}, 1),
+		},
+		{
+			name:        "matching full card reports CardTimeSlicingExhausted",
+			annotations: map[string]string{TecoUseUUID: "teco-0"},
+			wantReason:  common.GenReason(map[string]int{common.CardTimeSlicingExhausted: 1}, 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := newTeco()
+			devices := []*device.DeviceUsage{
+				{
+					ID:        "teco-0",
+					Index:     0,
+					Count:     1,
+					Used:      1,
+					Totalcore: 0b1111,
+					Health:    true,
+					Type:      TecoCommonWord,
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "pod-uuid-test",
+					Annotations: tc.annotations,
+				},
+			}
+			req := device.ContainerDeviceRequest{TotalCoresreq: 1, Type: TecoCommonWord}
+			fit, _, reason := dev.Fit(devices, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+			assert.Equal(t, fit, false)
+			assert.Equal(t, reason, tc.wantReason)
+		})
+	}
+}
