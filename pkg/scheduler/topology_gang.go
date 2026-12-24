@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
@@ -1033,7 +1034,7 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 			free += topologyGangFreeExclusiveDevices(usage[domainNode])
 		}
 		remaining := claim.remaining
-		if live := s.topologyClaimLiveRemaining(claim.gangKey); live > 0 {
+		if live, known := s.topologyClaimLiveDeviceDemand(claim.gangKey); known {
 			remaining = live
 		}
 		if free-need < remaining {
@@ -1043,16 +1044,18 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 	return true
 }
 
-// topologyClaimLiveRemaining is the number of members a half placed gang still
-// needs. Domain Lease remaining is refreshed on Filter, so Bind can leave it
-// one member high until the next sibling is scheduled.
-func (s *Scheduler) topologyClaimLiveRemaining(group string) int {
+// topologyClaimLiveDeviceDemand is the exclusive device count a half placed
+// gang still needs. Domain Lease remaining counts members, so a member that
+// asks for more than one device would otherwise leave too few cards. known is
+// false when the live gang cannot be inspected; the stored member count is
+// then kept as a conservative fallback.
+func (s *Scheduler) topologyClaimLiveDeviceDemand(group string) (int, bool) {
 	if s == nil || group == "" || s.podLister == nil {
-		return 0
+		return 0, false
 	}
 	pods, err := s.podLister.List(labels.Everything())
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	var sample *corev1.Pod
 	for _, pod := range pods {
@@ -1065,24 +1068,71 @@ func (s *Scheduler) topologyClaimLiveRemaining(group string) int {
 		}
 	}
 	if sample == nil {
-		return 0
+		return 0, false
 	}
 	_, size, hard := topologyHardGangLease(sample)
 	if !hard {
-		return 0
+		return 0, false
 	}
-	bound, _, _ := s.topologyGangMemberCounts(sample, group)
-	if sample.Spec.NodeName != "" {
-		bound++
-	} else if s.podManager != nil {
-		if _, reserved := s.podManager.GetPod(sample); reserved {
-			bound++
+	placed := 0
+	unbound := 0
+	demand := 0
+	typical := 1
+	seen := make(map[k8stypes.UID]struct{})
+	for _, pod := range pods {
+		if pod == nil || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
+			continue
+		}
+		if !topologyGroupMember(sample, pod, group) {
+			continue
+		}
+		if _, ok := seen[pod.UID]; ok {
+			continue
+		}
+		seen[pod.UID] = struct{}{}
+		need := topologyPodDeviceNums(pod)
+		if need > typical {
+			typical = need
+		}
+		if pod.Spec.NodeName != "" {
+			placed++
+			continue
+		}
+		if s.podManager != nil {
+			if info, reserved := s.podManager.GetPod(pod); reserved && info != nil && info.NodeID != "" {
+				placed++
+				continue
+			}
+		}
+		unbound++
+		demand += need
+	}
+	if s.podManager != nil {
+		for _, info := range s.podManager.ListPodsInfo() {
+			if info == nil || info.Pod == nil || info.NodeID == "" {
+				continue
+			}
+			if _, ok := seen[info.UID]; ok {
+				continue
+			}
+			if !topologyGroupMember(sample, info.Pod, group) {
+				continue
+			}
+			seen[info.UID] = struct{}{}
+			placed++
+			if need := topologyPodDeviceNums(info.Pod); need > typical {
+				typical = need
+			}
 		}
 	}
-	if bound >= size {
-		return 0
+	if placed >= size {
+		return 0, true
 	}
-	return size - bound
+	missing := size - placed - unbound
+	if missing > 0 {
+		demand += missing * typical
+	}
+	return demand, true
 }
 
 func topologyClaimCoversNode(tree *topology.Tree, claim topologyForeignClaim, nodeID string) bool {

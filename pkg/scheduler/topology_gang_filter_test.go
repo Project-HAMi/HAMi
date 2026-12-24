@@ -349,6 +349,39 @@ func TestGangClaimOfStuckGangExpires(t *testing.T) {
 	assert.NotEmpty(t, c.filter(b[0]))
 }
 
+// A remaining member that needs two exclusive cards must keep both of them,
+// even when the Domain Lease still counts that member as one slot.
+func TestGangHoldKeepsMultiDeviceDemand(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	twoGPU := func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = *resource.NewQuantity(2, resource.DecimalSI)
+	}
+	first := c.pod("a-0", "a", 2, 1, 100)
+	c.pod("a-1", "a", 2, 1, 100, twoGPU)
+	c.place(first, "node0")
+	occupyGPU(c, c.pod("plain-used", "", 0, 0, 100), "node1", 0)
+	assert.Empty(t, c.filter(c.pod("plain-hold", "", 0, 0, 100)),
+		"an ordinary Pod must not take a card the remaining two-GPU member still needs")
+}
+
+func TestGangHoldTreatsKnownZeroDemandAsAuthoritative(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 2, 1, 100)
+	c.place(a[0])
+	c.place(a[1])
+	group := topologyGroupKey(a[0])
+	live, known := c.s.topologyClaimLiveDeviceDemand(group)
+	require.True(t, known)
+	assert.Zero(t, live)
+	tree := c.s.topologySnapshot().tree
+	domain := tree.Chain(c.nodeNames[0])[1].String()
+	nodes := append([]string(nil), tree.Chain(c.nodeNames[0])[1].Nodes...)
+	require.True(t, c.s.topologyDomainLease.TryClaim(domain, group, 1, nil, nodes),
+		"the test restates a stale remaining count after the gang is complete")
+	assert.NotEmpty(t, c.filter(c.pod("plain-after", "", 0, 0, 100)),
+		"a known zero live demand must not keep the stale member count")
+}
+
 func TestGangClaimSurvivesNodeJoiningTheRack(t *testing.T) {
 	nodes := cceTopologyNodes()[:2]
 	c := newGangCluster(t, nodes, 2)
@@ -665,6 +698,30 @@ func TestGangFirstMemberCanPreempt(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	assert.NotEmpty(t, res.NodeNameToMetaVictims)
+}
+
+// A sibling that cannot preempt its node must keep that occupant visible, or
+// the first member would evict for a gang that still cannot fit.
+func TestGangFirstMemberDoesNotIgnoreSiblingBlocker(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	cpu := func(value string, priority int32) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(value)}
+			p.Spec.Priority = &priority
+		}
+	}
+	first := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100))
+	c.pod("a-1", "a", 2, 1, 100, cpu("4", 10))
+	c.place(c.pod("mid-0", "", 0, 0, 100, cpu("8", 50)), "node0")
+	c.place(c.pod("mid-1", "", 0, 0, 100, cpu("8", 50)), "node1")
+	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
+		"node0": {Pods: []*extenderv1.MetaPod{{UID: "mid-0"}}},
+		"node1": {Pods: []*extenderv1.MetaPod{{UID: "mid-1"}}},
+	}})
+	require.NoError(t, err)
+	assert.Empty(t, res.NodeNameToMetaVictims, "the sibling cannot preempt the occupant on the other node")
 }
 
 // A launcher shares the job label with the workers, but is not in the gang.

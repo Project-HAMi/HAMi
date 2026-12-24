@@ -111,17 +111,14 @@ func TestGangMixedClusterFitsAreAccepted(t *testing.T) {
 		c := newGangCluster(t, scaleTopologyNodes(nodeCount), gpus)
 
 		slots := make([][2]int, 0, nodeCount*gpus)
-		for i := 0; i < nodeCount; i++ {
-			for g := 0; g < gpus; g++ {
+		for i := range nodeCount {
+			for g := range gpus {
 				slots = append(slots, [2]int{i, g})
 			}
 		}
 		rng.Shuffle(len(slots), func(i, j int) { slots[i], slots[j] = slots[j], slots[i] })
 		size := 2 + rng.Intn(3)
-		leave := size + rng.Intn(2)
-		if leave > len(slots) {
-			leave = len(slots)
-		}
+		leave := min(size+rng.Intn(2), len(slots))
 		occupied := 0
 		for _, slot := range slots[leave:] {
 			occupyGPU(c, c.pod(fmt.Sprintf("occ-%d-%d-%d", seed, slot[0], slot[1]), "", 0, 0, 100), c.nodeNames[slot[0]], slot[1])
@@ -169,7 +166,7 @@ func fillPartialSeed183(c *gangCluster) {
 		if node == "node10" {
 			free[1] = true
 		}
-		for g := 0; g < 3; g++ {
+		for g := range 3 {
 			if free[g] {
 				continue
 			}

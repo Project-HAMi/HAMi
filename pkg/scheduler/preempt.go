@@ -545,9 +545,10 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 	return scores.NodeList[0].Devices, true
 }
 
-// gangPreemptIgnoreUIDs adds lower priority Pods on other nodes. The first gang
-// member can fit only when its siblings can also preempt, and kube-scheduler
-// asks about one node at a time.
+// gangPreemptIgnoreUIDs adds Pods on other nodes that a pending sibling can
+// preempt. The first gang member can fit only when those siblings can also
+// free their nodes, and kube-scheduler asks about one node at a time. A
+// blocker stays visible when no sibling is eligible to evict it.
 func (s *Scheduler) gangPreemptIgnoreUIDs(pod *corev1.Pod, gone map[k8stypes.UID]struct{}) map[k8stypes.UID]struct{} {
 	out := make(map[k8stypes.UID]struct{}, len(gone))
 	for uid := range gone {
@@ -556,14 +557,88 @@ func (s *Scheduler) gangPreemptIgnoreUIDs(pod *corev1.Pod, gone map[k8stypes.UID
 	if s == nil || pod == nil || topologyGangSize(pod) <= 1 || s.podManager == nil {
 		return out
 	}
-	priority := podPriority(pod)
+	siblings := s.topologyGangPendingSiblings(pod)
+	if len(siblings) == 0 {
+		return out
+	}
 	for _, info := range s.podManager.ListPodsInfo() {
 		if info == nil || info.Pod == nil || info.UID == pod.UID {
 			continue
 		}
-		if podPriority(info.Pod) < priority {
+		if _, already := out[info.UID]; already {
+			continue
+		}
+		if s.topologyGangSiblingCanPreempt(siblings, info) {
 			out[info.UID] = struct{}{}
 		}
 	}
 	return out
+}
+
+// topologyGangPendingSiblings returns unbound members of pod's hard gang,
+// excluding pod itself.
+func (s *Scheduler) topologyGangPendingSiblings(pod *corev1.Pod) []*corev1.Pod {
+	if s == nil || pod == nil {
+		return nil
+	}
+	group := topologyGroupKey(pod)
+	if group == "" {
+		return nil
+	}
+	seen := map[k8stypes.UID]struct{}{pod.UID: {}}
+	var siblings []*corev1.Pod
+	add := func(candidate *corev1.Pod) {
+		if candidate == nil || candidate.DeletionTimestamp != nil || util.IsPodInTerminatedState(candidate) {
+			return
+		}
+		if _, ok := seen[candidate.UID]; ok {
+			return
+		}
+		if !topologyGroupMember(pod, candidate, group) || candidate.Spec.NodeName != "" {
+			return
+		}
+		seen[candidate.UID] = struct{}{}
+		siblings = append(siblings, candidate)
+	}
+	if s.podLister != nil {
+		pods, err := s.podLister.List(labels.Everything())
+		if err != nil {
+			klog.ErrorS(err, "Failed to list pods for gang preemption siblings", "pod", klog.KObj(pod))
+		}
+		for _, candidate := range pods {
+			add(candidate)
+		}
+	}
+	if s.podManager != nil {
+		for _, info := range s.podManager.ListPodsInfo() {
+			if info == nil {
+				continue
+			}
+			add(info.Pod)
+		}
+	}
+	return siblings
+}
+
+// topologyGangSiblingCanPreempt reports whether a pending sibling may run on
+// the occupant's node and has higher priority than that occupant.
+func (s *Scheduler) topologyGangSiblingCanPreempt(siblings []*corev1.Pod, occupant *device.PodInfo) bool {
+	if occupant == nil || occupant.Pod == nil {
+		return false
+	}
+	var node *corev1.Node
+	if occupant.NodeID != "" && s != nil {
+		if info, err := s.GetNode(occupant.NodeID); err == nil && info != nil {
+			node = info.Node
+		}
+	}
+	for _, sibling := range siblings {
+		if sibling == nil || podPriority(occupant.Pod) >= podPriority(sibling) {
+			continue
+		}
+		if topologyGangMemberMatchesNode(sibling, node) {
+			return true
+		}
+	}
+	return false
 }
