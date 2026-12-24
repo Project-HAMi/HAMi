@@ -590,7 +590,12 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 
 	failureReason := make(map[string][]string)
 	superpodCtx := s.prepareSuperpodContext(task, userNodePolicy)
-	candidates := slices.Collect(maps.Keys(*nodes))
+	// Only a pod under the superpod policy needs the list of nodes offered to
+	// the filter, so other pods do not pay for it.
+	var candidates []string
+	if superpodCtx != nil {
+		candidates = slices.Collect(maps.Keys(*nodes))
+	}
 	if err := s.applySuperpodFilter(superpodCtx, task, nodes, failedNodes); err != nil {
 		return nil, err
 	}
