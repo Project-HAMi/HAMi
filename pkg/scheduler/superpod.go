@@ -114,9 +114,15 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 		// assigned-node annotation. Prefer that reservation to close the window
 		// where neither the informer nor the pod object shows the assignment.
 		nodeName := ""
+		// The cached copy carries the annotations Filter wrote, the informer
+		// copy may not have them yet.
+		admitted := p
 		if s.podManager != nil {
 			if podInfo, ok := s.podManager.GetPod(p); ok {
 				nodeName = podInfo.NodeID
+				if podInfo.Pod != nil {
+					admitted = podInfo.Pod
+				}
 			}
 		}
 		if nodeName == "" && !s.reservationReleased(p) {
@@ -138,7 +144,7 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 			ctx.Superpods[spid] = struct{}{}
 			ctx.TaskAnchored = true
 			ctx.AnchoredPlacedPods++
-			if total, ok := superpodAdmittedTotal(p); ok {
+			if total, ok := superpodAdmittedTotal(admitted); ok {
 				ctx.AdmittedTotal = total
 			}
 			if rack, ok := node.Labels[util.RackIDLabel]; ok && rack != "" {
@@ -163,8 +169,9 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 //     task into a superpod too small to fit the whole task. Under binpack,
 //     keep only the smallest superpod capacity that can hold the task.
 //   - Anchored: reject nodes outside the task's superpods so the task stays
-//     converged. The capacity check is skipped because the superpod was
-//     already validated when the task anchored into it.
+//     converged. The capacity check is skipped when a placed pod carries the
+//     admitted total. Otherwise the task was never validated, so its remaining
+//     pods must fit in the superpod it is in.
 //
 // In both modes, nodes without a superpodid label are rejected.
 func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, nodes *map[string]*NodeUsage, failedNodes map[string]string) error {
@@ -938,81 +945,6 @@ func superpodAdmittedTotal(pod *corev1.Pod) (int64, bool) {
 	return v, true
 }
 
-func (s *Scheduler) recordedSuperpodTotalForTask(task *corev1.Pod) (int64, bool) {
-	taskID := task.Labels[util.TaskIDLabel]
-	if taskID == "" || s.podLister == nil {
-		return 0, false
-	}
-	selector := labels.SelectorFromSet(labels.Set{util.TaskIDLabel: taskID})
-	pods, err := s.podLister.Pods(task.Namespace).List(selector)
-	if err != nil {
-		return 0, false
-	}
-	for _, p := range pods {
-		if p.UID == task.UID || util.IsPodTerminating(p) || util.IsPodInTerminatedState(p) {
-			continue
-		}
-		nodeName := ""
-		if s.podManager != nil {
-			if podInfo, ok := s.podManager.GetPod(p); ok {
-				nodeName = podInfo.NodeID
-			}
-		}
-		if nodeName == "" && p.Annotations != nil {
-			nodeName = p.Annotations[util.AssignedNodeAnnotations]
-		}
-		if nodeName == "" {
-			nodeName = p.Spec.NodeName
-		}
-		if nodeName == "" {
-			continue
-		}
-		if total, ok := superpodAdmittedTotal(p); ok {
-			return total, true
-		}
-	}
-	for _, podInfo := range s.podManager.ListPodsInfo() {
-		if podInfo == nil || podInfo.Pod == nil {
-			continue
-		}
-		p := podInfo.Pod
-		if p.Namespace != task.Namespace || p.UID == task.UID || p.Labels[util.TaskIDLabel] != taskID {
-			continue
-		}
-		if util.IsPodTerminating(p) || util.IsPodInTerminatedState(p) || podInfo.NodeID == "" {
-			continue
-		}
-		if total, ok := superpodAdmittedTotal(p); ok {
-			return total, true
-		}
-	}
-	return 0, false
-}
-
-func (s *Scheduler) superpodAdmittedTotalForRecord(task *corev1.Pod) (int64, bool) {
-	if task == nil {
-		return 0, false
-	}
-	if !util.PolicyContains(resolveNodeSchedulerPolicy(task), util.NodeSchedulerPolicySuperpod) {
-		return 0, false
-	}
-	if task.Labels[util.TaskIDLabel] == "" {
-		return 0, false
-	}
-	if total, ok := s.recordedSuperpodTotalForTask(task); ok {
-		return total, true
-	}
-	podRequest, err := singleSuperpodPodRequest(task)
-	if err != nil || podRequest <= 0 {
-		return 0, false
-	}
-	total, err := s.resolveSuperpodTotalRequest(task, podRequest)
-	if err != nil || total <= 0 {
-		return 0, false
-	}
-	return total, true
-}
-
 // resolveSuperpodTotalRequest derives the number of pods the whole task
 // requests, in priority order:
 //  1. Explicit hami.io/superpod-total-request label, expressed in device shares.
@@ -1150,6 +1082,34 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	return capacities, nil
 }
 
+// superpodControllerTotal returns how many pods the task's controllers run
+// now. It returns zero when that is unknown: a pod has no controller, or its
+// controller cannot be resolved.
+func (s *Scheduler) superpodControllerTotal(key superpodTaskKey, pods map[string]*corev1.Pod) int64 {
+	total, err := resolveTaskIDSuperpodTotal(s.replicaSetLister, key.namespace, key.taskID)
+	if err != nil {
+		return 0
+	}
+	var owned int64
+	seen := make(map[string]struct{})
+	for _, pod := range pods {
+		if len(pod.OwnerReferences) == 0 {
+			return 0
+		}
+		owner := pod.OwnerReferences[0].Kind + "/" + pod.OwnerReferences[0].Name
+		if _, ok := seen[owner]; ok {
+			continue
+		}
+		seen[owner] = struct{}{}
+		replicas, ok, err := s.superpodOwnerReplicas(pod)
+		if err != nil || !ok {
+			return 0
+		}
+		owned = saturatingAdd(owned, replicas)
+	}
+	return max(total, owned)
+}
+
 type superpodTaskKey struct {
 	namespace string
 	taskID    string
@@ -1198,7 +1158,6 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 
 	anchoredSuperpods := make(map[superpodTaskKey]map[string]struct{})
 	accountedPodsByTask := make(map[superpodTaskKey]map[string]struct{})
-	recordedTotals := make(map[superpodTaskKey]int64)
 	for key, group := range taskPods {
 		if currentTask != nil &&
 			key.namespace == currentTask.Namespace &&
@@ -1231,9 +1190,6 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 				accountedPodsByTask[key] = make(map[string]struct{})
 			}
 			anchoredSuperpods[key][spid] = struct{}{}
-			if total, ok := superpodAdmittedTotal(pod); ok {
-				recordedTotals[key] = total
-			}
 		}
 	}
 
@@ -1287,11 +1243,19 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 	}
 
 	for key, superpods := range anchoredSuperpods {
-		recordedTotal, hasRecordedTotal := recordedTotals[key]
-		if !hasRecordedTotal {
-			// No placed pod has a recorded total: this task never passed superpod
-			// admission, so it must not reserve capacity.
-			continue
+		// Only a pod that holds devices proves an admission. A pod that skipped
+		// the webhook can carry the annotation without ever being scheduled here.
+		var recordedTotal int64
+		for podKey := range accountedPodsByTask[key] {
+			if total, ok := superpodAdmittedTotal(taskPods[key][podKey]); ok {
+				recordedTotal = total
+			}
+		}
+		// Without a recorded total the task never passed superpod admission, so
+		// remaining stays at or below zero and it reserves nothing.
+		if desired := s.superpodControllerTotal(key, taskPods[key]); desired > 0 {
+			// A finished Job pod or a scale down no longer needs its share.
+			recordedTotal = min(recordedTotal, desired)
 		}
 		remaining := recordedTotal - int64(len(accountedPodsByTask[key]))
 		if remaining <= 0 {

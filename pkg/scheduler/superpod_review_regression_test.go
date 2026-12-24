@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"testing"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -290,5 +291,59 @@ func TestReview3830FailedFilterLeavesNoAdmissionReservation(t *testing.T) {
 	r, _ := review3830Reservations(t, s)
 	if r != 0 {
 		t.Errorf("failed Filter left reservation=%d", r)
+	}
+}
+
+// The informer copy of a just admitted holder has no recorded total yet. The
+// sibling must still join on the total the scheduler cached.
+func TestReview3830SiblingReadsCachedAdmittedTotal(t *testing.T) {
+	holder := review3830Pod("holder", "team-a", "job", "2", "superpod")
+	sibling := review3830Pod("sibling", "team-a", "job", "1000000", "superpod")
+	s := review3830Scheduler(t, holder, sibling)
+	review3830Admit(t, s, holder)
+	s.podLister = newTestPodLister(t, holder, sibling)
+	got := review3830Filter(t, s, sibling)
+	if got.NodeNames == nil || len(*got.NodeNames) != 1 {
+		t.Errorf("sibling ignored the cached admitted total: %v", got.FailedNodes)
+	}
+}
+
+// A pod that skipped the webhook can carry the annotation without holding a device.
+func TestReview3830AnnotationWithoutAllocationCannotReserve(t *testing.T) {
+	forged := review3830Pod("forged", "team-a", "other", "", "")
+	forged.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	forged.Spec.NodeName = "n1"
+	forged.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "1000000"}
+	incoming := review3830Pod("incoming", "team-b", "job", "1", "superpod")
+	s := review3830Scheduler(t, forged, incoming)
+	if r, _ := review3830Reservations(t, s); r != 0 {
+		t.Errorf("pod without devices reserved %d", r)
+	}
+	got := review3830Filter(t, s, incoming)
+	if got.NodeNames == nil || len(*got.NodeNames) != 1 {
+		t.Errorf("pod without devices blocked a free GPU: %v", got.FailedNodes)
+	}
+}
+
+// A Job whose other pod succeeded will not start it again, so its share is free.
+func TestReview3830ReservationCappedByController(t *testing.T) {
+	two := int32(2)
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "train", Namespace: "team-a"},
+		Spec:       batchv1.JobSpec{Parallelism: &two, Completions: &two},
+	}
+	holder := review3830Pod("holder", "team-a", "job", "", "superpod")
+	holder.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: "train"}}
+	s := review3830Scheduler(t, holder)
+	s.replicaSetLister, s.statefulSetLister, s.jobLister = newSuperpodTestListers(t, job)
+	review3830Admit(t, s, holder)
+	if r, _ := review3830Reservations(t, s); r != 1 {
+		t.Fatalf("bad positive control: reservation=%d", r)
+	}
+	done := job.DeepCopy()
+	done.Status.Succeeded = 1
+	s.replicaSetLister, s.statefulSetLister, s.jobLister = newSuperpodTestListers(t, done)
+	if r, _ := review3830Reservations(t, s); r != 0 {
+		t.Errorf("finished Job pod still reserved %d", r)
 	}
 }

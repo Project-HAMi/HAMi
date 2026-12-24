@@ -2421,8 +2421,9 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	annotations[util.AssignedNodeAnnotations] = m.NodeID
 	annotations[util.AssignedTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
 	annotations[util.AllocationIDAnnotation] = uuid.NewString()
-	if total, ok := s.superpodAdmittedTotalForRecord(pod); ok {
-		annotations[util.SuperpodAdmittedTotalAnnotation] = strconv.FormatInt(total, 10)
+	// Record the total the capacity check just passed, not a later resolve.
+	if nodeScores.SuperpodTotal > 0 {
+		annotations[util.SuperpodAdmittedTotalAnnotation] = strconv.FormatInt(nodeScores.SuperpodTotal, 10)
 	}
 
 	for _, val := range device.GetDevices() {
