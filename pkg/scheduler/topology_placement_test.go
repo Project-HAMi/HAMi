@@ -71,7 +71,7 @@ func cceTopologyNodes() []*corev1.Node {
 // topologyTestScheduler returns a scheduler whose cached hierarchy is the CCE
 // fabric, with the tier labels flag pointed at it. It restores the configuration
 // when the test ends, so the tests stay independent of each other.
-func topologyTestScheduler(t *testing.T, nodes []*corev1.Node) *Scheduler {
+func topologyTestScheduler(t testing.TB, nodes []*corev1.Node) *Scheduler {
 	t.Helper()
 
 	originalLabels := config.TopologyTierLabels

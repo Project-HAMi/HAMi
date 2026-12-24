@@ -47,7 +47,7 @@ import (
 
 // gangCluster drives the real Filter and Bind against fake NVIDIA nodes.
 type gangCluster struct {
-	t         *testing.T
+	t         testing.TB
 	s         *Scheduler
 	api       *fake.Clientset
 	pods      cache.Indexer
@@ -57,7 +57,7 @@ type gangCluster struct {
 	nodeIndexer cache.Indexer
 }
 
-func newGangCluster(t *testing.T, nodes []*corev1.Node, gpus int) *gangCluster {
+func newGangCluster(t testing.TB, nodes []*corev1.Node, gpus int) *gangCluster {
 	t.Helper()
 	resetQuotaManager(t)
 	require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
