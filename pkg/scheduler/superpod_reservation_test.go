@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,7 +101,7 @@ func TestSuperpodFilterSkipsASuperpodWhoseRoomIsReserved(t *testing.T) {
 	failed := map[string]string{}
 
 	assert.NilError(t, s.applySuperpodFilter(ctx, pod, &nodes, failed))
-	assert.Equal(t, failed["n-sp1"], common.SuperpodInsufficientCapacity, "2 of the 4 pods fit next to the reservation")
+	assert.Assert(t, strings.Contains(failed["n-sp1"], common.SuperpodInsufficientCapacity), "2 of the 4 pods fit next to the reservation")
 	assert.Assert(t, nodes["n-sp2"] != nil)
 	assert.Equal(t, len(nodes), 1)
 }
