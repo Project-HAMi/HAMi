@@ -439,6 +439,29 @@ func TestTopologyDomainLeaseReconcileRemapsDomainKeys(t *testing.T) {
 		require.True(t, store.TryClaim(newKey, "gang-a", 1, nil, scheduler.topologySnapshot().tree.Chain("gang-a")[1].Nodes),
 			"dropping both claims must let a gang reclaim the remapped domain")
 	})
+
+	t.Run("pinned remap conflict keeps the original key and nodes", func(t *testing.T) {
+		scheduler := topologyTestScheduler(t, gangFabric())
+		tree := scheduler.topologySnapshot().tree
+		nodes := append([]string(nil), tree.Chain("gang-a")[1].Nodes...)
+		store := scheduler.topologyDomainLease
+		store.claims["stale-a"] = &topologyDomainClaim{domainKey: "stale-a", gangKey: "gang-a", remaining: 1, expireAt: time.Now().Add(time.Minute), nodes: nodes, pins: map[uint64]struct{}{1: {}}}
+		store.claims["stale-b"] = &topologyDomainClaim{domainKey: "stale-b", gangKey: "gang-b", remaining: 1, expireAt: time.Now().Add(time.Minute), nodes: nodes, pins: map[uint64]struct{}{2: {}}}
+
+		scheduler.rebuildTopology(gangFabricRenamedSwitch("switch-1", "switch-1b"))
+		ownedA := store.OwnedDomains("gang-a")
+		ownedB := store.OwnedDomains("gang-b")
+		require.Len(t, ownedA, 1)
+		require.Len(t, ownedB, 1)
+		assert.NotEqual(t, ownedA[0], ownedB[0])
+		newKey := scheduler.topologySnapshot().tree.Chain("gang-a")[1].String()
+		assert.True(t, ownedA[0] == newKey || ownedB[0] == newKey)
+		for _, claim := range store.ForeignClaims("other") {
+			if claim.domain == "stale-a" || claim.domain == "stale-b" {
+				assert.Equal(t, nodes, claim.nodes, "a pinned claim kept on the retired key must keep the nodes Bind is using")
+			}
+		}
+	})
 }
 
 // TestTopologyGangFeasibleNodesHonorsReservedCapacity verifies that Domain

@@ -430,6 +430,7 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 		moves = append(moves, move{from: domain, to: remapped, claim: claim})
 	}
 	for _, m := range moves {
+		fromNodes := append([]string(nil), m.claim.nodes...)
 		delete(s.claims, m.from)
 		m.claim.domainKey = m.to
 		if nodes := index[m.to]; len(nodes) > 0 {
@@ -442,6 +443,11 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 			klog.V(4).InfoS("Topology domain lease remap conflict after rebuild", "from", m.from, "to", m.to, "group", m.claim.gangKey)
 			switch {
 			case existing.pinned() && m.claim.pinned():
+				// Keep the in-flight claim on its original key and nodes.
+				// Updating the node set to the merged domain would make
+				// domain-keyed feasibility miss a claim that overlap checks
+				// and the ordinary-Pod hold still see.
+				m.claim.nodes = fromNodes
 				s.claims[m.from] = m.claim
 				m.claim.domainKey = m.from
 			case existing.pinned():

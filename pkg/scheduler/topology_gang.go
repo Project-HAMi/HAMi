@@ -1269,8 +1269,8 @@ func topologyGangFreeExclusiveByType(usage *NodeUsage) map[string]int {
 		if item == nil || item.Device == nil || !item.Device.Health {
 			continue
 		}
-		if item.Device.Used == 0 && item.Device.Usedcores == 0 && item.Device.Usedmem == 0 {
-			free[item.Device.Type]++
+		if topologyGangDeviceFreeExclusive(item.Device) {
+			free[topologyGangDeviceKey(item.Device)]++
 		}
 	}
 	return free
@@ -1321,9 +1321,7 @@ func topologyPodDeviceDemand(pod *corev1.Pod) map[string]int {
 			target[typ] += count
 		}
 	}
-	for typ, count := range appNeed {
-		demand[typ] = count
-	}
+	maps.Copy(demand, appNeed)
 	for typ, count := range initNeed {
 		if count > demand[typ] {
 			demand[typ] = count
@@ -1334,7 +1332,10 @@ func topologyPodDeviceDemand(pod *corev1.Pod) map[string]int {
 
 func topologyGangHoldConsumed(usage *NodeUsage, task *corev1.Pod) map[string]int {
 	demand := topologyPodDeviceDemand(task)
-	if topologyGangCanShareUsedDevices(usage, task, demand) {
+	// A sharing Pod is exempt only when it cannot take a free exclusive card.
+	// Default spread scoring would otherwise place it on a reserved free card
+	// after this hold admitted the node.
+	if topologyGangCanShareUsedDevices(usage, task, demand) && !topologyGangCanTakeFreeExclusive(usage, task, demand) {
 		return map[string]int{}
 	}
 	return demand
@@ -1366,14 +1367,14 @@ func topologyGangCanShareUsedDevices(usage *NodeUsage, task *corev1.Pod, demand 
 		if item == nil || item.Device == nil || !item.Device.Health {
 			continue
 		}
-		if item.Device.Used == 0 && item.Device.Usedcores == 0 && item.Device.Usedmem == 0 {
+		if topologyGangDeviceFreeExclusive(item.Device) {
 			continue
 		}
 		if !device.CheckUUID(task.GetAnnotations(), item.Device.ID, nvidia.GPUUseUUID, nvidia.GPUNoUseUUID, nvidia.NvidiaGPUDevice) {
 			continue
 		}
 		if topologyGangUsedDeviceCanShare(item.Device, reqs) {
-			shareable[item.Device.Type]++
+			shareable[topologyGangDeviceKey(item.Device)]++
 		}
 	}
 	for typ, need := range demand {
@@ -1398,11 +1399,16 @@ func topologyGangUsedDeviceCanShare(dev *device.DeviceUsage, reqs device.PodDevi
 	if dev == nil {
 		return false
 	}
+	matched := false
 	for _, containers := range reqs {
 		for _, req := range containers {
-			if req.Nums <= 0 || req.Type != "" && req.Type != dev.Type {
+			if req.Nums <= 0 {
 				continue
 			}
+			if req.Type != "" && !topologyGangDeviceMatches(dev, req.Type) {
+				continue
+			}
+			matched = true
 			if topologyGangRequestExclusive(req) {
 				return false
 			}
@@ -1421,7 +1427,54 @@ func topologyGangUsedDeviceCanShare(dev *device.DeviceUsage, reqs device.PodDevi
 			}
 		}
 	}
-	return true
+	return matched
+}
+
+// topologyGangDeviceKey is the request/vendor identity used by hold accounting.
+// NVIDIA registers the model in Device.Type, while requests carry NVIDIA.
+func topologyGangDeviceKey(dev *device.DeviceUsage) string {
+	if dev == nil {
+		return ""
+	}
+	if dev.DeviceVendor != "" {
+		return dev.DeviceVendor
+	}
+	return dev.Type
+}
+
+func topologyGangDeviceMatches(dev *device.DeviceUsage, requestedType string) bool {
+	if requestedType == "" || dev == nil {
+		return true
+	}
+	if dev.DeviceVendor != "" {
+		return dev.DeviceVendor == requestedType
+	}
+	return deviceTypeMatches(dev.Type, requestedType)
+}
+
+func topologyGangDeviceFreeExclusive(dev *device.DeviceUsage) bool {
+	return dev != nil && dev.Used == 0 && dev.Usedcores == 0 && dev.Usedmem == 0
+}
+
+func topologyGangCanTakeFreeExclusive(usage *NodeUsage, task *corev1.Pod, demand map[string]int) bool {
+	if usage == nil || task == nil || len(demand) == 0 {
+		return false
+	}
+	for _, item := range usage.Devices.DeviceLists {
+		if item == nil || item.Device == nil || !item.Device.Health {
+			continue
+		}
+		if !topologyGangDeviceFreeExclusive(item.Device) {
+			continue
+		}
+		if !device.CheckUUID(task.GetAnnotations(), item.Device.ID, nvidia.GPUUseUUID, nvidia.GPUNoUseUUID, nvidia.NvidiaGPUDevice) {
+			continue
+		}
+		if demand[topologyGangDeviceKey(item.Device)] > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // topologyGangSearchNodes expands the extender candidate set with other nodes

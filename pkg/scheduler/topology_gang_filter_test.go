@@ -774,6 +774,17 @@ func TestGangPreemptKeepsCandidateNodeOccupantVisible(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, res.NodeNameToMetaVictims, "node0",
 		"the candidate node occupant must stay visible when this plan did not select it")
+	require.Contains(t, res.NodeNameToMetaVictims, "node1")
+	victims := res.NodeNameToMetaVictims["node1"]
+	require.NotNil(t, victims)
+	found := false
+	for _, victim := range victims.Pods {
+		if victim != nil && victim.UID == "low-1" {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "node1 must keep victim low-1")
 }
 
 // A launcher shares the job label with the workers, but is not in the gang.
@@ -878,11 +889,39 @@ func TestGangHoldLetsSharingPodUseOccupiedCard(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
 	a := c.gang("a", 3, 1, 100)
 	c.place(a[0])
-	c.place(c.pod("share-used", "", 0, 0, 50))
+	info, ok := c.s.podManager.GetPod(a[0])
+	require.True(t, ok)
+	require.NotEmpty(t, info.Devices[nvidia.NvidiaGPUDevice])
+	require.NotEmpty(t, info.Devices[nvidia.NvidiaGPUDevice][0])
+	taken := info.Devices[nvidia.NvidiaGPUDevice][0][0].UUID
+	shareNode, shareGPU := c.nodeNames[0], 0
+	if taken == shareNode+"-gpu-0" {
+		shareGPU = 1
+	}
+	shareUUID := fmt.Sprintf("%s-gpu-%d", shareNode, shareGPU)
+	shareUsed := c.pod("share-used", "", 0, 0, 50)
+	shareUsed.Spec.NodeName = shareNode
+	require.NoError(t, c.pods.Update(shareUsed))
+	require.True(t, c.s.podManager.AddPod(shareUsed, shareNode, device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: shareUUID, Type: nvidia.NvidiaGPUDevice, Usedmem: 100, Usedcores: 50, Slots: 1}}},
+	}))
 	assert.Empty(t, c.filter(c.pod("plain-exclusive", "", 0, 0, 100)),
 		"an exclusive Pod must not take a free card the gang still needs")
-	assert.NotEmpty(t, c.filter(c.pod("plain-share", "", 0, 0, 50)),
-		"a sharing Pod may join the occupied card")
+	shareNodeFit := c.filter(c.pod("plain-share-uuid", "", 0, 0, 50, func(p *corev1.Pod) {
+		p.Annotations = map[string]string{nvidia.GPUUseUUID: shareUUID}
+	}))
+	assert.Equal(t, shareNode, shareNodeFit, "a sharing Pod restricted to the occupied card may join it")
+}
+
+// An unrestricted sharing Pod must not be admitted onto a node that still has
+// a free exclusive card the remaining gang member needs. Default spread would
+// otherwise place it on that free card.
+func TestGangHoldRejectsSharingPodThatCanTakeReservedCard(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	a := c.gang("a", 2, 1, 100)
+	c.place(a[0], "node0")
+	assert.Empty(t, c.filter(c.pod("plain-share", "", 0, 0, 50), "node1"),
+		"sharing can still take the last free card on the other node")
 }
 
 // Init and app containers do not run together, so the remaining member needs
@@ -943,11 +982,11 @@ func TestTopologyGangHoldProtectsMatchingDeviceType(t *testing.T) {
 	tree := topologyTestScheduler(t, cceTopologyNodes()[:2]).topologySnapshot().tree
 	usage := map[string]*NodeUsage{
 		"node0": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
-			{Device: &device.DeviceUsage{ID: "node0-gpu-0", Type: nvidia.NvidiaGPUDevice, Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
-			{Device: &device.DeviceUsage{ID: "node0-other-0", Type: "OTHER", Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+			{Device: &device.DeviceUsage{ID: "node0-gpu-0", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+			{Device: &device.DeviceUsage{ID: "node0-other-0", Type: "OTHER", DeviceVendor: "OTHER", Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
 		}}},
 		"node1": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
-			{Device: &device.DeviceUsage{ID: "node1-other-0", Type: "OTHER", Health: true, Used: 1, Usedcores: 50, Usedmem: 100, Count: 10, Totalcore: 100, Totalmem: 8192}},
+			{Device: &device.DeviceUsage{ID: "node1-other-0", Type: "OTHER", DeviceVendor: "OTHER", Health: true, Used: 1, Usedcores: 50, Usedmem: 100, Count: 10, Totalcore: 100, Totalmem: 8192}},
 		}}},
 	}
 	claim := topologyForeignClaim{gangKey: "a", nodes: []string{"node0", "node1"}, remaining: 1}
@@ -963,4 +1002,34 @@ func TestTopologyGangHoldProtectsMatchingDeviceType(t *testing.T) {
 	s := &Scheduler{}
 	assert.False(t, s.topologyGangHoldAllows(tree, usage, []topologyForeignClaim{claim}, live, task, "node0"),
 		"taking the last NVIDIA card must fail even when another device type is free")
+}
+
+func TestTopologyGangHoldCountsModelNamedNVIDIADevices(t *testing.T) {
+	require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+		ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+	}}))
+	tree := topologyTestScheduler(t, cceTopologyNodes()[:2]).topologySnapshot().tree
+	usage := map[string]*NodeUsage{
+		"node0": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+			{Device: &device.DeviceUsage{ID: "node0-gpu-0", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+			{Device: &device.DeviceUsage{ID: "node0-gpu-1", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+		}}},
+		"node1": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+			{Device: &device.DeviceUsage{ID: "node1-gpu-0", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Used: 1, Usedcores: 100, Usedmem: 100, Count: 10, Totalcore: 100, Totalmem: 8192}},
+		}}},
+	}
+	claim := topologyForeignClaim{gangKey: "a", nodes: []string{"node0", "node1"}, remaining: 1}
+	live := map[string]topologyGangHoldDemand{"a": {known: true, byType: map[string]int{nvidia.NvidiaGPUDevice: 1}}}
+	task := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name: "c",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+			"hami.io/gpucores": *resource.NewQuantity(100, resource.DecimalSI),
+			"hami.io/gpumem":   *resource.NewQuantity(100, resource.DecimalSI),
+		}},
+	}}}}
+	s := &Scheduler{}
+	assert.True(t, s.topologyGangHoldAllows(tree, usage, []topologyForeignClaim{claim}, live, task, "node0"),
+		"a surplus model-named NVIDIA card must stay usable by an ordinary Pod")
 }
