@@ -263,27 +263,28 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 // A failed Bind call does not prove the pod is unbound: the binding may have
 // been stored and only the response lost. Unless a fresh read shows the pod
 // gone, replaced or still unbound, the server and its record are left to
-// ReconcileServers, which keeps them for a bound pod.
-func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.Pod) {
+// ReconcileServers, which keeps them for a bound pod, and StopServer reports
+// that the pod may be bound.
+func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.Pod) (maybeBound bool) {
 	c := client.GetClient()
 	namespace := os.Getenv(podNamespaceEnv)
 	if c == nil || namespace == "" || clientPod == nil || clientPod.UID == "" {
-		return
+		return false
 	}
 	fresh, err := c.CoreV1().Pods(clientPod.Namespace).Get(ctx, clientPod.Name, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		klog.ErrorS(err, "remotegpu: cannot tell whether the pod was bound, keeping its Lupine server", "pod", klog.KObj(clientPod))
-		return
+		return true
 	}
 	if err == nil && fresh.UID == clientPod.UID && fresh.Spec.NodeName != "" {
 		klog.InfoS("remotegpu: pod was bound despite the error, keeping its Lupine server", "pod", klog.KObj(clientPod))
-		return
+		return true
 	}
 	selector := metav1.ListOptions{LabelSelector: ServerClientLabel + "=" + string(clientPod.UID)}
 	servers, err := c.CoreV1().Pods(namespace).List(ctx, selector)
 	if err != nil {
 		klog.ErrorS(err, "remotegpu: failed to list Lupine servers", "pod", klog.KObj(clientPod))
-		return
+		return false
 	}
 	for i := range servers.Items {
 		deleteServer(ctx, c, &servers.Items[i])
@@ -291,11 +292,12 @@ func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.P
 	records, err := c.CoreV1().ConfigMaps(namespace).List(ctx, selector)
 	if err != nil {
 		klog.ErrorS(err, "remotegpu: failed to list Lupine server records", "pod", klog.KObj(clientPod))
-		return
+		return false
 	}
 	for i := range records.Items {
 		forgetServer(ctx, c, &records.Items[i])
 	}
+	return false
 }
 
 // serverRecordKey is the ConfigMap key that holds a server's manifest.
