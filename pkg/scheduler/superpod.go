@@ -17,7 +17,6 @@ limitations under the License.
 package scheduler
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -400,22 +399,6 @@ type devicePodDemand struct {
 	cores            int64
 }
 
-// perSlot returns the memory and the cores that one slot takes on dev.
-func (d devicePodDemand) perSlot(dev *device.DeviceUsage) (memory, cores int64) {
-	memory = ceilDiv(d.memory, d.slots)
-	if d.memoryPercentage > 0 {
-		// Fit truncates fractional MB. Keep the 1 MB minimum for backends such as AMD.
-		memory = saturatingAdd(memory,
-			max(saturatingMultiply(dev.Totalmem, ceilDiv(d.memoryPercentage, d.slots))/100, 1))
-	}
-	// cgroup time-slicing has no core quota, matching NVIDIA Fit.
-	// MPS v3 still charges cores, so keep the core constraint there.
-	if dev.Mode != nvidia.CgroupMode || nvidia.UsesMPSV3Compute(dev) {
-		cores = ceilDiv(d.cores, d.slots)
-	}
-	return memory, cores
-}
-
 // countFittingPods estimates capacity arithmetically from device slots,
 // per-device memory/core headroom, and the node's remaining host resources.
 // Multi-GPU cgroup pods are counted only among cards that would receive the
@@ -474,15 +457,25 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			deviceCapacity := slots
-			memoryPerSlot, coresPerSlot := demand.perSlot(usage)
+			memoryPerSlot := ceilDiv(demand.memory, demand.slots)
 			if demand.memoryPercentage > 0 && usage.Totalmem <= 0 {
 				deviceCapacity = 0
+			}
+			if demand.memoryPercentage > 0 {
+				percentPerSlot := ceilDiv(demand.memoryPercentage, demand.slots)
+				// Fit truncates fractional MB. Keep the 1 MB minimum for backends such as AMD.
+				memoryPerSlot = saturatingAdd(memoryPerSlot,
+					max(saturatingMultiply(usage.Totalmem, percentPerSlot)/100, 1))
 			}
 			if memoryPerSlot > 0 {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
-			if coresPerSlot > 0 {
+			coresPerSlot := ceilDiv(demand.cores, demand.slots)
+			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
+			// MPS v3 still charges cores, so keep the core constraint there.
+			timeSlicing := usage.Mode == nvidia.CgroupMode && !nvidia.UsesMPSV3Compute(usage)
+			if coresPerSlot > 0 && !timeSlicing {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalcore-usage.Usedcores, 0)/coresPerSlot)
 			}
@@ -700,7 +693,10 @@ func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
 	})
 }
 
-func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage) (map[string]int64, error) {
+// hostResourceFitLimits returns how many copies of pod the CPU, memory, storage
+// and pod slots of each node have room for, next to the assigned pods and to the
+// expected ones.
+func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage, expected ...*device.PodInfo) (map[string]int64, error) {
 	limits := make(map[string]int64, len(nodes))
 	if pod == nil {
 		return limits, nil
@@ -750,6 +746,9 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 				addPod(podInfo.Pod, podInfo.NodeID)
 			}
 		}
+	}
+	for _, podInfo := range expected {
+		addPod(podInfo.Pod, podInfo.NodeID)
 	}
 
 	usedCPUByNode := make(map[string]int64)
@@ -1048,26 +1047,23 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	// GPUReservation are taken, as Filter counts them. A simulation does not hold
 	// allocLock, so read the pods once.
 	podsInfo := s.podManager.ListPodsInfo()
-	held := s.reservationsAgainst(currentTask, podsInfo)
-	entries := slices.Clone(podsInfo)
-	for _, r := range held {
-		entries = append(entries, r.entry(podsInfo))
-	}
-	_, overall, _, err := s.nodesUsageFrom(nil, currentTask, entries, nil)
+	entries, owners := s.expectReservationOwners(currentTask, resourceRequests, podsInfo)
+	_, overall, _, err := s.nodesUsageFrom(nil, currentTask, append(entries, podsInfo...), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to collect node usage: %w", err)
 	}
-	hostFitLimits, err := s.hostResourceFitLimits(currentTask, *overall)
+	// What is reserved for the other pods of the task is room for the task.
+	siblings := make(map[string]int64)
+	owners = slices.DeleteFunc(owners, func(owner *device.PodInfo) bool {
+		sibling := sameSuperpodTask(owner.Pod, currentTask)
+		if sibling {
+			siblings[owner.NodeID]++
+		}
+		return sibling
+	})
+	hostFitLimits, err := s.hostResourceFitLimits(currentTask, *overall, owners...)
 	if err != nil {
 		return nil, err
-	}
-	// What is held for the other pods of the task is room for the task.
-	reserved := s.reservedTaskPods(held, *overall)
-	siblings := make(map[string]int64)
-	for _, r := range reserved {
-		if r.pod.Namespace == currentTask.Namespace && r.pod.Labels[util.TaskIDLabel] == currentTask.Labels[util.TaskIDLabel] {
-			siblings[r.node]++
-		}
 	}
 	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(currentTask)
 	for nodeID, usage := range *overall {
@@ -1102,9 +1098,9 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 			continue
 		}
 		fittingPods := s.countFittingPods(usage, currentTask, resourceRequests, hostFitLimits[nodeID])
-		capacities[spid] += min(fittingPods+siblings[nodeID], max(hostFitLimits[nodeID], 0))
+		capacities[spid] += min(fittingPods+siblings[nodeID], hostFitLimits[nodeID])
 	}
-	reservations, err := s.collectAnchoredTaskReservations(spids, *overall, currentTask, reserved)
+	reservations, err := s.collectAnchoredTaskReservations(spids, *overall, currentTask)
 	if err != nil {
 		return nil, err
 	}
@@ -1149,6 +1145,10 @@ func (s *Scheduler) superpodControllerTotal(key superpodTaskKey, pods map[string
 	return max(total, owned)
 }
 
+func sameSuperpodTask(a, b *corev1.Pod) bool {
+	return a.Namespace == b.Namespace && a.Labels[util.TaskIDLabel] == b.Labels[util.TaskIDLabel]
+}
+
 type superpodTaskKey struct {
 	namespace string
 	taskID    string
@@ -1157,9 +1157,8 @@ type superpodTaskKey struct {
 // collectAnchoredTaskReservations returns the remaining pod count to reserve
 // in each requested superpod. When a task is anchored to multiple superpods,
 // its outstanding demand is reserved in each one so a new task cannot consume
-// capacity that the anchored task may still need. overall already counts the
-// devices held for the reserved pods, so those are not outstanding.
-func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, overall map[string]*NodeUsage, currentTask *corev1.Pod, reserved []reservedPod) (map[string]int64, error) {
+// capacity that the anchored task may still need.
+func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, overall map[string]*NodeUsage, currentTask *corev1.Pod) (map[string]int64, error) {
 	reservations := make(map[string]int64, len(spids))
 	if s.podLister == nil {
 		return nil, fmt.Errorf("pod lister is unavailable")
@@ -1233,7 +1232,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		}
 	}
 
-	for _, usage := range overall {
+	for nodeID, usage := range overall {
 		if usage == nil {
 			continue
 		}
@@ -1257,6 +1256,13 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 				}
 				if key.taskID == "" || len(anchoredSuperpods[key]) == 0 {
 					continue
+				}
+				if _, allocated := s.podManager.GetPod(podInfo.Pod); !allocated {
+					// The owner of a reservation, it only joins its own superpods.
+					spid := s.currentNode(nodeID, usage.Node).Labels[util.SuperPodIDLabel]
+					if _, anchored := anchoredSuperpods[key][spid]; !anchored {
+						continue
+					}
 				}
 				hasAllocation := false
 				for _, containers := range podInfo.Devices {
@@ -1282,19 +1288,14 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		}
 	}
 
-	for _, r := range reserved {
-		key := superpodTaskKey{namespace: r.pod.Namespace, taskID: r.pod.Labels[util.TaskIDLabel]}
-		spid := s.currentNode(r.node, overall[r.node].Node).Labels[util.SuperPodIDLabel]
-		if _, anchored := anchoredSuperpods[key][spid]; anchored {
-			accountedPodsByTask[key][r.pod.Namespace+"/"+r.pod.Name] = struct{}{}
-		}
-	}
-
 	for key, superpods := range anchoredSuperpods {
 		// Only a pod that holds devices proves an admission. A pod that skipped
 		// the webhook can carry the annotation without ever being scheduled here.
 		var recordedTotal int64
 		for podKey := range accountedPodsByTask[key] {
+			if _, allocated := s.podManager.GetPod(taskPods[key][podKey]); !allocated {
+				continue
+			}
 			if total, ok := superpodAdmittedTotal(taskPods[key][podKey]); ok {
 				recordedTotal = max(recordedTotal, total)
 			}
@@ -1314,86 +1315,6 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		}
 	}
 	return reservations, nil
-}
-
-// reservedPod is a pod of a task and the node that holds its devices back.
-type reservedPod struct {
-	pod  *corev1.Pod
-	node string
-}
-
-// reservedTaskPods matches the reservations in held to the task pods they are
-// for, as many as possible, and leaves out a pod that does not fit on the
-// reserved devices. It adds what the reservation of a pod lacks to overall.
-func (s *Scheduler) reservedTaskPods(held []*gpuReservation, overall map[string]*NodeUsage) []reservedPod {
-	if len(held) == 0 || s.podLister == nil {
-		return nil
-	}
-	pods, err := s.podLister.List(labels.Everything())
-	if err != nil {
-		klog.ErrorS(err, "Failed to list the pods of GPU reservations")
-		return nil
-	}
-	pods = slices.DeleteFunc(slices.Clone(pods), func(pod *corev1.Pod) bool {
-		return pod.Labels[util.TaskIDLabel] == "" || util.IsPodInTerminatedState(pod) || util.IsPodTerminating(pod)
-	})
-	slices.SortFunc(pods, func(a, b *corev1.Pod) int {
-		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
-	})
-	fits := func(r *gpuReservation, pod *corev1.Pod) (device.PodDeviceRequests, bool) {
-		usage := overall[r.Spec.NodeName]
-		if usage == nil || usage.Node == nil || !r.owns(pod) {
-			return nil, false
-		}
-		requests, err := device.Resourcereqs(pod)
-		return requests, err == nil && s.countFittingPods(r.room(usage), pod, requests, 1) > 0
-	}
-	candidates := make([][]int, len(held))
-	for i, r := range held {
-		for j, pod := range pods {
-			if _, ok := fits(r, pod); ok {
-				candidates[i] = append(candidates[i], j)
-			}
-		}
-	}
-
-	var reserved []reservedPod
-	for j, i := range matchReservations(candidates, len(pods)) {
-		if i < 0 {
-			continue
-		}
-		// An earlier pod can have taken the room next to the reservation.
-		if requests, ok := fits(held[i], pods[j]); ok {
-			held[i].topUp(overall[held[i].Spec.NodeName], podDeviceDemands(pods[j], requests)[nvidia.NvidiaGPUDevice])
-			reserved = append(reserved, reservedPod{pod: pods[j], node: held[i].Spec.NodeName})
-		}
-	}
-	return reserved
-}
-
-// matchReservations gives as many reservations as possible a pod of their own.
-// candidates lists the pods of each reservation, the result holds the
-// reservation of each pod, or -1.
-func matchReservations(candidates [][]int, pods int) []int {
-	matched := slices.Repeat([]int{-1}, pods)
-	var assign func(i int, seen []bool) bool
-	assign = func(i int, seen []bool) bool {
-		for _, j := range candidates[i] {
-			if seen[j] {
-				continue
-			}
-			seen[j] = true
-			if matched[j] < 0 || assign(matched[j], seen) {
-				matched[j] = i
-				return true
-			}
-		}
-		return false
-	}
-	for i := range candidates {
-		assign(i, make([]bool, pods))
-	}
-	return matched
 }
 
 // superpodRackBoost is the score bonus same-rack nodes receive. It is

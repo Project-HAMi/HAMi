@@ -118,7 +118,7 @@ func TestSuperpodCapacityCountsAReservedReplicaOnce(t *testing.T) {
 		{"for the pending pod", 1, "n-sp1", "b1-uid", 6},
 		{"for a pod outside the task", 1, "n-sp1", "someone-else", 5},
 		{"for the pending pod in another superpod", 1, "n-sp2", "b1-uid", 6},
-		{"of 1 of the 2 GPUs the pending pod needs", 2, "n-sp1", "b1-uid", 12},
+		{"of 1 of the 2 GPUs the pending pod needs", 2, "n-sp1", "b1-uid", 13},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSuperpodTestScheduler()
@@ -202,7 +202,7 @@ func TestSuperpodCapacityChargesWhatAReservationLacks(t *testing.T) {
 		{"cores, next to pods that need them", 1000, 1000, 30, 1000, 30, 1},
 		{"memory that is free", 1500, 1000, 0, 500, 1, 5},
 		{"much memory that is free", 1000, 4000, 0, 1000, 1, 3},
-		{"memory that is not free, the pod stays outstanding", 5000, 4000, 0, 1000, 1, 1},
+		{"memory that is not free, the reservation counts once", 5000, 4000, 0, 1000, 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSuperpodTestScheduler()
@@ -255,4 +255,107 @@ func TestSuperpodCapacityMatchesEveryReservation(t *testing.T) {
 			assert.Equal(t, capacities["sp-1"], int64(5), "both pending pods have their reservation")
 		})
 	}
+}
+
+// b1 waits for 4000 MiB on one GPU, and 1000 MiB of both GPUs are reserved for
+// it. It only fits on gpu0, 6000 MiB of gpu1 are in use.
+func TestSuperpodCapacityChargesTheGPUThatThePodGets(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 2, 10)
+	b := reservedReplicas("b", 2)
+	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}
+	b[1].Spec.Containers[0].Resources.Limits["hami.io/gpumem"] = resource.MustParse("4000")
+	s.podLister = newTestPodLister(t, b...)
+	s.podManager.AddPod(b[0], "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu1", Type: nvidia.NvidiaGPUDevice, Usedmem: 6000}}}})
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
+	r.Spec.Devices = append(r.Spec.Devices, reservedDevice{UUID: "n-sp1-gpu1", MemoryMiB: 1000})
+	r.Spec.PodUID = b[1].UID
+	withReservations(t, s, r)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(5), "4 on gpu0 and 1 on gpu1")
+}
+
+// A reservation holds GPU shares only. The node has 2 CPUs, b0 uses one and b1
+// needs the other.
+func TestSuperpodCapacityKeepsTheCPUOfAReservedReplica(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	node := makeNodeWithLabels("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+	s.addNode("n-sp1", &device.NodeInfo{ID: "n-sp1", Node: node, Devices: map[string][]device.DeviceInfo{
+		nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("n-sp1-gpu0", 0, 10)},
+	}})
+	b, incoming := reservedReplicas("b", 2), gpuPodOf1000MiB()
+	for _, pod := range append(b, incoming) {
+		pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	}
+	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}
+	s.podLister = newTestPodLister(t, b...)
+	s.podManager.AddPod(b[0], "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}}})
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
+	r.Spec.PodUID = b[1].UID
+	withReservations(t, s, r)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(0))
+}
+
+func TestSuperpodCapacityIgnoresAReservationItsPodCannotUse(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+	a := reservedReplicas("a", 2)
+	s.podLister = newTestPodLister(t, a...)
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
+	r.Spec.PodUID = a[1].UID
+	withReservations(t, s, r)
+	for _, tc := range []struct {
+		excluded string
+		want     int64
+	}{{"another-gpu", 8}, {"n-sp1-gpu0", 7}} {
+		a[1].Annotations = map[string]string{nvidia.GPUNoUseUUID: tc.excluded}
+		capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, a[0])
+		assert.NilError(t, err)
+		assert.Equal(t, capacities["sp-1"], tc.want, "a1 does not use %s", tc.excluded)
+	}
+}
+
+// 1800 MiB of the GPU are free, so with 500 MiB reserved for each, only one of
+// b1 and b2 gets its 1000 MiB there.
+func TestSuperpodCapacityCountsAnOwnerWithoutRoomOnce(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	sp1 := map[string]string{util.SuperPodIDLabel: "sp-1"}
+	s.registerSuperpodNode("n1", sp1, 1, 10)
+	s.registerSuperpodNode("n2", sp1, 1, 100)
+	b := reservedReplicas("b", 3)
+	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "3"}
+	s.podLister = newTestPodLister(t, b...)
+	s.podManager.AddPod(b[0], "n1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 6200}}}})
+	r1, r2 := reservingOn("r1", "n1", "n1-gpu0", 500), reservingOn("r2", "n1", "n1-gpu0", 500)
+	r1.Spec.PodUID, r2.Spec.PodUID = b[1].UID, b[2].UID
+	withReservations(t, s, r1, r2)
+
+	incoming := gpuPodOf1000MiB()
+	incoming.Spec.Containers[0].Resources.Limits["hami.io/gpumem"] = resource.MustParse("500")
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(16), "n2 has room for 16, and 300 MiB are left on n1")
+}
+
+// The reservation takes over the 3000 MiB of a victim that still runs.
+func TestSuperpodCapacityCountsATakenOverShareOnce(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+	a, victim := reservedReplicas("a", 2), makeGPUPod("victim", "default", "", 1)
+	a[1].Spec.Containers[0].Resources.Limits["hami.io/gpumem"] = resource.MustParse("3000")
+	s.podLister = newTestPodLister(t, a...)
+	s.podManager.AddPod(victim, "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 3000}}}})
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 3000)
+	r.Spec.PodUID, r.Spec.TakesOver = a[1].UID, []k8stypes.UID{victim.UID}
+	withReservations(t, s, r)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, a[0])
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(6), "5 next to the victim, and the pod that replaces it")
 }

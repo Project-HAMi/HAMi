@@ -118,7 +118,7 @@ func review3830Reservations(t *testing.T, s *Scheduler) (int64, map[string]*Node
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, nil, nil)
+	r, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestReview3830PendingSiblingCannotChangeReservation(t *testing.T) {
 	}
 	histogram := map[int64]int{}
 	for range iterations {
-		r, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, overall, nil, nil)
+		r, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, overall, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
