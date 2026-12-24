@@ -190,6 +190,17 @@ func Test_Preempt_HoldsDevicesForNominatedPod(t *testing.T) {
 		})
 	}
 
+	t.Run("a plan waits for the informer to see its pod", func(t *testing.T) {
+		other := asking("other", 10, 5000)
+		s, high := evicted(t, other)
+		high.Status.NominatedNodeName = moveNodeX
+		caughtUp := s.podLister
+		s.podLister = newTestPodLister(t)
+		assert.Equal(t, len(s.nominatedReservations(other)), 0)
+		s.podLister = caughtUp
+		assert.Assert(t, !filterOn(t, s, other, moveNodeX))
+	})
+
 	t.Run("a plan that has timed out holds nothing back, and goes", func(t *testing.T) {
 		other := asking("other", 10, 5000)
 		s, high := evicted(t, other)
