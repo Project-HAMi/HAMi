@@ -2441,6 +2441,10 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	annotations[util.AssignedNodeAnnotations] = m.NodeID
 	annotations[util.AssignedTimeAnnotations] = strconv.FormatInt(time.Now().Unix(), 10)
 	annotations[util.AllocationIDAnnotation] = uuid.NewString()
+	// Record the total the capacity check just passed, not a later resolve.
+	if nodeScores.SuperpodTotal > 0 {
+		annotations[util.SuperpodAdmittedTotalAnnotation] = strconv.FormatInt(nodeScores.SuperpodTotal, 10)
+	}
 
 	for _, val := range device.GetDevices() {
 		val.PatchAnnotations(pod, &annotations, m.Devices)
@@ -2457,6 +2461,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			cachedPod.Annotations = make(map[string]string, len(annotations))
 		}
 		delete(cachedPod.Annotations, nvidia.MigAllocationsAnnotation)
+		delete(cachedPod.Annotations, util.SuperpodAdmittedTotalAnnotation)
 		maps.Copy(cachedPod.Annotations, annotations)
 		added := s.podManager.AddPodWithRawDevices(cachedPod, m.NodeID, effectiveDevices, rawDevices)
 		if added {
@@ -2466,6 +2471,10 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		var deleteAnnotations []string
 		if _, hasMig := annotations[nvidia.MigAllocationsAnnotation]; !hasMig {
 			deleteAnnotations = append(deleteAnnotations, nvidia.MigAllocationsAnnotation)
+		}
+		if nodeScores.SuperpodTotal <= 0 {
+			// A total that this allocation was not checked for proves nothing.
+			deleteAnnotations = append(deleteAnnotations, util.SuperpodAdmittedTotalAnnotation)
 		}
 		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
 		if err != nil {

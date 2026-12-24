@@ -348,6 +348,7 @@ func schedulerOwnedAnnotationKeys() []string {
 		util.DeviceBindPhase,
 		util.AssignedTimeAnnotations,
 		util.AllocationIDAnnotation,
+		util.SuperpodAdmittedTotalAnnotation,
 		nvidia.MigAllocationsAnnotation,
 		// A RemoteGPU pod's Lupine server is rebuilt from these, so a changed
 		// value would start it on another port or with other cards.

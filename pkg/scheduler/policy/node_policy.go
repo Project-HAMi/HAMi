@@ -43,6 +43,9 @@ type NodeScore struct {
 type NodeScoreList struct {
 	NodeList []*NodeScore
 	Policy   string
+	// SuperpodTotal is the task's pod count that the superpod filter admitted,
+	// zero when the pod is not a superpod task.
+	SuperpodTotal int64
 }
 
 func (l NodeScoreList) Len() int {

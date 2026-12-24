@@ -591,6 +591,9 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	if err := s.applySuperpodFilter(superpodCtx, task, nodes, failedNodes); err != nil {
 		return nil, err
 	}
+	if superpodCtx != nil {
+		res.SuperpodTotal = superpodCtx.totalPods
+	}
 
 	// Soft/hard topology rules for this pod. The plan is nil, and both calls
 	// then do nothing, unless the pod opted in and belongs to a group.
