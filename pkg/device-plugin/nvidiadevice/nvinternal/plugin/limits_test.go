@@ -57,15 +57,16 @@ func newCacheDirectory(t *testing.T) string {
 // TestLimitsFileValues checks which variables the limits file carries and which source wins.
 func TestLimitsFileValues(t *testing.T) {
 	responseEnvs := map[string]string{
-		"CUDA_DEVICE_MEMORY_LIMIT_0":      "3000m",
-		"CUDA_DEVICE_MEMORY_LIMIT_1":      "2000m",
-		"CUDA_DEVICE_SM_LIMIT":            "50",
-		"CUDA_DEVICE_MEMORY_SHARED_CACHE": "/usr/local/vgpu/abc.cache",
-		"CUDA_OVERSUBSCRIBE":              "true",
-		"LIBCUDA_LOG_LEVEL":               "0",
-		util.CoreLimitSwitch:              "disable",
-		hostpid.EnvironmentVariable:       "1",
-		"NVIDIA_VISIBLE_DEVICES":          "GPU-aaa",
+		"CUDA_DEVICE_MEMORY_LIMIT_0":       "3000m",
+		"CUDA_DEVICE_MEMORY_LIMIT_1":       "2000m",
+		"CUDA_DEVICE_SM_LIMIT":             "50",
+		"CUDA_DEVICE_MEMORY_SHARED_CACHE":  "/usr/local/vgpu/abc.cache",
+		"CUDA_OVERSUBSCRIBE":               "true",
+		"LIBCUDA_LOG_LEVEL":                "0",
+		util.CoreLimitSwitch:               "disable",
+		hostpid.EnvironmentVariable:        "1",
+		hostpid.DriverAdmissionEnvironment: "1",
+		"NVIDIA_VISIBLE_DEVICES":           "GPU-aaa",
 	}
 	ctr := &corev1.Container{Env: []corev1.EnvVar{
 		{Name: util.CoreLimitSwitch, Value: "force"},
@@ -77,15 +78,16 @@ func TestLimitsFileValues(t *testing.T) {
 	}}
 
 	require.Equal(t, map[string]string{
-		"CUDA_DEVICE_MEMORY_LIMIT_0":      "3000m",
-		"CUDA_DEVICE_MEMORY_LIMIT_1":      "2000m",
-		"CUDA_DEVICE_SM_LIMIT":            "50",
-		"CUDA_DEVICE_MEMORY_SHARED_CACHE": "/usr/local/vgpu/abc.cache",
-		"CUDA_OVERSUBSCRIBE":              "true",
-		"LIBCUDA_LOG_LEVEL":               "4",
-		util.CoreLimitSwitch:              "force",
-		hostpid.EnvironmentVariable:       "1",
-		limitsFormatKey:                   limitsFormatVersion,
+		"CUDA_DEVICE_MEMORY_LIMIT_0":       "3000m",
+		"CUDA_DEVICE_MEMORY_LIMIT_1":       "2000m",
+		"CUDA_DEVICE_SM_LIMIT":             "50",
+		"CUDA_DEVICE_MEMORY_SHARED_CACHE":  "/usr/local/vgpu/abc.cache",
+		"CUDA_OVERSUBSCRIBE":               "true",
+		"LIBCUDA_LOG_LEVEL":                "4",
+		util.CoreLimitSwitch:               "force",
+		hostpid.EnvironmentVariable:        "1",
+		hostpid.DriverAdmissionEnvironment: "1",
+		limitsFormatKey:                    limitsFormatVersion,
 	}, limitsFileValues(responseEnvs, ctr))
 
 	require.Equal(t, map[string]string{limitsFormatKey: limitsFormatVersion}, limitsFileValues(nil, nil))
@@ -214,6 +216,32 @@ func TestAllocate_WritesLimitsFileAndMountsOverrideEnv(t *testing.T) {
 		"CUDA_TASK_PRIORITY=1\n"+
 		"HAMI_LIMITS_FORMAT=1\n"+
 		"LIBCUDA_LOG_LEVEL=0\n", string(content))
+}
+
+func TestAllocate_LimitsFileIncludesDriverAdmission(t *testing.T) {
+	t.Setenv(hostpid.EnvironmentVariable, "1")
+	t.Setenv(hostpid.DriverAdmissionPermitsEnvironment, "2")
+	setupInRequestDevices(t)
+	plugin := newTestPlugin(t)
+	pod := newLimitsTestPod()
+	setupFakeClient(t, pod)
+	mockAllocateGlobals(t, pod)
+
+	response, err := plugin.Allocate(context.Background(), &kubeletdevicepluginv1beta1.AllocateRequest{
+		ContainerRequests: []*kubeletdevicepluginv1beta1.ContainerAllocateRequest{
+			{DevicesIds: []string{"GPU-aaa-0"}},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, response.ContainerResponses, 1)
+	containerResponse := response.ContainerResponses[0]
+	limitsMount := findMount(containerResponse.Mounts, overrideEnvContainerPath)
+	require.NotNil(t, limitsMount)
+
+	content, err := os.ReadFile(limitsMount.HostPath)
+	require.NoError(t, err)
+	require.Contains(t, string(content), hostpid.EnvironmentVariable+"=1\n")
+	require.Contains(t, string(content), hostpid.DriverAdmissionEnvironment+"=1\n")
 }
 
 // TestAllocate_FailsWhenLimitsFileCannotBeWritten checks that a container never starts with its

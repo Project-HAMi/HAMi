@@ -65,6 +65,7 @@ var limitsResponseEnvs = []string{
 	"LIBCUDA_LOG_LEVEL",
 	util.CoreLimitSwitch,
 	hostpid.EnvironmentVariable,
+	hostpid.DriverAdmissionEnvironment,
 }
 
 // limitsContainerEnvs are the HAMi-core variables the container spec may set;
