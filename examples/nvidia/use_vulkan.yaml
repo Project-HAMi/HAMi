@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-pod-vulkan
+spec:
+  containers:
+    - name: vulkan-container
+      image: ubuntu:22.04
+      command: ["bash", "-c", "sleep 86400"]
+      env:
+        - name: NVIDIA_DRIVER_CAPABILITIES
+          value: "compute,utility,graphics" # graphics mounts the NVIDIA Vulkan driver
+        - name: HAMI_VULKAN_ENABLE
+          value: "1" # loads the HAMi Vulkan layer so vkAllocateMemory follows gpumem
+      resources:
+        limits:
+          nvidia.com/gpu: 1 # declare how many physical GPUs the pod needs
+          nvidia.com/gpumem: 8192 # identifies 8192M GPU memory shared by CUDA and Vulkan (Optional,Integer)
