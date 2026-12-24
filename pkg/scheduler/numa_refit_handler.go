@@ -225,11 +225,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 
 	nodeNames := []string{req.NodeName}
 	podsInfo := append(s.podManager.ListPodsInfoForNodes(&nodeNames), s.reservedFrom(pod, nil)...)
-	mode, err := util.GetNumaAlignmentModeByPod(pod)
-	if err != nil {
-		return refuse(pod, metrics.FailureReasonInternal, "invalid NUMA alignment mode: %v", err)
-	}
-	if mode == util.NumaAlignmentStrict {
+	if mode, _ := util.GetNumaAlignmentModeByPod(pod); mode == util.NumaAlignmentStrict {
 		// Strict refits fail the pod, so account for devices planned for
 		// nominated pods the same way Filter does. Best-effort refits keep
 		// kubelet's own selection on failure and must not leave accounting
