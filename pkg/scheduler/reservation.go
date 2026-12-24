@@ -200,21 +200,39 @@ func (s *Scheduler) activeReservations() []*gpuReservation {
 	return active
 }
 
-// room returns node with nothing free but one slot of each reserved device.
-func (r *gpuReservation) room(node *NodeUsage) *NodeUsage {
-	room := &NodeUsage{Node: node.Node, NodeInfo: node.NodeInfo}
+// devicesOn returns the reserved devices of node, each with its reservation.
+func (r *gpuReservation) devicesOn(node *NodeUsage) map[*device.DeviceUsage]reservedDevice {
+	devices := make(map[*device.DeviceUsage]reservedDevice, len(r.Spec.Devices))
 	for _, d := range r.Spec.Devices {
 		for _, entry := range node.Devices.DeviceLists {
-			if !matchesDevice(entry.Device, nvidia.NvidiaGPUDevice, d.UUID) {
-				continue
+			if matchesDevice(entry.Device, nvidia.NvidiaGPUDevice, d.UUID) {
+				devices[entry.Device] = d
 			}
-			held := entry.Device.DeepCopy()
-			held.Count, held.Used = 1, 0
-			held.Usedmem, held.Usedcores = held.Totalmem-d.MemoryMiB, held.Totalcore-d.Cores
-			room.Devices.DeviceLists = append(room.Devices.DeviceLists, &policy.DeviceListsScore{Device: held})
 		}
 	}
+	return devices
+}
+
+// room returns node as the owner of the reservation finds it: one slot of each
+// reserved device, with what is reserved and what is free there.
+func (r *gpuReservation) room(node *NodeUsage) *NodeUsage {
+	room := &NodeUsage{Node: node.Node, NodeInfo: node.NodeInfo}
+	for dev, d := range r.devicesOn(node) {
+		own := dev.DeepCopy()
+		own.Count, own.Used = 1, 0
+		own.Usedmem, own.Usedcores = max(dev.Usedmem-d.MemoryMiB, 0), max(dev.Usedcores-d.Cores, 0)
+		room.Devices.DeviceLists = append(room.Devices.DeviceLists, &policy.DeviceListsScore{Device: own})
+	}
 	return room
+}
+
+// topUp adds to node what demand needs beyond the reservation.
+func (r *gpuReservation) topUp(node *NodeUsage, demand devicePodDemand) {
+	for dev, d := range r.devicesOn(node) {
+		memory, cores := demand.perSlot(dev)
+		dev.Usedmem += max(memory-d.MemoryMiB, 0)
+		dev.Usedcores += max(cores-d.Cores, 0)
+	}
 }
 
 // reservationsAgainst returns the reservations that count for task next to

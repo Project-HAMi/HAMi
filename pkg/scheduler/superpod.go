@@ -400,6 +400,22 @@ type devicePodDemand struct {
 	cores            int64
 }
 
+// perSlot returns the memory and the cores that one slot takes on dev.
+func (d devicePodDemand) perSlot(dev *device.DeviceUsage) (memory, cores int64) {
+	memory = ceilDiv(d.memory, d.slots)
+	if d.memoryPercentage > 0 {
+		// Fit truncates fractional MB. Keep the 1 MB minimum for backends such as AMD.
+		memory = saturatingAdd(memory,
+			max(saturatingMultiply(dev.Totalmem, ceilDiv(d.memoryPercentage, d.slots))/100, 1))
+	}
+	// cgroup time-slicing has no core quota, matching NVIDIA Fit.
+	// MPS v3 still charges cores, so keep the core constraint there.
+	if dev.Mode != nvidia.CgroupMode || nvidia.UsesMPSV3Compute(dev) {
+		cores = ceilDiv(d.cores, d.slots)
+	}
+	return memory, cores
+}
+
 // countFittingPods estimates capacity arithmetically from device slots,
 // per-device memory/core headroom, and the node's remaining host resources.
 // Multi-GPU cgroup pods are counted only among cards that would receive the
@@ -458,25 +474,15 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			deviceCapacity := slots
-			memoryPerSlot := ceilDiv(demand.memory, demand.slots)
+			memoryPerSlot, coresPerSlot := demand.perSlot(usage)
 			if demand.memoryPercentage > 0 && usage.Totalmem <= 0 {
 				deviceCapacity = 0
-			}
-			if demand.memoryPercentage > 0 {
-				percentPerSlot := ceilDiv(demand.memoryPercentage, demand.slots)
-				// Fit truncates fractional MB. Keep the 1 MB minimum for backends such as AMD.
-				memoryPerSlot = saturatingAdd(memoryPerSlot,
-					max(saturatingMultiply(usage.Totalmem, percentPerSlot)/100, 1))
 			}
 			if memoryPerSlot > 0 {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
-			coresPerSlot := ceilDiv(demand.cores, demand.slots)
-			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
-			// MPS v3 still charges cores, so keep the core constraint there.
-			timeSlicing := usage.Mode == nvidia.CgroupMode && !nvidia.UsesMPSV3Compute(usage)
-			if coresPerSlot > 0 && !timeSlicing {
+			if coresPerSlot > 0 {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalcore-usage.Usedcores, 0)/coresPerSlot)
 			}
@@ -1316,9 +1322,9 @@ type reservedPod struct {
 	node string
 }
 
-// reservedTaskPods matches each reservation in held to one task pod that it has
-// enough room for. A reservation that names its pod goes first, and the order is
-// fixed, so that a selector does not take the pod of another reservation.
+// reservedTaskPods matches the reservations in held to the task pods they are
+// for, as many as possible, and leaves out a pod that does not fit on the
+// reserved devices. It adds what the reservation of a pod lacks to overall.
 func (s *Scheduler) reservedTaskPods(held []*gpuReservation, overall map[string]*NodeUsage) []reservedPod {
 	if len(held) == 0 || s.podLister == nil {
 		return nil
@@ -1334,29 +1340,60 @@ func (s *Scheduler) reservedTaskPods(held []*gpuReservation, overall map[string]
 	slices.SortFunc(pods, func(a, b *corev1.Pod) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
 	})
-	held = slices.Clone(held)
-	slices.SortStableFunc(held, func(a, b *gpuReservation) int { return cmp.Compare(b.Spec.PodUID, a.Spec.PodUID) })
+	fits := func(r *gpuReservation, pod *corev1.Pod) (device.PodDeviceRequests, bool) {
+		usage := overall[r.Spec.NodeName]
+		if usage == nil || usage.Node == nil || !r.owns(pod) {
+			return nil, false
+		}
+		requests, err := device.Resourcereqs(pod)
+		return requests, err == nil && s.countFittingPods(r.room(usage), pod, requests, 1) > 0
+	}
+	candidates := make([][]int, len(held))
+	for i, r := range held {
+		for j, pod := range pods {
+			if _, ok := fits(r, pod); ok {
+				candidates[i] = append(candidates[i], j)
+			}
+		}
+	}
 
 	var reserved []reservedPod
-	for _, r := range held {
-		usage := overall[r.Spec.NodeName]
-		if usage == nil || usage.Node == nil {
+	for j, i := range matchReservations(candidates, len(pods)) {
+		if i < 0 {
 			continue
 		}
-		room := r.room(usage)
-		i := slices.IndexFunc(pods, func(pod *corev1.Pod) bool {
-			if !r.owns(pod) {
-				return false
-			}
-			requests, err := device.Resourcereqs(pod)
-			return err == nil && s.countFittingPods(room, pod, requests, 1) > 0
-		})
-		if i >= 0 {
-			reserved = append(reserved, reservedPod{pod: pods[i], node: r.Spec.NodeName})
-			pods = slices.Delete(pods, i, i+1)
+		// An earlier pod can have taken the room next to the reservation.
+		if requests, ok := fits(held[i], pods[j]); ok {
+			held[i].topUp(overall[held[i].Spec.NodeName], podDeviceDemands(pods[j], requests)[nvidia.NvidiaGPUDevice])
+			reserved = append(reserved, reservedPod{pod: pods[j], node: held[i].Spec.NodeName})
 		}
 	}
 	return reserved
+}
+
+// matchReservations gives as many reservations as possible a pod of their own.
+// candidates lists the pods of each reservation, the result holds the
+// reservation of each pod, or -1.
+func matchReservations(candidates [][]int, pods int) []int {
+	matched := slices.Repeat([]int{-1}, pods)
+	var assign func(i int, seen []bool) bool
+	assign = func(i int, seen []bool) bool {
+		for _, j := range candidates[i] {
+			if seen[j] {
+				continue
+			}
+			seen[j] = true
+			if matched[j] < 0 || assign(matched[j], seen) {
+				matched[j] = i
+				return true
+			}
+		}
+		return false
+	}
+	for i := range candidates {
+		assign(i, make([]bool, pods))
+	}
+	return matched
 }
 
 // superpodRackBoost is the score bonus same-rack nodes receive. It is

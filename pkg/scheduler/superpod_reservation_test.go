@@ -189,44 +189,70 @@ func TestSuperpodCapacityHasRoomForAFullyReservedTask(t *testing.T) {
 	assert.Equal(t, capacities["sp-1"], int64(0), "another task does not get the reserved room")
 }
 
-func TestSuperpodCapacityKeepsAnUncoveredReplicaOutstanding(t *testing.T) {
-	s := newSuperpodTestScheduler()
-	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
-	b := reservedReplicas("b", 2)
-	small := makeGPUPod("small", "default", "", 1)
-	s.podLister = newTestPodLister(t, b...)
-	use := func(pod *corev1.Pod, mem int64) {
-		s.podManager.AddPod(pod, "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: mem}}}})
-	}
-	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}
-	use(b[0], 1000)
-	use(small, 500)
-	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 500)
-	r.Spec.PodUID = b[1].UID
-	withReservations(t, s, r)
+// The GPU has 8000 MiB. b0 of task b runs on it, and b1 is pending with a
+// reservation that is smaller than its request.
+func TestSuperpodCapacityChargesWhatAReservationLacks(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		usedMem, needMem      int64
+		needCores, reserveMem int64
+		incomingCores, want   int64
+	}{
+		{"cores, next to pods that need few", 1000, 1000, 30, 1000, 1, 6},
+		{"cores, next to pods that need them", 1000, 1000, 30, 1000, 30, 1},
+		{"memory that is free", 1500, 1000, 0, 500, 1, 5},
+		{"much memory that is free", 1000, 4000, 0, 1000, 1, 3},
+		{"memory that is not free, the pod stays outstanding", 5000, 4000, 0, 1000, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSuperpodTestScheduler()
+			s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+			b := reservedReplicas("b", 2)
+			limits := b[1].Spec.Containers[0].Resources.Limits
+			limits["hami.io/gpumem"] = *resource.NewQuantity(tc.needMem, resource.BinarySI)
+			if tc.needCores > 0 {
+				limits["hami.io/gpucores"] = *resource.NewQuantity(tc.needCores, resource.BinarySI)
+			}
+			b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}
+			s.podLister = newTestPodLister(t, b...)
+			s.podManager.AddPod(b[0], "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: tc.usedMem, Usedcores: tc.needCores}}}})
+			r := reservingOn("r", "n-sp1", "n-sp1-gpu0", tc.reserveMem)
+			r.Spec.PodUID = b[1].UID
+			withReservations(t, s, r)
 
-	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
-	assert.NilError(t, err)
-	assert.Equal(t, capacities["sp-1"], int64(5), "500 MiB do not cover the 1000 MiB of the pending pod")
+			incoming := gpuPodOf1000MiB()
+			incoming.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = *resource.NewQuantity(tc.incomingCores, resource.BinarySI)
+			capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
+			assert.NilError(t, err)
+			assert.Equal(t, capacities["sp-1"], tc.want)
+		})
+	}
 }
 
-func TestSuperpodCapacityMatchesANamedPodBeforeASelector(t *testing.T) {
+// The older reservation selects b1 and b2, the newer one is for b1 only.
+func TestSuperpodCapacityMatchesEveryReservation(t *testing.T) {
 	s := newSuperpodTestScheduler()
 	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
 	b := reservedReplicas("b", 3)
 	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "3"}
+	b[1].Labels["reserved"], b[2].Labels["reserved"] = "yes", "yes"
+	b[1].Labels["first"] = "yes"
 	s.podLister = newTestPodLister(t, b...)
 	s.podManager.AddPod(b[0], "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}}})
-	b[1].Labels["reserved"], b[2].Labels["reserved"] = "yes", "yes"
-	selector := reservingOn("a-selector", "n-sp1", "n-sp1-gpu0", 1000)
-	selector.Spec.PodUID = ""
-	selector.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"reserved": "yes"}}
-	named := reservingOn("b-named", "n-sp1", "n-sp1-gpu0", 1000)
-	named.Spec.PodUID = b[1].UID
-	named.CreationTimestamp = metav1.NewTime(selector.CreationTimestamp.Add(time.Second))
-	withReservations(t, s, selector, named)
 
-	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
-	assert.NilError(t, err)
-	assert.Equal(t, capacities["sp-1"], int64(5), "both pending pods have their reservation")
+	broad := reservingOn("a-broad", "n-sp1", "n-sp1-gpu0", 1000)
+	broad.Spec.PodUID, broad.Spec.PodSelector = "", &metav1.LabelSelector{MatchLabels: map[string]string{"reserved": "yes"}}
+	byLabel := reservingOn("b-narrow", "n-sp1", "n-sp1-gpu0", 1000)
+	byLabel.Spec.PodUID, byLabel.Spec.PodSelector = "", &metav1.LabelSelector{MatchLabels: map[string]string{"first": "yes"}}
+	byUID := reservingOn("b-narrow", "n-sp1", "n-sp1-gpu0", 1000)
+	byUID.Spec.PodUID = b[1].UID
+	for name, narrow := range map[string]*gpuReservation{"by label": byLabel, "by UID": byUID} {
+		t.Run(name, func(t *testing.T) {
+			narrow.CreationTimestamp = metav1.NewTime(broad.CreationTimestamp.Add(time.Second))
+			withReservations(t, s, broad, narrow)
+			capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
+			assert.NilError(t, err)
+			assert.Equal(t, capacities["sp-1"], int64(5), "both pending pods have their reservation")
+		})
+	}
 }
