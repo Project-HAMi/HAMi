@@ -336,11 +336,13 @@ func TestTopologyDomainLeaseProtectBindRejectsExpiredAdmission(t *testing.T) {
 	store.now = func() time.Time { return now }
 
 	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, []string{"gang-a", "gang-b"}))
-	require.True(t, store.ProtectBind("gang-a"))
-	store.UnprotectBind("gang-a")
+	pin, ok := store.ProtectBind("gang-a")
+	require.True(t, ok)
+	store.UnprotectBind("gang-a", pin)
 
 	now = now.Add(time.Minute + time.Second)
-	require.False(t, store.ProtectBind("gang-a"),
+	_, ok = store.ProtectBind("gang-a")
+	require.False(t, ok,
 		"an expired unconfirmed claim must force a new Filter before Bind")
 	require.True(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, []string{"gang-a", "gang-b"}),
 		"another gang may claim after the expired admission is refused")
@@ -354,14 +356,15 @@ func TestTopologyDomainLeaseProtectBindOutlastsTTL(t *testing.T) {
 	store.now = func() time.Time { return now }
 
 	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, []string{"gang-a", "gang-b"}))
-	require.True(t, store.ProtectBind("gang-a"))
+	pin, ok := store.ProtectBind("gang-a")
+	require.True(t, ok)
 
 	now = now.Add(2 * time.Minute)
 	require.True(t, store.Owns("gang-a"), "an in-flight Bind must keep the claim past the TTL")
 	require.False(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, []string{"gang-a", "gang-b"}),
 		"another gang must not take the domain while Bind is still running")
 
-	store.UnprotectBind("gang-a")
+	store.UnprotectBind("gang-a", pin)
 	require.True(t, store.Owns("gang-a"), "UnprotectBind renews the TTL after Bind returns")
 	now = now.Add(time.Minute + time.Second)
 	require.False(t, store.Owns("gang-a"))
@@ -577,4 +580,64 @@ func TestRollbackTopologyGangAdmission(t *testing.T) {
 		scheduler.allocLock.Unlock()
 		assert.Equal(t, []string{domain}, scheduler.topologyDomainLease.OwnedDomains(group))
 	})
+}
+
+func TestTopologyDomainLeaseKeepsPinnedClaimOnRelease(t *testing.T) {
+	store := newTopologyDomainLeaseStore(time.Minute)
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, []string{"gang-a", "gang-b"}))
+	pin, ok := store.ProtectBind("gang-a")
+	require.True(t, ok)
+
+	store.Release("gang-a")
+	require.True(t, store.Owns("gang-a"), "Release must keep a claim while Bind is still running")
+	require.False(t, store.TryClaim("tier1/switch-1", "gang-b", 2, nil, []string{"gang-a", "gang-b"}))
+
+	store.UnprotectBind("gang-a", pin)
+	require.False(t, store.Owns("gang-a"), "the claim may drop after the Bind pin is released")
+}
+
+func TestTopologyDomainLeaseUnprotectBindIgnoresReplacementClaim(t *testing.T) {
+	store := newTopologyDomainLeaseStore(time.Minute)
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 2, nil, []string{"gang-a", "gang-b"}))
+	oldPin, ok := store.ProtectBind("gang-a")
+	require.True(t, ok)
+
+	store.claims = map[string]*topologyDomainClaim{}
+	require.True(t, store.TryClaim("tier1/switch-1", "gang-a", 1, nil, []string{"gang-a", "gang-b"}))
+	newPin, ok := store.ProtectBind("gang-a")
+	require.True(t, ok)
+
+	store.UnprotectBind("gang-a", oldPin)
+	store.Release("gang-a")
+	require.True(t, store.Owns("gang-a"), "an earlier Bind must not unpin the replacement claim")
+
+	store.UnprotectBind("gang-a", newPin)
+	require.False(t, store.Owns("gang-a"))
+}
+
+func TestTopologyDomainLeaseReconcileKeepsPinnedClaim(t *testing.T) {
+	scheduler := topologyTestScheduler(t, gangFabric())
+	tree := scheduler.topologySnapshot().tree
+	key := tree.Chain("gang-a")[1].String()
+	nodes := append([]string(nil), tree.Chain("gang-a")[1].Nodes...)
+	store := scheduler.topologyDomainLease
+	require.True(t, store.TryClaim(key, "gang-a", 2, nil, nodes))
+	pin, ok := store.ProtectBind("gang-a")
+	require.True(t, ok)
+
+	split := gangFabric()
+	for _, node := range split {
+		if node.Name == "gang-a" {
+			node.Labels["test-tier-1"] = "switch-a"
+		}
+		if node.Name == "gang-b" {
+			node.Labels["test-tier-1"] = "switch-b"
+			node.Labels["test-tier-2"] = "row-b"
+		}
+	}
+	scheduler.rebuildTopology(split)
+	require.True(t, store.Owns("gang-a"), "Reconcile must keep a claim while Bind is still running")
+
+	store.UnprotectBind("gang-a", pin)
+	require.False(t, store.Owns("gang-a"), "the rebuilt domain may drop the claim after Bind returns")
 }

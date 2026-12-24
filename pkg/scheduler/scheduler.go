@@ -2277,7 +2277,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	group, gangSize, hardGang := s.topologyHardGangNeedsLease(current)
 	if hardGang {
 		s.allocLock.Lock()
-		ok := s.topologyDomainLease.ProtectBind(group)
+		pin, ok := s.topologyDomainLease.ProtectBind(group)
 		s.allocLock.Unlock()
 		if !ok {
 			if remoteReserved {
@@ -2287,7 +2287,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		}
 		defer func() {
 			s.allocLock.Lock()
-			s.topologyDomainLease.UnprotectBind(group)
+			s.topologyDomainLease.UnprotectBind(group, pin)
 			s.allocLock.Unlock()
 		}()
 	}
