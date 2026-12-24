@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"fmt"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -25,7 +26,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
@@ -99,4 +102,48 @@ func TestSuperpodFilterSkipsASuperpodWhoseRoomIsReserved(t *testing.T) {
 	assert.Equal(t, failed["n-sp1"], common.SuperpodInsufficientCapacity, "2 of the 4 pods fit next to the reservation")
 	assert.Assert(t, nodes["n-sp2"] != nil)
 	assert.Equal(t, len(nodes), 1)
+}
+
+// Task b wants 2 pods and has 1 running in sp-1, the other one is pending.
+func TestSuperpodCapacityCountsAReservedReplicaOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gpus  int64
+		node  string
+		owner k8stypes.UID
+		want  int64
+	}{
+		{"no reservation", 1, "", "", 6},
+		{"for the pending pod", 1, "n-sp1", "b1-uid", 6},
+		{"for a pod outside the task", 1, "n-sp1", "someone-else", 5},
+		{"for the pending pod in another superpod", 1, "n-sp2", "b1-uid", 6},
+		{"of 1 of the 2 GPUs the pending pod needs", 2, "n-sp1", "b1-uid", 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSuperpodTestScheduler()
+			s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, int(tc.gpus), 10)
+			s.registerSuperpodNode("n-sp2", map[string]string{util.SuperPodIDLabel: "sp-2"}, 1, 10)
+
+			running, pending := makeGPUPod("b0", "default", "b", tc.gpus), makeGPUPod("b1", "default", "b", tc.gpus)
+			for _, pod := range []*corev1.Pod{running, pending} {
+				pod.Labels[util.TaskIDLabel] = "b"
+				pod.Labels[util.SuperpodTotalRequestLabel] = fmt.Sprint(2 * tc.gpus)
+			}
+			s.podLister = newTestPodLister(t, running, pending)
+			var used device.ContainerDevices
+			for i := range tc.gpus {
+				used = append(used, device.ContainerDevice{UUID: fmt.Sprintf("n-sp1-gpu%d", i), Type: nvidia.NvidiaGPUDevice, Usedmem: 1000})
+			}
+			s.podManager.AddPod(running, "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {used}})
+			if tc.node != "" {
+				r := reservingOn("r", tc.node, tc.node+"-gpu0", 1000)
+				r.Spec.PodUID = tc.owner
+				withReservations(t, s, r)
+			}
+
+			capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
+			assert.NilError(t, err)
+			assert.Equal(t, capacities["sp-1"], tc.want)
+		})
+	}
 }

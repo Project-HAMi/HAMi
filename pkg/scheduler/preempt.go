@@ -415,7 +415,7 @@ func reservationFor(pod *corev1.Pod, nodeName string, planned plannedDevices) *d
 // It drops a plan whose pod no longer waits for a node, and a plan older than
 // preemptionPlanTimeout. Callers hold allocLock.
 func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
-	return s.nominatedBeside(task, s.reservationsAgainst(task))
+	return s.nominatedBeside(task, s.reservationsAgainst(task, s.podManager.ListPodsInfo()))
 }
 
 // nominatedBeside leaves out the plans that one of the reservations covers,

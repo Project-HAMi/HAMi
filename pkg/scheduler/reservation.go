@@ -200,14 +200,14 @@ func (s *Scheduler) activeReservations() []*gpuReservation {
 	return active
 }
 
-// reservationsAgainst returns the reservations that count for task. The members
-// of a gang are no exception: their reservations keep each other out.
-func (s *Scheduler) reservationsAgainst(task *corev1.Pod) []*gpuReservation {
+// reservationsAgainst returns the reservations that count for task next to
+// podsInfo. The members of a gang are no exception: their reservations keep each
+// other out.
+func (s *Scheduler) reservationsAgainst(task *corev1.Pod, podsInfo []*device.PodInfo) []*gpuReservation {
 	active := s.activeReservations()
 	if len(active) == 0 {
 		return nil
 	}
-	podsInfo := s.podManager.ListPodsInfo()
 	return slices.DeleteFunc(active, func(r *gpuReservation) bool {
 		return r.expired() || r.owns(task) || r.consumed(podsInfo)
 	})
@@ -216,12 +216,13 @@ func (s *Scheduler) reservationsAgainst(task *corev1.Pod) []*gpuReservation {
 // reservedFrom returns pod cache entries that hold reserved devices back from
 // task, once the pods in gone have ended. Callers hold allocLock.
 func (s *Scheduler) reservedFrom(task *corev1.Pod, gone map[k8stypes.UID]struct{}) []*device.PodInfo {
-	reservations := s.reservationsAgainst(task)
+	podsInfo := s.podManager.ListPodsInfo()
+	reservations := s.reservationsAgainst(task, podsInfo)
 	if len(reservations) == 0 {
 		return nil
 	}
 	var held []*device.PodInfo
-	staying := without(s.podManager.ListPodsInfo(), gone)
+	staying := without(podsInfo, gone)
 	for _, r := range reservations {
 		held = append(held, r.entry(staying))
 	}

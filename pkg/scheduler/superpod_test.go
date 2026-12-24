@@ -776,7 +776,7 @@ func TestSuperpodRetainsInitReservation(t *testing.T) {
 			// A zero capacity alone could hide an extra reservation after clamping.
 			_, overall, _, err := s.getNodesUsage(nil, nil)
 			assert.NilError(t, err)
-			reserved, err := s.collectAnchoredTaskReservations(spids, *overall, incoming)
+			reserved, err := s.collectAnchoredTaskReservations(spids, *overall, incoming, nil)
 			assert.NilError(t, err)
 			assert.Equal(t, 1-tc.wantFree, reserved["sp"])
 		})
@@ -2558,7 +2558,7 @@ func TestSuperpodReleasedAllocationDoesNotAnchorOrReserve(t *testing.T) {
 
 	_, overall, _, err := s.getNodesUsage(nil, nil)
 	assert.NilError(t, err)
-	reservations, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, b0)
+	reservations, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, b0, nil)
 	assert.NilError(t, err)
 	assert.Equal(t, int64(0), reservations["sp-1"])
 
