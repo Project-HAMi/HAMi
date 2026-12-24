@@ -2684,7 +2684,7 @@ func TestFilterTemplateNodesMissingRegisterAnnotation(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	require.Nil(t, res.Nodes)
-	require.Equal(t, "node unregistered", res.FailedNodes["template-node-cold-zero"])
+	require.Equal(t, singleNodeReason(common.NodeUnregistered), res.FailedNodes["template-node-cold-zero"])
 }
 
 func Test_SchedulerTerminatingPodRetainsCache(t *testing.T) {
