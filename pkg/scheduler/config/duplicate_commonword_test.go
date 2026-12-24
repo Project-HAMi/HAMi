@@ -24,11 +24,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/ascend"
 	"github.com/Project-HAMi/HAMi/pkg/device/iluvatar"
 	"github.com/Project-HAMi/HAMi/pkg/util"
-	"github.com/stretchr/testify/require"
 )
 
 func TestInitDevicesRejectsDuplicateCommonWord(t *testing.T) {
