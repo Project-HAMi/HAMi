@@ -726,6 +726,17 @@ func Test_DecodeNodeDevices(t *testing.T) {
 				err error
 			}{
 				di:  nil,
+				err: nil,
+			},
+		},
+		{
+			name: "args is whitespace only",
+			args: " \t\n",
+			want: struct {
+				di  []*DeviceInfo
+				err error
+			}{
+				di:  nil,
 				err: errors.New("node annotation missing device separator"),
 			},
 		},
@@ -936,9 +947,12 @@ func Test_DecodeNodeDevices(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := DecodeNodeDevices(test.args)
 			assert.DeepEqual(t, test.want.di, got)
-			if err != nil {
-				assert.DeepEqual(t, test.want.err.Error(), err.Error())
+			if test.want.err == nil {
+				assert.NilError(t, err)
+				return
 			}
+			assert.Assert(t, err != nil, "expected error %v, got nil", test.want.err)
+			assert.DeepEqual(t, test.want.err.Error(), err.Error())
 		})
 	}
 }
