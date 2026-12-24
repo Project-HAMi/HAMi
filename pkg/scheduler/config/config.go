@@ -121,6 +121,9 @@ var (
 	LeaderElectResourceName      string
 	LeaderElectResourceNamespace string
 
+	// GPUReservations makes the scheduler honor GPUReservation objects.
+	GPUReservations bool
+
 	// DevicePluginNamespace and DevicePluginServiceAccount identify the
 	// device-plugin's bound ServiceAccount. The /refit endpoint authenticates
 	// callers by TokenReview and only accepts a token whose username is

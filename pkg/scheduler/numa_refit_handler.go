@@ -223,7 +223,9 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 		}
 	}
 
-	nodeUsageMap, _, failedNodes, err := s.getNodesUsage(&[]string{req.NodeName}, pod)
+	nodeNames := []string{req.NodeName}
+	podsInfo := append(s.podManager.ListPodsInfoForNodes(&nodeNames), s.reservedFrom(pod, nil)...)
+	nodeUsageMap, _, failedNodes, err := s.nodesUsageFrom(&nodeNames, pod, podsInfo, nil)
 	if err != nil {
 		return refuse(pod, metrics.FailureReasonInternal, "cannot compute node usage: %v", err)
 	}

@@ -213,15 +213,14 @@ var _ = ginkgo.Describe("AMD GPU E2E Tests", ginkgo.Ordered, func() {
 
 	// allocation waits for the scheduler to write the pod's device allocation and returns one entry per device.
 	allocation := func(name string) []allocated {
-		var out []allocated
+		var raw string
 		gomega.Eventually(func() string {
 			p, err := clientSet.CoreV1().Pods(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			return p.Annotations[allocatedAnnotation]
+			raw = p.Annotations[allocatedAnnotation]
+			return raw
 		}, 2*time.Minute, 2*time.Second).ShouldNot(gomega.BeEmpty(), "pod %s was never allocated", name)
-		p, err := clientSet.CoreV1().Pods(namespace).Get(context.TODO(), name, metav1.GetOptions{})
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		out, err = parseAllocation(p.Annotations[allocatedAnnotation])
+		out, err := parseAllocation(raw)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		return out
 	}

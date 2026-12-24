@@ -357,6 +357,13 @@ func cgroupStartPlugin(t *testing.T, node *corev1.Node) *NvidiaDevicePlugin {
 	}}
 	plugin.cdiHandler = cgroupStartCDI{Interface: &cdi.InterfaceMock{}}
 	withCgroupCDIRoot(t, plugin)
+	// Start reads the host's cgroup controllers, which have no misc or dmem
+	// on macOS or inside most containers.
+	controllers := filepath.Join(t.TempDir(), "cgroup.controllers")
+	require.NoError(t, os.WriteFile(controllers, []byte("cpu memory misc\n"), 0o600))
+	previousControllers := cgroupControllersFile
+	cgroupControllersFile = controllers
+	t.Cleanup(func() { cgroupControllersFile = previousControllers })
 	client.KubeClient = fake.NewSimpleClientset(node)
 	return plugin
 }
