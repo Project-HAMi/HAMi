@@ -98,3 +98,44 @@ tests:
     asserts:
       - hasDocuments:
           count: 1
+  - it: accepts numeric values in chart device definitions
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: 0
+        - commonWord: 123
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: preserves numeric scalar spelling in custom device config
+    set:
+      devices.iluvatar.enabled: true
+      device-config.content: |
+        iluvatars:
+          - commonWord: 0001
+          - commonWord: 123456789012345678901234567890
+          - commonWord: 1e3
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'commonWord: 0001\n.*commonWord: 123456789012345678901234567890\n.*commonWord: 1e3'
+  - it: rejects duplicate quoted numeric identifiers
+    set:
+      devices.iluvatar.enabled: true
+      device-config.content: |
+        iluvatars:
+          - commonWord: "0001"
+          - commonWord: "0001"
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "0001"'
+  - it: leaves mixed numeric and string duplicates for runtime validation
+    set:
+      devices.iluvatar.enabled: true
+      device-config.content: |
+        iluvatars:
+          - commonWord: 0001
+          - commonWord: "0001"
+    asserts:
+      - hasDocuments:
+          count: 1

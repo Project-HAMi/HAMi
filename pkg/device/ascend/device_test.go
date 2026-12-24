@@ -19,6 +19,7 @@ package ascend
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"strconv"
@@ -38,6 +39,21 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+func TestEnabled(t *testing.T) {
+	previous := enableAscend
+	t.Cleanup(func() { enableAscend = previous })
+	fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	ParseConfig(fs)
+	for _, value := range []string{"true", "false"} {
+		if err := fs.Set("enable-ascend", value); err != nil {
+			t.Fatal(err)
+		}
+		if Enabled() != (value == "true") {
+			t.Fatalf("Enabled() does not match enable-ascend=%s", value)
+		}
+	}
+}
 
 func Test_InitDevices(t *testing.T) {
 	tests := []struct {

@@ -40,11 +40,17 @@
   {{- $configured = concat $configured ($deviceConfig.iluvatars | default list) -}}
 {{- end -}}
 {{- range $configured -}}
-  {{- $word := .commonWord | default "" -}}
-  {{- if hasKey $seen $word -}}
-    {{- fail (printf "duplicate device commonWord %q" $word) -}}
+  {{- $word := .commonWord -}}
+  {{- if kindIs "invalid" $word -}}
+    {{- $word = "" -}}
   {{- end -}}
-  {{- $_ := set $seen $word true -}}
+  {{- /* fromYaml loses numeric scalar spelling; leave those checks to the scheduler. */ -}}
+  {{- if kindIs "string" $word -}}
+    {{- if hasKey $seen $word -}}
+      {{- fail (printf "duplicate device commonWord %q" $word) -}}
+    {{- end -}}
+    {{- $_ := set $seen $word true -}}
+  {{- end -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap

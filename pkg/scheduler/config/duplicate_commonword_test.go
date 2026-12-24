@@ -36,6 +36,9 @@ func TestInitDevicesRejectsDuplicateCommonWord(t *testing.T) {
 	// Initializing the full registry changes backend package globals; isolate it.
 	if os.Getenv("HAMI_TEST_COMMONWORD_CHILD") != "1" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestInitDevicesRejectsDuplicateCommonWord$", "-test.count=1")
+		if coverDir := flag.Lookup("test.gocoverdir"); coverDir != nil && coverDir.Value.String() != "" {
+			cmd.Args = append(cmd.Args, "-test.gocoverdir="+coverDir.Value.String())
+		}
 		cmd.Env = append(os.Environ(), "HAMI_TEST_COMMONWORD_CHILD=1")
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", output)
@@ -97,6 +100,13 @@ func TestInitDevicesRejectsDuplicateCommonWord(t *testing.T) {
 	beforeRequests, beforeSupport := maps.Clone(device.InRequestDevices), maps.Clone(device.SupportDevices)
 	beforeHandshakes := maps.Clone(util.HandshakeAnnos)
 	err := InitDevicesWithConfig(&Config{
+		VNPUs: ascend.VNPUs{Configs: []ascend.VNPUConfig{{CommonWord: "NVIDIA"}}},
+	})
+	require.ErrorContains(t, err, `duplicate device commonWord "NVIDIA"`)
+	require.Equal(t, beforeRequests, device.InRequestDevices)
+	require.Equal(t, beforeSupport, device.SupportDevices)
+	require.Equal(t, beforeHandshakes, util.HandshakeAnnos)
+	err = InitDevicesWithConfig(&Config{
 		VNPUs:          ascend.VNPUs{Configs: []ascend.VNPUConfig{{CommonWord: "shared"}}},
 		IluvatarConfig: []iluvatar.IluvatarConfig{{CommonWord: "shared"}},
 	})
