@@ -39,6 +39,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
 const (
@@ -109,33 +110,61 @@ func (r *gpuReservation) expired() bool {
 	return time.Since(r.CreationTimestamp.Time) >= time.Duration(r.Spec.TTLSeconds)*time.Second
 }
 
-// entry returns a pod cache entry that holds the devices of the reservation,
-// less what the pods it takes over still use of them.
-func (r *gpuReservation) entry(podsInfo []*device.PodInfo) *device.PodInfo {
+// gpuClaim is what a reservation, or its owner in place of it, takes of a node
+// once the pods in takesOver have ended.
+type gpuClaim struct {
+	*device.PodInfo
+	takesOver []k8stypes.UID
+}
+
+func (r *gpuReservation) claim() gpuClaim {
 	var held device.ContainerDevices
 	for _, d := range r.Spec.Devices {
-		memory, cores := d.MemoryMiB, d.Cores
-		for _, pi := range podsInfo {
-			if pi.NodeID != r.Spec.NodeName || !slices.Contains(r.Spec.TakesOver, pi.UID) {
-				continue
-			}
-			for _, ctr := range pi.Devices[nvidia.NvidiaGPUDevice] {
-				for _, used := range ctr {
-					if used.UUID == d.UUID {
-						memory, cores = memory-used.Usedmem, cores-used.Usedcores
+		held = append(held, device.ContainerDevice{
+			UUID: d.UUID, Type: nvidia.NvidiaGPUDevice, Usedmem: d.MemoryMiB, Usedcores: d.Cores,
+		})
+	}
+	return gpuClaim{&device.PodInfo{
+		Pod:    &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: r.Namespace, Name: r.Name, UID: r.UID}},
+		NodeID: r.Spec.NodeName, Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {held}},
+	}, r.Spec.TakesOver}
+}
+
+// claimEntries returns a pod cache entry for each claim, less what the pods it
+// takes over still use of its devices. Claims on the same pod share that once.
+func claimEntries(claims []gpuClaim, podsInfo []*device.PodInfo) []*device.PodInfo {
+	type share struct {
+		pod k8stypes.UID
+		gpu string
+	}
+	passed := map[share]reservedDevice{}
+	entries := make([]*device.PodInfo, 0, len(claims))
+	for _, claim := range claims {
+		devices := claim.Devices.DeepCopy()
+		for _, held := range devices[nvidia.NvidiaGPUDevice] {
+			for i := range held {
+				for _, pi := range podsInfo {
+					if pi.NodeID != claim.NodeID || !slices.Contains(claim.takesOver, pi.UID) {
+						continue
 					}
+					key := share{pi.UID, held[i].UUID}
+					var memory, cores int64
+					for _, used := range slices.Concat(pi.Devices[nvidia.NvidiaGPUDevice]...) {
+						if used.UUID == held[i].UUID {
+							memory, cores = memory+used.Usedmem, cores+used.Usedcores
+						}
+					}
+					before := passed[key]
+					memory = min(memory-before.MemoryMiB, held[i].Usedmem)
+					cores = min(cores-before.Cores, held[i].Usedcores)
+					held[i].Usedmem, held[i].Usedcores = held[i].Usedmem-memory, held[i].Usedcores-cores
+					passed[key] = reservedDevice{MemoryMiB: before.MemoryMiB + memory, Cores: before.Cores + cores}
 				}
 			}
 		}
-		held = append(held, device.ContainerDevice{
-			UUID: d.UUID, Type: nvidia.NvidiaGPUDevice, Usedmem: max(memory, 0), Usedcores: max(cores, 0),
-		})
+		entries = append(entries, &device.PodInfo{Pod: claim.Pod, NodeID: claim.NodeID, Devices: devices, RawDevices: devices})
 	}
-	devices := device.PodDevices{nvidia.NvidiaGPUDevice: {held}}
-	return &device.PodInfo{
-		Pod:    &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: r.Namespace, Name: r.Name, UID: r.UID}},
-		NodeID: r.Spec.NodeName, Devices: devices, RawDevices: devices,
-	}
+	return entries
 }
 
 // startReservations starts the informer of GPUReservations. Without them in
@@ -200,14 +229,14 @@ func (s *Scheduler) activeReservations() []*gpuReservation {
 	return active
 }
 
-// reservationsAgainst returns the reservations that count for task. The members
-// of a gang are no exception: their reservations keep each other out.
-func (s *Scheduler) reservationsAgainst(task *corev1.Pod) []*gpuReservation {
+// reservationsAgainst returns the reservations that count for task next to
+// podsInfo. The members of a gang are no exception: their reservations keep each
+// other out.
+func (s *Scheduler) reservationsAgainst(task *corev1.Pod, podsInfo []*device.PodInfo) []*gpuReservation {
 	active := s.activeReservations()
 	if len(active) == 0 {
 		return nil
 	}
-	podsInfo := s.podManager.ListPodsInfo()
 	return slices.DeleteFunc(active, func(r *gpuReservation) bool {
 		return r.expired() || r.owns(task) || r.consumed(podsInfo)
 	})
@@ -216,16 +245,218 @@ func (s *Scheduler) reservationsAgainst(task *corev1.Pod) []*gpuReservation {
 // reservedFrom returns pod cache entries that hold reserved devices back from
 // task, once the pods in gone have ended. Callers hold allocLock.
 func (s *Scheduler) reservedFrom(task *corev1.Pod, gone map[k8stypes.UID]struct{}) []*device.PodInfo {
-	reservations := s.reservationsAgainst(task)
+	podsInfo := s.podManager.ListPodsInfo()
+	reservations := s.reservationsAgainst(task, podsInfo)
 	if len(reservations) == 0 {
 		return nil
 	}
-	var held []*device.PodInfo
-	staying := without(s.podManager.ListPodsInfo(), gone)
-	for _, r := range reservations {
-		held = append(held, r.entry(staying))
+	claims := make([]gpuClaim, len(reservations))
+	for i, r := range reservations {
+		claims[i] = r.claim()
 	}
-	return held
+	return claimEntries(claims, without(podsInfo, gone))
+}
+
+// expectReservationOwners returns pod cache entries for the reservations against
+// task, and those of them that stand for a task pod in place of its reservations:
+// the pods that wait for the devices and fit there, as Filter would place them.
+func (s *Scheduler) expectReservationOwners(task *corev1.Pod, requests device.PodDeviceRequests, podsInfo []*device.PodInfo) (entries, owners []*device.PodInfo) {
+	reservations := s.reservationsAgainst(task, podsInfo)
+	if len(reservations) == 0 {
+		return nil, nil
+	}
+	pods := s.waitingTaskPods()
+	holds := make([]gpuClaim, len(reservations))
+	over := make([]bool, len(reservations))
+	reservedFor := slices.Repeat([]int{-1}, len(reservations))
+	for i, r := range reservations {
+		holds[i] = r.claim()
+	}
+	var placed []gpuClaim
+	// claimsWithout returns all claims but the holds that skip names.
+	claimsWithout := func(skip func(i int) bool) []gpuClaim {
+		claims := slices.Clone(placed)
+		for i, hold := range holds {
+			if !over[i] && !skip(i) {
+				claims = append(claims, hold)
+			}
+		}
+		return claims
+	}
+	// place returns what pod j gets on the node of reservation i. Its own
+	// reservations end with that, unless they are meant for another pod.
+	place := func(i, j int) (gpuClaim, bool) {
+		pod, nodeID := pods[j], reservations[i].Spec.NodeName
+		var reserved []reservedDevice
+		var takesOver []k8stypes.UID
+		claims := claimsWithout(func(k int) bool {
+			r := reservations[k]
+			if !r.owns(pod) || reservedFor[k] >= 0 && reservedFor[k] != j {
+				return false
+			}
+			if r.Spec.NodeName == nodeID {
+				reserved, takesOver = append(reserved, r.Spec.Devices...), append(takesOver, r.Spec.TakesOver...)
+			}
+			return true
+		})
+		devices := s.placeOwner(pod, nodeID, reserved, claims, slices.DeleteFunc(slices.Clone(podsInfo), func(pi *device.PodInfo) bool {
+			return slices.Contains(takesOver, pi.UID)
+		}))
+		return gpuClaim{&device.PodInfo{Pod: pod, NodeID: nodeID, Devices: devices}, takesOver}, devices != nil
+	}
+
+	candidates := make([][]int, len(reservations))
+	for i, r := range reservations {
+		for j, pod := range pods {
+			if !r.owns(pod) {
+				continue
+			}
+			if _, fits := place(i, j); fits {
+				candidates[i] = append(candidates[i], j)
+			}
+		}
+	}
+	matched := matchReservations(candidates, len(pods))
+	for j, i := range matched {
+		if i >= 0 {
+			reservedFor[i] = j
+		}
+	}
+	expected := make([]bool, len(pods))
+	for j, i := range matched {
+		if i < 0 {
+			continue
+		}
+		// An earlier pod can have taken the room next to the reservation.
+		if owner, fits := place(i, j); fits {
+			expected[j] = true
+			placed = append(placed, owner)
+			for k, r := range reservations {
+				over[k] = over[k] || r.owns(pods[j]) && (reservedFor[k] < 0 || reservedFor[k] == j)
+			}
+		}
+	}
+	// As in consumed, any owner with devices ends a reservation.
+	for i, r := range reservations {
+		over[i] = over[i] || slices.ContainsFunc(placed, func(owner gpuClaim) bool { return r.owns(owner.Pod) })
+	}
+
+	// Where the pod does not fit, the reservation still costs task the room of a
+	// pod or more. Let it stand for the pod then, instead of counting both.
+	for i, r := range reservations {
+		j := -1
+		for k, pod := range pods {
+			if !expected[k] && r.owns(pod) && !sameSuperpodTask(pod, task) {
+				j = k
+				break
+			}
+		}
+		if over[i] || j < 0 {
+			continue
+		}
+		room := func(skip bool) int64 {
+			claims := claimsWithout(func(k int) bool { return skip && k == i })
+			usage, _, _, err := s.nodesUsageFrom(&[]string{r.Spec.NodeName}, task, slices.Concat(podsInfo, claimEntries(claims, podsInfo)), nil)
+			if err != nil {
+				return 0
+			}
+			limits, err := s.hostResourceFitLimits(task, *usage, claimEntries(placed, podsInfo)...)
+			if err != nil || (*usage)[r.Spec.NodeName] == nil {
+				return 0
+			}
+			return s.countFittingPods((*usage)[r.Spec.NodeName], task, requests, limits[r.Spec.NodeName])
+		}
+		if room(false) < room(true) {
+			expected[j] = true
+			holds[i].Pod = pods[j]
+		}
+	}
+	entries = claimEntries(claimsWithout(func(int) bool { return false }), podsInfo)
+	return entries, slices.Clone(entries[:len(placed)])
+}
+
+// placeOwner returns the devices that pod would get on the node next to claims
+// and podsInfo, on the reserved GPUs if it fits there, or nil.
+func (s *Scheduler) placeOwner(pod *corev1.Pod, nodeID string, reserved []reservedDevice, claims []gpuClaim, podsInfo []*device.PodInfo) device.PodDevices {
+	usage, _, _, err := s.nodesUsageFrom(&[]string{nodeID}, pod, slices.Concat(podsInfo, claimEntries(claims, podsInfo)), nil)
+	if err != nil || (*usage)[nodeID] == nil {
+		return nil
+	}
+	all := (*usage)[nodeID]
+	node := s.currentNode(nodeID, all.Node)
+	if node.Spec.Unschedulable || !topologyGangMemberMatchesNode(pod, node) {
+		return nil
+	}
+	if ctx := s.prepareSuperpodContext(pod, resolveNodeSchedulerPolicy(pod)); ctx != nil && ctx.TaskAnchored {
+		if _, joins := ctx.Superpods[node.Labels[util.SuperPodIDLabel]]; !joins {
+			return nil
+		}
+	}
+	requests, err := device.Resourcereqs(pod)
+	if err != nil {
+		return nil
+	}
+	weights, err := util.GetDeviceScoringWeightsByPod(pod)
+	if err != nil {
+		return nil
+	}
+	onReserved := all.DeepCopy()
+	onReserved.Devices.DeviceLists = slices.DeleteFunc(onReserved.Devices.DeviceLists, func(d *policy.DeviceListsScore) bool {
+		return !slices.ContainsFunc(reserved, func(r reservedDevice) bool {
+			return matchesDevice(d.Device, nvidia.NvidiaGPUDevice, r.UUID)
+		})
+	})
+	for _, candidate := range []*NodeUsage{onReserved, all} {
+		if result := s.scoreNode(nodeID, candidate, requests, pod, "", nil, weights); result.score != nil {
+			return device.CollapseInitContainerUsage(pod, result.score.Devices)
+		}
+	}
+	return nil
+}
+
+// waitingTaskPods returns the live task pods without devices in a fixed order.
+func (s *Scheduler) waitingTaskPods() []*corev1.Pod {
+	if s.podLister == nil {
+		return nil
+	}
+	pods, err := s.podLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list the pods of GPU reservations")
+		return nil
+	}
+	pods = slices.DeleteFunc(slices.Clone(pods), func(pod *corev1.Pod) bool {
+		_, allocated := s.podManager.GetPod(pod)
+		return allocated || pod.Labels[util.TaskIDLabel] == "" || util.IsPodInTerminatedState(pod) || util.IsPodTerminating(pod)
+	})
+	slices.SortFunc(pods, func(a, b *corev1.Pod) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+	})
+	return pods
+}
+
+// matchReservations gives as many reservations as possible a pod of their own.
+// candidates lists the pods of each reservation, the result holds the
+// reservation of each pod, or -1.
+func matchReservations(candidates [][]int, pods int) []int {
+	matched := slices.Repeat([]int{-1}, pods)
+	var assign func(i int, seen []bool) bool
+	assign = func(i int, seen []bool) bool {
+		for _, j := range candidates[i] {
+			if seen[j] {
+				continue
+			}
+			seen[j] = true
+			if matched[j] < 0 || assign(matched[j], seen) {
+				matched[j] = i
+				return true
+			}
+		}
+		return false
+	}
+	for i := range candidates {
+		assign(i, make([]bool, pods))
+	}
+	return matched
 }
 
 // covers reports whether the reservation holds all of the devices that pod gets
@@ -330,8 +561,8 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 	nodes := []string{r.Spec.NodeName}
 	podsInfo := s.podManager.ListPodsInfoForNodes(&nodes)
 	entries := slices.Clone(podsInfo)
-	own := r.entry(nil)
-	entries = append(entries, own)
+	own := r.claim()
+	entries = append(entries, claimEntries([]gpuClaim{own}, nil)...)
 	gone := map[k8stypes.UID]struct{}{}
 	for _, uid := range r.Spec.TakesOver {
 		gone[uid] = struct{}{}
@@ -340,12 +571,14 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 	staying := without(podsInfo, gone)
 	all := s.podManager.ListPodsInfo()
 	beside := []*gpuReservation{r}
+	var others []gpuClaim
 	for _, other := range counted {
 		if !other.consumed(all) {
-			entries = append(entries, other.entry(staying))
+			others = append(others, other.claim())
 			beside = append(beside, other)
 		}
 	}
+	entries = append(entries, claimEntries(others, staying)...)
 	entries = append(entries, s.nominatedBeside(own.Pod, beside)...)
 	usage, _, failed, err := s.nodesUsageFrom(&nodes, own.Pod, entries, gone)
 	if err != nil {
