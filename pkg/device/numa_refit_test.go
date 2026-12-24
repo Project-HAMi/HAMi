@@ -33,6 +33,7 @@ func TestNumaRefitRequestJSONRoundTrip(t *testing.T) {
 		ContainerName:      "main",
 		DeviceType:         "NVIDIA",
 		AllowedDeviceUUIDs: []string{"GPU-aaaa", "GPU-bbbb"},
+		Strict:             true,
 	}
 
 	raw, err := json.Marshal(request)
@@ -49,7 +50,7 @@ func TestNumaRefitRequestJSONFieldNames(t *testing.T) {
 
 	var fields map[string]any
 	assert.NilError(t, json.Unmarshal(raw, &fields))
-	for _, key := range []string{"podUID", "podNamespace", "podName", "nodeName", "containerIndex", "containerName", "deviceType", "allowedDeviceUUIDs"} {
+	for _, key := range []string{"podUID", "podNamespace", "podName", "nodeName", "containerIndex", "containerName", "deviceType", "allowedDeviceUUIDs", "strict"} {
 		_, ok := fields[key]
 		assert.Assert(t, ok, "missing wire field %q", key)
 	}

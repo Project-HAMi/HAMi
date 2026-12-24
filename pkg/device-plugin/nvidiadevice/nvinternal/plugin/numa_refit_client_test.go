@@ -118,15 +118,17 @@ func TestRequestNumaRefitRoundTrip(t *testing.T) {
 	require.Equal(t, "main", lastRequest.ContainerName)
 	require.Equal(t, nvidia.NvidiaGPUDevice, lastRequest.DeviceType)
 	require.Equal(t, []string{numaTestGPUB}, lastRequest.AllowedDeviceUUIDs)
+	require.False(t, lastRequest.Strict)
 }
 
 func TestRequestNumaRefitRefused(t *testing.T) {
-	server, _ := numaRefitTestServerTLS(t, device.NumaRefitResponse{Succeeded: false, FailureReason: "no allowed device fits"})
+	server, lastRequest := numaRefitTestServerTLS(t, device.NumaRefitResponse{Succeeded: false, FailureReason: "no allowed device fits"})
 	t.Setenv(SchedulerEndpointEnvName, server.URL)
 
 	plugin := &NvidiaDevicePlugin{}
 	_, err := plugin.requestNumaRefit(context.Background(), numaRefitTestPod("strict"), 0, []string{numaTestGPUB})
 
+	require.True(t, lastRequest.Strict)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no allowed device fits")
 }

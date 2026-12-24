@@ -225,7 +225,7 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 
 	nodeNames := []string{req.NodeName}
 	podsInfo := append(s.podManager.ListPodsInfoForNodes(&nodeNames), s.reservedFrom(pod, nil)...)
-	if mode, _ := util.GetNumaAlignmentModeByPod(pod); mode == util.NumaAlignmentStrict {
+	if req.Strict {
 		// Strict refits fail the pod, so account for devices planned for
 		// nominated pods the same way Filter does. Best-effort refits keep
 		// kubelet's own selection on failure and must not leave accounting

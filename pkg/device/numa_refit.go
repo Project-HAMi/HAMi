@@ -45,6 +45,9 @@ type NumaRefitRequest struct {
 	// AllowedDeviceUUIDs lists the physical device IDs kubelet can still
 	// satisfy the allocation from. The refit must select among these only.
 	AllowedDeviceUUIDs []string `json:"allowedDeviceUUIDs"`
+	// Strict tells the scheduler that a refusal fails the Pod's admission. The
+	// sender decides, as the annotation can change between the two reads.
+	Strict bool `json:"strict"`
 }
 
 // NumaRefitResponse carries the scheduler's decision for a NumaRefitRequest.

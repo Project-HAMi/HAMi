@@ -416,10 +416,10 @@ func refitTestRequestFor(allowed ...string) device.NumaRefitRequest {
 	}
 }
 
-func refitNominatedHoldFixture(t *testing.T, mode util.NumaAlignmentMode) (*Scheduler, *corev1.Pod) {
+func refitNominatedHoldFixture(t *testing.T) *Scheduler {
 	t.Helper()
 	s, pod := refitFixture(t, 40000)
-	pod.Annotations[util.NumaAlignmentAnnotationKey] = string(mode)
+	pod.Annotations[util.NumaAlignmentAnnotationKey] = string(util.NumaAlignmentStrict)
 	registerStubServerPod(pod)
 	stubRefitPatch(t, nil)
 
@@ -444,23 +444,25 @@ func refitNominatedHoldFixture(t *testing.T, mode util.NumaAlignmentMode) (*Sche
 	s.preemptionPlans = map[k8stypes.UID]*preemptionPlan{high.UID: {
 		pod: high, at: time.Now(), nodes: map[string]plannedDevices{refitNode: {devices: held}},
 	}}
-	return s, pod
+	return s
 }
 
 // TestRefitNumaAllocationKeepsNominatedHold verifies that a strict refit counts
 // devices planned for a nominated pod, like Filter does.
 func TestRefitNumaAllocationKeepsNominatedHold(t *testing.T) {
-	s, _ := refitNominatedHoldFixture(t, util.NumaAlignmentStrict)
+	s := refitNominatedHoldFixture(t)
+	request := refitTestRequestFor("GPU-b")
+	request.Strict = true
 
-	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
+	response := s.RefitNumaAllocation(context.Background(), request, validRefitToken)
 	assert.Equal(t, response.Succeeded, false, "GPU-b holds 30000 of its 40000 MiB for high")
 }
 
 // TestRefitNumaAllocationBestEffortIgnoresNominatedHold verifies that a
 // best-effort refit keeps its existing behavior when devices are planned for a
-// nominated pod.
+// nominated pod, even if the annotation became strict after the plugin read it.
 func TestRefitNumaAllocationBestEffortIgnoresNominatedHold(t *testing.T) {
-	s, _ := refitNominatedHoldFixture(t, util.NumaAlignmentBestEffort)
+	s := refitNominatedHoldFixture(t)
 
 	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
 	assert.Equal(t, response.Succeeded, true)
