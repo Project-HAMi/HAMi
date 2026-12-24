@@ -16,7 +16,11 @@ limitations under the License.
 
 package e2e
 
-import "testing"
+import (
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+)
 
 func TestParseAllocation(t *testing.T) {
 	got, err := parseAllocation("u1,AMDGPU,1000,25:u2,AMDGPU,2048,50:;u3,AMDGPU,1,1:;")
@@ -35,50 +39,55 @@ func TestParseAllocation(t *testing.T) {
 	}
 }
 
-func TestParseCUMaskAndOverlap(t *testing.T) {
-	a, err := parseCUMask("0:0-75")
-	if err != nil {
-		t.Fatal(err)
+func TestParseCUMask(t *testing.T) {
+	a, err := parseCUMask("HSA_CU_MASK=0:0-3,8\nLD_AUDIT=/hook.so\n")
+	if err != nil || len(a) != 5 {
+		t.Fatalf("got %v, %v", a, err)
 	}
-	b, err := parseCUMask("0:76-151")
-	if err != nil {
-		t.Fatal(err)
+	b, err := parseCUMask("HSA_CU_MASK=0:4-7")
+	if err != nil || len(b) != 4 {
+		t.Fatalf("got %v, %v", b, err)
 	}
-	if len(a[0]) != 76 || len(b[0]) != 76 {
-		t.Fatalf("unexpected CU counts: %d, %d", len(a[0]), len(b[0]))
+	if n := cuMaskOverlap(a, b); n != 0 {
+		t.Fatalf("disjoint masks overlap in %d CUs", n)
 	}
-	if overlap := cuMaskOverlap(a[0], b[0]); overlap != 0 {
-		t.Fatalf("expected disjoint masks, got %d overlapping CUs", overlap)
+	if b, err = parseCUMask("HSA_CU_MASK=0:2-8"); err != nil || cuMaskOverlap(a, b) != 3 {
+		t.Fatalf("got %v, %v, want 3 shared CUs", b, err)
 	}
-
-	multi, err := parseCUMask("0:0-3,8;1:10-12")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(multi[0]) != 5 || len(multi[1]) != 3 {
-		t.Fatalf("unexpected multi-GPU CU counts: %v", multi)
-	}
-	if overlap := cuMaskOverlap(a[0], multi[0]); overlap != 5 {
-		t.Fatalf("expected 5 overlapping CUs, got %d", overlap)
-	}
-
-	for _, bad := range []string{"", "0", "0:", "0:5-2", "x:0-1"} {
-		if _, err := parseCUMask(bad); err == nil {
-			t.Fatalf("expected error for %q", bad)
+	for _, bad := range []string{"", "HSA_CU_MASK=", "HSA_CU_MASK=0:", "HSA_CU_MASK=0:5-2", "HSA_CU_MASK=0:x", "HSA_CU_MASK=0:1-x"} {
+		if got, err := parseCUMask(bad); err == nil {
+			t.Fatalf("%q parsed as %v", bad, got)
 		}
 	}
 }
 
 func TestParseHipProbe(t *testing.T) {
-	raw := "MEM_INFO rc=0 free=2147483648 total=2147483648\nALLOC_UNDER rc=0 bytes=1073741824\nALLOC_OVER rc=2 bytes=2684354560\n"
-	got, err := parseHipProbe(raw)
-	if err != nil {
-		t.Fatal(err)
+	got, err := parseHipProbe("LD_AUDIT=/hook.so\nPROBE total=2147483648 hold=0 more=2 kernel=1\n")
+	if want := (hipProbe{Total: 2147483648, Hold: hipSuccess, More: hipErrorOutOfMemory, Kernel: 1}); err != nil || got != want {
+		t.Fatalf("got %+v, %v", got, err)
 	}
-	if got.TotalBytes != 2147483648 || got.UnderRC != 0 || got.OverRC != 2 || !got.HasOver {
-		t.Fatalf("unexpected probe parse: %+v", got)
+	for _, bad := range []string{"", "garbage", "PROBE total=2147483648", "PROBE total=2147483648 hold=0 more=2"} {
+		if _, err := parseHipProbe(bad); err == nil {
+			t.Fatalf("no error for %q", bad)
+		}
 	}
-	if _, err := parseHipProbe("garbage"); err == nil {
-		t.Fatal("expected error for incomplete probe output")
+}
+
+func TestMemoryScaling(t *testing.T) {
+	pod := func(args ...string) corev1.Pod {
+		return corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Args: args}}}}
+	}
+	for _, tt := range []struct {
+		pods []corev1.Pod
+		want float64
+	}{
+		{nil, 1},
+		{[]corev1.Pod{pod("-split_count=10")}, 1},
+		{[]corev1.Pod{pod("sleep"), pod("-split_count=10", "-device_memory_scaling=1.5")}, 1.5},
+		{[]corev1.Pod{pod("--device_memory_scaling", "2")}, 2},
+	} {
+		if got := memoryScaling(tt.pods); got != tt.want {
+			t.Fatalf("scaling = %v, want %v", got, tt.want)
+		}
 	}
 }
