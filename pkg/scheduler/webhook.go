@@ -484,6 +484,19 @@ func injectSuperpodAffinity(pod *corev1.Pod) {
 	klog.V(3).InfoS("Injected superpod podAffinity", "pod", klog.KObj(pod), "taskid", taskid)
 }
 
+// Some backends need the original Memreq to select a profile at Fit time.
+// Convert each container before summing requests that may use different units.
+type admissionMemoryProvider interface {
+	AdmissionMemoryMiB(device.ContainerDeviceRequest) int64
+}
+
+func containerMemoryRequest(dev device.Devices, req device.ContainerDeviceRequest) int64 {
+	if provider, ok := dev.(admissionMemoryProvider); ok {
+		req.Memreq = provider.AdmissionMemoryMiB(req)
+	}
+	return req.Memreq * req.Nums
+}
+
 // podDeviceRequestTotal returns the most device memory and cores pod requests
 // from dev at one time, over its init, sidecar and app containers.
 func podDeviceRequestTotal(pod *corev1.Pod, dev device.Devices) (memory, cores int64, err error) {
@@ -496,7 +509,7 @@ func podDeviceRequestTotal(pod *corev1.Pod, dev device.Devices) (memory, cores i
 		if req.Nums == 0 {
 			continue
 		}
-		appMemoryReq += req.Memreq * req.Nums
+		appMemoryReq += containerMemoryRequest(dev, req)
 		if req.TotalCoresreq > 0 {
 			appCoresReq += req.TotalCoresreq
 		} else {
@@ -515,7 +528,7 @@ func podDeviceRequestTotal(pod *corev1.Pod, dev device.Devices) (memory, cores i
 		if req.Nums == 0 {
 			continue
 		}
-		mem := req.Memreq * req.Nums
+		mem := containerMemoryRequest(dev, req)
 		cores := req.Coresreq * req.Nums
 		if req.TotalCoresreq > 0 {
 			cores = req.TotalCoresreq

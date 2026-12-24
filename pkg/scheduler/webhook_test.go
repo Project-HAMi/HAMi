@@ -42,6 +42,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/ascend"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
 	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
@@ -724,6 +725,75 @@ func TestFitResourceQuotaNonNvidia(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFitResourceQuotaEnflameMemory(t *testing.T) {
+	const memory = "enflame.com/gcu-memory"
+	const typ = enflame.EnflameVGCUDevice
+	if err := initTestDevices(t, &config.Config{EnflameConfig: enflame.EnflameConfig{
+		ResourceNameDRSGCU: "enflame.com/drs-gcu", ResourceNameMemory: memory,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	dev := device.GetDevices()[typ]
+	if dev == nil {
+		t.Fatal("Enflame backend was not registered")
+	}
+	container := func(value string) corev1.Container {
+		return corev1.Container{Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{memory: resource.MustParse(value)},
+		}}
+	}
+	card := &device.DeviceUsage{
+		ID: "gcu-0", Type: typ, Count: 8, Health: true, Totalmem: 32768, Totalcore: 100,
+		CustomInfo: map[string]any{"profiles": map[string]string{"1g.4gb": "0", "2g.8gb": "1", "8g.32gb": "2"}},
+	}
+	for _, tc := range []struct {
+		name, limit, request string
+		usedMiB              int64
+		wantFit              bool
+	}{
+		{"GiB request and limit", "16", "4", 0, true},
+		{"MiB request fills GiB limit", "16", "4096", 12 * 1024, true},
+		{"GiB request fills MiB limit", "16384", "4", 12 * 1024, true},
+		{"GiB request exceeds remaining MiB", "16384", "5", 12 * 1024, false},
+		{"MiB limit is not scaled again", "16384", "4096", 13 * 1024, false},
+		{"zero quota", "0", "4", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetQuotaManager(t)
+			qm := device.NewQuotaManager()
+			addQuota(t, qm, "enflame", memory, tc.limit)
+			qm.AddUsage(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "enflame", Name: "running"}},
+				device.PodDevices{typ: {{{Type: typ, Usedmem: tc.usedMiB}}}})
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "enflame", Name: "pending"},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{container(tc.request)}},
+			}
+			if err := fitResourceQuota(pod); (err == nil) != tc.wantFit {
+				t.Errorf("admission error = %v, want fit %v", err, tc.wantFit)
+			}
+			req, err := dev.GenerateResourceRequests(&pod.Spec.Containers[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			fit, _, reason := dev.Fit([]*device.DeviceUsage{card}, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+			if fit != tc.wantFit || (!fit && !strings.Contains(reason, common.ResourceQuotaNotFit)) {
+				t.Errorf("Fit = %v (%s), want %v", fit, reason, tc.wantFit)
+			}
+		})
+	}
+
+	t.Run("convert each container before computing peak usage", func(t *testing.T) {
+		pod := &corev1.Pod{Spec: corev1.PodSpec{
+			Containers:     []corev1.Container{container("4"), container("1024")},
+			InitContainers: []corev1.Container{container("6")},
+		}}
+		mem, _, err := podDeviceRequestTotal(pod, dev)
+		if err != nil || mem != 6*1024 {
+			t.Fatalf("peak memory = %d MiB, err = %v, want 6144 MiB", mem, err)
+		}
+	})
 }
 
 func TestFitResourceQuotaAWSNeuronCoreRequest(t *testing.T) {

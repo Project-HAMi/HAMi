@@ -32,6 +32,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 )
 
@@ -59,6 +60,7 @@ const (
 	enflameRequestModeDirect  int64 = 0
 	enflameRequestModeBySpec  int64 = -1
 	enflameUnknownCoreRequest int64 = 0
+	miBPerGiB                       = 1024
 )
 
 type drsCapacitySpec struct {
@@ -569,11 +571,36 @@ func (enf *EnflameDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	return false, tmpDevs, common.GenReason(reason, len(devices))
 }
 
+// DRS profiles are whole GiB, so a positive limit below 1024 MiB could
+// never fit a profile. Treat those values as GiB shorthand for both quota
+// limits and requests. Larger values already use MiB, like Usedmem.
+func quotaMemoryMiB(value int64) int64 {
+	if value > 0 && value < miBPerGiB {
+		return value * miBPerGiB
+	}
+	return value
+}
+
+func (*EnflameDevices) MemoryQuotaMiB(quantity resource.Quantity) (int64, bool) {
+	value, ok := quantity.AsInt64()
+	return quotaMemoryMiB(value), ok
+}
+
+func (*EnflameDevices) AdmissionMemoryMiB(req device.ContainerDeviceRequest) int64 {
+	// Keep the direct DRS path unchanged. Its Memreq is a slice count,
+	// and only Fit knows the selected profile's memory cost.
+	if req.MemPercentagereq == enflameRequestModeDirect {
+		return req.Memreq
+	}
+	return quotaMemoryMiB(req.Memreq)
+}
+
 func (dev *EnflameDevices) GetResourceNames() device.ResourceNames {
 	return device.ResourceNames{
 		ResourceCountName:  EnflameResourceNameDRSGCU,
 		ResourceMemoryName: EnflameResourceNameGCUMemory,
 		ResourceCoreName:   EnflameResourceNameGCUCore,
+		MemoryFactor:       miBPerGiB,
 	}
 }
 
