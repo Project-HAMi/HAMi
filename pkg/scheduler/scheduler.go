@@ -2441,6 +2441,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			cachedPod.Annotations = make(map[string]string, len(annotations))
 		}
 		delete(cachedPod.Annotations, nvidia.MigAllocationsAnnotation)
+		delete(cachedPod.Annotations, util.SuperpodAdmittedTotalAnnotation)
 		maps.Copy(cachedPod.Annotations, annotations)
 		added := s.podManager.AddPodWithRawDevices(cachedPod, m.NodeID, effectiveDevices, rawDevices)
 		if added {
@@ -2450,6 +2451,10 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		var deleteAnnotations []string
 		if _, hasMig := annotations[nvidia.MigAllocationsAnnotation]; !hasMig {
 			deleteAnnotations = append(deleteAnnotations, nvidia.MigAllocationsAnnotation)
+		}
+		if nodeScores.SuperpodTotal <= 0 {
+			// A total that this allocation was not checked for proves nothing.
+			deleteAnnotations = append(deleteAnnotations, util.SuperpodAdmittedTotalAnnotation)
 		}
 		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
 		if err != nil {

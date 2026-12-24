@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -345,5 +346,60 @@ func TestReview3830ReservationCappedByController(t *testing.T) {
 	s.replicaSetLister, s.statefulSetLister, s.jobLister = newSuperpodTestListers(t, done)
 	if r, _ := review3830Reservations(t, s); r != 0 {
 		t.Errorf("finished Job pod still reserved %d", r)
+	}
+}
+
+// A pod can bring the annotation past the webhook, or keep it from an earlier
+// allocation. Without the superpod policy Filter checks nothing, so it goes.
+func TestReview3830FilterDropsUncheckedTotal(t *testing.T) {
+	holder := review3830Pod("holder", "team-a", "other", "", "")
+	holder.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "1000000"}
+	incoming := review3830Pod("incoming", "team-b", "job", "1", "superpod")
+	s := review3830Scheduler(t, holder, incoming)
+	live := review3830Admit(t, s, holder)
+	if total, ok := live.Annotations[util.SuperpodAdmittedTotalAnnotation]; ok {
+		t.Errorf("unchecked total %s is still on the pod", total)
+	}
+	if r, _ := review3830Reservations(t, s); r != 0 {
+		t.Errorf("unchecked total reserved %d", r)
+	}
+	got := review3830Filter(t, s, incoming)
+	if got.NodeNames == nil || len(*got.NodeNames) != 1 {
+		t.Errorf("unchecked total blocked a free GPU: %v", got.FailedNodes)
+	}
+}
+
+func TestReview3830ReleaseDropsAdmittedTotal(t *testing.T) {
+	holder := review3830Pod("holder", "team-a", "job", "2", "superpod")
+	s := review3830Scheduler(t, holder)
+	live := review3830Admit(t, s, holder)
+	live.ResourceVersion = "1"
+	patch, err := releasedAllocationPatch(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(patch), `{"op":"remove","path":"/metadata/annotations/hami.io~1superpod-admitted-total"}`) {
+		t.Errorf("release keeps the admitted total: %s", patch)
+	}
+}
+
+// The total counts pods with devices, so a placed pod without any neither
+// lowers the outstanding demand nor vouches for it.
+func TestReview3830PodWithoutDevicesDoesNotLowerDemand(t *testing.T) {
+	for name, total := range map[string]string{"plain": "", "with a forged total": "3"} {
+		t.Run(name, func(t *testing.T) {
+			helper := review3830Pod("helper", "team-a", "job", "", "")
+			helper.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+			helper.Spec.NodeName = "n1"
+			if total != "" {
+				helper.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: total}
+			}
+			incoming := review3830Pod("incoming", "team-a", "job", "3", "superpod")
+			s := review3830Scheduler(t, helper, incoming)
+			got := review3830Filter(t, s, incoming)
+			if got.FailedNodes["n1"] != common.SuperpodInsufficientCapacity {
+				t.Errorf("3 pods were admitted to 2 free GPUs: %+v", got)
+			}
+		})
 	}
 }

@@ -70,7 +70,7 @@ type superpodContext struct {
 	// AdmittedTotal is the pod-count total already recorded for this task by a
 	// previous superpod admission. Zero means no recorded admission exists.
 	AdmittedTotal int64
-	// AnchoredPlacedPods is the number of other task pods already placed in
+	// AnchoredPlacedPods is the number of other task pods that hold devices in
 	// anchored superpods, used to validate remaining demand on join.
 	AnchoredPlacedPods int64
 	// demandPods is the number of pod copies that must fit in the target
@@ -116,13 +116,14 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 		nodeName := ""
 		// The cached copy carries the annotations Filter wrote, the informer
 		// copy may not have them yet.
-		admitted := p
+		admitted, holdsDevices := p, false
 		if s.podManager != nil {
 			if podInfo, ok := s.podManager.GetPod(p); ok {
 				nodeName = podInfo.NodeID
 				if podInfo.Pod != nil {
 					admitted = podInfo.Pod
 				}
+				holdsDevices = hasDevices(podInfo.Devices)
 			}
 		}
 		if nodeName == "" && !s.reservationReleased(p) {
@@ -143,9 +144,12 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 		if spid, ok := node.Labels[util.SuperPodIDLabel]; ok && spid != "" {
 			ctx.Superpods[spid] = struct{}{}
 			ctx.TaskAnchored = true
-			ctx.AnchoredPlacedPods++
-			if total, ok := superpodAdmittedTotal(admitted); ok {
-				ctx.AdmittedTotal = total
+			// Count the pods that collectAnchoredTaskReservations counts.
+			if holdsDevices {
+				ctx.AnchoredPlacedPods++
+				if total, ok := superpodAdmittedTotal(admitted); ok {
+					ctx.AdmittedTotal = max(ctx.AdmittedTotal, total)
+				}
 			}
 			if rack, ok := node.Labels[util.RackIDLabel]; ok && rack != "" {
 				ctx.PreferredRacks[rack] = struct{}{}
@@ -930,6 +934,17 @@ func jobActivePods(job *batchv1.Job) int64 {
 	return max(active, 0)
 }
 
+func hasDevices(devices device.PodDevices) bool {
+	for _, containers := range devices {
+		for _, allocated := range containers {
+			if len(allocated) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func superpodAdmittedTotal(pod *corev1.Pod) (int64, bool) {
 	if pod == nil || pod.Annotations == nil {
 		return 0, false
@@ -1248,7 +1263,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		var recordedTotal int64
 		for podKey := range accountedPodsByTask[key] {
 			if total, ok := superpodAdmittedTotal(taskPods[key][podKey]); ok {
-				recordedTotal = total
+				recordedTotal = max(recordedTotal, total)
 			}
 		}
 		// Without a recorded total the task never passed superpod admission, so
