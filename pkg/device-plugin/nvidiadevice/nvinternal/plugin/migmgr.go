@@ -720,6 +720,26 @@ func (m *MigInstanceManager) MarkIdle(migUUID string) {
 	}
 }
 
+// renamedActiveAllocations returns the active instances, by MIG UUID, whose
+// placement is reserved under another name of the same profile.
+func (m *MigInstanceManager) renamedActiveAllocations(reserved map[migAllocationKey]struct{}) map[string]migAllocationKey {
+	renamed := make(map[string]migAllocationKey)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, inst := range m.byAllocation {
+		if normalizedMIGState(inst) != migInstanceActive {
+			continue
+		}
+		for want := range reserved {
+			if want.Profile != key.Profile && profileSliceKey(want.Profile) == profileSliceKey(key.Profile) &&
+				want.GPUIndex == key.GPUIndex && want.Start == key.Start && want.Size == key.Size {
+				renamed[inst.MigUUID] = key
+			}
+		}
+	}
+	return renamed
+}
+
 func (m *MigInstanceManager) compatibleIdleAllocationLocked(gpuIndex int, profile string, placement nvml.GpuInstancePlacement) (migAllocationKey, bool) {
 	for key, inst := range m.byAllocation {
 		if key.GPUIndex == gpuIndex && key.Start == placement.Start && key.Size == placement.Size &&
