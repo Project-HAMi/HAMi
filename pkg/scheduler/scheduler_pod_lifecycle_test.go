@@ -244,6 +244,90 @@ func Test_onDelPod_CleansAnnotationlessTombstoneAndIsIdempotent(t *testing.T) {
 	assert.Equal(t, replayQuotaUsage(s, pod.Namespace, "hami.io/gpucores"), int64(0))
 }
 
+func Test_onUpdatePod_RecreatedPodReleasesOldAllocation(t *testing.T) {
+	resetQuotaManager(t)
+	initReplayDevices(t)
+	s := NewScheduler()
+	old := newTerminatingAllocatedPod("old-uid", "worker-0", "recreate-ns")
+	old.Spec.NodeName = "node1"
+	old.Spec.Containers = []corev1.Container{{
+		Name: "worker",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu":    resource.MustParse("1"),
+			"hami.io/gpumem": resource.MustParse("20000"),
+		}},
+	}}
+	s.onAddQuota(&corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu", Namespace: old.Namespace},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			"requests.hami.io/gpumem": resource.MustParse("20000"),
+		}},
+	})
+	s.onAddPod(old)
+	t.Cleanup(func() { s.onDelPod(old) })
+
+	// A relist can deliver a StatefulSet replacement as a single update.
+	next := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: old.Name, Namespace: old.Namespace, UID: "new-uid"},
+		Spec:       corev1.PodSpec{Containers: old.Spec.Containers},
+	}
+	assert.Assert(t, !s.quotaManager.FitQuotaForPod(next, 20000, 100, nvidia.NvidiaGPUDevice))
+	s.onUpdatePod(old, next)
+	assert.Assert(t, s.quotaManager.FitQuotaForPod(next, 20000, 100, nvidia.NvidiaGPUDevice))
+	_, cached := s.podManager.GetPod(old)
+	assert.Equal(t, cached, false)
+}
+
+func Test_onUpdatePod_RecreatedPodWithAllocation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cached      bool
+		filterWrite bool
+		wantMem     int64
+		wantCores   int64
+	}{
+		{"already allocated", false, false, 20000, 100},
+		{"cached allocation changed", true, false, 20000, 100},
+		{"older than local Filter", true, true, 10000, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetQuotaManager(t)
+			initReplayDevices(t)
+			s := NewScheduler()
+			old := newTerminatingAllocatedPod("old-uid", "worker-0", "recreate-ns")
+			old.Spec.NodeName = "node1"
+			s.onAddPod(old)
+			next := old.DeepCopy()
+			next.UID = "new-uid"
+			next.DeletionTimestamp = nil
+			if tc.filterWrite {
+				next.Spec.NodeName = ""
+				next.Status.Phase = corev1.PodPending
+			}
+			if tc.cached {
+				cached := next.DeepCopy()
+				maps.Copy(cached.Annotations, device.EncodePodDevices(device.SupportDevices,
+					device.PodDevices{nvidia.NvidiaGPUDevice: {
+						{{UUID: "GPU1", Type: nvidia.NvidiaGPUDevice, Usedmem: 10000, Usedcores: 50}},
+					}}))
+				s.onAddPod(cached)
+				if tc.filterWrite {
+					s.recordFilterWrite(cached.UID, cached.Annotations)
+				}
+			}
+
+			s.onUpdatePod(old, next)
+			_, found := s.podManager.GetPod(old)
+			assert.Equal(t, found, false)
+			pi, found := s.podManager.GetPod(next)
+			assert.Assert(t, found)
+			assert.Equal(t, pi.Devices[nvidia.NvidiaGPUDevice][0][0].Usedmem, tc.wantMem)
+			assert.Equal(t, replayQuotaUsage(s, next.Namespace, "hami.io/gpumem"), tc.wantMem)
+			assert.Equal(t, replayQuotaUsage(s, next.Namespace, "hami.io/gpucores"), tc.wantCores)
+		})
+	}
+}
+
 func Test_onDelPod_AnnotationlessOldUIDDoesNotDeleteReplacement(t *testing.T) {
 	resetQuotaManager(t)
 	initReplayDevices(t)
