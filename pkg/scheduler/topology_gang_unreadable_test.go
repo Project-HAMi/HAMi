@@ -96,31 +96,55 @@ func TestGangClaimRestoreUsesPendingMemberRequest(t *testing.T) {
 	assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(leader)))
 }
 
-// A member with broken weights keeps its own request: it needs two devices, so
-// the two left in the first rack are not enough for the gang.
-func TestGangClaimRestoreKeepsRequestOfMemberWithBadWeights(t *testing.T) {
-	restored := func(mutate func(*corev1.Pod)) []string {
-		c := newGangCluster(t, cceTopologyNodes()[:4], 2)
-		placed := c.pod("a-0", "a", 3, 2, 100)
-		big := c.pod("a-1", "a", 3, 2, 100, func(p *corev1.Pod) {
-			p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("2")
-		})
-		c.pod("a-2", "a", 3, 2, 100)
-		c.place(placed, "node0")
-		c.place(c.pod("other", "", 0, 0, 100), "node1")
-		mutate(big)
-		require.NoError(t, c.pods.Update(big))
-		view := c.s.topology.Load()
-		c.s.onStoppedLeading()
-		c.s.topology.Store(view)
-		c.s.allocLock.Lock()
-		defer c.s.allocLock.Unlock()
-		c.s.restoreTopologyGangClaims()
-		return c.s.topologyDomainLease.OwnedDomains(topologyGroupKey(placed))
+// The first rack has two devices and four CPUs per node left for the gang. A
+// member that needs more keeps that need when another part of it is unreadable.
+func TestGangClaimRestoreKeepsReadablePartOfMember(t *testing.T) {
+	needs := func(name corev1.ResourceName, value string) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			res := &p.Spec.Containers[0].Resources
+			if res.Requests == nil {
+				res.Requests = corev1.ResourceList{}
+			}
+			res.Limits[name], res.Requests[name] = resource.MustParse(value), resource.MustParse(value)
+		}
 	}
-	want := restored(func(*corev1.Pod) {})
-	require.NotEmpty(t, want)
-	assert.Equal(t, want, restored(badWeights))
+	for _, tt := range []struct {
+		name string
+		need func(*corev1.Pod)
+		bad  func(*corev1.Pod)
+	}{
+		{"devices with broken weights", needs("hami.io/gpu", "2"), badWeights},
+		{"CPU with an unreadable device request", needs(corev1.ResourceCPU, "8"), unreadableRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			restored := func(mutate func(*corev1.Pod)) []string {
+				nodes := cceTopologyNodes()[:4]
+				for i, cpu := range []string{"4", "4", "16", "16"} {
+					nodes[i].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}
+				}
+				c := newGangCluster(t, nodes, 2)
+				placed := c.pod("a-0", "a", 3, 2, 100)
+				big := c.pod("a-1", "a", 3, 2, 100, tt.need)
+				c.pod("a-2", "a", 3, 2, 100, func(p *corev1.Pod) {
+					p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "log"})
+				})
+				c.place(placed, "node0")
+				c.place(c.pod("other", "", 0, 0, 100), "node1")
+				mutate(big)
+				require.NoError(t, c.pods.Update(big))
+				view := c.s.topology.Load()
+				c.s.onStoppedLeading()
+				c.s.topology.Store(view)
+				c.s.allocLock.Lock()
+				defer c.s.allocLock.Unlock()
+				c.s.restoreTopologyGangClaims()
+				return c.s.topologyDomainLease.OwnedDomains(topologyGroupKey(placed))
+			}
+			want := restored(func(*corev1.Pod) {})
+			require.NotEmpty(t, want)
+			assert.Equal(t, want, restored(tt.bad))
+		})
+	}
 }
 
 // A claim restored for a member that was not bound yet goes away with its
