@@ -294,7 +294,39 @@ func (dev *CambriconDevices) AssertNuma(annos map[string]string) bool {
 
 func (dev *CambriconDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	_, ok := ctr.Resources.Limits[corev1.ResourceName(MLUResourceCount)]
+	if (ok || requestsSmlu(ctr)) && p != nil {
+		// The device plugin creates one dynamic sMLU per pod, from the one
+		// profile PatchAnnotations writes, and refuses a pod in which more
+		// than one container asks for MLU cores or memory. Say so here
+		// instead of letting the pod fail on its node.
+		if n := smluContainers(p); n > 1 {
+			return ok, fmt.Errorf("only one container in a pod can request Cambricon MLU memory or cores, but %d do", n)
+		}
+	}
 	return ok, nil
+}
+
+// requestsSmlu reports whether ctr asks for MLU memory or cores, the way the
+// device plugin tells a dynamic sMLU request apart.
+func requestsSmlu(ctr *corev1.Container) bool {
+	for _, name := range []string{MLUResourceMemory, MLUResourceCores} {
+		if q, ok := ctr.Resources.Limits[corev1.ResourceName(name)]; ok && q.Value() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// smluContainers counts the containers of p that ask for a dynamic sMLU. Like
+// the device plugin, it leaves out the init containers.
+func smluContainers(p *corev1.Pod) int {
+	n := 0
+	for i := range p.Spec.Containers {
+		if requestsSmlu(&p.Spec.Containers[i]) {
+			n++
+		}
+	}
+	return n
 }
 
 func (dev *CambriconDevices) checkType(annos map[string]string, d device.DeviceUsage, n device.ContainerDeviceRequest) (bool, bool, bool) {

@@ -1,0 +1,105 @@
+/*
+Copyright 2026 The HAMi Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package cambricon
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+)
+
+func smluContainer(name string, limits map[string]string) corev1.Container {
+	list := corev1.ResourceList{}
+	for k, v := range limits {
+		list[corev1.ResourceName(k)] = resource.MustParse(v)
+	}
+	return corev1.Container{Name: name, Resources: corev1.ResourceRequirements{Limits: list}}
+}
+
+// The Cambricon device plugin creates one dynamic sMLU per pod and refuses a
+// pod in which more than one container asks for MLU cores or memory.
+func TestMutateAdmissionRefusesTwoSmluContainers(t *testing.T) {
+	InitMLUDevice(CambriconConfig{
+		ResourceCountName:  "cambricon.com/mlu",
+		ResourceMemoryName: "cambricon.com/mlu.smlu.vmemory",
+		ResourceCoreName:   "cambricon.com/mlu.smlu.vcore",
+	})
+	smlu := map[string]string{"cambricon.com/mlu": "1", "cambricon.com/mlu.smlu.vmemory": "8", "cambricon.com/mlu.smlu.vcore": "20"}
+	tests := []struct {
+		name       string
+		containers []corev1.Container
+		initCtrs   []corev1.Container
+		wantErr    bool
+	}{
+		{
+			name:       "one sMLU container",
+			containers: []corev1.Container{smluContainer("a", smlu), smluContainer("b", nil)},
+		},
+		{
+			name:       "two sMLU containers",
+			containers: []corev1.Container{smluContainer("a", smlu), smluContainer("b", smlu)},
+			wantErr:    true,
+		},
+		{
+			name: "second container asks for memory only",
+			containers: []corev1.Container{
+				smluContainer("a", smlu),
+				smluContainer("b", map[string]string{"cambricon.com/mlu": "1", "cambricon.com/mlu.smlu.vmemory": "4"}),
+			},
+			wantErr: true,
+		},
+		{
+			name: "second container asks for whole MLUs only",
+			containers: []corev1.Container{
+				smluContainer("a", smlu),
+				smluContainer("b", map[string]string{"cambricon.com/mlu": "1"}),
+			},
+		},
+		{
+			name: "zero memory and cores do not count",
+			containers: []corev1.Container{
+				smluContainer("a", smlu),
+				smluContainer("b", map[string]string{"cambricon.com/mlu": "1", "cambricon.com/mlu.smlu.vmemory": "0", "cambricon.com/mlu.smlu.vcore": "0"}),
+			},
+		},
+		{
+			// The plugin looks at the regular containers only.
+			name:       "an init container with an sMLU",
+			initCtrs:   []corev1.Container{smluContainer("init", smlu)},
+			containers: []corev1.Container{smluContainer("a", smlu)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: tt.initCtrs, Containers: tt.containers}}
+			dev := &CambriconDevices{}
+			var err error
+			for i := range pod.Spec.Containers {
+				if _, e := dev.MutateAdmission(&pod.Spec.Containers[i], pod); e != nil {
+					err = e
+				}
+			}
+			if tt.wantErr {
+				assert.ErrorContains(t, err, "only one container")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
