@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -859,15 +860,23 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 	placed := make(map[string]bool)
 	pending := make(map[string]*corev1.Pod)
 	readable := make(map[string]*corev1.Pod)
+	readablePlaced := make(map[string]*corev1.Pod)
 	for _, pod := range pods {
 		group, _, hard := topologyHardGangLease(pod)
 		if !hard || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
 			continue
 		}
-		if other := readable[group]; (other == nil || pod.Name < other.Name) && topologyGangMemberReadable(pod) {
-			readable[group] = pod
+		_, reserved := s.podManager.GetPod(pod)
+		reserved = reserved || pod.Spec.NodeName != ""
+		// A placed leader may ask for more than the pending workers do.
+		stand := readable
+		if reserved {
+			stand = readablePlaced
 		}
-		if _, reserved := s.podManager.GetPod(pod); reserved || pod.Spec.NodeName != "" {
+		if other := stand[group]; (other == nil || pod.Name < other.Name) && topologyGangMemberReadable(pod) {
+			stand[group] = pod
+		}
+		if reserved {
 			placed[group] = true
 		} else if other := pending[group]; len(pod.Spec.SchedulingGates) == 0 && (other == nil || pod.Name < other.Name) {
 			pending[group] = pod
@@ -880,10 +889,11 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 	}
 	names := slices.Sorted(maps.Keys(nodes))
 	for _, group := range slices.Sorted(maps.Keys(pending)) {
-		if !placed[group] || readable[group] == nil {
+		member := cmp.Or(readable[group], readablePlaced[group])
+		if !placed[group] || member == nil {
 			continue
 		}
-		pod := topologyGangStandIn(pending[group], readable[group])
+		pod := topologyGangStandIn(pending[group], member)
 		requests, err := device.Resourcereqs(pod)
 		if err != nil {
 			continue
@@ -898,7 +908,7 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 			continue
 		}
 		for i, sibling := range plan.pending {
-			plan.pending[i] = topologyGangStandIn(sibling, readable[group])
+			plan.pending[i] = topologyGangStandIn(sibling, member)
 		}
 		s.applyTopologyFilter(plan, pod, usage, failed, false)
 		if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {

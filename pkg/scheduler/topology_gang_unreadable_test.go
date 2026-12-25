@@ -71,6 +71,27 @@ func TestGangClaimSurvivesRestartWithUnreadableMember(t *testing.T) {
 	}
 }
 
+// The placed leader asks for two devices and each worker for one, so only a
+// worker can stand in for the unreadable worker.
+func TestGangClaimRestoreUsesPendingMemberRequest(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	leader := c.pod("a-0", "a", 3, 1, 100, func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("2")
+	})
+	bad := c.pod("a-1", "a", 3, 1, 100)
+	c.pod("a-2", "a", 3, 1, 100)
+	rival := c.gang("b", 2, 1, 100)
+	c.place(leader)
+	unreadableRequest(bad)
+	require.NoError(t, c.pods.Update(bad))
+	view := c.s.topology.Load()
+	c.s.onStoppedLeading()
+	c.s.topology.Store(view)
+	c.s.synced.Store(true)
+	assert.Empty(t, c.filter(rival[0]))
+	assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(leader)))
+}
+
 // A task admitted for two pods gives a slot back when its Job shrinks to one,
 // even when the pod's request can no longer be read.
 func TestSuperpodScaleDownWithUnreadablePod(t *testing.T) {
