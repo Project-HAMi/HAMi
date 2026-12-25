@@ -77,6 +77,55 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: 'invalid boolean flag "--enable-iluvatar=tRuE"'
+  - it: defers validation for environment-dependent Iluvatar enablement
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: defers validation for environment-dependent Ascend enablement
+    set:
+      devices.ascend.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-ascend=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: still validates another statically enabled vendor
+    set:
+      devices.ascend.enabled: true
+      devices.ascend.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "NVIDIA"'
+  - it: honors a static flag after an environment-dependent flag
+    set:
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+        - --enable-iluvatar=true
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "NVIDIA"'
+  - it: defers validation when the final flag depends on the environment
+    set:
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=true
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - hasDocuments:
+          count: 1
   - it: checks the effective custom device config
     set:
       devices.iluvatar.enabled: true
