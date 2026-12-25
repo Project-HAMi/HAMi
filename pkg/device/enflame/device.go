@@ -602,16 +602,17 @@ func (enf *EnflameDevices) podDRSCard(allocated *device.PodDevices) (string, boo
 	return "", false
 }
 
-// podDRSDemand adds up the DRS profiles of the pod's containers, which the
-// device plugin creates on one card. It reports false when a container's
-// request has no matching profile, since Fit refuses that container anyway.
+// podDRSDemand returns the most slices, memory and cores the pod holds at once
+// on its card. Sidecars keep theirs while the later containers run, an ordinary
+// init container gives them back. It reports false when a container's request
+// has no matching profile, since Fit refuses that container anyway.
 func (enf *EnflameDevices) podDRSDemand(devices []*device.DeviceUsage, pod *corev1.Pod) (int64, int64, int64, bool) {
 	if pod == nil {
 		return 0, 0, 0, false
 	}
-	var totalSlices, memoryMiB, corePercent int64
-	for i := range pod.Spec.Containers {
-		req, err := enf.GenerateResourceRequests(&pod.Spec.Containers[i])
+	var running, peak [3]int64
+	for i, ctr := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+		req, err := enf.GenerateResourceRequests(&ctr)
 		if err != nil || req.Nums == 0 {
 			continue
 		}
@@ -619,14 +620,18 @@ func (enf *EnflameDevices) podDRSDemand(devices []*device.DeviceUsage, pod *core
 		if !ok || p.Size <= 0 || p.CorePercent < 0 || p.MemoryGB <= 0 || p.MemoryGB > math.MaxInt64/1024 {
 			return 0, 0, 0, false
 		}
-		if totalSlices > math.MaxInt64-p.Size || memoryMiB > math.MaxInt64-p.MemoryGB*1024 || corePercent > math.MaxInt64-p.CorePercent {
-			return 0, 0, 0, false
+		stays := i >= len(pod.Spec.InitContainers) || util.IsSidecarContainer(&ctr)
+		for d, n := range [3]int64{p.Size, p.MemoryGB * 1024, p.CorePercent} {
+			if running[d] > math.MaxInt64-n {
+				return 0, 0, 0, false
+			}
+			peak[d] = max(peak[d], running[d]+n)
+			if stays {
+				running[d] += n
+			}
 		}
-		totalSlices += p.Size
-		memoryMiB += p.MemoryGB * 1024
-		corePercent += p.CorePercent
 	}
-	return totalSlices, memoryMiB, corePercent, true
+	return peak[0], peak[1], peak[2], true
 }
 
 func (dev *EnflameDevices) GetResourceNames() device.ResourceNames {

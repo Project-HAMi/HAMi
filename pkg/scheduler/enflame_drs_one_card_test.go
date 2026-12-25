@@ -57,27 +57,47 @@ func TestCalcScoreKeepsAnEnflameDRSPodOnOneCard(t *testing.T) {
 			},
 		}
 	}
-	limits := corev1.ResourceList{"enflame.com/drs-gcu": resource.MustParse("3")}
-	task := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "drs", Namespace: "default", Annotations: map[string]string{}},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{
-			{Name: "a", Resources: corev1.ResourceRequirements{Limits: limits}},
-			{Name: "b", Resources: corev1.ResourceRequirements{Limits: limits}},
-		}},
+	ctr := func(name, slices string, restart *corev1.ContainerRestartPolicy) corev1.Container {
+		return corev1.Container{Name: name, RestartPolicy: restart, Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"enflame.com/drs-gcu": resource.MustParse(slices)},
+		}}
 	}
-	reqs, err := device.Resourcereqs(task)
-	assert.NilError(t, err)
+	always := corev1.ContainerRestartPolicyAlways
+	two := []corev1.Container{ctr("a", "3", nil), ctr("b", "3", nil)}
 
 	tests := []struct {
 		name  string
 		used  [2]int64
+		init  []corev1.Container
+		app   []corev1.Container
 		cards []string
 	}{
-		{name: "one card has room for the pod", used: [2]int64{0, 3}, cards: []string{"node1-enflame-drs-0", "node1-enflame-drs-0"}},
-		{name: "no card has room for the pod", used: [2]int64{3, 3}},
+		{name: "one card has room for the pod", used: [2]int64{0, 3}, app: two, cards: []string{"node1-enflame-drs-0", "node1-enflame-drs-0"}},
+		{name: "no card has room for the pod", used: [2]int64{3, 3}, app: two},
+		{
+			name: "a sidecar needs room next to the app", used: [2]int64{0, 3},
+			init: []corev1.Container{ctr("s", "3", &always)}, app: two[:1],
+			cards: []string{"node1-enflame-drs-0", "node1-enflame-drs-0"},
+		},
+		{
+			name: "a later init container is larger than the first", used: [2]int64{0, 5},
+			init: []corev1.Container{ctr("i", "1", nil), ctr("j", "3", nil)}, app: []corev1.Container{ctr("a", "1", nil)},
+			cards: []string{"node1-enflame-drs-0", "node1-enflame-drs-0", "node1-enflame-drs-0"},
+		},
+		{
+			name: "an init container gives its slices back", used: [2]int64{6, 0},
+			init: []corev1.Container{ctr("i", "6", nil)}, app: two,
+			cards: []string{"node1-enflame-drs-1", "node1-enflame-drs-1", "node1-enflame-drs-1"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			task := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "drs", Namespace: "default", Annotations: map[string]string{}},
+				Spec:       corev1.PodSpec{InitContainers: tt.init, Containers: tt.app},
+			}
+			reqs, err := device.Resourcereqs(task)
+			assert.NilError(t, err)
 			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
 			nodes := map[string]*NodeUsage{"node1": {
 				Node: node,
