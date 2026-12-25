@@ -220,6 +220,11 @@ func topologyGangMemberMatchesNode(pod *corev1.Pod, node *corev1.Node) bool {
 			(required == nil || required.NodeAffinity == nil ||
 				required.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil)
 	}
+	if node.Spec.Unschedulable && !corev1helpers.TolerationsTolerateTaint(klog.Background(), pod.Spec.Tolerations, &corev1.Taint{
+		Key: corev1.TaintNodeUnschedulable, Effect: corev1.TaintEffectNoSchedule,
+	}, true) {
+		return false
+	}
 	match, err := nodeaffinity.GetRequiredNodeAffinity(pod).Match(node)
 	if err != nil || !match {
 		return false

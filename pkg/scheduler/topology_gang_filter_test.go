@@ -463,6 +463,9 @@ func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
 		member func(*corev1.Pod)
 		setup  func(*gangCluster)
 	}{
+		"node cordoned without taint": {func(*corev1.Pod) {}, func(c *gangCluster) {
+			c.updateNode("node1", func(n *corev1.Node) { n.Spec.Unschedulable = true })
+		}},
 		"node cordoned after registration": {func(*corev1.Pod) {}, func(c *gangCluster) {
 			c.updateNode("node1", func(n *corev1.Node) {
 				n.Spec.Unschedulable = true

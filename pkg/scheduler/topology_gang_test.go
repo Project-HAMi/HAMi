@@ -34,6 +34,18 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
+func TestTopologyGangCordonToleration(t *testing.T) {
+	node := &corev1.Node{Spec: corev1.NodeSpec{Unschedulable: true}}
+	pod := &corev1.Pod{}
+	require.False(t, topologyGangMemberMatchesNode(pod, node))
+	pod.Spec.Tolerations = []corev1.Toleration{{Key: corev1.TaintNodeUnschedulable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}}
+	require.True(t, topologyGangMemberMatchesNode(pod, node))
+	pod.Spec.Tolerations[0].Effect = corev1.TaintEffectNoExecute
+	require.False(t, topologyGangMemberMatchesNode(pod, node))
+	node.Spec.Unschedulable = false
+	require.True(t, topologyGangMemberMatchesNode(pod, node))
+}
+
 // gangFabric describes a three-node fabric: A and B share a switch in row-1,
 // C sits alone in row-2, and all three share fabric-1. It is the smallest
 // fabric that exercises every configured level.
