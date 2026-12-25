@@ -416,15 +416,30 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		s.clearFilterFailure(oldPod)
 		s.forgetReleasedReservation(oldPod.UID)
 
+		node, assigned := newPod.Annotations[util.AssignedNodeAnnotations]
+		terminal := util.IsPodInTerminatedState(newPod)
+		if terminal {
+			s.forgetReleasedReservation(newPod.UID)
+		}
+		// Ordinary replacements need neither allocation nor gang accounting.
+		if !assigned {
+			_, oldTracked := s.podManager.GetPod(oldPod)
+			_, newTracked := s.podManager.GetPod(newPod)
+			_, _, oldGang := topologyHardGangLease(oldPod)
+			_, _, newGang := topologyHardGangLease(newPod)
+			if !oldTracked && !newTracked && !oldGang && !newGang {
+				return
+			}
+		}
+
 		// Filter and refits must see the replacement as one accounting change.
 		s.allocLock.Lock()
 		defer s.allocLock.Unlock()
 		removed := s.removePodAllocationLocked(oldPod)
-		if util.IsPodInTerminatedState(newPod) {
-			s.forgetReleasedReservation(newPod.UID)
+		if terminal {
 			s.reconcileTopologyGangLease(s.removePodAllocationLocked(newPod))
-		} else if node, assigned := newPod.Annotations[util.AssignedNodeAnnotations]; assigned {
-			s.updatePodLocked(nil, newPod, node)
+		} else if assigned {
+			s.updatePodLocked(oldPod, newPod, node)
 		}
 		// The replacement may itself hold a reservation in the same gang.
 		s.reconcileTopologyGangLease(removed)
@@ -490,7 +505,7 @@ func (s *Scheduler) updatePodLocked(oldPod, newPod *corev1.Pod, assignedNodeName
 
 	// A recreated pod has no previous informer object of its own, but a
 	// local Filter may already have reserved devices for this UID.
-	if oldPod == nil {
+	if oldPod == nil || oldPod.UID != newPod.UID {
 		oldPod = pi.Pod
 	}
 	s.syncAllocationLocked(oldPod, newPod)

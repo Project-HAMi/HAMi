@@ -278,6 +278,35 @@ func Test_onUpdatePod_RecreatedPodReleasesOldAllocation(t *testing.T) {
 	assert.Equal(t, cached, false)
 }
 
+func Test_onUpdatePod_RecreatedPodPermitFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		retry     bool
+		wantUsage int64
+	}{
+		{"current allocation", false, 0},
+		{"older allocation", true, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := movePod()
+			old := pod.DeepCopy()
+			old.UID = "previous-uid"
+			s, client := filterLeader(t, pod, 1)
+			first := filterTo(t, s, client, pod, moveNodeX)
+			if tc.retry {
+				second := filterTo(t, s, client, pod, moveNodeX)
+				require.NotEqual(t, first.Annotations[util.AllocationIDAnnotation], second.Annotations[util.AllocationIDAnnotation])
+			}
+
+			s.onUpdatePod(old, withSchedulingFailure(first, "Permit timeout"))
+			_, held := s.podManager.GetPod(pod)
+			require.Equal(t, tc.retry, held)
+			require.Equal(t, !tc.retry, s.reservationReleased(first))
+			require.Equal(t, tc.wantUsage, replayQuotaUsage(s, pod.Namespace, moveMem))
+		})
+	}
+}
+
 func Test_onUpdatePod_RecreatedPodWithAllocation(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -312,7 +341,9 @@ func Test_onUpdatePod_RecreatedPodWithAllocation(t *testing.T) {
 					}}))
 				s.onAddPod(cached)
 				if tc.filterWrite {
-					s.recordFilterWrite(cached.UID, cached.Annotations)
+					s.filterWrites = map[k8stypes.UID]filterWrite{
+						cached.UID: {annotations: cached.Annotations, at: time.Now()},
+					}
 				}
 			}
 
@@ -460,7 +491,7 @@ func Test_onAddPod_ReportsUndecodableAllocationWithMismatchedAssignment(t *testi
 // Unrelated Pod events must not wait for allocation or NUMA refit operations.
 func TestPodWithoutAssignmentDoesNotWaitForAllocLock(t *testing.T) {
 	initReplayDevices(t)
-	for _, event := range []string{"add", "update", "delete"} {
+	for _, event := range []string{"add", "update", "replace", "delete"} {
 		for _, state := range []string{"pending", "running", "terminating", "terminated"} {
 			t.Run(event+"/"+state, func(t *testing.T) {
 				s := NewScheduler()
@@ -495,6 +526,10 @@ func TestPodWithoutAssignmentDoesNotWaitForAllocLock(t *testing.T) {
 						s.onAddPod(pod)
 					case "update":
 						s.onUpdatePod(pod.DeepCopy(), pod)
+					case "replace":
+						old := pod.DeepCopy()
+						old.UID = "previous-uid"
+						s.onUpdatePod(old, pod)
 					default:
 						s.onDelPod(pod)
 					}
