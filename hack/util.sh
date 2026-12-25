@@ -73,12 +73,14 @@ function util::install_helm {
   local get_helm_ref="8eb65528be9bcf8c40096d386c6eef901537f56f"
   local get_helm_sha256="38b65f882d9cae3891755bdb03becc6a01ae6f9cb24826c191f219ddfee70a5d"
   local helm_version="v3.22.1"
-  local get_helm_script
-  get_helm_script=$(mktemp)
-  trap 'rm -f "${get_helm_script}"' EXIT
-  curl -sSfL "https://raw.githubusercontent.com/helm/helm/${get_helm_ref}/scripts/get-helm-3" -o "${get_helm_script}"
-  echo "${get_helm_sha256}  ${get_helm_script}" | sha256sum -c -
-  bash "${get_helm_script}" --version "${helm_version}"
+  # Kept in memory, so there is no temporary file to clean up.
+  local get_helm
+  get_helm=$(curl -sSfL "https://raw.githubusercontent.com/helm/helm/${get_helm_ref}/scripts/get-helm-3")
+  if [[ "$(sha256sum <<<"${get_helm}")" != "${get_helm_sha256}"* ]]; then
+    echo "[Error] The checksum of the Helm installer does not match." >&2
+    return 1
+  fi
+  bash -c "${get_helm}" get-helm-3 --version "${helm_version}"
 }
 
 # Execute a command and capture output.
