@@ -873,7 +873,7 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		if reserved {
 			stand = readablePlaced
 		}
-		if other := stand[group]; (other == nil || pod.Name < other.Name) && topologyGangMemberReadable(pod) {
+		if other := stand[group]; (other == nil || pod.Name < other.Name) && topologyGangRequestReadable(pod) {
 			stand[group] = pod
 		}
 		if reserved {

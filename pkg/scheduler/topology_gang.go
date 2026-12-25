@@ -139,24 +139,24 @@ type topologyGangMember struct {
 	distinct     bool
 }
 
-func topologyGangMemberReadable(pod *corev1.Pod) bool {
-	if _, err := device.Resourcereqs(pod); err != nil {
-		return false
-	}
-	_, err := util.GetDeviceScoringWeightsByPod(pod)
+func topologyGangRequestReadable(pod *corev1.Pod) bool {
+	_, err := device.Resourcereqs(pod)
 	return err == nil
 }
 
-// topologyGangStandIn returns pod, or a copy that asks for what the readable
-// member asks when pod cannot be read. An unreadable member is refused by its
-// own Filter, but the slot it leaves still belongs to the gang.
+// topologyGangStandIn returns pod, or a copy with only its unreadable parts
+// replaced: the request by the one of the readable member, the scoring weights
+// by the default. An unreadable member is refused by its own Filter, but the
+// slot it leaves still belongs to the gang.
 func topologyGangStandIn(pod, readable *corev1.Pod) *corev1.Pod {
-	if topologyGangMemberReadable(pod) {
-		return pod
+	if !topologyGangRequestReadable(pod) {
+		pod = pod.DeepCopy()
+		pod.Spec.InitContainers, pod.Spec.Containers = readable.Spec.InitContainers, readable.Spec.Containers
 	}
-	pod = pod.DeepCopy()
-	pod.Spec.InitContainers, pod.Spec.Containers = readable.Spec.InitContainers, readable.Spec.Containers
-	delete(pod.Annotations, util.DeviceScoringWeightsAnnotationKey)
+	if _, err := util.GetDeviceScoringWeightsByPod(pod); err != nil {
+		pod = pod.DeepCopy()
+		delete(pod.Annotations, util.DeviceScoringWeightsAnnotationKey)
+	}
 	return pod
 }
 

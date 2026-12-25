@@ -33,12 +33,13 @@ func unreadableRequest(p *corev1.Pod) {
 	p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
 }
 
+func badWeights(p *corev1.Pod) {
+	p.Annotations[util.DeviceScoringWeightsAnnotationKey] = "slot=1,core=-1,memory=3"
+}
+
 // A half placed gang keeps its rack over a restart even when a pending member
 // cannot be read, and completes once that member is repaired.
 func TestGangClaimSurvivesRestartWithUnreadableMember(t *testing.T) {
-	badWeights := func(p *corev1.Pod) {
-		p.Annotations[util.DeviceScoringWeightsAnnotationKey] = "slot=1,core=-1,memory=3"
-	}
 	for _, tt := range []struct {
 		name string
 		size int
@@ -90,6 +91,33 @@ func TestGangClaimRestoreUsesPendingMemberRequest(t *testing.T) {
 	c.s.synced.Store(true)
 	assert.Empty(t, c.filter(rival[0]))
 	assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(leader)))
+}
+
+// A member with broken weights keeps its own request: it needs two devices, so
+// the two left in the first rack are not enough for the gang.
+func TestGangClaimRestoreKeepsRequestOfMemberWithBadWeights(t *testing.T) {
+	restored := func(mutate func(*corev1.Pod)) []string {
+		c := newGangCluster(t, cceTopologyNodes()[:4], 2)
+		placed := c.pod("a-0", "a", 3, 2, 100)
+		big := c.pod("a-1", "a", 3, 2, 100, func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("2")
+		})
+		c.pod("a-2", "a", 3, 2, 100)
+		c.place(placed, "node0")
+		c.place(c.pod("other", "", 0, 0, 100), "node1")
+		mutate(big)
+		require.NoError(t, c.pods.Update(big))
+		view := c.s.topology.Load()
+		c.s.onStoppedLeading()
+		c.s.topology.Store(view)
+		c.s.allocLock.Lock()
+		defer c.s.allocLock.Unlock()
+		c.s.restoreTopologyGangClaims()
+		return c.s.topologyDomainLease.OwnedDomains(topologyGroupKey(placed))
+	}
+	want := restored(func(*corev1.Pod) {})
+	require.NotEmpty(t, want)
+	assert.Equal(t, want, restored(badWeights))
 }
 
 // A task admitted for two pods gives a slot back when its Job shrinks to one,
