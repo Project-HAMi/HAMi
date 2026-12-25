@@ -628,12 +628,12 @@ func (t *TecoDevices) Fit(devices []*device.DeviceUsage, request device.Containe
 			reasons[common.CardNotHealth]++
 			continue
 		}
-		if dev.Count <= dev.Used {
-			reasons[common.CardTimeSlicingExhausted]++
-			continue
-		}
 		if !device.CheckUUID(annotations, dev.ID, TecoUseUUID, TecoNoUseUUID, TecoCommonWord) {
 			reasons[common.CardUUIDMismatch]++
+			continue
+		}
+		if dev.Count <= dev.Used {
+			reasons[common.CardTimeSlicingExhausted]++
 			continue
 		}
 		if isMutex && dev.Used > 0 {
