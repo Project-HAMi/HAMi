@@ -241,7 +241,7 @@ func topologyGangMemberMatchesNode(pod *corev1.Pod, node *corev1.Node) bool {
 
 // topologyGangAntiAffinityMatches reports whether pod's required hostname
 // anti-affinity selects other.
-func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
+func (s *Scheduler) topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 	if pod == nil || other == nil || pod.Spec.Affinity == nil || pod.Spec.Affinity.PodAntiAffinity == nil {
 		return false
 	}
@@ -250,7 +250,7 @@ func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 		if term.TopologyKey != corev1.LabelHostname || term.LabelSelector == nil {
 			continue
 		}
-		if !topologyGangAntiAffinityTermApplies(term, pod.Namespace, other.Namespace) {
+		if !s.topologyGangAntiAffinityTermApplies(term, pod.Namespace, other.Namespace) {
 			continue
 		}
 		selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
@@ -267,9 +267,8 @@ func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 // topologyGangAntiAffinityTermApplies mirrors kube-scheduler namespace scoping
 // for PodAffinityTerm: empty Namespaces with a nil NamespaceSelector defaults
 // to the pod's own namespace; otherwise Namespaces and NamespaceSelector are
-// unioned. A non-empty NamespaceSelector without namespace labels available
-// here is treated as non-matching so we do not invent false conflicts.
-func topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, otherNS string) bool {
+// unioned. An unavailable namespace is a non-match for a non-empty selector.
+func (s *Scheduler) topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, otherNS string) bool {
 	if len(term.Namespaces) == 0 && term.NamespaceSelector == nil {
 		return otherNS == podNS
 	}
@@ -280,19 +279,29 @@ func topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, oth
 		return false
 	}
 	selector, err := metav1.LabelSelectorAsSelector(term.NamespaceSelector)
+	if err == nil && selector.Empty() {
+		return true
+	}
+	if s.namespaceLister == nil || (s.namespaceSynced != nil && !s.namespaceSynced()) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	namespace, err := s.namespaceLister.Get(otherNS)
 	if err != nil {
 		return false
 	}
-	return selector.Empty()
+	return selector.Matches(labels.Set(namespace.Labels))
 }
 
 // topologyGangAntiAffinityConflicts is true when either Pod's required
 // hostname anti-affinity selects the other, or both need the same host port.
-func topologyGangAntiAffinityConflicts(a, b *corev1.Pod) bool {
+func (s *Scheduler) topologyGangAntiAffinityConflicts(a, b *corev1.Pod) bool {
 	if a == nil || b == nil || a == b {
 		return false
 	}
-	return topologyGangAntiAffinityMatches(a, b) || topologyGangAntiAffinityMatches(b, a) || topologyGangHostPortsConflict(a, b)
+	return s.topologyGangAntiAffinityMatches(a, b) || s.topologyGangAntiAffinityMatches(b, a) || topologyGangHostPortsConflict(a, b)
 }
 
 func topologyGangHostPortsConflict(a, b *corev1.Pod) bool {
@@ -349,7 +358,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 		}
 		blocked := false
 		for _, placed := range nodePods {
-			if topologyGangAntiAffinityConflicts(member.pod, placed) {
+			if s.topologyGangAntiAffinityConflicts(member.pod, placed) {
 				blocked = true
 				break
 			}
@@ -386,7 +395,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 		if len(member.resourceReqs) == 0 {
 			conflict := false
 			for _, other := range packed {
-				if topologyGangAntiAffinityConflicts(member.pod, other) {
+				if s.topologyGangAntiAffinityConflicts(member.pod, other) {
 					conflict = true
 					break
 				}
@@ -409,7 +418,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 		}
 		conflict := false
 		for _, other := range packed {
-			if topologyGangAntiAffinityConflicts(member.pod, other) {
+			if s.topologyGangAntiAffinityConflicts(member.pod, other) {
 				conflict = true
 				break
 			}
@@ -457,12 +466,12 @@ func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, mem
 	}
 	for i := range assignedPods {
 		for j := i + 1; j < len(assignedPods); j++ {
-			if topologyGangAntiAffinityConflicts(assignedPods[i], assignedPods[j]) {
+			if s.topologyGangAntiAffinityConflicts(assignedPods[i], assignedPods[j]) {
 				return false
 			}
 		}
 		for _, placed := range nodePods {
-			if topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
+			if s.topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
 				return false
 			}
 		}

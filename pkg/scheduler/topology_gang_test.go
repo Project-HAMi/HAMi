@@ -389,6 +389,7 @@ func TestTopologyGangNeedsDistinctNodes(t *testing.T) {
 // NamespaceSelector gating so a term aimed at another namespace does not
 // separate same-namespace siblings.
 func TestTopologyGangAntiAffinityNamespaceScope(t *testing.T) {
+	s := &Scheduler{}
 	makePod := func(ns string, labels map[string]string, namespaces []string, nsSelector *metav1.LabelSelector) *corev1.Pod {
 		pod := topologyPod(nil, labels)
 		pod.Namespace = ns
@@ -404,15 +405,15 @@ func TestTopologyGangAntiAffinityNamespaceScope(t *testing.T) {
 	}
 	a := makePod("train", map[string]string{"job": "train"}, nil, nil)
 	b := makePod("train", map[string]string{"job": "train"}, nil, nil)
-	assert.True(t, topologyGangAntiAffinityConflicts(a, b), "default scope is the pod namespace")
+	assert.True(t, s.topologyGangAntiAffinityConflicts(a, b), "default scope is the pod namespace")
 
 	otherNS := makePod("train", map[string]string{"job": "train"}, []string{"other"}, nil)
 	sameNS := makePod("train", map[string]string{"job": "train"}, nil, nil)
-	assert.False(t, topologyGangAntiAffinityMatches(otherNS, sameNS),
+	assert.False(t, s.topologyGangAntiAffinityMatches(otherNS, sameNS),
 		"a term scoped to another namespace must not match train siblings")
 
 	allNS := makePod("train", map[string]string{"job": "train"}, nil, &metav1.LabelSelector{})
-	assert.True(t, topologyGangAntiAffinityMatches(allNS, sameNS),
+	assert.True(t, s.topologyGangAntiAffinityMatches(allNS, sameNS),
 		"an empty NamespaceSelector matches every namespace")
 }
 
