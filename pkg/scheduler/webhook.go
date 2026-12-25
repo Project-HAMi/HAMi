@@ -425,8 +425,13 @@ func fitResourceQuota(pod *corev1.Pod) error {
 
 		// Ask the backend what the pod is requesting rather than reading the
 		// container spec here. It applies its own memory factor, defaults and
-		// template rounding, which is what the scheduler later records as used,
-		// so this keeps admission and the scheduler on the same numbers.
+		// template rounding, which is what the scheduler later records as used.
+		//
+		// This is only a lower bound on the eventual quota charge: it runs
+		// before placement, so podDeviceRequestTotal returns the peak at one
+		// time, while Filter sums the per-device reservations held for the
+		// pod's whole life (see PodQuotaUsage). Passing here does not
+		// guarantee Filter's quota check passes.
 		memoryReq, coresReq, err := podDeviceRequestTotal(pod, dev)
 		if err != nil {
 			return err
