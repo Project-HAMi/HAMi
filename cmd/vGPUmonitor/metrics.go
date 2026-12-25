@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -516,13 +517,26 @@ var (
 	inventoryUnavailableLogged atomic.Bool
 )
 
+// assignedPods returns the pods the scheduler placed on node. It labels them
+// with the node name, except when the name is too long for a label value, and
+// then names the node in the annotation only.
+func assignedPods(lister listerscorev1.PodLister, node string) ([]*corev1.Pod, error) {
+	pods, err := lister.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(pods, func(pod *corev1.Pod) bool {
+		return pod.Labels[util.AssignedNodeAnnotations] != node && pod.Annotations[util.AssignedNodeAnnotations] != node
+	}), nil
+}
+
 func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheus.Metric) error {
 	nodeName := os.Getenv(util.NodeNameEnvName)
 	if nodeName == "" {
 		return fmt.Errorf("node name environment variable %s is not set", util.NodeNameEnvName)
 	}
 
-	pods, err := cc.ClusterManager.PodLister.List(labels.SelectorFromSet(labels.Set{util.AssignedNodeAnnotations: nodeName}))
+	pods, err := assignedPods(cc.ClusterManager.PodLister, nodeName)
 	if err != nil {
 		klog.Errorf("Failed to list pods for node %s: %v", nodeName, err)
 		return fmt.Errorf("failed to list pods: %w", err)
@@ -710,7 +724,7 @@ func (cc ClusterManagerCollector) collectPodAndContainerMigInfo(ch chan<- promet
 		return fmt.Errorf("node name environment variable %s is not set", util.NodeNameEnvName)
 	}
 
-	pods, err := cc.ClusterManager.PodLister.List(labels.SelectorFromSet(labels.Set{util.AssignedNodeAnnotations: nodeName}))
+	pods, err := assignedPods(cc.ClusterManager.PodLister, nodeName)
 	if err != nil {
 		klog.Errorf("Failed to list pods for node %s: %v", nodeName, err)
 		return fmt.Errorf("failed to list pods: %w", err)
