@@ -69,20 +69,6 @@ func (dev *KunlunVDevices) trimMemory(m int64) int64 {
 	return KunlunMaxMemory
 }
 
-func parseVXPUMemory(q resource.Quantity) (int64, bool) {
-	if n, ok := q.AsInt64(); ok {
-		return n, n >= 0
-	}
-	if q.Sign() < 0 || q.AsDec().Scale() < -18 {
-		return 0, false
-	}
-	n := q.Value()
-	if n < 0 || q.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) != 0 {
-		return 0, false
-	}
-	return n, true
-}
-
 func (dev *KunlunVDevices) CommonWord() string {
 	return XPUDevice
 }
@@ -100,8 +86,8 @@ func (dev *KunlunVDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	}
 	memory, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
 	if ok {
-		memnums, valid := parseVXPUMemory(memory)
-		if !valid {
+		memnums, isInt := memory.AsInt64()
+		if !isInt || memnums < 0 {
 			return true, fmt.Errorf("container %q: %s request %s is not a non-negative integer", ctr.Name, KunlunResourceVMemory, memory.String())
 		}
 		trimMem := dev.trimMemory(memnums)
@@ -206,8 +192,8 @@ func (dev *KunlunVDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 				mem, ok = ctr.Resources.Requests[xpuResourceMem]
 			}
 			if ok {
-				memnums, valid := parseVXPUMemory(mem)
-				if !valid {
+				memnums, isInt := mem.AsInt64()
+				if !isInt || memnums < 0 {
 					klog.ErrorS(nil, "kunlun vdevice memory request is not a non-negative integer", "container", ctr.Name, "request", mem.String())
 					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: fmt.Sprintf("memory request %s is not a non-negative integer", mem.String())}
 				}

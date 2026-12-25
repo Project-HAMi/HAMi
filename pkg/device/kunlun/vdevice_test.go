@@ -679,32 +679,3 @@ func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
 		})
 	}
 }
-
-func Test_KunlunVDevices_AcceptsEquivalentIntegerVXPUMemory(t *testing.T) {
-	dev := InitKunlunVDevice(testVConfig())
-
-	for _, raw := range []string{"24576.0", "24576000m", "24.0Ki"} {
-		t.Run(raw, func(t *testing.T) {
-			ctr := &corev1.Container{
-				Name: "train",
-				Resources: corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{
-						corev1.ResourceName(KunlunResourceVCount):  resource.MustParse("1"),
-						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse(raw),
-					},
-				},
-			}
-
-			req, reqErr := dev.GenerateResourceRequests(ctr)
-			assert.NilError(t, reqErr)
-			assert.Equal(t, req.Memreq, int64(24576))
-			assert.Equal(t, req.Coresreq, int64(25))
-
-			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
-			assert.Assert(t, found)
-			assert.NilError(t, err)
-			gotLimit := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
-			assert.Equal(t, gotLimit.String(), "24576")
-		})
-	}
-}
