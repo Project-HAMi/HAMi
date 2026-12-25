@@ -858,6 +858,7 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		return
 	}
 	placed := make(map[string]bool)
+	bound := make(map[string]bool)
 	pending := make(map[string]*corev1.Pod)
 	readable := make(map[string]*corev1.Pod)
 	readablePlaced := make(map[string]*corev1.Pod)
@@ -878,6 +879,7 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		}
 		if reserved {
 			placed[group] = true
+			bound[group] = bound[group] || pod.Spec.NodeName != ""
 		} else if other := pending[group]; len(pod.Spec.SchedulingGates) == 0 && (other == nil || pod.Name < other.Name) {
 			pending[group] = pod
 		}
@@ -916,7 +918,10 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		}
 		// The Pod itself still has to pass Filter before it may bind.
 		delete(s.topologyGangLeaseAdmitted, pod.UID)
-		s.topologyDomainLease.Confirm(group)
+		// The Bind of a member that only holds a reservation can still fail.
+		if bound[group] {
+			s.topologyDomainLease.Confirm(group)
+		}
 	}
 }
 

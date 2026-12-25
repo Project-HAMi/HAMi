@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,6 +26,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -118,6 +121,43 @@ func TestGangClaimRestoreKeepsRequestOfMemberWithBadWeights(t *testing.T) {
 	want := restored(func(*corev1.Pod) {})
 	require.NotEmpty(t, want)
 	assert.Equal(t, want, restored(badWeights))
+}
+
+// A claim restored for a member that was not bound yet goes away with its
+// failed Bind, unless another member is bound.
+func TestRestoredGangClaimAfterFailedBind(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		sibling func(*corev1.Pod)
+		bound   bool
+	}{
+		{"readable sibling", func(*corev1.Pod) {}, false},
+		{"unreadable sibling", unreadableRequest, false},
+		{"bound member", unreadableRequest, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+			a, b := c.gang("a", 4, 1, 100), c.gang("b", 2, 1, 100)
+			if tt.bound {
+				c.place(a[3])
+			}
+			node := c.filter(a[0])
+			require.NotEmpty(t, node)
+			sibling := a[1].DeepCopy()
+			tt.sibling(sibling)
+			require.NoError(t, c.pods.Update(sibling))
+			view := c.s.topology.Load()
+			c.s.onStoppedLeading()
+			c.s.topology.Store(view)
+			c.s.synced.Store(true)
+			assert.Empty(t, c.filter(b[0]))
+			c.api.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return action.GetSubresource() == "binding", nil, errors.New("bind refused")
+			})
+			require.Contains(t, c.bind(a[0], node), "bind refused")
+			assert.Equal(t, tt.bound, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
+		})
+	}
 }
 
 // A task admitted for two pods gives a slot back when its Job shrinks to one,
