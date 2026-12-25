@@ -279,7 +279,7 @@ DS 化：plugin/exporter/manager 均为 `kube-system` 下 DS，升级=
 `kubectl rollout restart ds`（秒级滚动，已跑 pod 无损——kubelet checkpoint
 保留设备注入，tp2pp2 双 pod 107 分钟运行实测无中断）。
 
-**镜像**：`ppu-mig-device-plugin:v2.11.0-ppu.2`（源码 `cmd/ppu-mig-device-plugin`
+**镜像**：`hami-ppu-device-plugin:v2.11.0-ppu.2`（源码 `cmd/hami-ppu-device-plugin`
 构建+`ppu-smi` 打包；base=hami 镜像 ubuntu 层。注意 kube-scheduler 等
 distroless base 无 glibc，动态二进制报 `exec: no such file or directory`）。
 
@@ -299,7 +299,15 @@ distroless base 无 glibc，动态二进制报 `exec: no such file or directory`
   `not a directory`）；810E 需先从 node2 补 `/etc/kubernetes/ppu-node.conf`；
 - `--node-name=$(NODE_NAME)`+fieldRef spec.nodeName（替代 systemd 硬编码）；
 - 挂载：kubelet device-plugins sock+ppu-node.conf+alixpu-caps/imex/sep+
-  /sys/fs/cgroup（--cgroup-allow 扫描 v1 devices）。
+  /sys/fs/cgroup（--cgroup-allow 扫描 v1 devices）；
+- **MIG 识别依赖 PPU SDK lib**（2026-12-25 实测）：容器内 ppu-smi 解析 MIG
+  profile 时 dlopen `libhgml.so`/`libalippu.so`（沿 LD_LIBRARY_PATH 搜索），
+  独立镜像（hami base ubuntu 层）无 SDK lib → MIG 行输出 `Not Found`（与
+  ppu-smi 版本无关：v1.28 与 sdk 版同样现象）；DS 挂宿主
+  `/opt/pg1/targets/x86_64-linux/lib` → `/opt/ppu-sdk/lib` +
+  `LD_LIBRARY_PATH=/opt/ppu-sdk/lib` 后正常输出 `MIG 28u.4g48gb`（驱动标准
+  安装路径，零镜像体积成本）。asllm 镜像自带 `/usr/local/PPU_SDK`（lib 3.0G）
+  无需挂，vllm/sglang pod 无 lib hostPath。
 
 **exporter DS 要点**：nsenter 式（hostPID+privileged，nsenter -t 1 宿主
 python3 跑 /root/ppu-test/ppu-smi-exporter.py）——脚本不在镜像里，**新节点

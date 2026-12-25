@@ -176,7 +176,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "device plugin dir %s not accessible: %v\n", *devDir, err)
 		os.Exit(1)
 	}
-	klog.Infof("ppu-mig-device-plugin starting: ppu-smi=%s interval=%s prefix=%s reportWholeCards=%t",
+	klog.Infof("hami-ppu-device-plugin starting: ppu-smi=%s interval=%s prefix=%s reportWholeCards=%t",
 		*ppuSmiPath, *interval, *prefix, *reportWhole)
 	m.run(ctx)
 	m.shutdown()

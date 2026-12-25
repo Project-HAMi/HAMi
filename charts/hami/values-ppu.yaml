@@ -12,7 +12,7 @@ devicePlugin:
   #    容器随本 DS 一并关闭（PPU 监控走节点级 ppu-smi-exporter :9402）。
   enabled: false
 
-# PPU 说明：PPU 的设备上报由自研 ppu-mig-device-plugin 承担
+# PPU 说明：PPU 的设备上报由自研 hami-ppu-device-plugin 承担
 # （systemd 或 DaemonSet 部署，见 pkg/device/ppu/DEPLOY.md §2.4），
 # 不在本 chart 范围；本 chart 部署的 scheduler extender / admission
 # webhook 已内置 PPU 后端（份额记账 + 官方可观测性指标族）。

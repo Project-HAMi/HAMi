@@ -160,7 +160,7 @@ func (a *Annotator) emitEvent(ctx context.Context, eventType, reason, message st
 		FirstTimestamp: now,
 		LastTimestamp:  now,
 		Count:          1,
-		Source:         corev1.EventSource{Component: "ppu-mig-device-plugin", Host: a.nodeName},
+		Source:         corev1.EventSource{Component: "hami-ppu-device-plugin", Host: a.nodeName},
 	}
 	if _, err := a.client.CoreV1().Events(corev1.NamespaceDefault).Create(ctx, event, metav1.CreateOptions{}); err != nil {
 		klog.Errorf("create node event: %v", err)

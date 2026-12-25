@@ -51,7 +51,7 @@
 > 5m）。实测 30s 配置下背靠背调度间隔 33s；生产建议按吞吐显式调小。
 >
 > v3.4 自研补位（2026-12-10，810E MIG 端到端打通）：
-> ① 新增 `cmd/ppu-mig-device-plugin`（自研 MIG 上报插件，§7.4a）——
+> ① 新增 `cmd/hami-ppu-device-plugin`（自研 MIG 上报插件，§7.4a）——
 > ppu-smi 子进程枚举 GI/CI → 按规格上报 Extended Resource → Allocate
 > 返回挂载 + `PPU_MIG_VISIBLE_DEVICES`，绕过上游插件 810E 枚举缺陷；
 > ② 两条路径实测通过：default-scheduler 直调（10s Running）与 HAMi
@@ -721,7 +721,7 @@ MIG 失败（HGML 的 MIG device 层 API 缺失），但驱动层（ppu-smi 走
 GI/CI 层 API）完整可用。逆向分析插件二进制确认失败 API 为
 `deviceGetMigDeviceHandleByIndex`（M890P 有 MIG device 层，810E 无）。
 
-**组件**：`cmd/ppu-mig-device-plugin`（约 400 行 Go，复用主 module 的
+**组件**：`cmd/hami-ppu-device-plugin`（约 400 行 Go，复用主 module 的
 `k8s.io/kubelet` 依赖）：
 
 - **枚举**：周期（默认 30s）子进程 `ppu-smi mig -lci` 解析全卡
@@ -839,7 +839,7 @@ node 注解 alibabacloud.com/ppu-mig-layout ──────┘
  topology:{pairs:[{a,b,score}]}}                ← 卡间互连分数
 ```
 
-- **annotator**（`cmd/ppu-mig-device-plugin/annotator.go`，随插件
+- **annotator**（`cmd/hami-ppu-device-plugin/annotator.go`，随插件
   systemd 部署）：周期（`--topo-annotate-interval`，默认 5min）
   收集全卡 compute instances + `topo -m` 矩阵，fingerprint 未变
   跳过 patch；`--kubeconfig`/`--node-name` 显式传参（本机
@@ -955,7 +955,7 @@ state 写回；启动自愈 + 防重入 + 最小变更集；810E 实测扩容/�
 | 阶段 | 内容 | 交付 | 状态 |
 |---|---|---|---|
 | P1 | 整卡调度（单规格）+ 注册接线 + 单测 | 可在灵骏池调度整卡 Pod | **完成**（810E 真机验收通过，§7.4） |
-| P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；**MIG 端到端经自研 `cmd/ppu-mig-device-plugin` 在 810E 打通**（§7.4a）；M890P 原生插件路径待验 |
+| P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；**MIG 端到端经自研 `cmd/hami-ppu-device-plugin` 在 810E 打通**（§7.4a）；M890P 原生插件路径待验 |
 | P2.5 | 调度增强（v3.7）：annotator 布局+拓扑注解、PPU 后端 CustomInfo 解析、Fit 卡亲和分派（topology-aware/spread/binpack）、ScoreNode 碎片感知、Fit dispatch 诊断日志 | 卡亲和调度上线 | **完成**（§7.5 E2E 实测：spread 跨卡/超卖防护/释放恢复全过，2026-12-11） |
 | P2.6 | 启动防回归：`InitPPUDevice` 对**完全未配置**的 ppu 块返回 `(nil, nil)`，`InitDevicesWithConfig` 跳过注册；**半配置**（如缺 `migResourcePrefix`）仍 fail-fast。附 scheduler 包 init/sidecar 核算专项测试（`ppu_init_accounting_test.go`，5 用例）与 config 包 PPU opt-in 测试（`ppu_opt_in_test.go`，3 用例） | 无 ppu 块的既有部署升级后 scheduler 仍可启动（否则 `InitDevices` Fatal，P0） | **完成**（scheduler 包全量**首次**通过 51s；23 包全绿，2026-12-11） |
 | P2.7 | 可解释性与告警补强（v3.8，§7.6）：`Fit picked` 决策日志（pickTopology 返回组合分数，-1=注解缺失降级）、`PPUMigLayoutMissing` 拓扑缺失 Node Event（10min 去重）、annotator 事件化（Updated/CollectFailed/PatchFailed）、`ppu-mig-ctl` 运维脚本 | 决策可解释（dispatch→picked 两行还原决策链）；静默退化变显式告警；MIG 切分运维三步化 | **完成**（24 包全绿；810E 实测 topology score=300/告警事件 13s 出现，2026-12-11） |

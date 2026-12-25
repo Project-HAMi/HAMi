@@ -363,8 +363,8 @@ kubeadm/kubelet/kubectl → init → bridge CNI → 验证）。
 ```bash
 cd /path/to/HAMi
 export GOPROXY=https://goproxy.cn,direct
-go build -o /usr/local/bin/ppu-mig-device-plugin ./cmd/ppu-mig-device-plugin
-go test ./cmd/ppu-mig-device-plugin/     # 9 项单测应全部通过
+go build -o /usr/local/bin/hami-ppu-device-plugin ./cmd/hami-ppu-device-plugin
+go test ./cmd/hami-ppu-device-plugin/     # 9 项单测应全部通过
 ```
 
 **② systemd 守护**（`/etc/systemd/system/ppu-mig-device-plugin.service`）：
@@ -529,7 +529,7 @@ kubectl -n kube-system logs deploy/hami-scheduler --tail=20 | grep bound
 
 - [ ] §1.7 全部项
 - [ ] `systemctl status ppu-mig-device-plugin` active (running) 且 enabled
-- [ ] `go test ./cmd/ppu-mig-device-plugin/` 9 项通过
+- [ ] `go test ./cmd/hami-ppu-device-plugin/` 9 项通过
 - [ ] 整卡 + MIG Pod 并存 Running（混布无冲突）
 
 ---

@@ -66,7 +66,7 @@ bash install.sh
 # ---- 分步展开（等价于 install.sh）----
 
 # 1a) 导入 plugin 镜像
-ctr -n k8s.io images import images/ppu-mig-device-plugin-v2.11.0-ppu.2.tar
+ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.2.tar
 
 # 1b) 宿主侧脚本（DS nsenter 跑这些路径，勿改）
 install -d /root/ppu-test

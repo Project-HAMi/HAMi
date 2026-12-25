@@ -8,7 +8,7 @@ set -e
 cd "$(dirname "$0")"
 
 VER=v2.11.0-ppu.2
-IMG_TAR=images/ppu-mig-device-plugin-${VER}.tar
+IMG_TAR=images/hami-ppu-device-plugin-${VER}.tar
 SCRIPT_DIR=/root/ppu-test
 
 echo "== 1/4 导入 plugin 镜像 =="

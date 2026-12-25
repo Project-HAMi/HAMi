@@ -33,7 +33,7 @@ spec:
       - operator: Exists
       containers:
       - name: exporter
-        image: docker.io/library/ppu-mig-device-plugin:v2.11.0-ppu.2
+        image: docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.2
         imagePullPolicy: IfNotPresent
         command:
         - nsenter

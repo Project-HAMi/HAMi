@@ -1,11 +1,11 @@
-# PPU plugin 容器化部署样例（Phase 1，双节点实测 2026-12-23）
+# PPU plugin 容器化部署样例（镜像 hami-ppu-device-plugin:v2.11.0-ppu.2）
 #
-# 用途：ppu-mig-device-plugin 从 systemd 二进制切换为 DS Pod，
+# 用途：hami-ppu-device-plugin 从 systemd 二进制切换为 DS Pod，
 #       多节点分发/升级 = kubectl rollout restart ds（秒级滚动，
 #       已跑 pod 无损）。切换 SOP 与实测坑见 NODE-ADD.md §C.14。
 # 前置：
-#   1. 镜像 ppu-mig-device-plugin:v2.11.0-ppu.2 已导入节点
-#      （无 registry 环境：nerdctl save → rsync → ctr -n k8s.io import）；
+#   1. 镜像 hami-ppu-device-plugin:v2.11.0-ppu.2 已导入节点
+#      （无 registry 环境：ctr -n k8s.io images import images/hami-ppu-device-plugin-<VER>.tar）；
 #   2. 节点存在 /etc/kubernetes/ppu-node.conf（C.0 受限 kubeconfig，
 #      可从已有节点 rsync）；
 #   3. 切换窗口：先 systemctl stop ppu-mig-device-plugin（双节点），
@@ -14,11 +14,11 @@
 #   - --ppu-smi 必须显式指定（插件默认找 /usr/bin/ppu-smi）；
 #   - kubeconfig hostPath type: File 挂载，mountPath 必须是完整文件路径；
 #   - --node-name 用 $(NODE_NAME) fieldRef 注入，勿硬编码节点名；
-#   - ppu.3 修复（2026-12-24）：厂商 ppu-smi 在容器内无法解析 MIG profile
-#     （输出 "Not Found"），旧版把 MIG Enabled 卡误注册为整卡，sglang 分到后
-#     "CUDA error: invalid device ordinal"。ppu.3 按 "UUID 以 MIG- 开头"
-#     识别 MIG 行并跳过整卡注册；二进制经 hostPath 覆盖（免镜像重建），
-#     升级 = 替换 /usr/local/bin/ppu-mig-device-plugin-ppu3 + rollout restart。
+#   - 镜像内置二进制（源码 cmd/hami-ppu-device-plugin）与 ppu-smi（sdk 版）；
+#     独立镜像（hami base）缺 PPU SDK lib（ppu-smi dlopen libhgml/libalippu），
+#     必须挂宿主 /opt/pg1/targets/x86_64-linux/lib + LD_LIBRARY_PATH，
+#     否则 MIG profile 解析失败输出 "Not Found"（asllm 镜像自带 SDK lib 无需挂）；
+#     升级 = import 新镜像 tar + rollout restart。
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -42,9 +42,9 @@ spec:
       - operator: Exists
       containers:
       - name: plugin
-        image: docker.io/library/asllm:qwen4-devel
+        image: docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.2
         imagePullPolicy: IfNotPresent
-        command: ["/usr/local/bin/ppu-mig-device-plugin"]
+        command: ["/usr/local/bin/hami-ppu-device-plugin"]
         args:
         - --enumerate-interval=10s
         - --report-whole-cards
@@ -57,13 +57,14 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: spec.nodeName
+        - name: LD_LIBRARY_PATH
+          value: /opt/ppu-sdk/lib
         securityContext:
           privileged: true
         volumeMounts:
         - {name: device-plugins, mountPath: /var/lib/kubelet/device-plugins}
         - {name: kubeconfig, mountPath: /etc/kubernetes/ppu-node.conf}
-        - {name: plugin-bin, mountPath: /usr/local/bin/ppu-mig-device-plugin}
-        - {name: ppu-smi-bin, mountPath: /usr/local/bin/ppu-smi}
+        - {name: ppu-sdk-lib, mountPath: /opt/ppu-sdk/lib, readOnly: true}
         - {name: caps, mountPath: /dev/alixpu-caps}
         - {name: imex, mountPath: /dev/alixpu-caps-imex-channels}
         - {name: sep, mountPath: /dev/alixpu_sep}
@@ -71,8 +72,7 @@ spec:
       volumes:
       - {name: device-plugins, hostPath: {path: /var/lib/kubelet/device-plugins}}
       - {name: kubeconfig, hostPath: {path: /etc/kubernetes/ppu-node.conf, type: File}}
-      - {name: plugin-bin, hostPath: {path: /usr/local/bin/ppu-mig-device-plugin-ppu3, type: File}}
-      - {name: ppu-smi-bin, hostPath: {path: /usr/local/bin/ppu-smi-sdk, type: File}}
+      - {name: ppu-sdk-lib, hostPath: {path: /opt/pg1/targets/x86_64-linux/lib, type: Directory}}
       - {name: caps, hostPath: {path: /dev/alixpu-caps, type: Directory}}
       - {name: imex, hostPath: {path: /dev/alixpu-caps-imex-channels, type: Directory}}
       - {name: sep, hostPath: {path: /dev/alixpu_sep, type: CharDevice}}
