@@ -794,33 +794,45 @@ func (p *pool) confirmExpired(ctx context.Context, inUse map[string]map[string]s
 	return due
 }
 
-// podShares reads what a pod holds of each card from its allocation
-// annotation. A pod holds each card at its peak for as long as it lives: an
-// ordinary init container runs alone, beside the sidecars started before it,
-// but kubelet runs it again when it recreates the sandbox, so its share is
-// never given back to other pods.
+// podShares reads what a pod holds of each card from its allocation annotation.
 func podShares(pod *corev1.Pod) map[string]share {
 	raw := pod.Annotations[AllocatedAnnos]
 	if raw == "" {
 		return nil
 	}
-	running, sidecars, initPeak := map[string]share{}, map[string]share{}, map[string]share{}
-	for i, ctr := range strings.Split(raw, device.OnePodMultiContainerSplitSymbol) {
+	containers := strings.Split(raw, device.OnePodMultiContainerSplitSymbol)
+	allocation := make(device.PodSingleDevice, len(containers))
+	for i, ctr := range containers {
 		devs, err := device.DecodeContainerDevices(ctr)
 		if err != nil {
 			klog.V(4).InfoS("remotegpu: skipping undecodable allocation annotation",
 				"pod", klog.KObj(pod), "error", err)
 			continue
 		}
-		mine := map[string]share{}
-		for _, d := range devs {
-			mine[d.UUID] = mine[d.UUID].add(grantShare(d))
-		}
-		for id, g := range mine {
+		allocation[i] = devs
+	}
+	return allocationShares(pod, allocation)
+}
+
+func containerShares(devs device.ContainerDevices) map[string]share {
+	shares := map[string]share{}
+	for _, d := range devs {
+		shares[d.UUID] = shares[d.UUID].add(grantShare(d))
+	}
+	return shares
+}
+
+// Both pending and bound pods hold each card at its peak. An ordinary init
+// container runs beside earlier sidecars but not the app. Kubelet may run it
+// again when it recreates the sandbox, so its share stays reserved.
+func allocationShares(pod *corev1.Pod, allocation device.PodSingleDevice) map[string]share {
+	running, sidecars, initPeak := map[string]share{}, map[string]share{}, map[string]share{}
+	for i, devs := range allocation {
+		for id, g := range containerShares(devs) {
 			switch {
 			case ordinaryInit(pod, i):
 				initPeak[id] = maxShare(initPeak[id], sidecars[id].add(g))
-			case i < len(pod.Spec.InitContainers):
+			case pod != nil && i < len(pod.Spec.InitContainers):
 				sidecars[id] = sidecars[id].add(g)
 				running[id] = running[id].add(g)
 			default:
@@ -960,25 +972,27 @@ func (p *pool) hold(pod types.UID, ids ...string) {
 	p.book(string(pod), "", devs)
 }
 
-// book records what the scheduler has just allocated to a pod, one entry per
-// container and card. reservations() only learns about an allocation once the
+func (p *pool) book(pod, host string, devs device.ContainerDevices) {
+	p.bookShares(pod, host, containerShares(devs))
+}
+
+// bookShares records the pod's peak share of each card.
+// reservations() only learns about an allocation once the
 // pod carrying it turns up in a pod list, which is at most once per poolTTL;
 // until then this is the only record that the card is spoken for. A booking
 // replaces the pod's previous one, since every attempt allocates afresh.
 // host is the pod's hostname, see share.
-func (p *pool) book(pod, host string, devs device.ContainerDevices) {
+func (p *pool) bookShares(pod, host string, shares map[string]share) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.dropBookingLocked(pod)
 	now := time.Now()
-	for _, d := range devs {
-		if p.held[d.UUID] == nil {
-			p.held[d.UUID] = map[string]booking{}
+	for id, g := range shares {
+		if p.held[id] == nil {
+			p.held[id] = map[string]booking{}
 		}
-		b := p.held[d.UUID][pod]
-		g := grantShare(d)
 		g.host = host
-		p.held[d.UUID][pod] = booking{at: now, share: b.share.add(g)}
+		p.held[id][pod] = booking{at: now, share: g}
 	}
 }
 

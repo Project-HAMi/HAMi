@@ -330,15 +330,14 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 	// Book the cards straight away. The pool rebuilds its reservation set from
 	// pod annotations at most once per poolTTL, so without this two pods
 	// scheduled inside the same window both see this card as free.
-	var booked device.ContainerDevices
+	dev.pool.bookShares(podKey(pod), podHostname(pod), allocationShares(pod, devList))
+
 	index := map[string]int{}
 	for _, ctrDevs := range devList {
 		for _, d := range ctrDevs {
-			booked = append(booked, d)
 			index[d.UUID] = d.Idx
 		}
 	}
-	dev.pool.book(podKey(pod), podHostname(pod), booked)
 
 	// The pod's server sees only the pod's cards, and numbers them in PCI bus
 	// order, which is the order of the device plugin's NVML indices.

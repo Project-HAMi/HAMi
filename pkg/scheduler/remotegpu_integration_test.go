@@ -1000,6 +1000,24 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 	}
 }
 
+func TestRemoteGPU_PendingBookingUsesInitPeak(t *testing.T) {
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first := remoteGPUPod("first", 1, 5000)
+	first.Spec.InitContainers = []corev1.Container{remoteGPUContainer("warmup", 1, 30000)}
+	large, exact := remoteGPUPod("large", 1, 10001), remoteGPUPod("exact", 1, 10000)
+	setupRemoteGPUScheduler(t, server, a, b, first, large, exact)
+	prev := remotegpu.RemoteGPULibImage
+	remotegpu.RemoteGPULibImage = "projecthami/hami:test"
+	t.Cleanup(func() { remotegpu.RemoteGPULibImage = prev })
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, large, exact)
+
+	// Before Bind, the other client must see 40000 - max(30000, 5000) MiB free.
+	assert.Assert(t, filterOn(t, s, first, a.Name))
+	assert.Assert(t, !filterOn(t, s, large, b.Name))
+	assert.Assert(t, filterOn(t, s, exact, b.Name))
+}
+
 // A replacement client node can reuse its predecessor's name while the remote
 // GPU fleet stays unchanged. It must be registered after the delete event.
 func TestRemoteGPU_RecreatedClientNodeIsRegistered(t *testing.T) {
