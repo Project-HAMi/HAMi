@@ -51,13 +51,13 @@ type QuotaManager struct {
 	// count the pods it matches: namespace -> pod -> usage.
 	podUsages map[string]map[string]*podUsage
 	mutex     sync.RWMutex
-	// hypothetical maps a simulated Pod to the usage its gang has booked so
-	// far. hypoN keeps the lookup off the live scheduling path.
+	// hypothetical maps a simulated Pod to its quota adjustments.
+	// hypoN keeps the lookup off the live scheduling path.
 	hypothetical sync.Map
 	hypoN        atomic.Int32
 }
 
-// HypotheticalUsage is the quota one gang simulation has booked. Only the Pods
+// HypotheticalUsage tracks quota changes in one simulation. Only the Pods
 // it was opened for see it, so a concurrent admission keeps reading live usage.
 type HypotheticalUsage struct {
 	quota  *QuotaManager
@@ -200,6 +200,30 @@ func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 	if len(usage) == 0 {
 		return
 	}
+	h.record(pod, scopesOf(pod), usage)
+}
+
+// Exclude removes a victim's recorded charge once from this simulation.
+// Use the scopes and amounts actually charged, not the victim's requests.
+func (h *HypotheticalUsage) Exclude(pod *corev1.Pod) {
+	key := podKey(pod)
+	if h.usages[pod.Namespace][key] != nil {
+		return
+	}
+	h.quota.mutex.RLock()
+	defer h.quota.mutex.RUnlock()
+	entry := h.quota.podUsages[pod.Namespace][key]
+	if entry == nil {
+		return
+	}
+	delta := make(map[string]int64, len(entry.usage))
+	for name, used := range entry.usage {
+		delta[name] = -used
+	}
+	h.record(pod, entry.scopes, delta)
+}
+
+func (h *HypotheticalUsage) record(pod *corev1.Pod, scopes podScopes, usage map[string]int64) {
 	if h.nsUsed[pod.Namespace] == nil {
 		h.nsUsed[pod.Namespace] = make(map[string]int64, len(usage))
 		h.usages[pod.Namespace] = make(map[string]*podUsage)
@@ -207,7 +231,7 @@ func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 	for name, val := range usage {
 		h.nsUsed[pod.Namespace][name] += val
 	}
-	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopesOf(pod), usage: usage}
+	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopes, usage: usage}
 }
 
 func (h *HypotheticalUsage) used(ns, res string) int64 {

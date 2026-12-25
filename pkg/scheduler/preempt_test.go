@@ -343,6 +343,47 @@ func track(t *testing.T, s *Scheduler, pods ...*device.PodInfo) {
 	}
 }
 
+func Test_Preempt_ReclaimsVictimQuotaOnlyInSimulation(t *testing.T) {
+	resetQuotaManager(t)
+	pod := movePod()
+	priority := int32(1000)
+	pod.Spec.Priority = &priority
+	// A count-only request takes the full 8192 MiB at placement time.
+	delete(pod.Spec.Containers[0].Resources.Limits, moveMem)
+	s, _ := filterLeader(t, pod, 1)
+	withBudgets(t, s)
+	s.quotaManager = device.NewQuotaManager()
+	s.onAddQuota(&corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu", Namespace: pod.Namespace},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			"requests." + moveMem: resource.MustParse("8192"),
+		}},
+	})
+	victim := assignedTo(movePod(), moveNodeX, 1000)
+	victim.Name, victim.UID, victim.Spec.NodeName = "low", "low", moveNodeX
+	s.onAddPod(victim)
+	// Evicting the other namespace's pod would free a card but no quota.
+	other := assignedTo(movePod(), moveNodeY, 1000)
+	other.Namespace, other.UID, other.Spec.NodeName = "other", "other", moveNodeY
+	s.onAddPod(other)
+	assert.Assert(t, !filterOn(t, s, pod, moveNodeX))
+
+	res, err := s.Preempt(extenderv1.ExtenderPreemptionArgs{
+		Pod: pod, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{moveNodeX: {}, moveNodeY: {}},
+	})
+	assert.NilError(t, err)
+	assert.Equal(t, replayQuotaUsage(s, pod.Namespace, moveMem), int64(1000))
+	assert.Assert(t, !s.quotaManager.FitQuotaForPod(pod, 8192, 0, nvidia.NvidiaGPUDevice))
+	s.onDelPod(victim)
+	assert.Assert(t, filterOn(t, s, pod, moveNodeX))
+	assert.Equal(t, replayQuotaUsage(s, pod.Namespace, moveMem), int64(8192))
+
+	selected, ok := res.NodeNameToMetaVictims[moveNodeX]
+	assert.Assert(t, ok, "Preempt rejected a node that fits after victim removal")
+	assert.DeepEqual(t, selected.Pods, []*extenderv1.MetaPod{{UID: string(victim.UID)}})
+	assert.Equal(t, len(res.NodeNameToMetaVictims), 1)
+}
+
 // Preempt adds the pods the devices need to the victims of a candidate node,
 // and leaves out a node where the devices cannot fit.
 func Test_Preempt_SelectsVictims(t *testing.T) {
