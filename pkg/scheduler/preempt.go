@@ -542,6 +542,24 @@ func victimCandidates(nodePods []*device.PodInfo, nodeName string, preemptor *co
 // the devices it would get. It writes nothing. Callers hold allocLock.
 func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRequests, nodeName string, nodePods []*device.PodInfo, gone map[k8stypes.UID]struct{}) (device.PodDevices, bool) {
 	nodeNames := []string{nodeName}
+	// Fit checks namespace quota as well as device capacity. Give each
+	// reprieve trial its own view, visible only to this copy of the pod.
+	if len(gone) > 0 {
+		pod = pod.DeepCopy()
+		quota := s.quotaManager.OpenHypothetical(pod)
+		defer quota.Close()
+		if _, retry := gone[pod.UID]; retry {
+			quota.Exclude(pod)
+		}
+		for _, pi := range nodePods {
+			if pi.Namespace != pod.Namespace || pi.Spec.NodeName != nodeName {
+				continue
+			}
+			if _, victim := gone[pi.UID]; victim {
+				quota.Exclude(pi.Pod)
+			}
+		}
+	}
 	// A reservation holds the share it takes over from a victim.
 	nodePods = append(slices.Clone(nodePods), s.reservedFrom(pod, gone)...)
 	usage, _, failedNodes, err := s.nodesUsageFrom(&nodeNames, pod, nodePods, gone)
