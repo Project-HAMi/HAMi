@@ -1855,7 +1855,7 @@ func TestResolveTaskIDSuperpodTotal(t *testing.T) {
 		assert.Equal(t, int64(2), total)
 	})
 
-	t.Run("invalid template request is skipped without breaking valid siblings", func(t *testing.T) {
+	t.Run("replicas of an unreadable template are counted", func(t *testing.T) {
 		invalidPod := makeGPUPod("invalid-template", "default", "", 1)
 		invalidPod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
 		validPod := makeGPUPod("valid-template", "default", "", 1)
@@ -1868,7 +1868,7 @@ func TestResolveTaskIDSuperpodTotal(t *testing.T) {
 		})
 		total, err := resolveTaskIDSuperpodTotal(onlyInvalidLister, "default", "task-1")
 		assert.NilError(t, err)
-		assert.Equal(t, int64(0), total)
+		assert.Equal(t, int64(1), total)
 
 		mixedLister, _, _ := newSuperpodTestListers(t,
 			&appsv1.ReplicaSet{
@@ -1882,7 +1882,7 @@ func TestResolveTaskIDSuperpodTotal(t *testing.T) {
 		)
 		total, err = resolveTaskIDSuperpodTotal(mixedLister, "default", "task-1")
 		assert.NilError(t, err)
-		assert.Equal(t, int64(2), total)
+		assert.Equal(t, int64(3), total)
 	})
 }
 

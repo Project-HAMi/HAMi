@@ -139,6 +139,27 @@ type topologyGangMember struct {
 	distinct     bool
 }
 
+func topologyGangMemberReadable(pod *corev1.Pod) bool {
+	if _, err := device.Resourcereqs(pod); err != nil {
+		return false
+	}
+	_, err := util.GetDeviceScoringWeightsByPod(pod)
+	return err == nil
+}
+
+// topologyGangStandIn returns pod, or a copy that asks for what the readable
+// member asks when pod cannot be read. An unreadable member is refused by its
+// own Filter, but the slot it leaves still belongs to the gang.
+func topologyGangStandIn(pod, readable *corev1.Pod) *corev1.Pod {
+	if topologyGangMemberReadable(pod) {
+		return pod
+	}
+	pod = pod.DeepCopy()
+	pod.Spec.InitContainers, pod.Spec.Containers = readable.Spec.InitContainers, readable.Spec.Containers
+	delete(pod.Annotations, util.DeviceScoringWeightsAnnotationKey)
+	return pod
+}
+
 // topologyGangMembers resolves one member per slot the gang still has to place.
 // A gang is not required to be homogeneous, so every member is described by its
 // own Pod and device.Resourcereqs result instead of the request of the Pod that
@@ -178,11 +199,11 @@ func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.Po
 		}
 		reqs, err := device.Resourcereqs(pod)
 		if err != nil {
-			klog.ErrorS(err, "topology gang check skipping unreadable sibling device request", "pod", klog.KObj(pod))
-			continue
+			klog.ErrorS(err, "topology gang check skipped: cannot read a gang member's device request", "pod", klog.KObj(pod))
+			return nil, errTopologyGangMembershipInvalid
 		}
 		if !add(pod, reqs) {
-			continue
+			return nil, errTopologyGangMembershipInvalid
 		}
 	}
 	if len(members) < remaining {

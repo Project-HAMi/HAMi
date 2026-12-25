@@ -17,69 +17,80 @@ limitations under the License.
 package scheduler
 
 import (
-	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
-func TestGangClaimRestorationSkipsUnreadablePendingPod(t *testing.T) {
-	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
-	badRequest := func(p *corev1.Pod) {
-		p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
-	}
-	// a-1-bad sorts ahead of a-2 and a-3, so restoration must skip it and
-	// still reconstruct gang A's domain claim from the readable pending pods.
-	a0 := c.pod("a-0", "a", 3, 1, 100)
-	_ = c.pod("a-1-bad", "a", 3, 1, 100, badRequest)
-	a2 := c.pod("a-2", "a", 3, 1, 100)
-	a3 := c.pod("a-3", "a", 3, 1, 100)
-	b := c.gang("b", 2, 1, 100)
-
-	c.place(a0)
-	view := c.s.topology.Load()
-	c.s.onStoppedLeading()
-	c.s.topology.Store(view)
-	c.s.synced.Store(true)
-
-	c.s.allocLock.Lock()
-	c.s.restoreTopologyGangClaims()
-	c.s.allocLock.Unlock()
-
-	require.True(t, c.s.topologyClaimsRestored.Load())
-	require.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a0)), "restoration must skip the unreadable pod and reconstruct gang A's claim")
-
-	node, msg := c.result(b[0])
-	require.Empty(t, msg)
-	require.Empty(t, node, "restored gang must protect its domain from competing gangs")
-	require.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a0)))
-
-	c.place(a2)
-	c.place(a3)
+func unreadableRequest(p *corev1.Pod) {
+	p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
 }
 
-func TestTopologyGangMembersSkipsUnreadableSibling(t *testing.T) {
-	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
-	badRequest := func(p *corev1.Pod) {
-		p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
+// A half placed gang keeps its rack over a restart even when a pending member
+// cannot be read, and completes once that member is repaired.
+func TestGangClaimSurvivesRestartWithUnreadableMember(t *testing.T) {
+	badWeights := func(p *corev1.Pod) {
+		p.Annotations[util.DeviceScoringWeightsAnnotationKey] = "slot=1,core=-1,memory=3"
 	}
-	task := c.pod("g-0", "g", 2, 1, 100)
-	badSibling := c.pod("g-1-bad", "g", 2, 1, 100, badRequest)
-	goodSibling := c.pod("g-2-good", "g", 2, 1, 100)
+	for _, tt := range []struct {
+		name string
+		size int
+		bad  int
+		make func(*corev1.Pod)
+	}{
+		{"first pending member", 3, 1, unreadableRequest},
+		{"last pending member", 3, 2, unreadableRequest},
+		{"only pending member", 2, 1, unreadableRequest},
+		{"unreadable weights", 3, 1, badWeights},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+			a, b := c.gang("a", tt.size, 1, 100), c.gang("b", 5-tt.size, 1, 100)
+			c.place(a[0])
+			bad := a[tt.bad].DeepCopy()
+			tt.make(bad)
+			require.NoError(t, c.pods.Update(bad))
+			view := c.s.topology.Load()
+			c.s.onStoppedLeading()
+			c.s.topology.Store(view)
+			c.s.synced.Store(true)
 
-	reqs, err := device.Resourcereqs(task)
-	require.NoError(t, err)
+			assert.Empty(t, c.filter(b[0]))
+			require.NoError(t, c.pods.Update(a[tt.bad]))
+			for _, pod := range a[1:] {
+				c.place(pod)
+			}
+		})
+	}
+}
 
-	members, err := c.s.topologyGangMembers(task, reqs, []*corev1.Pod{badSibling, goodSibling}, 2)
-	require.NoError(t, err)
-	require.Len(t, members, 2)
-	require.Equal(t, goodSibling.Name, members[1].pod.Name)
-
-	_, err = c.s.topologyGangMembers(task, reqs, []*corev1.Pod{badSibling}, 2)
-	var waiting *topologyGangWaitingError
-	require.True(t, errors.As(err, &waiting), "expected waiting error when only an unreadable sibling exists, got %v", err)
+// A task admitted for two pods gives a slot back when its Job shrinks to one,
+// even when the pod's request can no longer be read.
+func TestSuperpodScaleDownWithUnreadablePod(t *testing.T) {
+	holder := review3830Pod("holder", "team-a", "job", "2", "superpod")
+	holder.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: "train"}}
+	s := review3830Scheduler(t, holder)
+	live := review3830Admit(t, s, holder)
+	bad := live.DeepCopy()
+	unreadableRequest(bad)
+	s.podLister = newTestPodLister(t, bad)
+	s.onUpdatePod(live, bad)
+	for _, tt := range []struct {
+		parallelism int32
+		want        int64
+	}{{2, 1}, {1, 0}} {
+		s.replicaSetLister, s.statefulSetLister, s.jobLister = newSuperpodTestListers(t, &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "train", Namespace: "team-a"},
+			Spec:       batchv1.JobSpec{Parallelism: &tt.parallelism},
+		})
+		got, _ := review3830Reservations(t, s)
+		assert.Equal(t, tt.want, got, "parallelism %d", tt.parallelism)
+	}
 }

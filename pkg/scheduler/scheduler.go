@@ -857,16 +857,20 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		return
 	}
 	placed := make(map[string]bool)
-	pending := make(map[string][]*corev1.Pod)
+	pending := make(map[string]*corev1.Pod)
+	readable := make(map[string]*corev1.Pod)
 	for _, pod := range pods {
 		group, _, hard := topologyHardGangLease(pod)
 		if !hard || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
 			continue
 		}
+		if other := readable[group]; (other == nil || pod.Name < other.Name) && topologyGangMemberReadable(pod) {
+			readable[group] = pod
+		}
 		if _, reserved := s.podManager.GetPod(pod); reserved || pod.Spec.NodeName != "" {
 			placed[group] = true
-		} else if len(pod.Spec.SchedulingGates) == 0 {
-			pending[group] = append(pending[group], pod)
+		} else if other := pending[group]; len(pod.Spec.SchedulingGates) == 0 && (other == nil || pod.Name < other.Name) {
+			pending[group] = pod
 		}
 	}
 	nodes, err := s.ListNodes()
@@ -876,34 +880,33 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 	}
 	names := slices.Sorted(maps.Keys(nodes))
 	for _, group := range slices.Sorted(maps.Keys(pending)) {
-		if !placed[group] {
+		if !placed[group] || readable[group] == nil {
 			continue
 		}
-		candidates := pending[group]
-		slices.SortFunc(candidates, func(a, b *corev1.Pod) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		for _, pod := range candidates {
-			requests, err := device.Resourcereqs(pod)
-			if err != nil {
-				klog.ErrorS(err, "Skipping unreadable pod while restoring topology gang claim", "group", group, "pod", klog.KObj(pod))
-				continue
-			}
-			held := append(s.nominatedReservations(pod), s.reservedFrom(pod, nil)...)
-			usage, _, failed, err := s.nodesUsageFrom(&names, pod, append(s.podManager.ListPodsInfo(), held...), nil)
-			if err != nil {
-				continue
-			}
-			plan := s.topologyPlanFor(pod)
-			s.applyTopologyFilter(plan, pod, usage, failed, false)
-			if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {
-				continue
-			}
-			// The Pod itself still has to pass Filter before it may bind.
-			delete(s.topologyGangLeaseAdmitted, pod.UID)
-			s.topologyDomainLease.Confirm(group)
-			break
+		pod := topologyGangStandIn(pending[group], readable[group])
+		requests, err := device.Resourcereqs(pod)
+		if err != nil {
+			continue
 		}
+		held := append(s.nominatedReservations(pod), s.reservedFrom(pod, nil)...)
+		usage, _, failed, err := s.nodesUsageFrom(&names, pod, append(s.podManager.ListPodsInfo(), held...), nil)
+		if err != nil {
+			continue
+		}
+		plan := s.topologyPlanFor(pod)
+		if plan == nil {
+			continue
+		}
+		for i, sibling := range plan.pending {
+			plan.pending[i] = topologyGangStandIn(sibling, readable[group])
+		}
+		s.applyTopologyFilter(plan, pod, usage, failed, false)
+		if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {
+			continue
+		}
+		// The Pod itself still has to pass Filter before it may bind.
+		delete(s.topologyGangLeaseAdmitted, pod.UID)
+		s.topologyDomainLease.Confirm(group)
 	}
 }
 

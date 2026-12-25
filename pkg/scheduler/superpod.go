@@ -17,7 +17,6 @@ limitations under the License.
 package scheduler
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -835,7 +834,8 @@ func singleSuperpodPodRequest(pod *corev1.Pod) (int64, error) {
 
 // resolveTaskIDSuperpodTotal lists every ReplicaSet labeled with the given
 // taskid and returns the aggregate replica count of matching workloads that
-// request HAMi devices.
+// request HAMi devices. A template whose request cannot be read still asks for
+// devices, so its replicas count.
 func resolveTaskIDSuperpodTotal(replicaSetLister appslisters.ReplicaSetLister, namespace, taskID string) (int64, error) {
 	if replicaSetLister == nil || strings.TrimSpace(taskID) == "" {
 		return 0, nil
@@ -850,17 +850,12 @@ func resolveTaskIDSuperpodTotal(replicaSetLister appslisters.ReplicaSetLister, n
 			continue
 		}
 		// Evaluate the device request from the ReplicaSet's pod template so
-		// we don't depend on a living instance. Skip templates with unreadable
-		// device requests so one invalid ReplicaSet cannot break totals for
-		// valid workloads sharing the same task ID.
+		// we don't depend on a living instance.
 		templatePod := &corev1.Pod{Spec: rs.Spec.Template.Spec}
 		podReq, err := singleSuperpodPodRequest(templatePod)
 		if err != nil {
-			klog.ErrorS(err, "Superpod total request: skipping ReplicaSet with unreadable pod template request",
-				"namespace", namespace, "taskID", taskID, "replicaSet", rs.Name)
-			continue
-		}
-		if podReq <= 0 {
+			klog.ErrorS(err, "Cannot read the device request of a ReplicaSet template", "replicaSet", klog.KObj(rs))
+		} else if podReq <= 0 {
 			continue
 		}
 		total += int64(*rs.Spec.Replicas)
@@ -882,6 +877,11 @@ func (s *Scheduler) superpodOwnerReplicas(task *corev1.Pod) (int64, bool, error)
 	if request <= 0 {
 		return 0, false, nil
 	}
+	return s.ownerReplicas(task)
+}
+
+// ownerReplicas reads the replica count without looking at the pod's request.
+func (s *Scheduler) ownerReplicas(task *corev1.Pod) (int64, bool, error) {
 	owner := task.OwnerReferences[0]
 	klog.V(4).InfoS("Superpod total request: resolving from owner reference",
 		"ownerKind", owner.Kind, "ownerName", owner.Name)
@@ -1007,9 +1007,6 @@ func (s *Scheduler) resolveSuperpodTotalRequest(task *corev1.Pod, single int64) 
 				"taskid", taskid, "totalPods", total)
 			return total, nil
 		} else if resolveErr != nil {
-			if _, ok := errors.AsType[*device.ErrInvalidDeviceRequest](resolveErr); ok {
-				return 0, resolveErr
-			}
 			klog.V(4).ErrorS(resolveErr, "Superpod total request: failed to resolve task's ReplicaSets",
 				"taskid", taskid)
 		} else {
@@ -1140,7 +1137,11 @@ func (s *Scheduler) superpodControllerTotal(key superpodTaskKey, pods map[string
 			continue
 		}
 		seen[owner] = struct{}{}
-		replicas, ok, err := s.superpodOwnerReplicas(pod)
+		// A request that cannot be read still asks for devices.
+		if request, err := singleSuperpodPodRequest(pod); err == nil && request <= 0 {
+			return 0
+		}
+		replicas, ok, err := s.ownerReplicas(pod)
 		if err != nil || !ok {
 			return 0
 		}
