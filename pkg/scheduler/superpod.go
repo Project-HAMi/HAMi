@@ -850,11 +850,15 @@ func resolveTaskIDSuperpodTotal(replicaSetLister appslisters.ReplicaSetLister, n
 			continue
 		}
 		// Evaluate the device request from the ReplicaSet's pod template so
-		// we don't depend on a living instance.
+		// we don't depend on a living instance. Skip templates with unreadable
+		// device requests so one invalid ReplicaSet cannot break totals for
+		// valid workloads sharing the same task ID.
 		templatePod := &corev1.Pod{Spec: rs.Spec.Template.Spec}
 		podReq, err := singleSuperpodPodRequest(templatePod)
 		if err != nil {
-			return 0, fmt.Errorf("failed to parse ReplicaSet %q pod template request: %w", rs.Name, err)
+			klog.ErrorS(err, "Superpod total request: skipping ReplicaSet with unreadable pod template request",
+				"namespace", namespace, "taskID", taskID, "replicaSet", rs.Name)
+			continue
 		}
 		if podReq <= 0 {
 			continue

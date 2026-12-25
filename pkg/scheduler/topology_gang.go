@@ -178,11 +178,11 @@ func (s *Scheduler) topologyGangMembers(task *corev1.Pod, resourceReqs device.Po
 		}
 		reqs, err := device.Resourcereqs(pod)
 		if err != nil {
-			klog.ErrorS(err, "topology gang check skipped: cannot read a gang member's device request", "pod", klog.KObj(pod))
-			return nil, errTopologyGangMembershipInvalid
+			klog.ErrorS(err, "topology gang check skipping unreadable sibling device request", "pod", klog.KObj(pod))
+			continue
 		}
 		if !add(pod, reqs) {
-			return nil, errTopologyGangMembershipInvalid
+			continue
 		}
 	}
 	if len(members) < remaining {

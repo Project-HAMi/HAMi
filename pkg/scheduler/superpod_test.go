@@ -1855,16 +1855,34 @@ func TestResolveTaskIDSuperpodTotal(t *testing.T) {
 		assert.Equal(t, int64(2), total)
 	})
 
-	t.Run("invalid template request is returned", func(t *testing.T) {
-		pod := makeGPUPod("template", "default", "", 1)
-		pod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
-		replicas := int32(1)
-		replicaSetLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
+	t.Run("invalid template request is skipped without breaking valid siblings", func(t *testing.T) {
+		invalidPod := makeGPUPod("invalid-template", "default", "", 1)
+		invalidPod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
+		validPod := makeGPUPod("valid-template", "default", "", 1)
+		one := int32(1)
+		two := int32(2)
+
+		onlyInvalidLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
-			Spec:       appsv1.ReplicaSetSpec{Replicas: &replicas, Template: corev1.PodTemplateSpec{Spec: pod.Spec}},
+			Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
 		})
-		_, err := resolveTaskIDSuperpodTotal(replicaSetLister, "default", "task-1")
-		assert.Assert(t, err != nil)
+		total, err := resolveTaskIDSuperpodTotal(onlyInvalidLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(0), total)
+
+		mixedLister, _, _ := newSuperpodTestListers(t,
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
+			},
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "valid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &two, Template: corev1.PodTemplateSpec{Spec: validPod.Spec}},
+			},
+		)
+		total, err = resolveTaskIDSuperpodTotal(mixedLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(2), total)
 	})
 }
 
