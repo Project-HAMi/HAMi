@@ -617,6 +617,7 @@ func (sdev *MetaxSDevices) checkPodDeviceQos(reqQos string, usage device.DeviceU
 }
 
 func (sdev *MetaxSDevices) addJitteryQos(reqQos string, devs device.PodSingleDevice) {
+	added := make(map[string]struct{})
 	for _, ctrdev := range devs {
 		for _, dev := range ctrdev {
 			if value, ok := dev.CustomInfo["QosPolicy"]; ok {
@@ -628,8 +629,11 @@ func (sdev *MetaxSDevices) addJitteryQos(reqQos string, devs device.PodSingleDev
 
 					if currentQos != expectedQos {
 						sdev.jqCache.Add(dev.UUID, expectedQos)
+						added[dev.UUID] = struct{}{}
 						klog.Infof("device[%s] add to cache, expectedQos[%s] not equal to currentQos[%s]",
 							dev.UUID, expectedQos, currentQos)
+					} else if _, ok := added[dev.UUID]; !ok {
+						sdev.jqCache.Delete(dev.UUID)
 					}
 				}
 			}

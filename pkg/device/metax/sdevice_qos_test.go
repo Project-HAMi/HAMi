@@ -57,21 +57,29 @@ func TestFitPlacesMultiContainerPodOnIdleCardWithStaleQosCache(t *testing.T) {
 			assert.Assert(t, fit, "the second container was refused: %s", reason)
 			assert.Equal(t, len((*allocated)[MetaxSGPUDevice]), 2)
 			assert.Equal(t, card.Used, int64(2))
+
+			// Committing the placement must refresh or clear the stale jqCache entry
+			// so later pods are checked against the committed QoS policy.
+			annos := map[string]string{}
+			dev.PatchAnnotations(pod, &annos, *allocated)
+			if tc.podQos == BestEffort {
+				_, ok := jqCache.Get("card-0")
+				assert.Equal(t, ok, false, "stale jqCache entry should be cleared when committed QoS matches reported QoS")
+			} else {
+				gotQos, ok := jqCache.Get("card-0")
+				assert.Equal(t, ok, true)
+				assert.Equal(t, gotQos, tc.podQos)
+			}
 		})
 	}
 }
 
 // A card already occupied by another pod must still reject a pod with a
-// different QoS policy, including when jqCache holds the occupied card's QoS.
+// different QoS policy, including when jqCache holds the occupied card's QoS
+// or when the incoming pod already has an earlier container on the card.
 func TestFitKeepsQosPolicyIsolationForOccupiedCard(t *testing.T) {
 	req := device.ContainerDeviceRequest{Nums: 1, Type: MetaxSGPUDevice, Memreq: 4096, Coresreq: 20}
-	jqCache := NewJitteryQosCache()
-	jqCache.Add("card-0", FixedShare)
-	dev := &MetaxSDevices{jqCache: jqCache}
-
-	card := sgpuCard("card-0")
-	card.Used, card.Usedmem, card.Usedcores = 1, 4096, 20
-	card.PodInfos = []*device.PodInfo{{
+	otherPod := &device.PodInfo{
 		Pod: &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "other",
@@ -79,15 +87,52 @@ func TestFitKeepsQosPolicyIsolationForOccupiedCard(t *testing.T) {
 				Annotations: map[string]string{MetaxSGPUQosPolicy: FixedShare},
 			},
 		},
-	}}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "p",
-			Namespace:   "default",
-			Annotations: map[string]string{MetaxSGPUQosPolicy: BestEffort},
-		},
 	}
-	fit, reason, _ := placeContainers(t, dev, []*device.DeviceUsage{card}, pod, req)
-	assert.Equal(t, fit, false)
-	assert.Equal(t, reason, "1/1 "+CardQosPolicyMismatch)
+
+	t.Run("first container rejected against occupied card", func(t *testing.T) {
+		jqCache := NewJitteryQosCache()
+		jqCache.Add("card-0", FixedShare)
+		dev := &MetaxSDevices{jqCache: jqCache}
+
+		card := sgpuCard("card-0")
+		card.Used, card.Usedmem, card.Usedcores = 1, 4096, 20
+		card.PodInfos = []*device.PodInfo{otherPod}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "p",
+				Namespace:   "default",
+				Annotations: map[string]string{MetaxSGPUQosPolicy: BestEffort},
+			},
+		}
+		fit, reason, _ := placeContainers(t, dev, []*device.DeviceUsage{card}, pod, req)
+		assert.Equal(t, fit, false)
+		assert.Equal(t, reason, "1/1 "+CardQosPolicyMismatch)
+	})
+
+	t.Run("second container rejected when another pod also occupies the card", func(t *testing.T) {
+		jqCache := NewJitteryQosCache()
+		jqCache.Add("card-0", FixedShare)
+		dev := &MetaxSDevices{jqCache: jqCache}
+
+		card := sgpuCard("card-0")
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "p",
+				Namespace:   "default",
+				Annotations: map[string]string{MetaxSGPUQosPolicy: BestEffort},
+			},
+		}
+		fit, reason, allocated := placeContainers(t, dev, []*device.DeviceUsage{card}, pod, req)
+		assert.Assert(t, fit, "first container failed: %s", reason)
+
+		// Another pod now occupies the card alongside container 1 of pod p.
+		card.Used++
+		card.Usedmem += 4096
+		card.Usedcores += 20
+		card.PodInfos = []*device.PodInfo{otherPod}
+
+		fit, _, reason = dev.Fit([]*device.DeviceUsage{card}, req, pod, &device.NodeInfo{}, allocated)
+		assert.Equal(t, fit, false)
+		assert.Equal(t, reason, "1/1 "+CardQosPolicyMismatch)
+	})
 }
