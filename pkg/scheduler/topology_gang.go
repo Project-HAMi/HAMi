@@ -810,6 +810,10 @@ func (s *Scheduler) topologyGangJointFits(usages map[string]*NodeUsage, members 
 // and leaves the candidate set untouched. Callers must pass that error through
 // instead of turning an empty node list into FailedNodes.
 func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod, resourceReqs device.PodDeviceRequests, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool, claimLease bool) error {
+	return s.applyTopologyGangFilterForRestore(plan, task, resourceReqs, nodes, failedNodes, recordEvents, claimLease, false)
+}
+
+func (s *Scheduler) applyTopologyGangFilterForRestore(plan *topologyPlan, task *corev1.Pod, resourceReqs device.PodDeviceRequests, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents, claimLease, restoring bool) error {
 	if plan == nil || plan.mode != util.TopologyModeHard || plan.gangSize <= 1 || nodes == nil || len(*nodes) == 0 {
 		return nil
 	}
@@ -854,6 +858,15 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 	}
 	searchNodes := s.topologyGangSearchNodes(plan, task, *nodes, highest)
 	s.useLiveNodes(searchNodes)
+	if restoring {
+		// A cordon must not erase the claim of a gang already partially placed.
+		// useLiveNodes made private Node copies; all other predicates still apply.
+		for _, usage := range searchNodes {
+			if usage != nil && usage.Node != nil {
+				usage.Node.Spec.Unschedulable = false
+			}
+		}
+	}
 	var nodePods map[string][]*corev1.Pod
 	if remaining > 1 {
 		// kube-scheduler checks the current Pod itself, and only it knows which

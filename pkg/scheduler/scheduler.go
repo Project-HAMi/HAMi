@@ -891,7 +891,7 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		}
 		plan := s.topologyPlanFor(pod)
 		s.applyTopologyFilter(plan, pod, usage, failed, false)
-		if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {
+		if err := s.applyTopologyGangFilterForRestore(plan, pod, requests, usage, failed, false, true, true); err != nil {
 			continue
 		}
 		// The Pod itself still has to pass Filter before it may bind.

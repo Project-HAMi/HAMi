@@ -212,6 +212,30 @@ func (c *gangCluster) updateNode(name string, mutate func(*corev1.Node)) {
 	require.NoError(c.t, c.nodeIndexer.Update(node))
 }
 
+func TestGangClaimRestorationWithCordonedNode(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 3, 1, 100)
+	b := c.gang("b", 2, 1, 50)
+	c.place(a[0], "node0")
+	c.updateNode("node1", func(n *corev1.Node) { n.Spec.Unschedulable = true })
+
+	view := c.s.topology.Load()
+	c.s.onStoppedLeading()
+	c.s.topology.Store(view)
+	c.s.synced.Store(true)
+	c.s.allocLock.Lock()
+	c.s.restoreTopologyGangClaims()
+	c.s.allocLock.Unlock()
+	require.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])), "restart must restore gang A's claim")
+	cordoned, err := c.s.nodeLister.Get("node1")
+	require.NoError(t, err)
+	require.True(t, cordoned.Spec.Unschedulable, "restoration must not modify the live node")
+	require.Empty(t, c.filter(a[1], "node1"), "normal scheduling must still respect the cordon")
+	require.Empty(t, c.filter(b[0], "node0"), "competing gang must not consume the claimed domain")
+	c.s.topologyDomainLease.Clear()
+	require.Equal(t, "node0", c.filter(b[0], "node0"), "the competing gang otherwise fits")
+}
+
 // rackNodes returns nodes of one rack with room for ordinary requests.
 func rackNodes(n int) []*corev1.Node {
 	nodes := make([]*corev1.Node, n)
