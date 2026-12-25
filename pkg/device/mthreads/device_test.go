@@ -2135,6 +2135,81 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 	}
 }
 
+func TestMutateAdmissionValidation(t *testing.T) {
+	InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	dev := &MthreadsDevices{}
+	cores := corev1.ResourceName(MthreadsResourceCores)
+
+	tests := []struct {
+		name             string
+		limits, requests map[string]string
+		wantFound        bool
+		wantErr          bool
+		wantNilLimits    bool
+	}{
+		{
+			name:    "fractional vgpu count is rejected",
+			limits:  map[string]string{"mthreads.com/vgpu": "500m"},
+			wantErr: true,
+		},
+		{
+			name:    "non-int64 overflowing vgpu count is rejected",
+			limits:  map[string]string{"mthreads.com/vgpu": "1e19"},
+			wantErr: true,
+		},
+		{
+			name:    "int64 vgpu count overflowing core limit is rejected",
+			limits:  map[string]string{"mthreads.com/vgpu": "600000000000000000"},
+			wantErr: true,
+		},
+		{
+			name:          "invalid sgpu-memory in requests only is rejected without mutating limits",
+			requests:      map[string]string{"mthreads.com/vgpu": "1", "mthreads.com/sgpu-memory": "3"},
+			wantFound:     true,
+			wantErr:       true,
+			wantNilLimits: true,
+		},
+		{
+			name:      "fractional sgpu-memory in limits is rejected",
+			limits:    map[string]string{"mthreads.com/vgpu": "1", "mthreads.com/sgpu-memory": "500m"},
+			wantFound: true,
+			wantErr:   true,
+		},
+		{
+			name:      "valid sgpu-memory in requests only is admitted without injecting cores",
+			requests:  map[string]string{"mthreads.com/vgpu": "1", "mthreads.com/sgpu-memory": "4"},
+			wantFound: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := zeroCountContainer(tt.limits, tt.requests)
+			pod := &corev1.Pod{}
+			found, err := dev.MutateAdmission(ctr, pod)
+			assert.Equal(t, found, tt.wantFound)
+			if tt.wantErr {
+				assert.Assert(t, err != nil, "expected error, got nil")
+				_, hasCores := ctr.Resources.Limits[cores]
+				assert.Assert(t, !hasCores, "unexpected %s mutation on rejected container", cores)
+				_, hasAnno := pod.Annotations["mthreads.com/request-gpu-num"]
+				assert.Assert(t, !hasAnno, "unexpected request-gpu-num annotation on rejected pod")
+				if tt.wantNilLimits {
+					assert.Assert(t, ctr.Resources.Limits == nil, "expected Limits to remain nil on rejection")
+				}
+				return
+			}
+			assert.NilError(t, err)
+			_, hasCores := ctr.Resources.Limits[cores]
+			assert.Assert(t, !hasCores, "expected no %s injection when sgpu-memory is set in requests", cores)
+		})
+	}
+}
+
 // resetResourceNames restores the default resource names another test may
 // have changed through InitMthreadsDevice.
 func resetResourceNames() {

@@ -197,8 +197,25 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		if count.Sign() == 0 && !hasSlice {
 			return true, nil
 		}
-		if count.Value() <= 0 {
+		countVal, isInt := count.AsInt64()
+		if !isInt {
+			return false, fmt.Errorf("%s must be a positive integer, got %s", MthreadsResourceCount, count.String())
+		}
+		if countVal <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", MthreadsResourceCount)
+		}
+		if countVal > math.MaxInt64/coresPerMthreadsGPU {
+			return false, fmt.Errorf("%s value %d overflows core limit", MthreadsResourceCount, countVal)
+		}
+		mem, memok := ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceMemory)]
+		if !memok {
+			mem, memok = ctr.Resources.Requests[corev1.ResourceName(MthreadsResourceMemory)]
+		}
+		if countVal == 1 && memok {
+			memnum, isMemInt := mem.AsInt64()
+			if !isMemInt || !slices.Contains(legalMemoryslices, memnum) {
+				return true, fmt.Errorf("sGPU memory request value is invalid, valid values are %v", legalMemoryslices)
+			}
 		}
 		// Kubelet checks device health even for a zero-valued limit.
 		for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
@@ -221,27 +238,20 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 				ctr.Resources.Requests[coreName] = cores
 			}
 		}
-		if count.Value() > 1 {
+		if countVal > 1 {
 			// Pin every requested slice to a full card's cores, but leave memory
 			// unset so the scheduler derives it from the selected node's real
 			// per-card capacity. Injecting a fixed unit count here would be
 			// wrong on a node whose card differs from the configured default.
-			setCores(count.Value() * coresPerMthreadsGPU)
+			setCores(countVal * coresPerMthreadsGPU)
 			if p.Annotations == nil {
 				p.Annotations = make(map[string]string)
 			}
-			p.Annotations["mthreads.com/request-gpu-num"] = fmt.Sprint(count.Value())
+			p.Annotations["mthreads.com/request-gpu-num"] = fmt.Sprint(countVal)
 			return ok, nil
 		}
-		mem, memok := ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceMemory)]
 		if !memok {
-			setCores(count.Value() * coresPerMthreadsGPU)
-		} else {
-			memnum, _ := mem.AsInt64()
-			found := slices.Contains(legalMemoryslices, memnum)
-			if !found {
-				return true, fmt.Errorf("sGPU memory request value is invalid, valid values are %v", legalMemoryslices)
-			}
+			setCores(countVal * coresPerMthreadsGPU)
 		}
 	}
 	return ok, nil
