@@ -75,6 +75,9 @@ type RuntimeInfo struct {
 
 var enableAscend bool
 
+// Enabled reports whether Ascend device initialization is enabled.
+func Enabled() bool { return enableAscend }
+
 func (dev *Devices) trimMemory(m int64) (int64, string) {
 	for i := range dev.config.Templates {
 		if m <= dev.config.Templates[i].Memory {
