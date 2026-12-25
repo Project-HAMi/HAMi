@@ -21,21 +21,21 @@ tmp=$(mktemp -d)
 trap 'rm -rf "${tmp}"' EXIT
 mkdir "${tmp}/work dir"
 
-# install runs util::install_helm with the given checksum result.
+# install runs util::install_helm with the given checksum, or the right one.
 install() {
   : >"${tmp}/log"
-  LOG="${tmp}/log" SUM="$1" TMPDIR="${tmp}/work dir" bash -euo pipefail -c '
+  LOG="${tmp}/log" SUM="${1:-}" TMPDIR="${tmp}/work dir" bash -euo pipefail -c '
     trap "echo caller trap >>\"\${LOG}\"" EXIT
     source "$1"
     util::cmd_exist() { return 1; }
-    curl() { echo "echo installed >>\"\${LOG}\"" >"${@: -1}"; }
-    sha256sum() { cat >/dev/null; return "${SUM}"; }
+    curl() { echo "echo installed \$* >>\"\${LOG}\""; }
+    sha256sum() { cat >/dev/null; echo "${SUM:-${get_helm_sha256}}  -"; }
     util::install_helm
     echo returned >>"${LOG}"
   ' _ "${util}"
 }
 
-# check compares what ran and that the downloaded script is gone.
+# check compares what ran and that no temporary file is left.
 check() {
   if [[ "$(cat "${tmp}/log")" != "$1" || -n "$(ls -A "${tmp}/work dir")" ]]; then
     echo "FAIL: ran: $(cat "${tmp}/log"), left: $(ls -A "${tmp}/work dir")" >&2
@@ -43,9 +43,9 @@ check() {
   fi
 }
 
-install 0
-check $'installed\nreturned\ncaller trap'
-if install 1; then
+install
+check $'installed --version v3.22.1\nreturned\ncaller trap'
+if install 0bad; then
   echo "FAIL: a wrong checksum was accepted" >&2
   exit 1
 fi
