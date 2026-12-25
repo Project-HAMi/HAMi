@@ -1000,6 +1000,65 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 	}
 }
 
+func TestRemoteGPU_PermitTimeoutReleasesBooking(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first, next := remoteGPUPod("first", 1, 0), remoteGPUPod("next", 1, 0)
+	setupRemoteGPUScheduler(t, server, a, b, first, next)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, next)
+
+	assert.Assert(t, filterOn(t, s, first, a.Name))
+	patched, err := s.kubeClient.CoreV1().Pods(first.Namespace).Get(t.Context(), first.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(first, patched)
+	assert.Assert(t, !filterOn(t, s, next, b.Name))
+
+	// Permit rejected the first pod before Bind. The other client should
+	// immediately be able to reserve the same card.
+	s.onUpdatePod(patched, withSchedulingFailure(patched, "timed out waiting 10s at plugin Coscheduling"))
+	_, held := s.podManager.GetPod(first)
+	assert.Assert(t, !held)
+	assert.Assert(t, filterOn(t, s, next, b.Name))
+	pi, held := s.podManager.GetPod(next)
+	assert.Assert(t, held)
+	assert.Equal(t, pi.Devices[remotegpu.RemoteGPUCommonWord][0][0].UUID, "gpu-a/GPU-aaa")
+}
+
+func TestRemoteGPU_CoalescedPermitFailureKeepsRetry(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	pod, other := remoteGPUPod("first", 1, 0), remoteGPUPod("other", 1, 0)
+	setupRemoteGPUScheduler(t, server, a, b, pod, other)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, pod, other)
+	pods := s.kubeClient.CoreV1().Pods(pod.Namespace)
+
+	assert.Assert(t, filterOn(t, s, pod, a.Name))
+	first, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(pod, first)
+
+	// Filter sees A's failure before the informer does. A relist then shows
+	// A's failure and B's allocation in a single update.
+	failed, err := pods.UpdateStatus(t.Context(), withSchedulingFailure(first, "Permit timeout A"), metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, filterOn(t, s, failed, a.Name))
+	retry, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, first.Annotations[util.AllocationIDAnnotation] != retry.Annotations[util.AllocationIDAnnotation])
+	s.onUpdatePod(first, retry)
+	pi, held := s.podManager.GetPod(pod)
+	assert.Assert(t, held)
+	assert.Equal(t, pi.Annotations[util.AllocationIDAnnotation], retry.Annotations[util.AllocationIDAnnotation])
+	assert.Assert(t, !filterOn(t, s, other, b.Name))
+
+	s.onUpdatePod(retry, withSchedulingFailure(retry, "Permit timeout B"))
+	_, held = s.podManager.GetPod(pod)
+	assert.Assert(t, !held)
+	assert.Assert(t, filterOn(t, s, other, b.Name))
+}
+
 // A replacement client node can reuse its predecessor's name while the remote
 // GPU fleet stays unchanged. It must be registered after the delete event.
 func TestRemoteGPU_RecreatedClientNodeIsRegistered(t *testing.T) {
