@@ -139,6 +139,48 @@ type topologyGangMember struct {
 	distinct     bool
 }
 
+func topologyGangRequestReadable(pod *corev1.Pod) bool {
+	_, err := device.Resourcereqs(pod)
+	return err == nil
+}
+
+// topologyGangKeepResources drops the extended resources of every container, or
+// everything else a node has to provide.
+func topologyGangKeepResources(spec *corev1.PodSpec, extended bool) {
+	drop := func(name corev1.ResourceName, _ resource.Quantity) bool {
+		return strings.Contains(string(name), "/") != extended
+	}
+	for _, ctrs := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range ctrs {
+			maps.DeleteFunc(ctrs[i].Resources.Limits, drop)
+			maps.DeleteFunc(ctrs[i].Resources.Requests, drop)
+			if extended {
+				ctrs[i].Ports = nil
+			}
+		}
+	}
+}
+
+// topologyGangStandIn returns pod, or a copy with only its unreadable parts
+// replaced: the device request by the one of the readable member, the scoring
+// weights by the default. An unreadable member is refused by its own Filter, but the
+// slot it leaves still belongs to the gang.
+func topologyGangStandIn(pod, readable *corev1.Pod) *corev1.Pod {
+	if !topologyGangRequestReadable(pod) {
+		pod, readable = pod.DeepCopy(), readable.DeepCopy()
+		topologyGangKeepResources(&pod.Spec, false)
+		topologyGangKeepResources(&readable.Spec, true)
+		// The two may differ in their containers, so none are matched up.
+		pod.Spec.InitContainers = append(pod.Spec.InitContainers, readable.Spec.InitContainers...)
+		pod.Spec.Containers = append(pod.Spec.Containers, readable.Spec.Containers...)
+	}
+	if _, err := util.GetDeviceScoringWeightsByPod(pod); err != nil {
+		pod = pod.DeepCopy()
+		delete(pod.Annotations, util.DeviceScoringWeightsAnnotationKey)
+	}
+	return pod
+}
+
 // topologyGangMembers resolves one member per slot the gang still has to place.
 // A gang is not required to be homogeneous, so every member is described by its
 // own Pod and device.Resourcereqs result instead of the request of the Pod that

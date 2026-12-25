@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -857,14 +858,28 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		return
 	}
 	placed := make(map[string]bool)
+	bound := make(map[string]bool)
 	pending := make(map[string]*corev1.Pod)
+	readable := make(map[string]*corev1.Pod)
+	readablePlaced := make(map[string]*corev1.Pod)
 	for _, pod := range pods {
 		group, _, hard := topologyHardGangLease(pod)
 		if !hard || pod.DeletionTimestamp != nil || util.IsPodInTerminatedState(pod) {
 			continue
 		}
-		if _, reserved := s.podManager.GetPod(pod); reserved || pod.Spec.NodeName != "" {
+		_, reserved := s.podManager.GetPod(pod)
+		reserved = reserved || pod.Spec.NodeName != ""
+		// A placed leader may ask for more than the pending workers do.
+		stand := readable
+		if reserved {
+			stand = readablePlaced
+		}
+		if other := stand[group]; (other == nil || pod.Name < other.Name) && topologyGangRequestReadable(pod) {
+			stand[group] = pod
+		}
+		if reserved {
 			placed[group] = true
+			bound[group] = bound[group] || pod.Spec.NodeName != ""
 		} else if other := pending[group]; len(pod.Spec.SchedulingGates) == 0 && (other == nil || pod.Name < other.Name) {
 			pending[group] = pod
 		}
@@ -876,10 +891,11 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 	}
 	names := slices.Sorted(maps.Keys(nodes))
 	for _, group := range slices.Sorted(maps.Keys(pending)) {
-		pod := pending[group]
-		if !placed[group] {
+		member := cmp.Or(readable[group], readablePlaced[group])
+		if !placed[group] || member == nil {
 			continue
 		}
+		pod := topologyGangStandIn(pending[group], member)
 		requests, err := device.Resourcereqs(pod)
 		if err != nil {
 			continue
@@ -890,13 +906,22 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 			continue
 		}
 		plan := s.topologyPlanFor(pod)
+		if plan == nil {
+			continue
+		}
+		for i, sibling := range plan.pending {
+			plan.pending[i] = topologyGangStandIn(sibling, member)
+		}
 		s.applyTopologyFilter(plan, pod, usage, failed, false)
 		if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {
 			continue
 		}
 		// The Pod itself still has to pass Filter before it may bind.
 		delete(s.topologyGangLeaseAdmitted, pod.UID)
-		s.topologyDomainLease.Confirm(group)
+		// The Bind of a member that only holds a reservation can still fail.
+		if bound[group] {
+			s.topologyDomainLease.Confirm(group)
+		}
 	}
 }
 
