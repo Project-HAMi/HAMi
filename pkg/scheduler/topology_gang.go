@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	resourcehelper "k8s.io/component-helpers/resource"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
@@ -580,25 +581,7 @@ func topologyGangPodRequests(pod *corev1.Pod) corev1.ResourceList {
 	if pod == nil {
 		return corev1.ResourceList{}
 	}
-	sidecars := corev1.ResourceList{}
-	peak := corev1.ResourceList{}
-	for i := range pod.Spec.InitContainers {
-		ctr := &pod.Spec.InitContainers[i]
-		if util.IsSidecarContainer(ctr) {
-			sidecars = topologyGangAddRequests(sidecars, ctr.Resources.Requests)
-			peak = topologyGangMaxRequests(peak, sidecars)
-			continue
-		}
-		trial := topologyGangAddRequests(cloneResourceList(sidecars), ctr.Resources.Requests)
-		peak = topologyGangMaxRequests(peak, trial)
-	}
-	base := corev1.ResourceList{}
-	for i := range pod.Spec.Containers {
-		base = topologyGangAddRequests(base, pod.Spec.Containers[i].Resources.Requests)
-	}
-	base = topologyGangAddRequests(base, sidecars)
-	best := topologyGangMaxRequests(base, peak)
-	return topologyGangAddRequests(best, pod.Spec.Overhead)
+	return resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
 }
 
 func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
@@ -620,17 +603,6 @@ func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
 		dst[name] = next
 	}
 	return dst
-}
-
-func topologyGangMaxRequests(left, right corev1.ResourceList) corev1.ResourceList {
-	out := cloneResourceList(left)
-	for name, qty := range right {
-		cur, ok := out[name]
-		if !ok || qty.Cmp(cur) > 0 {
-			out[name] = qty
-		}
-	}
-	return out
 }
 
 func cloneResourceList(in corev1.ResourceList) corev1.ResourceList {
