@@ -2974,23 +2974,36 @@ func TestRemoteGPULabelsOfARemoteGPUPod(t *testing.T) {
 }
 
 // The chart's ValidatingAdmissionPolicy guards the same annotations on pods that
-// skip the webhook, so a key added here has to be added there.
+// skip the webhook, so a key added here has to be added there, in the list that
+// matches its scope.
 func TestAnnotationPolicyCoversGuardedKeys(t *testing.T) {
 	raw, err := os.ReadFile("../../charts/hami/templates/scheduler/annotation-policy.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	pattern := regexp.MustCompile(`k\.matches\('([^']+)'\)`).FindSubmatch(raw)
-	if pattern == nil {
-		t.Fatal("the policy has no k.matches pattern")
+	find := func(pattern string) string {
+		match := regexp.MustCompile(pattern).FindSubmatch(raw)
+		if match == nil {
+			t.Fatalf("the policy does not match %s", pattern)
+		}
+		return string(match[1])
 	}
-	perDevice := regexp.MustCompile(string(pattern[1]))
+	perDevice := regexp.MustCompile(find(`k\.matches\('([^']+)'\)`))
+	ownKeys := find(`(?s)name: ownKeys\n.*?\[(.*?)\]`)
+	vendorKeys := find(`(?s)name: vendorKeys\n.*?\? \[\] :\s*\[(.*?)\]`)
 	if err := initTestDevices(t, defaultTestDeviceConfig()); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range append(schedulerOwnedAnnotationKeys(), vendorSchedulerAnnotationKeys()...) {
-		if !perDevice.MatchString(key) && !strings.Contains(string(raw), "'"+key+"'") {
-			t.Errorf("annotation-policy.yaml does not guard %s", key)
+	for _, key := range schedulerOwnedAnnotationKeys() {
+		if !perDevice.MatchString(key) && !strings.Contains(ownKeys, "'"+key+"'") {
+			t.Errorf("annotation-policy.yaml does not guard %s on every pod", key)
+		}
+	}
+	for _, key := range vendorSchedulerAnnotationKeys() {
+		// Only the device plugin writes this one, so no scheduler loses it.
+		everyPod := key == cambricon.DsmluProfileAndInstance
+		if strings.Contains(ownKeys, "'"+key+"'") != everyPod || strings.Contains(vendorKeys, "'"+key+"'") == everyPod {
+			t.Errorf("annotation-policy.yaml guards %s in the wrong scope", key)
 		}
 	}
 }

@@ -22,6 +22,8 @@ spec:
     expression: "request.operation == 'UPDATE' ? oldObject.metadata.?annotations.orValue({}) : {}"
   - name: new
     expression: "object.metadata.?annotations.orValue({})"
+  # CAMBRICON_DSMLU_PROFILE_INSTANCE is guarded whoever places the pod: only the
+  # device plugin writes it, and it destroys the sMLU named there on deletion.
   - name: ownKeys
     expression: >-
       ['hami.io/vgpu-node', 'hami.io/vgpu-time', 'hami.io/bind-time', 'hami.io/bind-phase',
