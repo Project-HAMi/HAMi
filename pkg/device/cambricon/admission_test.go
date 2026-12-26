@@ -43,6 +43,8 @@ func TestMutateAdmissionRefusesTwoSmluContainers(t *testing.T) {
 		ResourceCoreName:   "cambricon.com/mlu.smlu.vcore",
 	})
 	smlu := map[string]string{"cambricon.com/mlu": "1", "cambricon.com/mlu.smlu.vmemory": "8", "cambricon.com/mlu.smlu.vcore": "20"}
+	noCount := map[string]string{"cambricon.com/mlu.smlu.vmemory": "4"}
+	zeroCount := map[string]string{"cambricon.com/mlu": "0", "cambricon.com/mlu.smlu.vmemory": "4"}
 	tests := []struct {
 		name       string
 		containers []corev1.Container
@@ -97,6 +99,35 @@ func TestMutateAdmissionRefusesTwoSmluContainers(t *testing.T) {
 			name:       "an init container with whole MLUs only",
 			initCtrs:   []corev1.Container{smluContainer("init", map[string]string{"cambricon.com/mlu": "1"})},
 			containers: []corev1.Container{smluContainer("a", smlu)},
+		},
+		{
+			name:       "no count beside a whole MLU container",
+			containers: []corev1.Container{smluContainer("whole", map[string]string{"cambricon.com/mlu": "1"}), smluContainer("a", noCount)},
+			wantErr:    "container a requests Cambricon MLU memory or cores without cambricon.com/mlu",
+		},
+		{
+			name:       "no count before a whole MLU container",
+			containers: []corev1.Container{smluContainer("a", noCount), smluContainer("whole", map[string]string{"cambricon.com/mlu": "1"})},
+			wantErr:    "container a requests Cambricon MLU memory or cores without cambricon.com/mlu",
+		},
+		{
+			name:       "no count beside a whole MLU init container",
+			initCtrs:   []corev1.Container{smluContainer("init", map[string]string{"cambricon.com/mlu": "1"})},
+			containers: []corev1.Container{smluContainer("a", noCount)},
+			wantErr:    "container a requests Cambricon MLU memory or cores without cambricon.com/mlu",
+		},
+		{
+			name:       "zero count beside a whole MLU container",
+			containers: []corev1.Container{smluContainer("whole", map[string]string{"cambricon.com/mlu": "1"}), smluContainer("a", zeroCount)},
+			wantErr:    "container a requests Cambricon MLU memory or cores without cambricon.com/mlu",
+		},
+		{
+			name:       "no count and no other MLU container",
+			containers: []corev1.Container{smluContainer("a", noCount), smluContainer("b", nil)},
+		},
+		{
+			name:       "zero count and no other MLU container",
+			containers: []corev1.Container{smluContainer("a", zeroCount)},
 		},
 	}
 	for _, tt := range tests {
@@ -167,6 +198,12 @@ func TestPatchAnnotationsProfileIsOfTheSmluContainer(t *testing.T) {
 			containers: []corev1.Container{smluContainer("none", nil), whole},
 			devs:       device.PodSingleDevice{{}, wholeDev},
 			want:       "1_100_384",
+		},
+		{
+			name:       "sMLU container without a device",
+			containers: []corev1.Container{whole, smlu},
+			devs:       device.PodSingleDevice{wholeDev, {}},
+			want:       "",
 		},
 	}
 	for _, tt := range tests {

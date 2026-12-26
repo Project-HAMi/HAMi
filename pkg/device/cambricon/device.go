@@ -293,7 +293,7 @@ func (dev *CambriconDevices) AssertNuma(annos map[string]string) bool {
 }
 
 func (dev *CambriconDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
-	_, ok := ctr.Resources.Limits[corev1.ResourceName(MLUResourceCount)]
+	count, ok := ctr.Resources.Limits[corev1.ResourceName(MLUResourceCount)]
 	if (ok || requestsSmlu(ctr)) && p != nil {
 		// The device plugin creates one dynamic sMLU per pod, from the one
 		// profile PatchAnnotations writes, and refuses a pod in which more
@@ -305,6 +305,16 @@ func (dev *CambriconDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		for i := range p.Spec.InitContainers {
 			if c := &p.Spec.InitContainers[i]; requestsSmlu(c) {
 				return ok, fmt.Errorf("init container %s cannot request Cambricon MLU memory or cores", c.Name)
+			}
+		}
+		// Memory and cores without a count allocate nothing. Beside a container
+		// that gets an MLU, the plugin would still handle the pod.
+		if count.Value() > 0 {
+			for i := range p.Spec.Containers {
+				c := &p.Spec.Containers[i]
+				if n := c.Resources.Limits[corev1.ResourceName(MLUResourceCount)]; requestsSmlu(c) && n.Value() <= 0 {
+					return ok, fmt.Errorf("container %s requests Cambricon MLU memory or cores without %s", c.Name, MLUResourceCount)
+				}
 			}
 		}
 	}
@@ -446,12 +456,13 @@ func (dev *CambriconDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 
 // profileDevices returns the devices of the container the pod's one dynamic
 // sMLU is for. A container with whole MLUs can come before it, so the first
-// allocation is only used when no regular container asks for an sMLU.
+// allocation is only used when no regular container asks for an sMLU. If the
+// one that asks got no device, there is no profile to write.
 func profileDevices(pod *corev1.Pod, devlist device.PodSingleDevice) device.ContainerDevices {
 	for i := range pod.Spec.Containers {
 		// devlist lists the init containers first.
 		idx := len(pod.Spec.InitContainers) + i
-		if requestsSmlu(&pod.Spec.Containers[i]) && idx < len(devlist) && len(devlist[idx]) > 0 {
+		if requestsSmlu(&pod.Spec.Containers[i]) && idx < len(devlist) {
 			return devlist[idx]
 		}
 	}
