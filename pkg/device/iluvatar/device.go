@@ -95,9 +95,18 @@ func ParseConfig(fs *flag.FlagSet) {
 func (dev *IluvatarDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]
 	if ok {
-		if count.Value() > 1 {
+		n, isInt := count.AsInt64()
+		if !isInt || n < 0 {
+			return false, fmt.Errorf("%s %s is not a valid non-negative integer", dev.config.ResourceCountName, count.String())
+		}
+		if n == 0 {
+			// An explicit zero count means no device is requested, so do not
+			// treat the container as using an Iluvatar GPU or inject env vars.
+			return false, nil
+		}
+		if n > 1 {
 			coreName := corev1.ResourceName(dev.config.ResourceCoreName)
-			cores := *resource.NewQuantity(count.Value()*int64(100), resource.DecimalSI)
+			cores := *resource.NewQuantity(n*int64(100), resource.DecimalSI)
 			ctr.Resources.Limits[coreName] = cores
 			// An extended resource needs equal requests and limits, and the
 			// API server's defaulting does not overwrite a request that the

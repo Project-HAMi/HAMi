@@ -319,6 +319,60 @@ func Test_MutateAdmission(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name: "zero count leaves container untouched",
+			args: struct {
+				ctr *corev1.Container
+				p   *corev1.Pod
+			}{
+				ctr: &corev1.Container{
+					Name: "c",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"iluvatar.ai/MR-V100-vgpu": *resource.NewQuantity(0, resource.DecimalSI),
+						},
+					},
+				},
+				p: &corev1.Pod{},
+			},
+			want: false,
+		},
+		{
+			name: "negative count is rejected",
+			args: struct {
+				ctr *corev1.Container
+				p   *corev1.Pod
+			}{
+				ctr: &corev1.Container{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"iluvatar.ai/MR-V100-vgpu": *resource.NewQuantity(-1, resource.DecimalSI),
+						},
+					},
+				},
+				p: &corev1.Pod{},
+			},
+			want: false,
+			err:  errors.New("not a valid non-negative integer"),
+		},
+		{
+			name: "fractional count is rejected",
+			args: struct {
+				ctr *corev1.Container
+				p   *corev1.Pod
+			}{
+				ctr: &corev1.Container{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"iluvatar.ai/MR-V100-vgpu": resource.MustParse("1.5"),
+						},
+					},
+				},
+				p: &corev1.Pod{},
+			},
+			want: false,
+			err:  errors.New("not a valid non-negative integer"),
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -331,8 +385,16 @@ func Test_MutateAdmission(t *testing.T) {
 					ResourceCoreName:   "iluvatar.ai/MR-V100.vCore",
 				},
 			}
-			result, _ := dev.MutateAdmission(test.args.ctr, test.args.p)
+			result, err := dev.MutateAdmission(test.args.ctr, test.args.p)
 			assert.Equal(t, result, test.want)
+			if test.err != nil {
+				assert.ErrorContains(t, err, test.err.Error())
+			} else {
+				assert.NilError(t, err)
+			}
+			if !test.want {
+				assert.Equal(t, len(test.args.ctr.Env), 0)
+			}
 		})
 	}
 }
