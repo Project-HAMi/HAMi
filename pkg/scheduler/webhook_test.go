@@ -744,6 +744,9 @@ func TestFitResourceQuotaAMDCoresAreNotComparedAsPercent(t *testing.T) {
 	qm := device.NewQuotaManager()
 	addQuota(t, qm, "amd-cores", "amd.com/gpucores", "64")
 	addQuota(t, qm, "amd-mem", "amd.com/gpumem", "8000")
+	qm.Quotas["amd-mem-over"] = &device.DeviceQuota{
+		"amd.com/gpumem": &device.Quota{Used: 9000, Limit: 8000, LimitSet: true},
+	}
 
 	amdPod := func(ns string, limits corev1.ResourceList) *corev1.Pod {
 		return &corev1.Pod{
@@ -790,6 +793,11 @@ func TestFitResourceQuotaAMDCoresAreNotComparedAsPercent(t *testing.T) {
 				"amd.com/gpumem": resource.MustParse("9000"),
 			}),
 			fit: false,
+		},
+		{
+			name: "no memory request in a namespace already over its memory quota",
+			pod:  amdPod("amd-mem-over", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
 		},
 	}
 

@@ -437,14 +437,14 @@ func fitResourceQuota(pod *corev1.Pod) error {
 		if err != nil {
 			return err
 		}
+		if memoryReq == 0 && coresReq == 0 {
+			continue
+		}
 		if deviceName == amd.AMDDevice {
 			// AMD requests cores as a percentage, but its core quota counts
 			// compute units, and the GPU that converts one into the other is
 			// not chosen yet. Check only memory, as the AMD Fit does.
 			coresReq = 0
-		}
-		if memoryReq == 0 && coresReq == 0 {
-			continue
 		}
 
 		klog.V(5).Infof("Checking quota for device %s: memory %d, cores %d", deviceName, memoryReq, coresReq)
