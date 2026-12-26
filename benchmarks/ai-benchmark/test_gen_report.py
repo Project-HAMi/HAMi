@@ -38,6 +38,7 @@ class EmptySamplesTest(unittest.TestCase):
         self.assertIn("per-token: `n/a`", report)
         self.assertIn("ttft_hist.png", report)
         self.assertNotIn("pt_hist.png", report)
+        self.assertTrue((self.dir / "report" / "pt_hist.png").exists(), "files of an earlier run must stay")
 
         report = self.report(many=many, single=single)
         self.assertEqual(report.count("n/a"), 1)

@@ -126,7 +126,7 @@ def plot_violin(datasets, xlabel, title, out):
 # Reporting
 ###############################################
 
-def generate_report(results, outdir):
+def generate_report(results, outdir, figures):
     lines = []
     lines.append("# LLM Benchmark Clean Report\n")
 
@@ -143,9 +143,8 @@ def generate_report(results, outdir):
         lines.append(f"- clean mean per-token: `{'n/a' if pt_mean is None else f'{pt_mean:.4f}'}`\n")
 
     lines.append("## Figures\n")
-    for f in sorted(outdir.iterdir()):
-        if f.suffix == ".png":
-            lines.append(f"![{f.stem}]({f.name})")
+    for f in figures:
+        lines.append(f"![{f}]({f}.png)")
 
     report_path = outdir / "report.md"
     report_path.write_text("\n".join(lines))
@@ -200,17 +199,15 @@ def main():
     plot_hist(ttft_sets, "TTFT (s)", "TTFT Clean Histogram", outdir / "ttft_hist.png")
     plot_violin(ttft_sets, "TTFT (s)", "TTFT Clean Violin", outdir / "ttft_violin.png")
     plot_cdf(ttft_sets, "TTFT (s)", "TTFT Clean CDF", outdir / "ttft_cdf.png")
+    figures = ["ttft_cdf", "ttft_hist", "ttft_violin"]
 
     if pt_sets:
         plot_hist(pt_sets, "Per-token Latency (s)", "Per-token Clean Histogram", outdir / "pt_hist.png")
         plot_violin(pt_sets, "Per-token Latency (s)", "Per-token Violin", outdir / "pt_violin.png")
         plot_cdf(pt_sets, "Per-token Latency (s)", "Per-token CDF", outdir / "pt_cdf.png")
-    else:
-        # The report links every figure in outdir, so drop those of an earlier run.
-        for old in outdir.glob("pt_*.png"):
-            old.unlink()
+        figures = ["pt_cdf", "pt_hist", "pt_violin"] + figures
 
-    generate_report(results, outdir)
+    generate_report(results, outdir, figures)
 
 
 if __name__ == "__main__":
