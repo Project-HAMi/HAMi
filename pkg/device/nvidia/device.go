@@ -1161,7 +1161,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if dev.Mode == CgroupMode && !UsesMPSV3Compute(dev) {
 			coresreq = 0
 		}
-		klog.V(4).InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
+		if klogV := klog.V(4); klogV.Enabled() {
+			klogV.InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
+		}
 
 		memreq := int64(0)
 		if coresreq > 100 || coresreq < 0 {
@@ -1258,7 +1260,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 
 		if k.Nums > 0 {
-			klog.V(5).InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			if klogV := klog.V(5); klogV.Enabled() {
+				klogV.InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			}
 			if !needTopology {
 				k.Nums--
 			}
