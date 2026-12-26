@@ -477,6 +477,7 @@ const filterWriteSettle = time.Minute
 // time and the devices, and when.
 type filterWrite struct {
 	annotations map[string]string
+	scheduled   *corev1.PodCondition
 	at          time.Time
 }
 
@@ -492,7 +493,7 @@ func (w filterWrite) shownBy(pod *corev1.Pod) bool {
 
 // recordFilterWrite remembers what a Filter wrote until the informer shows
 // it. See syncNodeLocked. Callers hold allocLock.
-func (s *Scheduler) recordFilterWrite(uid k8stypes.UID, patch map[string]string) {
+func (s *Scheduler) recordFilterWrite(pod *corev1.Pod, patch map[string]string) {
 	written := map[string]string{
 		util.AssignedNodeAnnotations: patch[util.AssignedNodeAnnotations],
 		util.AssignedTimeAnnotations: patch[util.AssignedTimeAnnotations],
@@ -506,7 +507,11 @@ func (s *Scheduler) recordFilterWrite(uid k8stypes.UID, patch map[string]string)
 	if s.filterWrites == nil {
 		s.filterWrites = make(map[k8stypes.UID]filterWrite)
 	}
-	s.filterWrites[uid] = filterWrite{annotations: written, at: time.Now()}
+	s.filterWrites[pod.UID] = filterWrite{
+		annotations: written,
+		scheduled:   podScheduledCondition(pod).DeepCopy(),
+		at:          time.Now(),
+	}
 }
 
 // syncNodeLocked follows a pod that a Filter moved to another node after a
@@ -2518,7 +2523,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			// A total that this allocation was not checked for proves nothing.
 			deleteAnnotations = append(deleteAnnotations, util.SuperpodAdmittedTotalAnnotation)
 		}
-		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
+		patched, err := util.PatchPodAnnotationsAndGet(pod, annotations, deleteAnnotations...)
 		if err != nil {
 			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonAnnotationPatch)
 			tracing.SetFailure(span, string(metrics.FailureReasonAnnotationPatch), err.Error())
@@ -2533,7 +2538,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			s.rollbackTopologyGangAdmission(pod)
 			return nil, err
 		}
-		s.recordFilterWrite(pod.UID, annotations)
+		s.recordFilterWrite(patched, annotations)
 		// The pod got devices, so drop its plan.
 		delete(s.preemptionPlans, pod.UID)
 		s.forgetReleasedReservation(pod.UID)

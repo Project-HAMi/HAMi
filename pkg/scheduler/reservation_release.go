@@ -29,6 +29,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
@@ -82,7 +83,10 @@ func schedulingFailureReported(oldPod, newPod *corev1.Pod) bool {
 	if newCond == nil || newCond.Status != corev1.ConditionFalse {
 		return false
 	}
-	oldCond := podScheduledCondition(oldPod)
+	return schedulingConditionChanged(podScheduledCondition(oldPod), newCond)
+}
+
+func schedulingConditionChanged(oldCond, newCond *corev1.PodCondition) bool {
 	if oldCond == nil {
 		return true
 	}
@@ -101,13 +105,22 @@ func (s *Scheduler) releaseOnSchedulingFailureLocked(oldPod, newPod *corev1.Pod)
 		newPod.Annotations[util.DeviceBindPhase] == util.DeviceBindAllocating {
 		return false
 	}
-	if write, pending := s.filterWrites[newPod.UID]; pending && !write.shownBy(newPod) {
-		// The update does not show this replica's newer Filter yet, so the
-		// failure it reports is from an earlier cycle.
-		return false
+	if write, pending := s.filterWrites[newPod.UID]; pending {
+		// A relist can show the new allocation together with the previous
+		// cycle's failure. Only release for a change since Filter patched the pod.
+		if !write.shownBy(newPod) || !schedulingConditionChanged(write.scheduled, podScheduledCondition(newPod)) {
+			return false
+		}
 	}
 	if pi, ok := s.podManager.TakeAndDeletePod(newPod); ok {
 		s.quotaManager.RmUsage(newPod, pi.Devices)
+		// Permit can reject the pod before Bind gets a chance to release
+		// the separate RemoteGPU card and endpoint booking.
+		if len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0 {
+			if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+				remote.ReleaseReservation(newPod)
+			}
+		}
 		delete(s.refitWrites, newPod.UID)
 		delete(s.filterWrites, newPod.UID)
 		klog.InfoS("Released device reservation of a pod that was not bound",
