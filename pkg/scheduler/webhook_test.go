@@ -1992,6 +1992,104 @@ func TestSchedulerComponentUpdateAllowed(t *testing.T) {
 	}
 }
 
+var enflameSchedulerAnnotations = []string{
+	enflame.PodHasAssignedGCU,
+	enflame.PodAssignedGCUTime,
+	enflame.PodAssignedGCUIdx,
+	enflame.PodAssignedGCUID,
+	enflame.PodAssignedGCUMin,
+	enflame.PodRequestGCUSize,
+	enflame.AssignedContainers,
+}
+
+// Enflame's device plugin serves the card in these annotations and creates
+// the DRS slices they name. On a pod HAMi places, a pod owner who sets or
+// rewrites one before the plugin allocates gets a card or a slice the
+// scheduler never gave them.
+func TestEnflameAnnotationsDeniedOnHAMiPods(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t)
+
+	for _, key := range enflameSchedulerAnnotations {
+		t.Run("create "+key, func(t *testing.T) {
+			resp := admitPod(t, scheduledGPUPod("hami-scheduler", map[string]string{key: "forged"}))
+			if resp.Allowed {
+				t.Fatalf("pod presetting %s was admitted", key)
+			}
+			if !strings.Contains(resp.Result.Message, key) {
+				t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
+			}
+		})
+		t.Run("update "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "0"})
+			newPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "1"})
+			resp := updatePod(t, oldPod, newPod, "kubernetes-admin")
+			if resp.Allowed {
+				t.Fatalf("rewriting %s was allowed", key)
+			}
+			if !strings.Contains(resp.Result.Message, key) {
+				t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
+			}
+		})
+		// The skip label would hide every later update from the webhook.
+		t.Run("skip label "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "0"})
+			newPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "0"})
+			newPod.Labels = map[string]string{remotegpu.WebhookSkipLabel: remotegpu.WebhookSkipValue}
+			resp := updatePod(t, oldPod, newPod, "kubernetes-admin")
+			if resp.Allowed {
+				t.Fatalf("adding the skip label to a pod carrying %s was allowed", key)
+			}
+			if !strings.Contains(resp.Result.Message, key) {
+				t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
+			}
+		})
+	}
+}
+
+// Enflame's own scheduler writes the same keys on the pods it places, and the
+// webhook sees those pods too. They are not HAMi's to guard.
+func TestEnflameAnnotationsLeftToOtherSchedulers(t *testing.T) {
+	initHAMiScheduler(t)
+	writer := "system:serviceaccount:kube-system:gcushare-scheduler-plugin"
+	allowNodeWriters(t, writer)
+
+	for _, key := range enflameSchedulerAnnotations {
+		t.Run("create "+key, func(t *testing.T) {
+			if resp := admitPod(t, scheduledGPUPod("gcushare-scheduler", map[string]string{key: "0"})); !resp.Allowed {
+				t.Fatalf("pod for another scheduler carrying %s was denied: %v", key, resp.Result)
+			}
+		})
+		t.Run("update "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("gcushare-scheduler", nil)
+			newPod := scheduledGPUPod("gcushare-scheduler", map[string]string{key: "0"})
+			if resp := updatePod(t, oldPod, newPod, writer); !resp.Allowed {
+				t.Fatalf("another scheduler writing %s was denied: %v", key, resp.Result)
+			}
+		})
+	}
+}
+
+// Enflame's device plugin marks each container as it allocates it. It holds
+// patch on nodes for the capacity it reports, so it still passes.
+func TestEnflameDevicePluginUpdateAllowed(t *testing.T) {
+	initHAMiScheduler(t)
+	plugin := "system:serviceaccount:kube-system:gcushare-device-plugin"
+	allowNodeWriters(t, plugin)
+
+	oldPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		enflame.PodHasAssignedGCU:  "false",
+		enflame.AssignedContainers: `{"main":{"allocated":false}}`,
+	})
+	newPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		enflame.PodHasAssignedGCU:  "true",
+		enflame.AssignedContainers: `{"main":{"allocated":true}}`,
+	})
+	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
+		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+}
+
 // A vendor's device plugin can run in its own namespace, and is recognised by
 // the node access it holds rather than by its account. It still only writes to
 // a pod this scheduler placed, so the same account writing to a pod routed

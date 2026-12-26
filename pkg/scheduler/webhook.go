@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
@@ -90,6 +91,10 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 	if usesOtherScheduler(pod) {
 		klog.V(3).Infof(template+" - Pod already has different scheduler assigned", req.Namespace, req.Name, req.UID)
 		return admission.Allowed("pod already has different scheduler assigned")
+	}
+	if annotation, found := vendorSchedulerAnnotation(pod); found {
+		klog.Warningf(template+" - Denying admission as pod presets %s", pod.Namespace, pod.Name, pod.UID, annotation)
+		return admission.Denied(fmt.Sprintf("annotation %s is written by the scheduler and cannot be set when creating a pod", annotation))
 	}
 	// Reject invalid numa-alignment values at admission, so a typo surfaces
 	// to the user instead of only appearing in a device-plugin log later.
@@ -252,6 +257,9 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 	// known by its request, as its hami.io/remote-gpu label may be gone.
 	if skipped, skips := oldPod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue, pod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue; skipped != skips {
 		guarded, found := schedulerOwnedAnnotation(pod)
+		if !found && !usesOtherScheduler(pod) {
+			guarded, found = vendorSchedulerAnnotation(pod)
+		}
 		if !found && remoteGPU {
 			guarded, found = "a request for "+remotegpu.RemoteGPUResourceCount, true
 		} else if !found && (oldPod.Labels[remotegpu.RemoteGPUPodLabel] == "true" || pod.Labels[remotegpu.RemoteGPUPodLabel] == "true") {
@@ -380,12 +388,48 @@ func schedulerOwnedAnnotation(pod *corev1.Pod) (string, bool) {
 	return "", false
 }
 
+// vendorSchedulerAnnotationKeys lists annotations the scheduler writes for a
+// vendor's device plugin, which serves devices from them. The vendor's own
+// scheduler writes the same keys on the pods it places, so they are guarded
+// only on pods this scheduler places.
+func vendorSchedulerAnnotationKeys() []string {
+	return []string{
+		// Enflame's gcushare device plugin picks the card, the DRS profile
+		// and the pod to serve first from these.
+		enflame.PodHasAssignedGCU,
+		enflame.PodAssignedGCUTime,
+		enflame.PodAssignedGCUIdx,
+		enflame.PodAssignedGCUID,
+		enflame.PodAssignedGCUMin,
+		enflame.PodRequestGCUSize,
+		enflame.AssignedContainers,
+	}
+}
+
+// vendorSchedulerAnnotation reports a vendor annotation a pod carries.
+// Callers check first that this scheduler places the pod.
+func vendorSchedulerAnnotation(pod *corev1.Pod) (string, bool) {
+	for _, key := range vendorSchedulerAnnotationKeys() {
+		if _, ok := pod.Annotations[key]; ok {
+			return key, true
+		}
+	}
+	return "", false
+}
+
 // changedSchedulerOwnedAnnotation reports a scheduler-owned annotation the
 // update adds, rewrites or drops.
 func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) {
 	for _, key := range schedulerOwnedAnnotationKeys() {
 		if oldPod.Annotations[key] != newPod.Annotations[key] {
 			return key, true
+		}
+	}
+	if !usesOtherScheduler(newPod) {
+		for _, key := range vendorSchedulerAnnotationKeys() {
+			if oldPod.Annotations[key] != newPod.Annotations[key] {
+				return key, true
+			}
 		}
 	}
 	// Not in schedulerOwnedAnnotationKeys, so a pod created with this one is
