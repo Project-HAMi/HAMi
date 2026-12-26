@@ -265,15 +265,22 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		memory, ok = ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceMemoryName)]
 	}
 	if ok {
+		if memory.Sign() < 0 {
+			return false, fmt.Errorf("%s %s is negative", dev.config.ResourceMemoryName, memory.String())
+		}
+		memVal, exact := exactInt64Quantity(memory)
+		if !exact {
+			return false, fmt.Errorf("%s %s is not a plain integer", dev.config.ResourceMemoryName, memory.String())
+		}
 		// An unspecified mode is resolved per candidate node in Fit. Preserve the
 		// exact request here because admission does not know whether the selected
 		// node uses templates or a soft-slice backend.
 		if isSoftSlice || vnpuMode == "" {
-			trimMem = memory.Value()
+			trimMem = memVal
 		} else {
-			trimMem, _ = dev.trimMemory(memory.Value())
+			trimMem, _ = dev.trimMemory(memVal)
 			if trimMem <= 0 {
-				return false, fmt.Errorf("%s %d is invalid", dev.config.ResourceMemoryName, memory.Value())
+				return false, fmt.Errorf("%s %d is invalid", dev.config.ResourceMemoryName, memVal)
 			}
 		}
 	}
@@ -420,6 +427,17 @@ func (dev *Devices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
 	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, fingerprint)
 }
 
+func exactInt64Quantity(q resource.Quantity) (int64, bool) {
+	if n, ok := q.AsInt64(); ok {
+		return n, true
+	}
+	n := q.Value()
+	if q.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) != 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
 	ascendResourceCount := corev1.ResourceName(dev.config.ResourceName)
 	ascendResourceMem := corev1.ResourceName(dev.config.ResourceMemoryName)
@@ -453,26 +471,28 @@ func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.Cont
 					klog.ErrorS(nil, "ascend device memory request is negative", "container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
 					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is negative", mem.String())}
 				}
-				memnums, ok := mem.AsInt64()
-				if ok {
-					// Ascend memory is in MB, so a value as large as a byte quantity such as 16Gi is a wrong-unit mistake.
-					if memnums > math.MaxInt32 {
-						klog.ErrorS(nil, "ascend device memory request is out of range; memory unit is treated as MB not Byte, so a quantity such as 16Gi is invalid, request 16384 for 16GB instead",
-							"container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
-						return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is out of range; memory unit is treated as MB not Byte", mem.String())}
-					}
-					if dev.config.MemoryFactor > 1 {
-						rawMemnums := memnums
-						if memnums > math.MaxInt64/dev.config.MemoryFactor {
-							klog.ErrorS(nil, "ascend device memory request overflows int64 after applying memory factor; memory unit is treated as MB not Byte",
-								"container", ctr.Name, "raw", rawMemnums, "factor", dev.config.MemoryFactor)
-							return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %d overflows int64 after applying memory factor %d", rawMemnums, dev.config.MemoryFactor)}
-						}
-						memnums *= dev.config.MemoryFactor
-						klog.V(4).Infof("Update Ascend memory request. before %d, after %d, factor %d", rawMemnums, memnums, dev.config.MemoryFactor)
-					}
-					memnum = int(memnums)
+				memnums, ok := exactInt64Quantity(mem)
+				if !ok {
+					klog.ErrorS(nil, "ascend device memory request is not a plain integer", "container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is not a plain integer", mem.String())}
 				}
+				// Ascend memory is in MB, so a value as large as a byte quantity such as 16Gi is a wrong-unit mistake.
+				if memnums > math.MaxInt32 {
+					klog.ErrorS(nil, "ascend device memory request is out of range; memory unit is treated as MB not Byte, so a quantity such as 16Gi is invalid, request 16384 for 16GB instead",
+						"container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is out of range; memory unit is treated as MB not Byte", mem.String())}
+				}
+				if dev.config.MemoryFactor > 1 {
+					rawMemnums := memnums
+					if memnums > math.MaxInt64/dev.config.MemoryFactor {
+						klog.ErrorS(nil, "ascend device memory request overflows int64 after applying memory factor; memory unit is treated as MB not Byte",
+							"container", ctr.Name, "raw", rawMemnums, "factor", dev.config.MemoryFactor)
+						return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %d overflows int64 after applying memory factor %d", rawMemnums, dev.config.MemoryFactor)}
+					}
+					memnums *= dev.config.MemoryFactor
+					klog.V(4).Infof("Update Ascend memory request. before %d, after %d, factor %d", rawMemnums, memnums, dev.config.MemoryFactor)
+				}
+				memnum = int(memnums)
 			}
 
 			// Process Core Resources
