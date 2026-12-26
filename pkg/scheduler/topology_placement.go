@@ -441,6 +441,7 @@ func (s *Scheduler) applyTopologyScore(plan *topologyPlan, task *corev1.Pod, nod
 			bonus = -bonus
 		}
 		nodeScore.Score += bonus
+		nodeScore.Breakdown.Topology += bonus
 		klog.V(4).InfoS("Topology score", "pod", klog.KObj(task), "node", nodeScore.NodeID,
 			"group", plan.group, "locality", locality, "bonus", bonus)
 	}
