@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/ascend"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
@@ -713,6 +714,111 @@ func TestFitResourceQuotaNonNvidia(t *testing.T) {
 		{
 			name: "hcu memory over quota",
 			pod:  hcuPod("hcu-mem", "1200"),
+			fit:  false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := fitResourceQuota(tc.pod); (err == nil) != tc.fit {
+				t.Errorf("fitResourceQuota() error = %v, want fit %v", err, tc.fit)
+			}
+		})
+	}
+}
+
+// AMD requests cores as a percentage of a GPU while the quota counts compute
+// units, so admission must not compare the two.
+func TestFitResourceQuotaAMDCoresAreNotComparedAsPercent(t *testing.T) {
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{
+		AMDGPUConfig: amd.AMDConfig{
+			ResourceCountName:  "amd.com/gpu",
+			ResourceMemoryName: "amd.com/gpumem",
+			ResourceCoreName:   "amd.com/gpucores",
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	qm := device.NewQuotaManager()
+	addQuota(t, qm, "amd-cores", "amd.com/gpucores", "64")
+	addQuota(t, qm, "amd-mem", "amd.com/gpumem", "8000")
+	addQuota(t, qm, "amd-cores-zero", "amd.com/gpucores", "0")
+	qm.Quotas["amd-cores-one-left"] = &device.DeviceQuota{
+		"amd.com/gpucores": &device.Quota{Used: 63, Limit: 64, LimitSet: true},
+	}
+	qm.Quotas["amd-cores-used-up"] = &device.DeviceQuota{
+		"amd.com/gpucores": &device.Quota{Used: 64, Limit: 64, LimitSet: true},
+	}
+	qm.Quotas["amd-mem-over"] = &device.DeviceQuota{
+		"amd.com/gpumem": &device.Quota{Used: 9000, Limit: 8000, LimitSet: true},
+	}
+
+	amdPod := func(ns string, limits corev1.ResourceList) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "amd-pod", Namespace: ns},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:      "container1",
+					Resources: corev1.ResourceRequirements{Limits: limits},
+				}},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name string
+		pod  *corev1.Pod
+		fit  bool
+	}{
+		{
+			name: "default of 100 percent is not 100 compute units",
+			pod:  amdPod("amd-cores", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "explicit percentage above the compute unit limit",
+			pod: amdPod("amd-cores", corev1.ResourceList{
+				"amd.com/gpu":      resource.MustParse("1"),
+				"amd.com/gpucores": resource.MustParse("80"),
+			}),
+			fit: true,
+		},
+		{
+			name: "one compute unit left may be enough",
+			pod:  amdPod("amd-cores-one-left", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "core quota used up",
+			pod:  amdPod("amd-cores-used-up", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "core quota of 0 blocks all usage",
+			pod:  amdPod("amd-cores-zero", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "memory within quota",
+			pod: amdPod("amd-mem", corev1.ResourceList{
+				"amd.com/gpu":    resource.MustParse("1"),
+				"amd.com/gpumem": resource.MustParse("4000"),
+			}),
+			fit: true,
+		},
+		{
+			name: "memory over quota is still denied",
+			pod: amdPod("amd-mem", corev1.ResourceList{
+				"amd.com/gpu":    resource.MustParse("1"),
+				"amd.com/gpumem": resource.MustParse("9000"),
+			}),
+			fit: false,
+		},
+		{
+			name: "no memory request in a namespace already over its memory quota",
+			pod:  amdPod("amd-mem-over", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
 			fit:  false,
 		},
 	}

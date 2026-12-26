@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
@@ -438,6 +439,14 @@ func fitResourceQuota(pod *corev1.Pod) error {
 		}
 		if memoryReq == 0 && coresReq == 0 {
 			continue
+		}
+		if deviceName == amd.AMDDevice {
+			// AMD requests cores as a percentage, but its core quota counts
+			// compute units, and the GPU that converts one into the other is
+			// not chosen yet. Count the one unit any percentage books at least,
+			// so a quota that is used up or 0 still denies the pod. Fit checks
+			// the units of the chosen GPUs.
+			coresReq = min(coresReq, 1)
 		}
 
 		klog.V(5).Infof("Checking quota for device %s: memory %d, cores %d", deviceName, memoryReq, coresReq)
