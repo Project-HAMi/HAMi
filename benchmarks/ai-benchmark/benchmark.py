@@ -25,7 +25,6 @@ def send_request(url, model, prompt, stream, timeout):
     if not stream:
         raise RuntimeError("Use stream=True for token timestamps")
 
-    first_token_time = None
     token_times = []
     usage = None
 
@@ -42,19 +41,28 @@ def send_request(url, model, prompt, stream, timeout):
 
         try:
             chunk = json.loads(payload)
-            t = now()
-            if first_token_time is None:
-                first_token_time = t
-            token_times.append(t)
-            if "usage" in chunk:
-                usage = chunk["usage"]
-        except:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("usage") is not None:
+            usage = chunk["usage"]
+
+        # vLLM sends an empty assistant role before the first generated text.
+        # Finish and usage chunks can also arrive without any output.
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue
+        delta = choices[0].get("delta")
+        if isinstance(delta, dict) and any(
+            delta.get(field) for field in ("content", "reasoning", "reasoning_content")
+        ):
+            token_times.append(now())
 
     t_end = now()
     return {
         "t0": t0,
-        "t_first": first_token_time,
+        "t_first": token_times[0] if token_times else None,
         "t_tokens": token_times,
         "t_end": t_end,
         "usage": usage,
