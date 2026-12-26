@@ -444,7 +444,8 @@ func fitResourceQuota(pod *corev1.Pod) error {
 			// AMD requests cores as a percentage, but its core quota counts
 			// compute units, and the GPU that converts one into the other is
 			// not chosen yet. Count the one unit any percentage books at least,
-			// so a quota that is used up or 0 still denies the pod.
+			// so a quota that is used up or 0 still denies the pod. Fit checks
+			// the units of the chosen GPUs.
 			coresReq = min(coresReq, 1)
 		}
 
