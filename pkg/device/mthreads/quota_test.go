@@ -19,6 +19,7 @@ package mthreads
 import (
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -82,6 +83,69 @@ func TestFit_WholeCardRequestRespectsMemoryQuota(t *testing.T) {
 			}
 			assert.Assert(t, fit, "reason: %s", reason)
 			assert.Equal(t, got[MthreadsGPUDevice][0].Usedmem, int64(cardMiB))
+		})
+	}
+}
+
+// TestFit_MultiCardRequestChargesWholeCards covers a request for more than one
+// card that also sets sgpu-memory. Admission pins every card to all of its
+// cores, so the pod holds whole cards, and Fit must charge whole cards to the
+// quota rather than the memory the pod declared.
+func TestFit_MultiCardRequestChargesWholeCards(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores
+	oldRequests, oldSupport := maps.Clone(device.InRequestDevices), maps.Clone(device.SupportDevices)
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores = oldCount, oldMemory, oldCores
+		device.InRequestDevices, device.SupportDevices = oldRequests, oldSupport
+	})
+	dev := InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	device.DevicesMap = map[string]device.Devices{MthreadsGPUDevice: dev}
+
+	const cardMiB = defaultMemoryPerMthreadsGPU * MemoryFactor
+	for _, tc := range []struct {
+		name  string
+		limit int64
+		fit   bool
+	}{
+		{name: "quota of one card", limit: defaultMemoryPerMthreadsGPU, fit: false},
+		{name: "quota of two cards", limit: 2 * defaultMemoryPerMthreadsGPU, fit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "multi-card-" + fmt.Sprint(tc.limit)}}
+			addMemoryQuota(t, pod.Namespace, MthreadsResourceMemory, tc.limit)
+			ctr := &corev1.Container{Name: "train", Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"mthreads.com/vgpu":        resource.MustParse("2"),
+					"mthreads.com/sgpu-memory": resource.MustParse("2"),
+				},
+			}}
+			_, err := dev.MutateAdmission(ctr, pod)
+			assert.NilError(t, err)
+			request, err := dev.GenerateResourceRequests(ctr)
+			assert.NilError(t, err)
+			cards := []*device.DeviceUsage{
+				{ID: "mt-0", Index: 0, Type: MthreadsGPUDevice, Health: true, Count: 100, Totalmem: cardMiB, Totalcore: coresPerMthreadsGPU},
+				{ID: "mt-1", Index: 1, Type: MthreadsGPUDevice, Health: true, Count: 100, Totalmem: cardMiB, Totalcore: coresPerMthreadsGPU},
+			}
+
+			fit, got, reason := dev.Fit(cards, request, pod, &device.NodeInfo{}, &device.PodDevices{})
+			if !tc.fit {
+				assert.Assert(t, !fit, "two whole cards must not fit a quota of one card")
+				assert.Assert(t, strings.Contains(reason, common.ResourceQuotaNotFit), "reason: %s", reason)
+				return
+			}
+			assert.Assert(t, fit, "reason: %s", reason)
+			assert.Equal(t, len(got[MthreadsGPUDevice]), 2)
+			for _, d := range got[MthreadsGPUDevice] {
+				assert.Equal(t, d.Usedmem, int64(cardMiB))
+				assert.Equal(t, d.Usedcores, int64(coresPerMthreadsGPU))
+			}
 		})
 	}
 }
