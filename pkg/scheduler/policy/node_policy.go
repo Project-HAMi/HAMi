@@ -193,6 +193,7 @@ func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 	}
 	if total == 0 || totalCore == 0 {
 		ns.Score = 0
+		ns.Breakdown.Usage = ns.Score
 		return
 	}
 	useScore := float32(used) / float32(total)
@@ -205,6 +206,7 @@ func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 		memScore = float32(usedMem) / float32(totalMem)
 	}
 	ns.Score = float32(util.Weight) * (useScore + coreScore + memScore)
+	ns.Breakdown.Usage = ns.Score
 	klog.V(2).Infof("node %s computer default score is %f", ns.NodeID, ns.Score)
 }
 
