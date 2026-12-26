@@ -4776,3 +4776,30 @@ func TestGetNodeDevicesEmptyInventory(t *testing.T) {
 	}})
 	assert.Assert(t, err != nil)
 }
+
+func Test_GenerateResourceRequests_NonIntegerMemory(t *testing.T) {
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceCoreName:   "huawei.com/Ascend910B3-core",
+		ResourceMemoryName: "huawei.com/Ascend910B3-memory",
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	for _, raw := range []string{"100m", "1.5", "1Ei"} {
+		t.Run(raw, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(raw),
+					},
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.ErrorContains(t, err, "is not a plain integer")
+			assert.Equal(t, got, device.ContainerDeviceRequest{})
+		})
+	}
+}
