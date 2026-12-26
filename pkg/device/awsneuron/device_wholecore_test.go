@@ -437,13 +437,13 @@ type deviceUsageState struct {
 func Test_Fit_MultiDevice(t *testing.T) {
 	dev := newNeuronBackend()
 	tests := []struct {
-		name         string
-		devices      []deviceUsageState
-		resourceName string
-		quantity     string
-		annotations  map[string]string
-		wantFit      bool
-		wantMasks    []int64
+		name          string
+		devices       []deviceUsageState
+		resourceName  string
+		quantity      string
+		annotations   map[string]string
+		wantFit       bool
+		wantMasks     []int64
 		wantAssigned  string
 		wantReason    string
 		notWantReason string
@@ -522,8 +522,8 @@ func Test_Fit_MultiDevice(t *testing.T) {
 				{used: 0, usedcores: 0},
 				{used: 1, usedcores: 8},
 			},
-			resourceName: "aws.amazon.com/neuroncore",
-			quantity:     "5",
+			resourceName:  "aws.amazon.com/neuroncore",
+			quantity:      "5",
 			annotations:   map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
 			wantFit:       false,
 			wantReason:    common.ExclusiveDeviceAllocateConflict,
