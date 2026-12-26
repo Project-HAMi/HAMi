@@ -2108,6 +2108,7 @@ var vendorSchedulerAnnotations = []string{
 	enflame.AssignedContainers,
 	cambricon.DsmluProfile,
 	cambricon.DsmluResourceAssigned,
+	cambricon.DsmluProfileAndInstance,
 }
 
 // The Enflame and Cambricon device plugins serve the card in these annotations
@@ -2226,8 +2227,9 @@ func TestCambriconDevicePluginUpdateAllowed(t *testing.T) {
 		cambricon.DsmluResourceAssigned: "false",
 	})
 	newPod := scheduledGPUPod("hami-scheduler", map[string]string{
-		cambricon.DsmluProfile:          "0_20_8",
-		cambricon.DsmluResourceAssigned: "true",
+		cambricon.DsmluProfile:            "0_20_8",
+		cambricon.DsmluResourceAssigned:   "true",
+		cambricon.DsmluProfileAndInstance: "0_256_0_1",
 	})
 	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
 		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)

@@ -409,6 +409,9 @@ func vendorSchedulerAnnotationKeys() []string {
 		// and memory in the profile, for the pod it finds not yet assigned.
 		cambricon.DsmluProfile,
 		cambricon.DsmluResourceAssigned,
+		// The plugin writes this one itself and destroys the sMLU it names
+		// when the pod is deleted, so a forged value destroys another pod's.
+		cambricon.DsmluProfileAndInstance,
 	}
 }
 
