@@ -41,15 +41,16 @@ const (
 	unlimitedTier = -1
 )
 
-// topologyGroupLabels identify the distributed job a pod belongs to. They cover
-// the usual training operators: Kubeflow and most job controllers set job-name,
-// Volcano sets volcano.sh/job-name, and the scheduler-plugins PodGroup label
-// names the gang.
+// topologyGroupLabels identify the distributed job a pod belongs to. PodGroup
+// and JobSet come first so jobs that share one gang are not split by a per-Job
+// job-name. Kubeflow and most job controllers set job-name, and Volcano sets
+// volcano.sh/job-name.
 var topologyGroupLabels = []string{
-	"job-name",
-	"training.kubeflow.org/job-name",
-	"volcano.sh/job-name",
 	util.PodGroupLabel,
+	"jobset.sigs.k8s.io/jobset-name",
+	"volcano.sh/job-name",
+	"training.kubeflow.org/job-name",
+	"job-name",
 }
 
 // topologyPlan is what one Filter call needs to apply the topology rules to one
@@ -134,6 +135,11 @@ func topologyGroupKey(pod *corev1.Pod) string {
 	}
 	if name := strings.TrimSpace(pod.Annotations[util.TopologyGroupAnnotationKey]); name != "" {
 		return pod.Namespace + "/" + name
+	}
+	if sg := pod.Spec.SchedulingGroup; sg != nil && sg.PodGroupName != nil {
+		if name := strings.TrimSpace(*sg.PodGroupName); name != "" {
+			return pod.Namespace + "/" + util.PodGroupLabel + "/" + name
+		}
 	}
 	for _, label := range topologyGroupLabels {
 		if name := strings.TrimSpace(pod.Labels[label]); name != "" {
@@ -232,8 +238,17 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]st
 
 // topologyGroupMember reports whether pod shares task's group. A Pod without a
 // gang size, such as a CPU launcher with the same job label, is no gang member.
+// Incremental hard groups ignore peers that never opted into topology, so a
+// launcher on an unlabeled node cannot pin the workers there.
 func topologyGroupMember(task, pod *corev1.Pod, group string) bool {
-	return topologyGroupKey(pod) == group && (topologyGangSize(task) <= 1 || topologyGangSize(pod) > 1)
+	if topologyGroupKey(pod) != group {
+		return false
+	}
+	if topologyGangSize(task) > 1 {
+		return topologyGangSize(pod) > 1
+	}
+	_, _, ok := topologyRequirement(pod)
+	return ok
 }
 
 // topologyFinishedMembers returns how many of the gang's missing members already
@@ -338,7 +353,12 @@ func (s *Scheduler) topologyHardGangNeedsLease(pod *corev1.Pod) (group string, s
 // topologyPlanFor resolves the placement rules that apply to task, or nil when
 // the feature is off, the pod did not opt in, or the pod is part of no group.
 func (s *Scheduler) topologyPlanFor(task *corev1.Pod) *topologyPlan {
-	view := s.topologySnapshot()
+	return s.topologyPlanForView(task, s.topologySnapshot())
+}
+
+// topologyPlanForView is topologyPlanFor against an explicit hierarchy. Simulation
+// uses a view that also contains labeled request nodes the live snapshot may miss.
+func (s *Scheduler) topologyPlanForView(task *corev1.Pod, view *topologyView) *topologyPlan {
 	if view == nil {
 		return nil
 	}

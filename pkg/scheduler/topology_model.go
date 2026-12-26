@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -99,4 +100,79 @@ func (s *Scheduler) configuredTopologyTiers() []topology.Tier {
 		return nil
 	}
 	return tiers
+}
+
+// nodeHasTopologyLabels reports whether node carries at least one configured
+// tier label. Autoscaler templates often have none, so simulation skips hard
+// topology only for those nodes.
+func (s *Scheduler) nodeHasTopologyLabels(node *corev1.Node) bool {
+	if node == nil {
+		return false
+	}
+	for _, tier := range s.configuredTopologyTiers() {
+		if tier.Value(node) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// takeUnlabeledSimulationNodes removes nodes without topology labels from the
+// candidate set and returns them. Simulation scores those nodes on device fit
+// alone, while labeled nodes still go through the hard topology checks.
+func (s *Scheduler) takeUnlabeledSimulationNodes(nodes *map[string]*NodeUsage) map[string]*NodeUsage {
+	unlabeled := make(map[string]*NodeUsage)
+	if nodes == nil {
+		return unlabeled
+	}
+	for nodeID, usage := range *nodes {
+		var node *corev1.Node
+		if usage != nil {
+			node = usage.Node
+		}
+		if s.nodeHasTopologyLabels(node) {
+			continue
+		}
+		unlabeled[nodeID] = usage
+		delete(*nodes, nodeID)
+	}
+	return unlabeled
+}
+
+// simulationTopologyView builds a hierarchy from the live nodes plus the
+// simulation request. Labeled template nodes that are not in the live snapshot
+// still need a chain so hard topology can accept or reject them by rack.
+func (s *Scheduler) simulationTopologyView(request *corev1.NodeList) *topologyView {
+	view := s.topologySnapshot()
+	if view == nil {
+		return nil
+	}
+	byName := make(map[string]*corev1.Node)
+	if s.nodeLister != nil {
+		listed, err := s.nodeLister.List(labels.Everything())
+		if err != nil {
+			klog.ErrorS(err, "Failed to list nodes for simulation topology")
+		}
+		for _, node := range listed {
+			if node != nil {
+				byName[node.Name] = node
+			}
+		}
+	}
+	if request != nil {
+		for i := range request.Items {
+			node := request.Items[i].DeepCopy()
+			byName[node.Name] = node
+		}
+	}
+	nodes := make([]*corev1.Node, 0, len(byName))
+	for _, node := range byName {
+		nodes = append(nodes, node)
+	}
+	tree := topology.Build(nodes, view.tiers)
+	return &topologyView{
+		tree:        tree,
+		tiers:       view.tiers,
+		domainNodes: topologyGangDomainNodeIndex(tree),
+	}
 }

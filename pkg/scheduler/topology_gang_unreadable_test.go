@@ -128,8 +128,10 @@ func TestGangClaimRestoreKeepsReadablePartOfMember(t *testing.T) {
 				c.pod("a-2", "a", 3, 2, 100, func(p *corev1.Pod) {
 					p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "log"})
 				})
-				c.place(placed, "node0")
+				// Place the ordinary Pod first. After the gang member binds, the hold
+				// keeps the remaining rack capacity for the unfinished gang.
 				c.place(c.pod("other", "", 0, 0, 100), "node1")
+				c.place(placed, "node0")
 				mutate(big)
 				require.NoError(t, c.pods.Update(big))
 				view := c.s.topology.Load()

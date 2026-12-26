@@ -45,9 +45,18 @@ type topologyDomainClaim struct {
 	// sticky marks a claim that has survived at least one successful Bind.
 	// ReleaseUnconfirmed keeps sticky claims for the members still to come.
 	sticky bool
+	// pins holds the in-flight Bind tokens from ProtectBind. gcLocked keeps
+	// the claim while a Bind is still running, even if the TTL elapses.
+	pins map[uint64]struct{}
+	// dropAfterUnpin deletes the claim once the last Bind pin is released.
+	dropAfterUnpin bool
 	// nodes are the nodes this claim protected when it was created. They keep
 	// overlap checks correct across topology rebuilds that rename domain keys.
 	nodes []string
+}
+
+func (c *topologyDomainClaim) pinned() bool {
+	return c != nil && len(c.pins) > 0
 }
 
 // topologyDomainLeaseStore is the in-memory Domain Lease for topology gangs.
@@ -56,6 +65,7 @@ type topologyDomainLeaseStore struct {
 	claims map[string]*topologyDomainClaim // domainKey -> claim
 	ttl    time.Duration
 	now    func() time.Time
+	pinSeq uint64
 }
 
 func newTopologyDomainLeaseStore(ttl time.Duration) *topologyDomainLeaseStore {
@@ -83,6 +93,37 @@ func (s *topologyDomainLeaseStore) ForeignRemaining(gangKey, domainKey string) i
 		return 0
 	}
 	return claim.remaining
+}
+
+// topologyForeignClaim is one live Domain Lease claim owned by another gang.
+type topologyForeignClaim struct {
+	domain    string
+	gangKey   string
+	remaining int
+	nodes     []string
+}
+
+// ForeignClaims returns live claims owned by gangs other than gangKey.
+func (s *topologyDomainLeaseStore) ForeignClaims(gangKey string) []topologyForeignClaim {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gcLocked()
+	out := make([]topologyForeignClaim, 0, len(s.claims))
+	for domain, claim := range s.claims {
+		if claim.gangKey == gangKey || claim.remaining <= 0 {
+			continue
+		}
+		out = append(out, topologyForeignClaim{
+			domain:    domain,
+			gangKey:   claim.gangKey,
+			remaining: claim.remaining,
+			nodes:     append([]string(nil), claim.nodes...),
+		})
+	}
+	return out
 }
 
 // ReservedByDomain returns foreign remaining slots keyed by domain.
@@ -154,6 +195,7 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 		if len(storedNodes) > 0 {
 			existing.nodes = storedNodes
 		}
+		existing.dropAfterUnpin = false
 		existing.expireAt = s.now().Add(s.ttl)
 		return true
 	}
@@ -168,25 +210,78 @@ func (s *topologyDomainLeaseStore) TryClaim(domainKey, gangKey string, remaining
 	return true
 }
 
-// ProtectBind verifies gangKey still owns a live claim and extends its TTL
-// so Bind cannot race with garbage collection. Stale admissions must
-// re-Filter.
-func (s *topologyDomainLeaseStore) ProtectBind(gangKey string) bool {
+// ProtectBind verifies gangKey still owns a live claim and pins it until
+// UnprotectBind. Bind can outlast the Domain Lease TTL; without the pin,
+// gcLocked would drop the claim while the API bind is still in flight and
+// another gang could take the domain. Stale admissions must re-Filter.
+// The returned token belongs to this Bind; UnprotectBind must release that
+// token so a delayed exit cannot unpin a replacement claim.
+func (s *topologyDomainLeaseStore) ProtectBind(gangKey string) (uint64, bool) {
 	if s == nil || gangKey == "" {
-		return false
+		return 0, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gcLocked()
 	found := false
+	s.pinSeq++
+	pin := s.pinSeq
 	for _, claim := range s.claims {
 		if claim.gangKey != gangKey {
 			continue
 		}
 		found = true
+		if claim.pins == nil {
+			claim.pins = make(map[uint64]struct{})
+		}
+		claim.pins[pin] = struct{}{}
 		claim.expireAt = s.now().Add(s.ttl)
 	}
-	return found
+	if !found {
+		return 0, false
+	}
+	return pin, true
+}
+
+// UnprotectBind drops the pin acquired by this Bind and renews the TTL so the
+// claim still covers the remaining members after Bind returns.
+func (s *topologyDomainLeaseStore) UnprotectBind(gangKey string, pin uint64) {
+	if s == nil || gangKey == "" || pin == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for domain, claim := range s.claims {
+		if claim.gangKey != gangKey {
+			continue
+		}
+		if _, ok := claim.pins[pin]; !ok {
+			continue
+		}
+		delete(claim.pins, pin)
+		if claim.pinned() {
+			continue
+		}
+		if claim.dropAfterUnpin {
+			delete(s.claims, domain)
+			klog.V(4).InfoS("Topology domain lease dropped after Bind pin released", "domain", domain, "group", gangKey)
+			continue
+		}
+		claim.expireAt = s.now().Add(s.ttl)
+	}
+}
+
+func (s *topologyDomainLeaseStore) dropClaimLocked(domain string, claim *topologyDomainClaim, reason string) {
+	if claim == nil {
+		return
+	}
+	if claim.pinned() {
+		claim.dropAfterUnpin = true
+		klog.V(4).InfoS("Topology domain lease kept until Bind pin released", "domain", domain, "group", claim.gangKey, "reason", reason)
+		return
+	}
+	delete(s.claims, domain)
+	klog.V(4).InfoS(reason, "domain", domain, "group", claim.gangKey)
 }
 
 // Owns reports whether gangKey currently holds any live claim.
@@ -236,8 +331,7 @@ func (s *topologyDomainLeaseStore) Release(gangKey string) {
 		if claim.gangKey != gangKey {
 			continue
 		}
-		delete(s.claims, domain)
-		klog.V(4).InfoS("Topology domain lease released", "domain", domain, "group", gangKey)
+		s.dropClaimLocked(domain, claim, "Topology domain lease released")
 	}
 }
 
@@ -260,8 +354,7 @@ func (s *topologyDomainLeaseStore) ReleaseUnconfirmed(gangKey string) {
 		if claim.gangKey != gangKey || claim.sticky {
 			continue
 		}
-		delete(s.claims, domain)
-		klog.V(4).InfoS("Topology domain lease unconfirmed release", "domain", domain, "group", gangKey)
+		s.dropClaimLocked(domain, claim, "Topology domain lease unconfirmed release")
 	}
 }
 
@@ -276,8 +369,7 @@ func (s *topologyDomainLeaseStore) ReleaseExcept(gangKey, keepDomain string) {
 		if claim.gangKey != gangKey || domain == keepDomain {
 			continue
 		}
-		delete(s.claims, domain)
-		klog.V(4).InfoS("Topology domain lease released unused domain", "domain", domain, "group", gangKey, "keep", keepDomain)
+		s.dropClaimLocked(domain, claim, "Topology domain lease released unused domain")
 	}
 }
 
@@ -324,9 +416,7 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 				// The key survived with entirely different nodes. As long as
 				// one node remains the claim stays, or another gang could
 				// take the places a half placed gang still needs.
-				delete(s.claims, domain)
-				klog.V(4).InfoS("Topology domain lease dropped after membership change",
-					"domain", domain, "group", claim.gangKey)
+				s.dropClaimLocked(domain, claim, "Topology domain lease dropped after membership change")
 				continue
 			}
 			claim.nodes = append([]string(nil), currentNodes...)
@@ -334,21 +424,41 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 		}
 		remapped := topologyGangRemapDomain(index, claim.nodes)
 		if remapped == "" || remapped == domain {
-			delete(s.claims, domain)
-			klog.V(4).InfoS("Topology domain lease dropped after rebuild", "domain", domain, "group", claim.gangKey)
+			s.dropClaimLocked(domain, claim, "Topology domain lease dropped after rebuild")
 			continue
 		}
 		moves = append(moves, move{from: domain, to: remapped, claim: claim})
 	}
 	for _, m := range moves {
+		fromNodes := append([]string(nil), m.claim.nodes...)
 		delete(s.claims, m.from)
 		m.claim.domainKey = m.to
 		if nodes := index[m.to]; len(nodes) > 0 {
 			m.claim.nodes = append([]string(nil), nodes...)
 		}
 		if existing := s.claims[m.to]; existing != nil && existing.gangKey != m.claim.gangKey {
-			// A foreign claim already occupies the remapped key; drop the stale one.
+			// Two half placed gangs landed in one domain after a rebuild.
+			// Keeping either exclusive claim would block both until the TTL,
+			// unless a Bind is still in flight on one of them.
 			klog.V(4).InfoS("Topology domain lease remap conflict after rebuild", "from", m.from, "to", m.to, "group", m.claim.gangKey)
+			switch {
+			case existing.pinned() && m.claim.pinned():
+				// Keep the in-flight claim on its original key and nodes.
+				// Updating the node set to the merged domain would make
+				// domain-keyed feasibility miss a claim that overlap checks
+				// and the ordinary-Pod hold still see.
+				m.claim.nodes = fromNodes
+				s.claims[m.from] = m.claim
+				m.claim.domainKey = m.from
+			case existing.pinned():
+				// The moving claim is unpinned, so dropping it leaves the
+				// in-flight Bind on the destination protected.
+			case m.claim.pinned():
+				s.dropClaimLocked(m.to, existing, "Topology domain lease remap conflict after rebuild")
+				s.claims[m.to] = m.claim
+			default:
+				s.dropClaimLocked(m.to, existing, "Topology domain lease remap conflict after rebuild")
+			}
 			continue
 		}
 		s.claims[m.to] = m.claim
@@ -359,7 +469,10 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 func (s *topologyDomainLeaseStore) gcLocked() {
 	now := s.now()
 	for domain, claim := range s.claims {
-		if !claim.expireAt.After(now) {
+		if claim.pinned() {
+			continue
+		}
+		if claim.dropAfterUnpin || !claim.expireAt.After(now) {
 			delete(s.claims, domain)
 			klog.V(4).InfoS("Topology domain lease expired", "domain", domain, "group", claim.gangKey)
 		}
