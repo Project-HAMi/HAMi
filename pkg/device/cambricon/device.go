@@ -302,6 +302,11 @@ func (dev *CambriconDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		if n := smluContainers(p); n > 1 {
 			return ok, fmt.Errorf("only one container in a pod can request Cambricon MLU memory or cores, but %d do", n)
 		}
+		for i := range p.Spec.InitContainers {
+			if c := &p.Spec.InitContainers[i]; requestsSmlu(c) {
+				return ok, fmt.Errorf("init container %s cannot request Cambricon MLU memory or cores", c.Name)
+			}
+		}
 	}
 	return ok, nil
 }
@@ -439,17 +444,32 @@ func (dev *CambriconDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 	}, nil
 }
 
+// profileDevices returns the devices of the container the pod's one dynamic
+// sMLU is for. A container with whole MLUs can come before it, so the first
+// allocation is only used when no regular container asks for an sMLU.
+func profileDevices(pod *corev1.Pod, devlist device.PodSingleDevice) device.ContainerDevices {
+	for i := range pod.Spec.Containers {
+		// devlist lists the init containers first.
+		idx := len(pod.Spec.InitContainers) + i
+		if requestsSmlu(&pod.Spec.Containers[i]) && idx < len(devlist) && len(devlist[idx]) > 0 {
+			return devlist[idx]
+		}
+	}
+	for _, ctrdevs := range devlist {
+		if len(ctrdevs) > 0 {
+			return ctrdevs
+		}
+	}
+	return nil
+}
+
 func (dev *CambriconDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]string, pd device.PodDevices) map[string]string {
 	devlist, ok := pd[CambriconMLUDevice]
 	if ok && len(devlist) > 0 {
 		(*annoinput)[DsmluResourceAssigned] = "false"
-		for _, ctrdevs := range devlist {
-			// Leading containers that request no MLU are padded with empty entries; use the first one that holds a device.
-			if len(ctrdevs) > 0 {
-				d := ctrdevs[0]
-				(*annoinput)[DsmluProfile] = fmt.Sprintf("%d_%d_%d", d.Idx, d.Usedcores, d.Usedmem/256)
-				break
-			}
+		if ctrdevs := profileDevices(pod, devlist); len(ctrdevs) > 0 {
+			d := ctrdevs[0]
+			(*annoinput)[DsmluProfile] = fmt.Sprintf("%d_%d_%d", d.Idx, d.Usedcores, d.Usedmem/256)
 		}
 		deviceStr := device.EncodePodSingleDevice(devlist)
 		(*annoinput)[device.InRequestDevices[CambriconMLUDevice]] = deviceStr
