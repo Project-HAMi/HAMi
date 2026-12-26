@@ -286,6 +286,7 @@ func (ns *NodeScore) AddNodeAffinityScore(pref *PreferredNodeAffinity, policy st
 		bonus = -bonus
 	}
 	ns.Score += bonus
+	ns.Breakdown.NodeAffinity += bonus
 	klog.V(2).Infof("node %s affinity matched %d/%d, bonus %f, score %f", ns.NodeID, matched, pref.totalWeight, bonus, ns.Score)
 }
 
