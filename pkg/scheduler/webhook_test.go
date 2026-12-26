@@ -744,6 +744,13 @@ func TestFitResourceQuotaAMDCoresAreNotComparedAsPercent(t *testing.T) {
 	qm := device.NewQuotaManager()
 	addQuota(t, qm, "amd-cores", "amd.com/gpucores", "64")
 	addQuota(t, qm, "amd-mem", "amd.com/gpumem", "8000")
+	addQuota(t, qm, "amd-cores-zero", "amd.com/gpucores", "0")
+	qm.Quotas["amd-cores-one-left"] = &device.DeviceQuota{
+		"amd.com/gpucores": &device.Quota{Used: 63, Limit: 64, LimitSet: true},
+	}
+	qm.Quotas["amd-cores-used-up"] = &device.DeviceQuota{
+		"amd.com/gpucores": &device.Quota{Used: 64, Limit: 64, LimitSet: true},
+	}
 	qm.Quotas["amd-mem-over"] = &device.DeviceQuota{
 		"amd.com/gpumem": &device.Quota{Used: 9000, Limit: 8000, LimitSet: true},
 	}
@@ -777,6 +784,21 @@ func TestFitResourceQuotaAMDCoresAreNotComparedAsPercent(t *testing.T) {
 				"amd.com/gpucores": resource.MustParse("80"),
 			}),
 			fit: true,
+		},
+		{
+			name: "one compute unit left may be enough",
+			pod:  amdPod("amd-cores-one-left", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "core quota used up",
+			pod:  amdPod("amd-cores-used-up", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "core quota of 0 blocks all usage",
+			pod:  amdPod("amd-cores-zero", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
 		},
 		{
 			name: "memory within quota",
