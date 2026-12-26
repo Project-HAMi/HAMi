@@ -1063,6 +1063,8 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	k := request
 	originReq := k.Nums
 	prevnuma := -1
+	numaPartialCount := 0
+	usableCount := 0
 	klog.InfoS("Allocating device for container request", "pod", klog.KObj(pod), "card request", k)
 	var tmpDevs map[string]device.ContainerDevices
 	tmpDevs = make(map[string]device.ContainerDevices)
@@ -1118,7 +1120,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 		if numa && !needTopology && prevnuma != dev.Numa {
 			if k.Nums != originReq {
-				reason[common.NumaNotFit] += len(tmpDevs[k.Type])
+				numaPartialCount += len(tmpDevs[k.Type])
 				klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", dev.ID, "k.nums", k.Nums, "numa", numa, "prevnuma", prevnuma, "device numa", dev.Numa)
 			}
 			k.Nums = originReq
@@ -1285,6 +1287,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				}
 			}
 			tmpDevs[k.Type] = append(tmpDevs[k.Type], entry)
+			usableCount++
 		}
 		if k.Nums == 0 && !needTopology {
 			klog.V(4).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs)
@@ -1449,6 +1452,14 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				recordMigPlans(devices, tmpDevs[k.Type], preferred)
 				return true, tmpDevs, ""
 			}
+		}
+	}
+	if !needTopology && numaPartialCount > 0 {
+		if usableCount >= int(originReq) {
+			reason[common.NumaNotFit] += numaPartialCount
+		} else if len(tmpDevs[k.Type]) == 0 && usableCount > 0 {
+			reason[common.AllocatedCardsInsufficientRequest] = usableCount
+			klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", usableCount)
 		}
 	}
 	if len(tmpDevs[k.Type]) > 0 {

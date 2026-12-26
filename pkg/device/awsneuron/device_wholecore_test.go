@@ -525,7 +525,7 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			quantity:     "5",
 			annotations:  map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
 			wantFit:      false,
-			wantReason:   common.NumaNotFit,
+			wantReason:   common.ExclusiveDeviceAllocateConflict,
 		},
 		{
 			name: "multi-device whole device request rejects partially occupied device",

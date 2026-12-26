@@ -555,16 +555,26 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 	}
 	if k.Nums > 1 {
 		uuidMismatches := 0
+		mutexConflicts := 0
+		usable := 0
 		candidates := make([]*device.DeviceUsage, len(devices))
 		for i, candidate := range devices {
 			copy := candidate.DeepCopy()
+			excluded := false
 			if !device.CheckUUID(pod.GetAnnotations(), copy.ID, AWSNeuronUseUUID, AWSNeuronNoUseUUID, neuron.CommonWord()) {
 				uuidMismatches++
 				copy.Health = false
+				excluded = true
 				klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", copy.ID)
 			}
 			if isMutex && copy.Used > 0 {
+				mutexConflicts++
 				copy.Health = false
+				excluded = true
+				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", copy.ID)
+			}
+			if !excluded && copy.Health && copy.Used == 0 {
+				usable++
 			}
 			candidates[i] = copy
 		}
@@ -573,10 +583,15 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 			alloc, masks = graphSelect(candidates, int(k.Nums)+1, remainingCores)
 		}
 		if len(alloc) == 0 {
-			reason[common.NumaNotFit]++
-			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", k.Nums, "numa")
+			if mutexConflicts > 0 {
+				reason[common.ExclusiveDeviceAllocateConflict] += mutexConflicts
+			}
 			if uuidMismatches > 0 {
 				reason[common.CardUUIDMismatch] += uuidMismatches
+			}
+			if mutexConflicts == 0 || usable >= int(k.Nums) {
+				reason[common.NumaNotFit]++
+				klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", k.Nums, "numa")
 			}
 			return false, tmpDevs, common.GenReason(reason, len(devices))
 		}
