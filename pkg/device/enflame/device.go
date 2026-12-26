@@ -136,6 +136,9 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", EnflameResourceNameDRSGCU)
 		}
+		if isInitContainer(ctr, p) {
+			return true, initContainerSliceError(ctr)
+		}
 		if _, exists := ctr.Resources.Limits[resourceCount]; !exists {
 			ctr.Resources.Limits[resourceCount] = count
 		}
@@ -156,6 +159,9 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	}
 	if hasCore && (coreReq < 0 || coreReq > 100) {
 		return false, fmt.Errorf("%s must be in range [0,100]", EnflameResourceNameGCUCore)
+	}
+	if isInitContainer(ctr, p) {
+		return true, initContainerSliceError(ctr)
 	}
 	if hasMem {
 		memQty := ctr.Resources.Limits[corev1.ResourceName(EnflameResourceNameGCUMemory)]
@@ -182,6 +188,28 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 		}
 	}
 	return true, nil
+}
+
+// isInitContainer reports whether ctr is one of p's init containers. Container
+// names are unique across a pod.
+func isInitContainer(ctr *corev1.Container, p *corev1.Pod) bool {
+	if p == nil {
+		return false
+	}
+	for i := range p.Spec.InitContainers {
+		if p.Spec.InitContainers[i].Name == ctr.Name {
+			return true
+		}
+	}
+	return false
+}
+
+// initContainerSliceError explains why an init container cannot have a slice.
+// The Enflame device plugin looks for the container an Allocate call is for,
+// and its slice, among the regular containers only, so the slice of an init
+// container is never served and the pod fails on its node.
+func initContainerSliceError(ctr *corev1.Container) error {
+	return fmt.Errorf("init container %q cannot request an Enflame vGCU slice: the Enflame device plugin only serves regular containers", ctr.Name)
 }
 
 func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) {
