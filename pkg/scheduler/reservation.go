@@ -129,8 +129,8 @@ func (r *gpuReservation) consumedBy(pod *corev1.Pod, node string, devices device
 	return r.usesReservedDevices(node, devices)
 }
 
-// consumed reports whether the owner has devices, which then count instead of
-// the reservation.
+// consumed reports whether an owner has taken the reservation, its devices then
+// count instead.
 func (r *gpuReservation) consumed(podsInfo []*device.PodInfo) bool {
 	return slices.ContainsFunc(podsInfo, func(pi *device.PodInfo) bool {
 		return r.consumedBy(pi.Pod, pi.NodeID, pi.Devices)
@@ -363,11 +363,11 @@ func (s *Scheduler) expectReservationOwners(task *corev1.Pod, requests device.Po
 			expected[j] = true
 			placed = append(placed, owner)
 			for k, r := range reservations {
-				over[k] = over[k] || r.owns(pods[j]) && (reservedFor[k] < 0 || reservedFor[k] == j)
+				over[k] = over[k] || r.consumedBy(owner.Pod, owner.NodeID, owner.Devices) && (reservedFor[k] < 0 || reservedFor[k] == j)
 			}
 		}
 	}
-	// As in consumed, any owner with devices ends a reservation.
+	// As in consumed, an owner can also end a reservation meant for another pod.
 	for i, r := range reservations {
 		over[i] = over[i] || slices.ContainsFunc(placed, func(owner gpuClaim) bool {
 			return r.consumedBy(owner.Pod, owner.NodeID, owner.Devices)
