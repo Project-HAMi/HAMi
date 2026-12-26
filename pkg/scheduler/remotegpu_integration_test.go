@@ -89,6 +89,28 @@ func TestRemoteGPU_BindStartsThePodsServer(t *testing.T) {
 	assert.Equal(t, len(servers(failing)), 0, "the failed bind's server is removed")
 }
 
+// With RemoteGPU enabled, a pod that asks for local GPUs only is bound
+// without a Lupine server.
+func TestRemoteGPU_BindLeavesLocalGPUPodsAlone(t *testing.T) {
+	node := gpulessNode("gpu-1")
+	pod := remoteGPUPod("local", 0, 0)
+	setupRemoteGPUScheduler(t, node, pod)
+	t.Setenv("POD_NAMESPACE", "hami")
+	s := remoteGPUBindScheduler(t, []*corev1.Node{node}, pod)
+	devices := device.PodDevices{
+		nvidia.NvidiaGPUDevice:        {{{UUID: "GPU-local", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}},
+		remotegpu.RemoteGPUCommonWord: {{}},
+	}
+	s.podManager.AddPodWithRawDevices(pod, node.Name, devices, devices)
+
+	bound, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: node.Name})
+	assert.NilError(t, err)
+	assert.Equal(t, bound.Error, "")
+	servers, err := client.KubeClient.CoreV1().Pods("hami").List(t.Context(), metav1.ListOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, len(servers.Items), 0)
+}
+
 // A pod stored with allocation annotations of its own, say while the webhook
 // was down, still has Filter write its allocation, endpoint and card list over
 // them, so the server Bind starts uses only what the scheduler allocated.

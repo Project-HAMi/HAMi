@@ -2195,7 +2195,8 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		}
 		// The booking stays pinned while Bind runs, which can outlast heldTTL.
 		defer func() { remote.UnpinReservation(current, bound) }()
-		remoteReserved = len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0
+		// A pod without remote GPUs still has an empty entry per container.
+		remoteReserved = slices.ContainsFunc(pi.Devices[remotegpu.RemoteGPUCommonWord], func(d device.ContainerDevices) bool { return len(d) > 0 })
 	}
 
 	_, lockSpan := tracing.Tracer().Start(ctx, "lock node")
