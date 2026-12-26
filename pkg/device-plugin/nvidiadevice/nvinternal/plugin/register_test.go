@@ -184,16 +184,57 @@ func TestGetAPIDevicesPerDeviceNVMLFailures(t *testing.T) {
 	}()
 
 	const testUUID = "GPU-test-uuid"
+	indexOK := func() (int, nvml.Return) { return 0, nvml.SUCCESS }
+	memoryOK := func() (nvml.Memory, nvml.Return) { return nvml.Memory{Total: 8 << 30}, nvml.SUCCESS }
+	nameOK := func() (string, nvml.Return) { return "NVIDIA A100-SXM4-80GB", nvml.SUCCESS }
 	tests := []struct {
 		name            string
 		getHandleReturn nvml.Return
 		device          *nvmlmock.Device
-		wantErr         bool
+		wantErr         string
 	}{
 		{
 			name:            "DeviceGetHandleByUUID fails",
 			getHandleReturn: nvml.ERROR_UNINITIALIZED,
-			wantErr:         true,
+			wantErr:         "get device handle",
+		},
+		{
+			name:            "GetIndex times out",
+			getHandleReturn: nvml.SUCCESS,
+			device: &nvmlmock.Device{
+				GetIndexFunc: func() (int, nvml.Return) { return 0, nvml.ERROR_TIMEOUT },
+			},
+			wantErr: "get device index",
+		},
+		{
+			name:            "GetMemoryInfo times out",
+			getHandleReturn: nvml.SUCCESS,
+			device: &nvmlmock.Device{
+				GetIndexFunc:      indexOK,
+				GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) { return nvml.Memory{}, nvml.ERROR_TIMEOUT },
+			},
+			wantErr: "get device memory",
+		},
+		{
+			name:            "GetName times out",
+			getHandleReturn: nvml.SUCCESS,
+			device: &nvmlmock.Device{
+				GetIndexFunc:      indexOK,
+				GetMemoryInfoFunc: memoryOK,
+				GetNameFunc:       func() (string, nvml.Return) { return "", nvml.ERROR_TIMEOUT },
+			},
+			wantErr: "get device name",
+		},
+		{
+			name:            "GetMigMode times out",
+			getHandleReturn: nvml.SUCCESS,
+			device: &nvmlmock.Device{
+				GetIndexFunc:      indexOK,
+				GetMemoryInfoFunc: memoryOK,
+				GetNameFunc:       nameOK,
+				GetMigModeFunc:    func() (int, int, nvml.Return) { return 0, 0, nvml.ERROR_TIMEOUT },
+			},
+			wantErr: "get MIG mode",
 		},
 		{
 			name:            "DeviceGetHandleByUUID reports a lost GPU",
@@ -265,8 +306,9 @@ func TestGetAPIDevicesPerDeviceNVMLFailures(t *testing.T) {
 				return rm.Devices{testUUID: &rm.Device{}}
 			}}}
 			devices, err := plugin.getAPIDevices()
-			if tt.wantErr {
-				require.Error(t, err)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Nil(t, devices)
 				return
 			}
 			if err != nil {
