@@ -1,0 +1,21 @@
+suite: Device plugin config checksum
+templates:
+  - device-plugin/daemonsetnvidia.yaml
+  - device-plugin/configmap.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+capabilities:
+  majorVersion: 1
+  minorVersion: 31
+tests:
+  - it: hashes the node config into the pod template
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/hami-device-plugin-config"]
+          pattern: ^[0-9a-f]{64}$
+        template: device-plugin/daemonsetnvidia.yaml
+      # sha256 of an empty string, meaning the ConfigMap was not hashed
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/hami-device-plugin-config"]
+          value: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        template: device-plugin/daemonsetnvidia.yaml

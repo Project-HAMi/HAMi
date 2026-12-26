@@ -1,6 +1,7 @@
 suite: NVIDIA topology score
 templates:
   - device-plugin/daemonsetnvidia.yaml
+  - device-plugin/configmap.yaml
   - scheduler/configmap.yaml
   - scheduler/device-configmap.yaml
   - validate-values.yaml
