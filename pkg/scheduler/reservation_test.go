@@ -28,10 +28,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
@@ -230,6 +232,42 @@ func Test_syncReservations_RefusesMigAndMps(t *testing.T) {
 		assert.Equal(t, phase, reservationReleased)
 		assert.Equal(t, message, "GPU "+reservedGPU+" is in "+mode+" mode")
 	}
+}
+
+func Test_syncReservations_RefusesCordonedGPU(t *testing.T) {
+	t.Run("cordoned on cached node", func(t *testing.T) {
+		s := nominationScheduler(t)
+		info := testNodeInfo(moveNodeX, 1)
+		info.Node.Annotations = map[string]string{common.DeviceCordonAnnotation: reservedGPU}
+		s.addNode(moveNodeX, info)
+		phase, message := withReservations(t, s, reserving("r", "owner", 1000))("r")
+		assert.Equal(t, phase, reservationReleased)
+		assert.Equal(t, message, "GPU "+reservedGPU+" is cordoned")
+	})
+
+	t.Run("cordoned on live node lister", func(t *testing.T) {
+		s := nominationScheduler(t)
+		nodeIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		assert.NilError(t, nodeIndexer.Add(&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        moveNodeX,
+				Annotations: map[string]string{common.DeviceCordonAnnotation: reservedGPU},
+			},
+		}))
+		s.nodeLister = corelisters.NewNodeLister(nodeIndexer)
+		phase, message := withReservations(t, s, reserving("r", "owner", 1000))("r")
+		assert.Equal(t, phase, reservationReleased)
+		assert.Equal(t, message, "GPU "+reservedGPU+" is cordoned")
+	})
+
+	t.Run("different GPU cordoned still holds reservation", func(t *testing.T) {
+		s := nominationScheduler(t)
+		info := testNodeInfo(moveNodeX, 2)
+		info.Node.Annotations = map[string]string{common.DeviceCordonAnnotation: moveNodeX + "-gpu-1"}
+		s.addNode(moveNodeX, info)
+		phase, message := withReservations(t, s, reserving("r", "owner", 1000))("r")
+		assert.Equal(t, phase, reservationHeld, message)
+	})
 }
 
 // planned gives pod a preemption plan for the GPU of node X.

@@ -37,6 +37,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
@@ -636,6 +637,10 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 	if !ok {
 		return fmt.Sprintf("node %s: %s", r.Spec.NodeName, failed[r.Spec.NodeName])
 	}
+	var cordoned map[string]struct{}
+	if liveNode := s.currentNode(r.Spec.NodeName, node.Node); liveNode != nil {
+		cordoned = common.CordonedDevices(liveNode.Annotations)
+	}
 	for _, want := range r.Spec.Devices {
 		i := slices.IndexFunc(node.Devices.DeviceLists, func(d *policy.DeviceListsScore) bool {
 			return matchesDevice(d.Device, nvidia.NvidiaGPUDevice, want.UUID)
@@ -644,12 +649,15 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 			return fmt.Sprintf("node %s has no NVIDIA GPU %s", r.Spec.NodeName, want.UUID)
 		}
 		d := node.Devices.DeviceLists[i].Device
+		_, isCordoned := cordoned[want.UUID]
 		switch {
 		case d.Mode == nvidia.MigMode, d.Mode == nvidia.MpsMode:
 			// Both need more than memory and cores to tell who fits.
 			return fmt.Sprintf("GPU %s is in %s mode", want.UUID, d.Mode)
 		case !d.Health:
 			return fmt.Sprintf("GPU %s is not healthy", want.UUID)
+		case isCordoned:
+			return fmt.Sprintf("GPU %s is cordoned", want.UUID)
 		case d.Usedmem > d.Totalmem, d.Used > d.Count, d.Usedcores > d.Totalcore,
 			// As in Fit, all cores means no other pod on the GPU.
 			want.Cores == d.Totalcore && d.Used > 1,
