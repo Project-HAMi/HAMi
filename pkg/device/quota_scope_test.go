@@ -274,6 +274,39 @@ func TestScopedAndNamespaceQuota(t *testing.T) {
 	}
 }
 
+func TestHypotheticalExclusionUsesRecordedQuota(t *testing.T) {
+	initTest()
+	qm := newScopeTestManager()
+	q := scopedMemQuota("team", "1000", nil, priorityIn("high", "medium"))
+	q.Spec.Hard["limits.nvidia.com/gpucore"] = resource.MustParse("50")
+	qm.AddQuota(q)
+	charge := PodDevices{"NVIDIA": {{{Usedmem: 400, Usedcores: 20}}}}
+	victim := scopePod("victim", "medium")
+	other := scopePod("other", "low")
+	qm.AddUsage(victim, charge)
+	qm.AddUsage(other, charge)
+	qm.AddUsage(scopePod("kept", "high"), charge)
+
+	pod := scopePod("incoming", "high")
+	trial := qm.OpenHypothetical(pod)
+	defer trial.Close()
+	trial.Exclude(other)
+	if qm.FitQuotaForPod(pod, 600, 30, "NVIDIA") {
+		t.Fatal("an out-of-scope victim freed scoped quota")
+	}
+	trial.Exclude(victim)
+	trial.Exclude(victim)
+	if !qm.FitQuotaForPod(pod, 600, 30, "NVIDIA") {
+		t.Fatal("the victim's memory and cores should be available")
+	}
+	if qm.FitQuotaForPod(pod, 601, 30, "NVIDIA") || qm.FitQuotaForPod(pod, 600, 31, "NVIDIA") {
+		t.Fatal("the same victim was credited twice")
+	}
+	if qm.FitQuotaForPod(pod.DeepCopy(), 600, 30, "NVIDIA") {
+		t.Fatal("a live quota check saw the simulated eviction")
+	}
+}
+
 func TestScopedQuotaCores(t *testing.T) {
 	initTest()
 	qm := newScopeTestManager()
