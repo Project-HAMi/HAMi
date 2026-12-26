@@ -38,6 +38,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
+	"github.com/Project-HAMi/HAMi/pkg/device/metax"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -447,6 +448,12 @@ func fitResourceQuota(pod *corev1.Pod) error {
 			// so a quota that is used up or 0 still denies the pod. Fit checks
 			// the units of the chosen GPUs.
 			coresReq = min(coresReq, 1)
+		}
+		if deviceName == metax.MetaxSGPUDevice && pod.Annotations[metax.MetaxSGPUAppClass] == metax.Online {
+			// Metax sGPU online pods are charged 0 cores in Fit and
+			// AddResourceUsage, whereas GenerateResourceRequests has no access
+			// to pod annotations and defaults to 100.
+			coresReq = 0
 		}
 
 		klog.V(5).Infof("Checking quota for device %s: memory %d, cores %d", deviceName, memoryReq, coresReq)
