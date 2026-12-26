@@ -36,6 +36,9 @@ def compute_stats(rows):
             diffs = np.diff(ts)
             per_token.extend(diffs)
 
+    if not ttft:
+        raise SystemExit("No request produced any output, nothing to report")
+
     ttft = np.array(ttft)
     per_token = np.array(per_token)
 
@@ -134,7 +137,8 @@ def generate_report(results, outdir):
         lines.append(f"- raw p95: `{s['p95']:.4f}`")
         lines.append(f"- raw p99: `{s['p99']:.4f}`")
         lines.append(f"- clean mean TTFT: `{c['ttft_clean_mean']:.4f}`")
-        lines.append(f"- clean mean per-token: `{c['pt_clean_mean']:.4f}`\n")
+        pt_mean = c["pt_clean_mean"]
+        lines.append(f"- clean mean per-token: `{'n/a' if pt_mean is None else f'{pt_mean:.4f}'}`\n")
 
     lines.append("## Figures\n")
     for f in sorted(outdir.iterdir()):
@@ -173,7 +177,8 @@ def main():
         stats, ttft, pt = compute_stats(rows)
 
         ttft_clean = clean_array(ttft, args.trim_pct, args.mad_z)
-        pt_clean = clean_array(pt, args.trim_pct, args.mad_z)
+        # Responses with a single output chunk have no interval to measure.
+        pt_clean = clean_array(pt, args.trim_pct, args.mad_z) if pt.size else pt
 
         results[name] = {
             "stats": stats,
@@ -183,20 +188,25 @@ def main():
             "pt_clean": pt_clean,
             "clean": {
                 "ttft_clean_mean": ttft_clean.mean(),
-                "pt_clean_mean": pt_clean.mean(),
+                "pt_clean_mean": pt_clean.mean() if pt_clean.size else None,
             },
         }
 
     ttft_sets = [(name, r["ttft_clean"]) for name, r in results.items()]
-    pt_sets = [(name, r["pt_clean"]) for name, r in results.items()]
+    pt_sets = [(name, r["pt_clean"]) for name, r in results.items() if r["pt_clean"].size]
 
     plot_hist(ttft_sets, "TTFT (s)", "TTFT Clean Histogram", outdir / "ttft_hist.png")
     plot_violin(ttft_sets, "TTFT (s)", "TTFT Clean Violin", outdir / "ttft_violin.png")
     plot_cdf(ttft_sets, "TTFT (s)", "TTFT Clean CDF", outdir / "ttft_cdf.png")
 
-    plot_hist(pt_sets, "Per-token Latency (s)", "Per-token Clean Histogram", outdir / "pt_hist.png")
-    plot_violin(pt_sets, "Per-token Latency (s)", "Per-token Violin", outdir / "pt_violin.png")
-    plot_cdf(pt_sets, "Per-token Latency (s)", "Per-token CDF", outdir / "pt_cdf.png")
+    if pt_sets:
+        plot_hist(pt_sets, "Per-token Latency (s)", "Per-token Clean Histogram", outdir / "pt_hist.png")
+        plot_violin(pt_sets, "Per-token Latency (s)", "Per-token Violin", outdir / "pt_violin.png")
+        plot_cdf(pt_sets, "Per-token Latency (s)", "Per-token CDF", outdir / "pt_cdf.png")
+    else:
+        # The report links every figure in outdir, so drop those of an earlier run.
+        for old in outdir.glob("pt_*.png"):
+            old.unlink()
 
     generate_report(results, outdir)
 
