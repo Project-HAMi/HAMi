@@ -1992,7 +1992,7 @@ func TestSchedulerComponentUpdateAllowed(t *testing.T) {
 	}
 }
 
-var enflameSchedulerAnnotations = []string{
+var vendorSchedulerAnnotations = []string{
 	enflame.PodHasAssignedGCU,
 	enflame.PodAssignedGCUTime,
 	enflame.PodAssignedGCUIdx,
@@ -2000,17 +2000,19 @@ var enflameSchedulerAnnotations = []string{
 	enflame.PodAssignedGCUMin,
 	enflame.PodRequestGCUSize,
 	enflame.AssignedContainers,
+	cambricon.DsmluProfile,
+	cambricon.DsmluResourceAssigned,
 }
 
-// Enflame's device plugin serves the card in these annotations and creates
-// the DRS slices they name. On a pod HAMi places, a pod owner who sets or
-// rewrites one before the plugin allocates gets a card or a slice the
+// The Enflame and Cambricon device plugins serve the card in these annotations
+// and create the slices they name. On a pod HAMi places, a pod owner who sets
+// or rewrites one before the plugin allocates gets a card or a slice the
 // scheduler never gave them.
-func TestEnflameAnnotationsDeniedOnHAMiPods(t *testing.T) {
+func TestVendorAnnotationsDeniedOnHAMiPods(t *testing.T) {
 	initHAMiScheduler(t)
 	allowNodeWriters(t)
 
-	for _, key := range enflameSchedulerAnnotations {
+	for _, key := range vendorSchedulerAnnotations {
 		t.Run("create "+key, func(t *testing.T) {
 			resp := admitPod(t, scheduledGPUPod("hami-scheduler", map[string]string{key: "forged"}))
 			if resp.Allowed {
@@ -2031,6 +2033,21 @@ func TestEnflameAnnotationsDeniedOnHAMiPods(t *testing.T) {
 				t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
 			}
 		})
+		// An empty value is still a value the plugin reads.
+		t.Run("add empty "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", nil)
+			newPod := scheduledGPUPod("hami-scheduler", map[string]string{key: ""})
+			if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+				t.Fatalf("adding an empty %s was allowed", key)
+			}
+		})
+		t.Run("remove empty "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: ""})
+			newPod := scheduledGPUPod("hami-scheduler", nil)
+			if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+				t.Fatalf("removing an empty %s was allowed", key)
+			}
+		})
 		// The skip label would hide every later update from the webhook.
 		t.Run("skip label "+key, func(t *testing.T) {
 			oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "0"})
@@ -2047,14 +2064,15 @@ func TestEnflameAnnotationsDeniedOnHAMiPods(t *testing.T) {
 	}
 }
 
-// Enflame's own scheduler writes the same keys on the pods it places, and the
-// webhook sees those pods too. They are not HAMi's to guard.
-func TestEnflameAnnotationsLeftToOtherSchedulers(t *testing.T) {
+// Enflame's own scheduler, and Koordinator for Cambricon, write the same keys
+// on the pods they place, and the webhook sees those pods too. They are not
+// HAMi's to guard.
+func TestVendorAnnotationsLeftToOtherSchedulers(t *testing.T) {
 	initHAMiScheduler(t)
 	writer := "system:serviceaccount:kube-system:gcushare-scheduler-plugin"
 	allowNodeWriters(t, writer)
 
-	for _, key := range enflameSchedulerAnnotations {
+	for _, key := range vendorSchedulerAnnotations {
 		t.Run("create "+key, func(t *testing.T) {
 			if resp := admitPod(t, scheduledGPUPod("gcushare-scheduler", map[string]string{key: "0"})); !resp.Allowed {
 				t.Fatalf("pod for another scheduler carrying %s was denied: %v", key, resp.Result)
@@ -2084,6 +2102,26 @@ func TestEnflameDevicePluginUpdateAllowed(t *testing.T) {
 	newPod := scheduledGPUPod("hami-scheduler", map[string]string{
 		enflame.PodHasAssignedGCU:  "true",
 		enflame.AssignedContainers: `{"main":{"allocated":true}}`,
+	})
+	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
+		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+}
+
+// Cambricon's device plugin marks the pod assigned once it creates the sMLU.
+// Its ClusterRole grants patch on nodes, for the node lock it releases.
+func TestCambriconDevicePluginUpdateAllowed(t *testing.T) {
+	initHAMiScheduler(t)
+	plugin := "system:serviceaccount:kube-system:cambricon-device-plugin"
+	allowNodeWriters(t, plugin)
+
+	oldPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		cambricon.DsmluProfile:          "0_20_8",
+		cambricon.DsmluResourceAssigned: "false",
+	})
+	newPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		cambricon.DsmluProfile:          "0_20_8",
+		cambricon.DsmluResourceAssigned: "true",
 	})
 	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
 		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)

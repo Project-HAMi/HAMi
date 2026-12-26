@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
@@ -403,6 +404,10 @@ func vendorSchedulerAnnotationKeys() []string {
 		enflame.PodAssignedGCUMin,
 		enflame.PodRequestGCUSize,
 		enflame.AssignedContainers,
+		// Cambricon's device plugin creates the sMLU from the card, cores
+		// and memory in the profile, for the pod it finds not yet assigned.
+		cambricon.DsmluProfile,
+		cambricon.DsmluResourceAssigned,
 	}
 }
 
@@ -420,14 +425,15 @@ func vendorSchedulerAnnotation(pod *corev1.Pod) (string, bool) {
 // changedSchedulerOwnedAnnotation reports a scheduler-owned annotation the
 // update adds, rewrites or drops.
 func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) {
+	// A key added or dropped with an empty value is a change too.
 	for _, key := range schedulerOwnedAnnotationKeys() {
-		if oldPod.Annotations[key] != newPod.Annotations[key] {
+		if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
 			return key, true
 		}
 	}
 	if !usesOtherScheduler(newPod) {
 		for _, key := range vendorSchedulerAnnotationKeys() {
-			if oldPod.Annotations[key] != newPod.Annotations[key] {
+			if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
 				return key, true
 			}
 		}
