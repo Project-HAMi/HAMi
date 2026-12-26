@@ -577,6 +577,85 @@ func TestReconcileServers_ConfirmsWithAFreshReadBeforeForgetting(t *testing.T) {
 	assert.DeepEqual(t, recordNames(t, c), []string{server.Name})
 }
 
+func TestReconcileServers_RechecksPlacementBeforeForgetting(t *testing.T) {
+	ctx := context.Background()
+	pod := placedPod("uid-a")
+	server := mustServer(t, pod)
+	moved := pod.DeepCopy()
+	moved.Annotations[LupineServerAnno] = "10.0.0.5:14999"
+	dev, c := serverScene(t, moved, server, recordOf(t, server))
+	// Restore the endpoint between deleting the server and checking its record.
+	c.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		err := c.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), pod, pod.Namespace)
+		assert.NilError(t, err)
+		return false, nil, nil
+	})
+
+	dev.ReconcileServers(ctx)
+	assert.Equal(t, len(serverNames(t, c)), 0)
+	assert.DeepEqual(t, recordNames(t, c), []string{server.Name})
+	dev.ReconcileServers(ctx)
+	assert.DeepEqual(t, serverNames(t, c), []string{server.Name})
+}
+
+func TestReconcileServers_ConfirmsOrphansBeforeDeleting(t *testing.T) {
+	bound := placedPod("uid-a")
+	replacement := bound.DeepCopy()
+	replacement.UID = "uid-b"
+	pending := bound.DeepCopy()
+	pending.Spec.NodeName = ""
+	// The cached list predates Filter writing the client's placement.
+	stale := pending.DeepCopy()
+	stale.Annotations = nil
+
+	for _, tc := range []struct {
+		name       string
+		client     *corev1.Pod
+		age        time.Duration
+		getErr     error
+		keepServer bool
+		keepRecord bool
+	}{
+		{"bound", bound, 0, nil, true, true},
+		{"deleted", nil, 0, nil, false, false},
+		{"replaced", replacement, 0, nil, false, false},
+		{"binding", pending, 0, nil, true, true},
+		{"expired", pending, 2 * serverBindGrace, nil, false, true},
+		{"read error", bound, 0, errors.New("temporary failure"), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := mustServer(t, bound)
+			server.CreationTimestamp = metav1.NewTime(time.Now().Add(-tc.age))
+			server.Status.Phase = corev1.PodRunning
+			objects := []runtime.Object{server, recordOf(t, server)}
+			if tc.client != nil {
+				objects = append(objects, tc.client)
+			}
+			dev, c := serverScene(t, objects...)
+			c.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() != metav1.NamespaceAll {
+					return false, nil, nil
+				}
+				return true, &corev1.PodList{Items: []corev1.Pod{*stale}}, nil
+			})
+			reads := 0
+			c.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				reads++
+				get, ok := action.(k8stesting.GetActionImpl)
+				assert.Assert(t, ok)
+				assert.Equal(t, get.GetGetOptions().ResourceVersion, "")
+				return tc.getErr != nil, nil, tc.getErr
+			})
+
+			dev.ReconcileServers(context.Background())
+			assert.Equal(t, len(serverNames(t, c)) == 1, tc.keepServer)
+			assert.Equal(t, len(recordNames(t, c)) == 1, tc.keepRecord)
+			// The server and its record each require a fresh client read.
+			assert.Equal(t, reads, 2)
+		})
+	}
+}
+
 // A recorded manifest that carries ephemeral containers, which create
 // refuses, still comes back without them.
 func TestReconcileServers_RecreatesWithoutEphemeralContainers(t *testing.T) {

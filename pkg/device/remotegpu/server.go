@@ -452,6 +452,9 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		if pending[types.UID(server.Labels[ServerClientLabel])] && time.Since(server.CreationTimestamp.Time) < serverBindGrace {
 			continue
 		}
+		if dev.stillWanted(ctx, c, server) {
+			continue
+		}
 		deleteServer(ctx, c, server)
 	}
 
@@ -470,7 +473,7 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		if _, ok := wanted[name]; ok || pending[types.UID(record.Labels[ServerClientLabel])] {
 			continue
 		}
-		if dev.stillWanted(ctx, c, namespace, record) {
+		if dev.stillWanted(ctx, c, record) {
 			continue
 		}
 		forgetServer(ctx, c, record)
@@ -524,10 +527,10 @@ func (dev *RemoteGPUDevices) withCurrentImages(server *corev1.Pod) *corev1.Pod {
 	return out
 }
 
-// stillWanted reports whether a fresh read of the record's client still calls
-// for the recorded server. Anything it cannot read counts as wanted.
-func (dev *RemoteGPUDevices) stillWanted(ctx context.Context, c kubernetes.Interface, namespace string, record *corev1.ConfigMap) bool {
-	ns, name, ok := strings.Cut(record.Annotations[serverClientAnno], "/")
+// stillWanted reads the client afresh for each deletion decision. Placement
+// can change between removing a server and forgetting its recovery record.
+func (dev *RemoteGPUDevices) stillWanted(ctx context.Context, c kubernetes.Interface, obj metav1.Object) bool {
+	ns, name, ok := strings.Cut(obj.GetAnnotations()[serverClientAnno], "/")
 	if !ok {
 		return false
 	}
@@ -536,17 +539,19 @@ func (dev *RemoteGPUDevices) stillWanted(ctx context.Context, c kubernetes.Inter
 		return false
 	}
 	if err != nil {
-		klog.ErrorS(err, "remotegpu: cannot read the client of a Lupine server record", "record", record.Name)
+		klog.ErrorS(err, "remotegpu: cannot read the client of a Lupine server", "server", obj.GetName())
 		return true
 	}
-	if string(pod.UID) != record.Labels[ServerClientLabel] || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+	if string(pod.UID) != obj.GetLabels()[ServerClientLabel] || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return false
 	}
 	if pod.Spec.NodeName == "" {
-		return true
+		// A pending bind keeps the record, but only holds the live server during grace.
+		server, live := obj.(*corev1.Pod)
+		return !live || time.Since(server.CreationTimestamp.Time) < serverBindGrace
 	}
-	server, err := serverPod(namespace, pod, dev.server)
-	return err == nil && server.Name == record.Name
+	server, err := serverPod(obj.GetNamespace(), pod, dev.server)
+	return err == nil && server.Name == obj.GetName()
 }
 
 // serverManifest is the part of a server that creates it again: its name,
