@@ -854,6 +854,38 @@ func (plugin *NvidiaDevicePlugin) prepareMigAllocationsLocked() error {
 	return plugin.primeMigManagerFromPods(pods)
 }
 
+// releaseRenamedMigAllocationsLocked marks an instance idle when pod reserves
+// its placement under another name of the same profile and the API server shows
+// no live Pod holding the old name. The caller holds applyMutex.
+func (plugin *NvidiaDevicePlugin) releaseRenamedMigAllocationsLocked(pod *corev1.Pod) error {
+	if !plugin.migPrimed {
+		// Cached recovery could adopt the old name again from a stale Pod.
+		return nil
+	}
+	reserved, err := plugin.activeMigAllocationKeys([]*corev1.Pod{pod})
+	if err != nil {
+		return err
+	}
+	renamed := plugin.migMgr.renamedActiveAllocations(reserved)
+	if len(renamed) == 0 {
+		return nil
+	}
+	pods, err := plugin.listLiveNodePodSnapshot()
+	if err != nil {
+		return err
+	}
+	active, err := plugin.activeMigAllocationKeys(pods)
+	if err != nil {
+		return err
+	}
+	for uuid, key := range renamed {
+		if _, held := active[key]; !held {
+			plugin.migMgr.MarkIdle(uuid)
+		}
+	}
+	return nil
+}
+
 // listLiveNodePodSnapshot confirms Pod state for destructive MIG operations.
 // Missing configuration or API failures never fall back to cached absence.
 func (plugin *NvidiaDevicePlugin) listLiveNodePodSnapshot() ([]*corev1.Pod, error) {
@@ -1540,6 +1572,10 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 		if err := plugin.prepareMigAllocationsLocked(); err != nil {
 			PodAllocationFailed(nodename, current, NodeLockNvidia)
 			return nil, fmt.Errorf("recover MIG allocations before allocation: %w", err)
+		}
+		if err := plugin.releaseRenamedMigAllocationsLocked(current); err != nil {
+			// The old name stays active, so EnsureAllocation refuses the placement.
+			klog.ErrorS(err, "failed to confirm the release of renamed MIG allocations", "pod", klog.KObj(current))
 		}
 		plugin.migMgr.mu.Lock()
 		before := make(map[string]migInstanceState, len(plugin.migMgr.byAllocationMigUUID))

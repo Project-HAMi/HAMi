@@ -33,10 +33,11 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
-const (
-	cgroupControllersFile = "/sys/fs/cgroup/cgroup.controllers"
-	cgroupStatusTimeout   = 10 * time.Second
-)
+const cgroupStatusTimeout = 10 * time.Second
+
+// cgroupControllersFile lists the cgroup v2 controllers of the host. Tests
+// point it at a file of their own so they do not depend on the host.
+var cgroupControllersFile = "/sys/fs/cgroup/cgroup.controllers"
 
 // prepareCgroup checks the driver before the cgroup backend is advertised.
 // A driver older than r620 is logged as an error. When fallback is enabled

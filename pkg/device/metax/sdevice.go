@@ -373,15 +373,16 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 			continue
 		}
 
+		podUses := podDeviceUses(allocated, dev.ID)
 		appClass := pod.GetAnnotations()[MetaxSGPUAppClass]
-		if !checkAppClass(appClass, *dev) {
+		if !checkPodAppClass(appClass, *dev, podUses > 0) {
 			reason[CardAppClassMismatch]++
 			klog.V(5).InfoS(CardAppClassMismatch, "pod", klog.KObj(pod), "device", dev.ID, "appClass request", appClass)
 			continue
 		}
 
 		if appClass != Online {
-			if !mats.checkDeviceQos(pod.GetAnnotations()[MetaxSGPUQosPolicy], *dev, request) {
+			if !mats.checkPodDeviceQos(pod.GetAnnotations()[MetaxSGPUQosPolicy], *dev, request, podUses) {
 				reason[CardQosPolicyMismatch]++
 				klog.V(5).InfoS(CardQosPolicyMismatch, "pod", klog.KObj(pod), "device", dev.ID, "qos request", pod.GetAnnotations()[MetaxSGPUQosPolicy])
 				continue
@@ -582,7 +583,11 @@ func (sdev *MetaxSDevices) getMetaxSDevices(n corev1.Node) ([]*MetaxSDeviceInfo,
 }
 
 func (sdev *MetaxSDevices) checkDeviceQos(reqQos string, usage device.DeviceUsage, request device.ContainerDeviceRequest) bool {
-	if usage.Used == 0 {
+	return sdev.checkPodDeviceQos(reqQos, usage, request, 0)
+}
+
+func (sdev *MetaxSDevices) checkPodDeviceQos(reqQos string, usage device.DeviceUsage, request device.ContainerDeviceRequest, podUses int64) bool {
+	if usage.Used == 0 || (podUses > 0 && len(usage.PodInfos) == 0 && usage.Used <= podUses) {
 		klog.Infof("device[%s] not use, it can switch to any qos", usage.ID)
 		return true
 	}
@@ -612,6 +617,7 @@ func (sdev *MetaxSDevices) checkDeviceQos(reqQos string, usage device.DeviceUsag
 }
 
 func (sdev *MetaxSDevices) addJitteryQos(reqQos string, devs device.PodSingleDevice) {
+	added := make(map[string]struct{})
 	for _, ctrdev := range devs {
 		for _, dev := range ctrdev {
 			if value, ok := dev.CustomInfo["QosPolicy"]; ok {
@@ -623,8 +629,11 @@ func (sdev *MetaxSDevices) addJitteryQos(reqQos string, devs device.PodSingleDev
 
 					if currentQos != expectedQos {
 						sdev.jqCache.Add(dev.UUID, expectedQos)
+						added[dev.UUID] = struct{}{}
 						klog.Infof("device[%s] add to cache, expectedQos[%s] not equal to currentQos[%s]",
 							dev.UUID, expectedQos, currentQos)
+					} else if _, ok := added[dev.UUID]; !ok {
+						sdev.jqCache.Delete(dev.UUID)
 					}
 				}
 			}
@@ -792,6 +801,31 @@ func scoreExclusiveDevices(podDevices device.PodSingleDevice, previous []*device
 }
 
 func checkAppClass(requestClass string, dev device.DeviceUsage) bool {
+	return checkPodAppClass(requestClass, dev, false)
+}
+
+// podDeviceUses counts how many earlier container allocations of the pod being
+// placed already hold the device.
+func podDeviceUses(allocated *device.PodDevices, id string) int64 {
+	if allocated == nil {
+		return 0
+	}
+	var count int64
+	for _, ctrdevs := range (*allocated)[MetaxSGPUDevice] {
+		for _, d := range ctrdevs {
+			if d.UUID == id {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// checkPodAppClass is checkAppClass for a pod that may already hold the
+// device through an earlier container. The device's PodInfos list only the
+// pods placed before this one, so that container would count as a pod of no
+// app class and turn the rest of its own pod away from the device.
+func checkPodAppClass(requestClass string, dev device.DeviceUsage, podOnDevice bool) bool {
 	if dev.Used == 0 {
 		klog.Infof("device[%s] not use, it can fit to any job", dev.ID)
 		return true
@@ -810,6 +844,14 @@ func checkAppClass(requestClass string, dev device.DeviceUsage) bool {
 
 		klog.V(5).Infof("device[%s], Pod[%d]: name[%s] AppClass[%s]",
 			dev.ID, idx, podinfo.Name, appClass)
+	}
+	if podOnDevice {
+		switch requestClass {
+		case Online:
+			devOnline = true
+		case Offline:
+			devOffline = true
+		}
 	}
 
 	klog.Infof("device[%s]: devClass [online: %v, offline: %v], requestClass [%s]",

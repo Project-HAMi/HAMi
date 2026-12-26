@@ -338,6 +338,11 @@ func (cgroupStartCDI) ValidateMemoryLimitsHooks([]string) error { return nil }
 
 func cgroupStartPlugin(t *testing.T, node *corev1.Node) *NvidiaDevicePlugin {
 	t.Helper()
+
+	previousNode := util.NodeName
+	util.NodeName = node.Name
+	t.Cleanup(func() { util.NodeName = previousNode })
+
 	plugin, lib := lifecyclePluginWithMode(t, nvidia.CgroupMode)
 	lib.SystemGetDriverVersionFunc = func() (string, nvml.Return) { return "620.70.06", nvml.SUCCESS }
 	scale := 1.0
@@ -352,9 +357,13 @@ func cgroupStartPlugin(t *testing.T, node *corev1.Node) *NvidiaDevicePlugin {
 	}}
 	plugin.cdiHandler = cgroupStartCDI{Interface: &cdi.InterfaceMock{}}
 	withCgroupCDIRoot(t, plugin)
-	previousNode := util.NodeName
-	util.NodeName = node.Name
-	t.Cleanup(func() { util.NodeName = previousNode })
+	// Start reads the host's cgroup controllers, which have no misc or dmem
+	// on macOS or inside most containers.
+	controllers := filepath.Join(t.TempDir(), "cgroup.controllers")
+	require.NoError(t, os.WriteFile(controllers, []byte("cpu memory misc\n"), 0o600))
+	previousControllers := cgroupControllersFile
+	cgroupControllersFile = controllers
+	t.Cleanup(func() { cgroupControllersFile = previousControllers })
 	client.KubeClient = fake.NewSimpleClientset(node)
 	return plugin
 }

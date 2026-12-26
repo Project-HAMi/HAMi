@@ -109,6 +109,7 @@ func init() {
 	rootCmd.Flags().BoolVar(&config.LeaderElect, "leader-elect", false, "The pod of hami-scheduler enable leader select")
 	rootCmd.Flags().StringVar(&config.LeaderElectResourceName, "leader-elect-resource-name", "", "The name of resource object that is used for leader election")
 	rootCmd.Flags().StringVar(&config.LeaderElectResourceNamespace, "leader-elect-resource-namespace", "", "The namespace of resource object that is used for leader election")
+	rootCmd.Flags().BoolVar(&config.GPUReservations, "gpu-reservations", false, "Hold back the GPU shares of GPUReservation objects. Needs their CRD.")
 	rootCmd.Flags().BoolVar(&legacyMetrics, "legacy-metrics", false, "Emit legacy metric names alongside new ones for backward compatibility")
 
 	rootCmd.PersistentFlags().AddGoFlagSet(config.GlobalFlagSet())

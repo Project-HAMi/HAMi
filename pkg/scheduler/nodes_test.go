@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
-	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 
 	"gotest.tools/v3/assert"
@@ -129,7 +128,6 @@ func Test_addNode_ListNodes(t *testing.T) {
 			err: nil,
 		},
 	}
-	config.InitDefaultDevices()
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			m := nodeManager{

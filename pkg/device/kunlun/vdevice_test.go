@@ -641,3 +641,41 @@ func Test_KunlunVDevices_RejectsUnsupportedVXPUCount(t *testing.T) {
 		})
 	}
 }
+
+func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
+	dev := InitKunlunVDevice(testVConfig())
+
+	for _, tc := range []struct {
+		name   string
+		memory string
+	}{
+		{name: "negative memory", memory: "-100"},
+		{name: "fractional memory", memory: "500m"},
+		{name: "overflowing int64 memory", memory: "1e19"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origQty := resource.MustParse(tc.memory)
+			ctr := &corev1.Container{
+				Name: "train",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						corev1.ResourceName(KunlunResourceVCount):  resource.MustParse("1"),
+						corev1.ResourceName(KunlunResourceVMemory): origQty,
+					},
+				},
+			}
+
+			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+			assert.Assert(t, found)
+			assert.ErrorContains(t, err, "is not a non-negative integer")
+			// MutateAdmission must not rewrite an invalid memory limit.
+			gotLimit := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
+			assert.Equal(t, gotLimit.String(), origQty.String())
+
+			req, reqErr := dev.GenerateResourceRequests(ctr)
+			var invalid *device.ErrInvalidDeviceRequest
+			assert.Assert(t, errors.As(reqErr, &invalid), "got %v", reqErr)
+			assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
+		})
+	}
+}

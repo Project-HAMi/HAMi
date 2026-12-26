@@ -67,7 +67,7 @@ func TestSuperpodNeuronCoreCapacity(t *testing.T) {
 	failed := map[string]string{}
 	ctx := &superpodContext{totalPods: 2, superpodCapacities: map[string]int64{"sp": capacity}}
 	(&Scheduler{}).rejectNodesBySuperpod(ctx, pod, &nodes, failed)
-	if capacity != 1 || failed["n"] != common.SuperpodInsufficientCapacity {
+	if capacity != 1 || failed["n"] != singleNodeReason(common.SuperpodInsufficientCapacity) {
 		t.Fatalf("capacity %d and rejection %q; want 1 and insufficient capacity", capacity, failed["n"])
 	}
 }

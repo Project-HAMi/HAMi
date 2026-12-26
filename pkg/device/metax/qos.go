@@ -73,3 +73,13 @@ func (c *JitteryQosCache) Get(uuid string) (string, bool) {
 	qos, ok := c.cache[uuid]
 	return qos, ok
 }
+
+func (c *JitteryQosCache) Delete(uuid string) {
+	c.Lock()
+	defer c.Unlock()
+
+	if _, ok := c.cache[uuid]; ok {
+		delete(c.cache, uuid)
+		klog.Infof("%T: device[%s] delete from cache", c, uuid)
+	}
+}

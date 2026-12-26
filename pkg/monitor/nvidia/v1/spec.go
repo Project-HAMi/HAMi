@@ -87,8 +87,15 @@ type sharedRegionT struct {
 	unused            [4]uint64
 }
 
+// limitRefusalsOffset is where HAMi-core 1.3 keeps its per-device count of
+// allocations refused by the memory limit. It sits after sharedRegionT and an
+// 8-byte reserved field, so the struct and MinSize stay those of 1.2.
+const limitRefusalsOffset = unsafe.Sizeof(sharedRegionT{}) + 8
+
 type Spec struct {
 	sr *sharedRegionT
+	// limitRefusals is nil when the file is older than HAMi-core 1.3.
+	limitRefusals *[maxDevices]uint64
 	// exited holds the PIDs of slots to leave out of the device totals.
 	exited map[int32]struct{}
 	// procs, when frozen, replaces the live process slots.
@@ -145,7 +152,7 @@ func (s Spec) BusyProcesses() []int32 {
 // Snapshot returns a Spec whose device totals come from a copy of the process
 // slots in use now. Limits, UUIDs and the other fields stay live.
 func (s Spec) Snapshot() Spec {
-	return Spec{sr: s.sr, exited: s.exited, procs: slices.Clone(s.activeProcs()), frozen: true}
+	return Spec{sr: s.sr, limitRefusals: s.limitRefusals, exited: s.exited, procs: slices.Clone(s.activeProcs()), frozen: true}
 }
 
 // WithoutProcesses returns a Spec whose device totals leave out the slots of
@@ -156,7 +163,7 @@ func (s Spec) WithoutProcesses(pids []int32) Spec {
 	for _, pid := range pids {
 		exited[pid] = struct{}{}
 	}
-	return Spec{sr: s.sr, exited: exited, procs: s.procs, frozen: s.frozen}
+	return Spec{sr: s.sr, limitRefusals: s.limitRefusals, exited: exited, procs: s.procs, frozen: s.frozen}
 }
 
 func (s Spec) DeviceMemoryContextSize(idx int) uint64 {
@@ -256,9 +263,22 @@ func (s Spec) LastKernelTime() int64 {
 }
 
 func CastSpec(data []byte) Spec {
-	return Spec{
+	s := Spec{
 		sr: (*sharedRegionT)(unsafe.Pointer(&data[0])),
 	}
+	if uintptr(len(data)) >= limitRefusalsOffset+unsafe.Sizeof([maxDevices]uint64{}) {
+		s.limitRefusals = (*[maxDevices]uint64)(unsafe.Pointer(&data[limitRefusalsOffset]))
+	}
+	return s
+}
+
+// DeviceMemoryLimitRefusals returns how many allocations the memory limit has
+// refused on the device, and false when the file does not record it.
+func (s Spec) DeviceMemoryLimitRefusals(idx int) (uint64, bool) {
+	if s.limitRefusals == nil || idx < 0 || idx >= maxDevices {
+		return 0, false
+	}
+	return atomic.LoadUint64(&s.limitRefusals[idx]), true
 }
 
 // MinSize returns the minimum byte length data must have for CastSpec to be

@@ -28,8 +28,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v2"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -121,6 +121,9 @@ var (
 	LeaderElectResourceName      string
 	LeaderElectResourceNamespace string
 
+	// GPUReservations makes the scheduler honor GPUReservation objects.
+	GPUReservations bool
+
 	// DevicePluginNamespace and DevicePluginServiceAccount identify the
 	// device-plugin's bound ServiceAccount. The /refit endpoint authenticates
 	// callers by TokenReview and only accepts a token whose username is
@@ -164,9 +167,17 @@ func InitDevicesWithConfig(config *Config) error {
 
 	klog.Info("Initializing devices with configuration")
 
-	device.DevicesMap = make(map[string]device.Devices)
-	device.DevicesToHandle = []string{}
 	var initErrors []error
+	registerDevice := func(dev device.Devices) bool {
+		commonWord := dev.CommonWord()
+		if _, exists := device.DevicesMap[commonWord]; exists {
+			initErrors = append(initErrors, fmt.Errorf("duplicate device commonWord %q", commonWord))
+			return false
+		}
+		device.DevicesMap[commonWord] = dev
+		device.DevicesToHandle = append(device.DevicesToHandle, commonWord)
+		return true
+	}
 
 	// Helper function to initialize devices and handle errors
 	initializeDevice := func(deviceType string, commonWord string, initFunc func(any) (device.Devices, error), config any) {
@@ -177,9 +188,9 @@ func InitDevicesWithConfig(config *Config) error {
 			initErrors = append(initErrors, fmt.Errorf("%s: %v", commonWord, err))
 			return
 		}
-		device.DevicesMap[dev.CommonWord()] = dev
-		device.DevicesToHandle = append(device.DevicesToHandle, dev.CommonWord())
-		klog.Infof("%s device initialized successfully", dev.CommonWord())
+		if registerDevice(dev) {
+			klog.Infof("%s device initialized successfully", dev.CommonWord())
+		}
 	}
 
 	// Wrapper for each device's initialization function to include type assertion check
@@ -317,6 +328,37 @@ func InitDevicesWithConfig(config *Config) error {
 		}, config.RemoteGPUConfig},
 	}
 
+	// Check configured identifiers before any initializer changes global mappings.
+	seen := make(map[string]struct{}, len(deviceInitializers))
+	checkWord := func(word string) error {
+		if _, exists := seen[word]; exists {
+			return fmt.Errorf("duplicate device commonWord %q", word)
+		}
+		seen[word] = struct{}{}
+		return nil
+	}
+	for _, initializer := range deviceInitializers {
+		if err := checkWord(initializer.commonWord); err != nil {
+			return err
+		}
+	}
+	if ascend.Enabled() {
+		for _, cfg := range config.VNPUs.Configs {
+			if err := checkWord(cfg.CommonWord); err != nil {
+				return err
+			}
+		}
+	}
+	if iluvatar.Enabled() {
+		for _, cfg := range config.IluvatarConfig {
+			if err := checkWord(cfg.CommonWord); err != nil {
+				return err
+			}
+		}
+	}
+	device.DevicesMap = make(map[string]device.Devices)
+	device.DevicesToHandle = []string{}
+
 	// Initialize all devices using the wrapped functions
 	for _, initializer := range deviceInitializers {
 		initializeDevice(initializer.deviceType, initializer.commonWord, initializer.initFunc, initializer.config)
@@ -325,17 +367,17 @@ func InitDevicesWithConfig(config *Config) error {
 	// Initialize Ascend devices
 	for _, dev := range ascend.InitDevices(config.VNPUs) {
 		commonWord := dev.CommonWord()
-		device.DevicesMap[commonWord] = dev
-		device.DevicesToHandle = append(device.DevicesToHandle, commonWord)
-		klog.Infof("Ascend device %s initialized", commonWord)
+		if registerDevice(dev) {
+			klog.Infof("Ascend device %s initialized", commonWord)
+		}
 	}
 
 	// Initialize Iluvatar devices
 	for _, dev := range iluvatar.InitIluvatarDevice(config.IluvatarConfig) {
 		commonWord := dev.CommonWord()
-		device.DevicesMap[commonWord] = dev
-		device.DevicesToHandle = append(device.DevicesToHandle, commonWord)
-		klog.Infof("Iluvatar device %s initialized", commonWord)
+		if registerDevice(dev) {
+			klog.Infof("Iluvatar device %s initialized", commonWord)
+		}
 	}
 
 	if len(initErrors) > 0 {
@@ -428,7 +470,7 @@ func validateRegisteredDevices(devices map[string]device.Devices) error {
 			// A malformed name is reported rather than rejected: it cannot
 			// match a node resource, but it is the operator's name to choose
 			// and failing startup over it would be a breaking change.
-			if reasons := validation.IsQualifiedName(named.value); len(reasons) > 0 {
+			if reasons := content.IsLabelKey(named.value); len(reasons) > 0 {
 				klog.ErrorS(nil, "Device resource name is not a valid Kubernetes qualified name and can never match a node resource",
 					"device", commonWord, "field", named.field, "value", named.value, "reason", strings.Join(reasons, "; "))
 			}

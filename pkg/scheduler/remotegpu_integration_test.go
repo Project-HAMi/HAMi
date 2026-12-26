@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -206,6 +207,95 @@ func TestRemoteGPU_FinalBindFailureReleasesBooking(t *testing.T) {
 	other, err := client.KubeClient.CoreV1().Pods(next.Namespace).Get(t.Context(), next.Name, metav1.GetOptions{})
 	assert.NilError(t, err)
 	assert.Equal(t, other.Annotations[remotegpu.LupineServerAnno], endpoint, "the failed Pod's endpoint is reusable")
+}
+
+// Start hands the pool the scheduler's Pod informer. From then on a placed pod
+// keeps its card and a deleted one gives it back through that cache alone: a
+// refresh forced by a refused pod must not list pods from the API server.
+func TestRemoteGPU_PoolReadsTheSchedulersPodInformer(t *testing.T) {
+	gpuNode := lupineServerNode("gpu-a", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	pod := remoteGPUPod("first", 1, 0)
+	next := remoteGPUPod("next", 1, 0)
+	setupRemoteGPUScheduler(t, gpuNode, clientNode, pod, next)
+	previousLeaderElect := config.LeaderElect
+	config.LeaderElect = false
+	t.Cleanup(func() { config.LeaderElect = previousLeaderElect })
+	s := NewScheduler()
+	assert.NilError(t, s.Start())
+	t.Cleanup(s.Stop)
+	s.register(labels.Everything())
+
+	fakeClient, ok := client.KubeClient.(*fake.Clientset)
+	assert.Assert(t, ok)
+	fakeClient.ClearActions()
+	fits := func(p *corev1.Pod) bool {
+		res, err := s.Filter(extenderv1.ExtenderArgs{Pod: p, NodeNames: &[]string{clientNode.Name}})
+		assert.NilError(t, err)
+		return res.NodeNames != nil && len(*res.NodeNames) == 1
+	}
+
+	assert.Assert(t, fits(pod))
+	pods := client.KubeClient.CoreV1().Pods(pod.Namespace)
+	placed, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	placed.Spec.NodeName = clientNode.Name
+	_, err = pods.Update(t.Context(), placed, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	// Past the pool's rate limit, so that the refusal reads a cache that has
+	// the placement, and drops the booking for it.
+	time.Sleep(1100 * time.Millisecond)
+	assert.Assert(t, !fits(next), "the placed pod holds the only card")
+
+	assert.NilError(t, pods.Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
+	deadline := time.Now().Add(20 * time.Second)
+	for !fits(next) {
+		assert.Assert(t, time.Now().Before(deadline), "the deleted pod still holds the card")
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, action := range fakeClient.Actions() {
+		assert.Assert(t, !action.Matches("list", "pods"), "the pool listed pods from the API server")
+	}
+}
+
+// A failed Bind call does not prove the pod is unbound: the binding can be
+// stored and only the response lost. The booking is then what keeps the card,
+// since a stalled informer may never show the pod placed.
+func TestRemoteGPU_FailedBindCallKeepsTheCardOfABoundPod(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		t.Run(fmt.Sprintf("binding stored=%v", stored), func(t *testing.T) {
+			t.Setenv("POD_NAMESPACE", "hami")
+			gpuNode := lupineServerNode("gpu-a", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+			clientNode := gpulessNode("cpu-1")
+			pod := remoteGPUPod("lost", 1, 0)
+			dev := setupRemoteGPUScheduler(t, gpuNode, clientNode, pod)
+			s := remoteGPUBindScheduler(t, []*corev1.Node{gpuNode, clientNode}, pod)
+			fakeClient, ok := client.KubeClient.(*fake.Clientset)
+			assert.Assert(t, ok)
+			fakeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "binding" {
+					return false, nil, nil
+				}
+				if stored {
+					resource := corev1.SchemeGroupVersion.WithResource("pods")
+					obj, err := fakeClient.Tracker().Get(resource, pod.Namespace, pod.Name)
+					assert.NilError(t, err)
+					bound, ok := obj.(*corev1.Pod)
+					assert.Assert(t, ok)
+					bound.Spec.NodeName = clientNode.Name
+					assert.NilError(t, fakeClient.Tracker().Update(resource, bound, pod.Namespace))
+				}
+				return true, nil, errors.New("connection reset")
+			})
+
+			_, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{clientNode.Name}})
+			assert.NilError(t, err)
+			result, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: clientNode.Name})
+			assert.NilError(t, err)
+			assert.Assert(t, result.Error != "")
+			assert.Equal(t, dev.Inspect()[0].Reserved, stored)
+		})
+	}
 }
 
 // slowLockDevice makes Bind wait on its node lock past heldTTL.

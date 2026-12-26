@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	listerscorev1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -49,6 +51,11 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+// singleNodeReason is the reason a filter that rejects one whole node writes.
+func singleNodeReason(reason string) string {
+	return common.GenReason(map[string]int{reason: 1}, 1)
+}
 
 func resetSuperpodTestDevices(t *testing.T) {
 	t.Helper()
@@ -497,7 +504,7 @@ func TestCountFittingPods(t *testing.T) {
 		ctx := &superpodContext{totalPods: 4, superpodCapacities: map[string]int64{"sp-1": capacity}}
 		(&Scheduler{}).rejectNodesBySuperpod(ctx, pod, &nodes, failed)
 		assert.Equal(t, capacity, int64(3))
-		assert.Equal(t, failed["n1"], common.SuperpodInsufficientCapacity)
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["n1"])
 	})
 
 	t.Run("rejects aggregate shares that cannot satisfy one complete pod", func(t *testing.T) {
@@ -683,7 +690,7 @@ func TestFilterSuperpodEphemeralStorage(t *testing.T) {
 
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
 	assert.NilError(t, err)
-	assert.Equal(t, result.FailedNodes[node.Name], common.SuperpodInsufficientCapacity)
+	assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), result.FailedNodes[node.Name])
 	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 	_, reserved := s.podManager.GetPod(pod)
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
@@ -720,12 +727,21 @@ func TestFilterSuperpodPodLimit(t *testing.T) {
 	assert.Assert(t, ok, "resident was not reserved: %v", first.FailedNodes)
 	assert.Equal(t, reservation.NodeID, node.Name)
 
+	recorder := record.NewFakeRecorder(10)
+	s.eventRecorder = recorder
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
 	assert.NilError(t, err)
-	assert.Equal(t, result.FailedNodes[node.Name], common.SuperpodInsufficientCapacity)
+	assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), result.FailedNodes[node.Name])
 	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 	_, reserved := s.podManager.GetPod(pod)
 	assert.Assert(t, !reserved, "rejected worker retained a reservation")
+	// The pod's event names the superpod reason and the node it rejected.
+	want := fmt.Sprintf("1 nodes %s(%s)", common.SuperpodInsufficientCapacity, node.Name)
+	found := false
+	for len(recorder.Events) > 0 {
+		found = strings.Contains(<-recorder.Events, want) || found
+	}
+	assert.Assert(t, found, "no FilteringFailed event with %q", want)
 }
 
 func TestSuperpodRetainsInitReservation(t *testing.T) {
@@ -741,6 +757,7 @@ func TestSuperpodRetainsInitReservation(t *testing.T) {
 			running := makeGPUPod("running", "default", "a", 1)
 			running.Labels[util.TaskIDLabel] = "a"
 			running.Labels[util.SuperpodTotalRequestLabel] = tc.total
+			running.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: tc.total}
 			running.Spec.InitContainers = running.Spec.Containers
 			running.Spec.Containers = []corev1.Container{{Name: "app", Image: "busybox"}}
 			pods := []*corev1.Pod{running}
@@ -1165,7 +1182,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp1"] != nil)
-		assert.Equal(t, common.SuperpodNodeOutside, failed["node-plain"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["node-plain"])
 	})
 
 	t.Run("anchored rejects nodes in different superpod", func(t *testing.T) {
@@ -1182,7 +1199,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp1"] != nil)
-		assert.Equal(t, common.SuperpodMismatch, failed["node-sp2"])
+		assert.Equal(t, singleNodeReason(common.SuperpodMismatch), failed["node-sp2"])
 	})
 
 	t.Run("anchored keeps nodes in task superpod", func(t *testing.T) {
@@ -1217,7 +1234,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp2"] != nil)
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["node-sp1"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["node-sp1"])
 	})
 
 	t.Run("unanchored keeps superpod with sufficient capacity", func(t *testing.T) {
@@ -1260,8 +1277,8 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Assert(t, nodes["node-best-fit"] != nil)
 		assert.Assert(t, nodes["node-too-small"] == nil)
 		assert.Assert(t, nodes["node-larger"] == nil)
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["node-too-small"])
-		assert.Equal(t, common.SuperpodNotBestFit, failed["node-larger"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["node-too-small"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNotBestFit), failed["node-larger"])
 	})
 
 	t.Run("spread keeps all superpods that fit", func(t *testing.T) {
@@ -1303,7 +1320,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 0, len(nodes))
-		assert.Equal(t, common.SuperpodNodeOutside, failed["node-plain"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["node-plain"])
 	})
 
 	t.Run("unanchored with zero totalPods keeps all superpod nodes", func(t *testing.T) {
@@ -1838,16 +1855,34 @@ func TestResolveTaskIDSuperpodTotal(t *testing.T) {
 		assert.Equal(t, int64(2), total)
 	})
 
-	t.Run("invalid template request is returned", func(t *testing.T) {
-		pod := makeGPUPod("template", "default", "", 1)
-		pod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
-		replicas := int32(1)
-		replicaSetLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
+	t.Run("replicas of an unreadable template are counted", func(t *testing.T) {
+		invalidPod := makeGPUPod("invalid-template", "default", "", 1)
+		invalidPod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
+		validPod := makeGPUPod("valid-template", "default", "", 1)
+		one := int32(1)
+		two := int32(2)
+
+		onlyInvalidLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
-			Spec:       appsv1.ReplicaSetSpec{Replicas: &replicas, Template: corev1.PodTemplateSpec{Spec: pod.Spec}},
+			Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
 		})
-		_, err := resolveTaskIDSuperpodTotal(replicaSetLister, "default", "task-1")
-		assert.Assert(t, err != nil)
+		total, err := resolveTaskIDSuperpodTotal(onlyInvalidLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(1), total)
+
+		mixedLister, _, _ := newSuperpodTestListers(t,
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
+			},
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "valid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &two, Template: corev1.PodTemplateSpec{Spec: validPod.Spec}},
+			},
+		)
+		total, err = resolveTaskIDSuperpodTotal(mixedLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(3), total)
 	})
 }
 
@@ -2160,14 +2195,14 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 
 		// sp-1 is too small for the whole task: its node is rejected.
 		assert.Assert(t, nodes["n-sp1"] == nil, "node of a superpod with insufficient capacity should be rejected")
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["n-sp1"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["n-sp1"])
 		// sp-2 can hold the whole task: both of its nodes survive.
 		assert.Assert(t, nodes["n-sp2a"] != nil, "node of a sufficient superpod should survive")
 		assert.Assert(t, nodes["n-sp2b"] != nil, "node of a sufficient superpod should survive")
 		// The plain node (no superpod label) is rejected: superpod-aware
 		// scheduling only considers nodes carrying a superpod label.
 		assert.Assert(t, nodes["n-plain"] == nil, "plain node should be rejected under the superpod policy")
-		assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["n-plain"])
 		assert.Equal(t, 2, len(nodes))
 	})
 
@@ -2285,6 +2320,7 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 		anchored := makeGPUPod("anchored", "default", "task-anchored", 1)
 		anchored.Labels[util.TaskIDLabel] = "task-anchored"
 		anchored.Labels[util.SuperpodTotalRequestLabel] = "4"
+		anchored.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "4"}
 		anchored.Spec.NodeName = "n-sp1"
 		scheduling := makeGPUPod("scheduling", "default", "task-new", 1)
 		scheduling.Labels[util.TaskIDLabel] = "task-new"
@@ -2316,7 +2352,7 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 		// capacity for four new-task replicas.
 		assert.Equal(t, int64(4), ctx.superpodCapacities["sp-1"])
 		assert.Assert(t, nodes["n-sp1"] == nil, "new task must not consume capacity reserved for the anchored task")
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["n-sp1"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["n-sp1"])
 	})
 
 	t.Run("empty superpod set returns an empty capacity map", func(t *testing.T) {
@@ -2407,7 +2443,7 @@ func TestApplySuperpodFilter_JobSizedByOutstandingCompletions(t *testing.T) {
 			}
 			assert.Equal(t, len(tt.wantKept), len(nodes))
 			for name, reason := range tt.wantReason {
-				assert.Equal(t, reason, failed[name])
+				assert.Equal(t, singleNodeReason(reason), failed[name])
 			}
 		})
 	}
@@ -2441,8 +2477,8 @@ func TestApplySuperpodFilter_AnchoredRejectsOtherSuperpods(t *testing.T) {
 	// Only sp-1 node should survive.
 	assert.Equal(t, 1, len(nodes))
 	assert.Assert(t, nodes["n-sp1"] != nil)
-	assert.Equal(t, common.SuperpodMismatch, failed["n-sp2"])
-	assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+	assert.Equal(t, singleNodeReason(common.SuperpodMismatch), failed["n-sp2"])
+	assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["n-plain"])
 }
 
 // The hand-written inventory fixtures use the NVIDIA registration format and

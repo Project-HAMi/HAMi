@@ -19,6 +19,7 @@ package scheduler
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -414,6 +415,12 @@ func reservationFor(pod *corev1.Pod, nodeName string, planned plannedDevices) *d
 // It drops a plan whose pod no longer waits for a node, and a plan older than
 // preemptionPlanTimeout. Callers hold allocLock.
 func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
+	return s.nominatedBeside(task, s.reservationsAgainst(task, s.podManager.ListPodsInfo()))
+}
+
+// nominatedBeside leaves out the plans that one of the reservations covers,
+// the caller counts those already.
+func (s *Scheduler) nominatedBeside(task *corev1.Pod, reservations []*gpuReservation) []*device.PodInfo {
 	if s.podLister == nil {
 		return nil
 	}
@@ -425,7 +432,12 @@ func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
 			continue
 		}
 		live, err := s.podLister.Pods(plan.pod.Namespace).Get(plan.pod.Name)
-		if err != nil || live.UID != uid || live.Spec.NodeName != "" || util.IsPodTerminating(live) || util.IsPodInTerminatedState(live) {
+		if err != nil {
+			// The informer can be behind the live lookup of Preempt. The plan of
+			// a deleted pod holds nothing back and times out.
+			continue
+		}
+		if live.UID != uid || live.Spec.NodeName != "" || util.IsPodTerminating(live) || util.IsPodInTerminatedState(live) {
 			delete(s.preemptionPlans, uid)
 			continue
 		}
@@ -433,6 +445,10 @@ func (s *Scheduler) nominatedReservations(task *corev1.Pod) []*device.PodInfo {
 		nominated := live.Status.NominatedNodeName
 		planned, ok := plan.nodes[nominated]
 		if !ok || uid == task.UID || podPriority(live) < podPriority(task) {
+			continue
+		}
+		if i := slices.IndexFunc(reservations, func(r *gpuReservation) bool { return r.covers(live, nominated, planned.devices) }); i >= 0 {
+			reservations = slices.Delete(slices.Clone(reservations), i, i+1)
 			continue
 		}
 		klog.V(4).InfoS("Holding back devices planned for a nominated pod",
@@ -526,6 +542,8 @@ func victimCandidates(nodePods []*device.PodInfo, nodeName string, preemptor *co
 // the devices it would get. It writes nothing. Callers hold allocLock.
 func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRequests, nodeName string, nodePods []*device.PodInfo, gone map[k8stypes.UID]struct{}) (device.PodDevices, bool) {
 	nodeNames := []string{nodeName}
+	// A reservation holds the share it takes over from a victim.
+	nodePods = append(slices.Clone(nodePods), s.reservedFrom(pod, gone)...)
 	usage, _, failedNodes, err := s.nodesUsageFrom(&nodeNames, pod, nodePods, gone)
 	if err != nil {
 		klog.ErrorS(err, "Failed to build node usage for preemption", "pod", klog.KObj(pod), "node", nodeName)

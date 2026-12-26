@@ -590,7 +590,7 @@ func Test_IsPodInTerminatedState(t *testing.T) {
 			name: "pod in unknown state",
 			args: &corev1.Pod{
 				Status: corev1.PodStatus{
-					Phase: corev1.PodUnknown,
+					Phase: corev1.PodPhase("Unknown"),
 				},
 			},
 			want: false,
@@ -1358,6 +1358,18 @@ func TestPatchNodeStatusCapacityEmptyResources(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "capacity-node-empty"}}
 	err := PatchNodeStatusCapacity(node, corev1.ResourceList{})
 	assert.NilError(t, err)
+}
+
+func TestPatchNodeStatusCapacityNilNode(t *testing.T) {
+	resList := corev1.ResourceList{
+		corev1.ResourceName("nvidia.com/gpumem"): *resource.NewQuantity(1024, resource.DecimalSI),
+	}
+
+	err := PatchNodeStatusCapacity(nil, resList)
+	assert.ErrorContains(t, err, "node is nil")
+
+	err = PatchNodeStatusCapacityWithContext(context.Background(), nil, resList)
+	assert.ErrorContains(t, err, "node is nil")
 }
 
 func TestPatchNodeStatusCapacityNilClient(t *testing.T) {

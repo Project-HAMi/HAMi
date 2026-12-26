@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -190,6 +191,9 @@ func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) e
 
 // PatchNodeStatusCapacityWithContext patches capacity and allocatable resources using ctx.
 func PatchNodeStatusCapacityWithContext(ctx context.Context, node *corev1.Node, resources corev1.ResourceList) error {
+	if node == nil {
+		return fmt.Errorf("node is nil")
+	}
 	if len(resources) == 0 {
 		return nil
 	}
@@ -266,7 +270,7 @@ func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string
 		// fails the request instead of writing to the wrong object.
 		UID         k8stypes.UID       `json:"uid,omitempty"`
 		Annotations map[string]*string `json:"annotations,omitempty"`
-		Labels      map[string]string  `json:"labels,omitempty"`
+		Labels      map[string]*string `json:"labels,omitempty"`
 	}
 	type patchPod struct {
 		Metadata patchMetadata `json:"metadata"`
@@ -286,10 +290,15 @@ func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string
 		}
 		p.Metadata.Annotations = patchAnnos
 	}
-	label := make(map[string]string)
 	if v, ok := annotations[AssignedNodeAnnotations]; ok && v != "" {
-		label[AssignedNodeAnnotations] = v
-		p.Metadata.Labels = label
+		// A node name may be longer than a label value can be, and the API
+		// server would then refuse the whole patch. Such a pod names its node
+		// in the annotation only, and loses a label naming an earlier node.
+		var label *string
+		if len(content.IsLabelValue(v)) == 0 {
+			label = &v
+		}
+		p.Metadata.Labels = map[string]*string{AssignedNodeAnnotations: label}
 	}
 
 	bytes, err := json.Marshal(p)

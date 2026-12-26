@@ -140,6 +140,48 @@ type topologyGangMember struct {
 	distinct     bool
 }
 
+func topologyGangRequestReadable(pod *corev1.Pod) bool {
+	_, err := device.Resourcereqs(pod)
+	return err == nil
+}
+
+// topologyGangKeepResources drops the extended resources of every container, or
+// everything else a node has to provide.
+func topologyGangKeepResources(spec *corev1.PodSpec, extended bool) {
+	drop := func(name corev1.ResourceName, _ resource.Quantity) bool {
+		return strings.Contains(string(name), "/") != extended
+	}
+	for _, ctrs := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range ctrs {
+			maps.DeleteFunc(ctrs[i].Resources.Limits, drop)
+			maps.DeleteFunc(ctrs[i].Resources.Requests, drop)
+			if extended {
+				ctrs[i].Ports = nil
+			}
+		}
+	}
+}
+
+// topologyGangStandIn returns pod, or a copy with only its unreadable parts
+// replaced: the device request by the one of the readable member, the scoring
+// weights by the default. An unreadable member is refused by its own Filter, but the
+// slot it leaves still belongs to the gang.
+func topologyGangStandIn(pod, readable *corev1.Pod) *corev1.Pod {
+	if !topologyGangRequestReadable(pod) {
+		pod, readable = pod.DeepCopy(), readable.DeepCopy()
+		topologyGangKeepResources(&pod.Spec, false)
+		topologyGangKeepResources(&readable.Spec, true)
+		// The two may differ in their containers, so none are matched up.
+		pod.Spec.InitContainers = append(pod.Spec.InitContainers, readable.Spec.InitContainers...)
+		pod.Spec.Containers = append(pod.Spec.Containers, readable.Spec.Containers...)
+	}
+	if _, err := util.GetDeviceScoringWeightsByPod(pod); err != nil {
+		pod = pod.DeepCopy()
+		delete(pod.Annotations, util.DeviceScoringWeightsAnnotationKey)
+	}
+	return pod
+}
+
 // topologyGangMembers resolves one member per slot the gang still has to place.
 // A gang is not required to be homogeneous, so every member is described by its
 // own Pod and device.Resourcereqs result instead of the request of the Pod that
@@ -242,7 +284,7 @@ func topologyGangMemberMatchesNode(pod *corev1.Pod, node *corev1.Node) bool {
 
 // topologyGangAntiAffinityMatches reports whether pod's required hostname
 // anti-affinity selects other.
-func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
+func (s *Scheduler) topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 	if pod == nil || other == nil || pod.Spec.Affinity == nil || pod.Spec.Affinity.PodAntiAffinity == nil {
 		return false
 	}
@@ -251,7 +293,7 @@ func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 		if term.TopologyKey != corev1.LabelHostname || term.LabelSelector == nil {
 			continue
 		}
-		if !topologyGangAntiAffinityTermApplies(term, pod.Namespace, other.Namespace) {
+		if !s.topologyGangAntiAffinityTermApplies(term, pod.Namespace, other.Namespace) {
 			continue
 		}
 		selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
@@ -268,9 +310,8 @@ func topologyGangAntiAffinityMatches(pod, other *corev1.Pod) bool {
 // topologyGangAntiAffinityTermApplies mirrors kube-scheduler namespace scoping
 // for PodAffinityTerm: empty Namespaces with a nil NamespaceSelector defaults
 // to the pod's own namespace; otherwise Namespaces and NamespaceSelector are
-// unioned. A non-empty NamespaceSelector without namespace labels available
-// here is treated as non-matching so we do not invent false conflicts.
-func topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, otherNS string) bool {
+// unioned. An unavailable namespace is a non-match for a non-empty selector.
+func (s *Scheduler) topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, otherNS string) bool {
 	if len(term.Namespaces) == 0 && term.NamespaceSelector == nil {
 		return otherNS == podNS
 	}
@@ -281,19 +322,29 @@ func topologyGangAntiAffinityTermApplies(term corev1.PodAffinityTerm, podNS, oth
 		return false
 	}
 	selector, err := metav1.LabelSelectorAsSelector(term.NamespaceSelector)
+	if err == nil && selector.Empty() {
+		return true
+	}
+	if s.namespaceLister == nil || (s.namespaceSynced != nil && !s.namespaceSynced()) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	namespace, err := s.namespaceLister.Get(otherNS)
 	if err != nil {
 		return false
 	}
-	return selector.Empty()
+	return selector.Matches(labels.Set(namespace.Labels))
 }
 
 // topologyGangAntiAffinityConflicts is true when either Pod's required
 // hostname anti-affinity selects the other, or both need the same host port.
-func topologyGangAntiAffinityConflicts(a, b *corev1.Pod) bool {
+func (s *Scheduler) topologyGangAntiAffinityConflicts(a, b *corev1.Pod) bool {
 	if a == nil || b == nil || a == b {
 		return false
 	}
-	return topologyGangAntiAffinityMatches(a, b) || topologyGangAntiAffinityMatches(b, a) || topologyGangHostPortsConflict(a, b)
+	return s.topologyGangAntiAffinityMatches(a, b) || s.topologyGangAntiAffinityMatches(b, a) || topologyGangHostPortsConflict(a, b)
 }
 
 func topologyGangHostPortsConflict(a, b *corev1.Pod) bool {
@@ -350,7 +401,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 		}
 		blocked := false
 		for _, placed := range nodePods {
-			if topologyGangAntiAffinityConflicts(member.pod, placed) {
+			if s.topologyGangAntiAffinityConflicts(member.pod, placed) {
 				blocked = true
 				break
 			}
@@ -387,7 +438,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 		if len(member.resourceReqs) == 0 {
 			conflict := false
 			for _, other := range packed {
-				if topologyGangAntiAffinityConflicts(member.pod, other) {
+				if s.topologyGangAntiAffinityConflicts(member.pod, other) {
 					conflict = true
 					break
 				}
@@ -410,7 +461,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 		}
 		conflict := false
 		for _, other := range packed {
-			if topologyGangAntiAffinityConflicts(member.pod, other) {
+			if s.topologyGangAntiAffinityConflicts(member.pod, other) {
 				conflict = true
 				break
 			}
@@ -458,12 +509,12 @@ func (s *Scheduler) topologyGangNodeSetFits(nodeID string, usage *NodeUsage, mem
 	}
 	for i := range assignedPods {
 		for j := i + 1; j < len(assignedPods); j++ {
-			if topologyGangAntiAffinityConflicts(assignedPods[i], assignedPods[j]) {
+			if s.topologyGangAntiAffinityConflicts(assignedPods[i], assignedPods[j]) {
 				return false
 			}
 		}
 		for _, placed := range nodePods {
-			if topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
+			if s.topologyGangAntiAffinityConflicts(assignedPods[i], placed) {
 				return false
 			}
 		}
@@ -631,7 +682,7 @@ func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
 		if qty.IsZero() {
 			continue
 		}
-		next := dst[name].DeepCopy()
+		next := dst[name]
 		next.Add(qty)
 		dst[name] = next
 	}
@@ -639,24 +690,19 @@ func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
 }
 
 func topologyGangMaxRequests(left, right corev1.ResourceList) corev1.ResourceList {
-	out := corev1.ResourceList{}
-	for name, qty := range left {
-		out[name] = qty.DeepCopy()
-	}
+	out := cloneResourceList(left)
 	for name, qty := range right {
 		cur, ok := out[name]
 		if !ok || qty.Cmp(cur) > 0 {
-			out[name] = qty.DeepCopy()
+			out[name] = qty
 		}
 	}
 	return out
 }
 
 func cloneResourceList(in corev1.ResourceList) corev1.ResourceList {
-	out := corev1.ResourceList{}
-	for name, qty := range in {
-		out[name] = qty.DeepCopy()
-	}
+	out := make(corev1.ResourceList, len(in))
+	maps.Copy(out, in)
 	return out
 }
 
@@ -670,10 +716,16 @@ func topologyGangNativeFits(node *corev1.Node, used corev1.ResourceList, podCoun
 	req := topologyGangPodRequests(pod)
 	for name, want := range req {
 		alloc, ok := node.Status.Allocatable[name]
-		if !ok || want.IsZero() {
+		if want.IsZero() {
 			continue
 		}
-		have := used[name].DeepCopy()
+		if !ok {
+			if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) {
+				return false
+			}
+			continue
+		}
+		have := used[name]
 		have.Add(want)
 		if have.Cmp(alloc) > 0 {
 			return false
@@ -1519,10 +1571,11 @@ func (s *Scheduler) topologyGangSearchNodes(plan *topologyPlan, task *corev1.Pod
 		podsInfo = append(podsInfo, s.podManager.ListPodsInfo()...)
 	}
 	// Anchor nodes already carry the caller's usage snapshot. Sibling nodes
-	// are loaded here, so they must include the same nominated reservations
+	// are loaded here, so they must include the same reservations
 	// live Filter appends before it scores.
 	if task != nil {
 		podsInfo = append(podsInfo, s.nominatedReservations(task)...)
+		podsInfo = append(podsInfo, s.reservedFrom(task, nil)...)
 	}
 	extra, _, _, err := s.nodesUsageFrom(&need, task, podsInfo, s.gangIgnoreUIDs)
 	if err != nil || extra == nil {

@@ -42,6 +42,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -239,6 +240,10 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 
 func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model string) []device.MigProfile {
 	out := make([]device.MigProfile, 0)
+	var lib nvml.Interface
+	if plugin.migMgr != nil {
+		lib = plugin.migMgr.nvmllib
+	}
 	var fullGPUMultiprocessors uint32
 	for _, profileID := range profileNameToGIProfileID {
 		profileInfo, ret := dev.GetGpuInstanceProfileInfo(profileID)
@@ -251,6 +256,14 @@ func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model str
 			continue
 		}
 		klog.InfoS("discovering MIG profile capabilities", "model", model, "profiles", allowed.Profiles)
+		// Two allowlist names with one slice key select one NVML profile. It is
+		// registered once under the NVML name, or under each allowlist name
+		// when the NVML name cannot be used.
+		type discoveredProfile struct {
+			id   int
+			name string
+		}
+		discovered := make(map[discoveredProfile]bool)
 		for _, profileName := range allowed.Profiles {
 			profileID, ok := profileNameToGIProfileID[profileSliceKey(profileName)]
 			if !ok {
@@ -266,8 +279,12 @@ func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model str
 				klog.InfoS("skip MIG profile placement discovery", "profile", profileName, "step", "possible-placements", "err", nvml.ErrorString(ret))
 				continue
 			}
+			key := discoveredProfile{id: profileID, name: migProfileName(lib, dev, model, profileID, profileName)}
+			if discovered[key] {
+				continue
+			}
 			profile := device.MigProfile{
-				Name: profileName, MemoryMB: int64(profileInfo.MemorySizeMB),
+				Name: key.name, MemoryMB: int64(profileInfo.MemorySizeMB),
 				SliceCount: profileInfo.SliceCount, InstanceCount: profileInfo.InstanceCount,
 			}
 			if fullGPUMultiprocessors > 0 {
@@ -276,12 +293,52 @@ func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model str
 			for _, placement := range placements {
 				profile.Placements = append(profile.Placements, device.MigPlacement{Start: placement.Start, Size: placement.Size})
 			}
+			discovered[key] = true
 			out = append(out, profile)
 		}
 		break
 	}
 	klog.InfoS("discovered MIG profile capabilities", "model", model, "profiles", out)
 	return out
+}
+
+// gpuInstanceProfileInfoV2 is a variable because the V2 handler calls the
+// driver directly, so a mock device cannot answer it.
+var gpuInstanceProfileInfoV2 = func(dev nvml.Device, profileID int) (nvml.GpuInstanceProfileInfo_v2, nvml.Return) {
+	return dev.GetGpuInstanceProfileInfoV(profileID).V2()
+}
+
+// nvmlMigProfileName returns the name NVML gives a GPU instance profile, without the "MIG " prefix.
+func nvmlMigProfileName(lib nvml.Interface, dev nvml.Device, profileID int) (string, bool) {
+	// Calling a symbol the driver lacks crashes instead of returning an error.
+	if lib == nil || lib.Extensions().LookupSymbol("nvmlDeviceGetGpuInstanceProfileInfoV") != nil {
+		return "", false
+	}
+	info, ret := gpuInstanceProfileInfoV2(dev, profileID)
+	if ret != nvml.SUCCESS {
+		return "", false
+	}
+	name := strings.TrimPrefix(int8Slice(info.Name[:]).String(), "MIG ")
+	return name, name != ""
+}
+
+// reportedMigProfileNames holds the model and allowlist name pairs already
+// warned about, because registration repeats.
+var reportedMigProfileNames sync.Map
+
+// migProfileName prefers the profile name NVML reports and falls back to the allowlist name.
+func migProfileName(lib nvml.Interface, dev nvml.Device, model string, profileID int, allowlistName string) string {
+	name, ok := nvmlMigProfileName(lib, dev, profileID)
+	if !ok || profileSliceKey(name) != profileSliceKey(allowlistName) {
+		return allowlistName
+	}
+	if name != allowlistName {
+		// Warn once per model and allowlist name.
+		if _, reported := reportedMigProfileNames.LoadOrStore(model+"/"+allowlistName, struct{}{}); !reported {
+			klog.Warningf("MIG profile %q in migProfileAllowlist is matched by slice count to the profile NVML calls %q on %s; the NVML name is registered", allowlistName, name, model)
+		}
+	}
+	return name
 }
 
 // RegisterInAnnotation scans devices and patches node annotations.

@@ -929,10 +929,10 @@ func TestSchedulerOnDelQuotaClearsLimitFromTombstone(t *testing.T) {
 		Obj: quota,
 	})
 
+	// With no usage left, the namespace entry goes with its last quota.
 	quotas = s.quotaManager.GetResourceQuota()
-	namespaceQuota, ok = quotas[namespace]
-	require.True(t, ok)
-	require.Equal(t, int64(0), (*namespaceQuota)[resourceName].Limit)
+	_, ok = quotas[namespace]
+	require.False(t, ok)
 }
 
 func TestSchedulerOnDelQuotaIgnoresInvalidObjects(t *testing.T) {
@@ -2427,9 +2427,9 @@ hami_scheduler_allocation_failures_total{device_type="NVIDIA",failure_reason="no
 `)), "hami_scheduler_allocation_failures_total"))
 	_, inCache := s.podManager.GetPod(pod)
 	assert.Equal(t, false, inCache)
-	for _, v := range *s.quotaManager.GetResourceQuota()[pod.Namespace] {
-		assert.Equal(t, int64(0), v.Used)
-	}
+	// The released usage leaves no entry behind, as the namespace has no quota.
+	_, tracked := s.quotaManager.GetResourceQuota()[pod.Namespace]
+	assert.Equal(t, false, tracked)
 }
 
 func TestFilterUsesTemplateNodesWithoutSideEffects(t *testing.T) {
@@ -2684,7 +2684,7 @@ func TestFilterTemplateNodesMissingRegisterAnnotation(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	require.Nil(t, res.Nodes)
-	require.Equal(t, "node unregistered", res.FailedNodes["template-node-cold-zero"])
+	require.Equal(t, singleNodeReason(common.NodeUnregistered), res.FailedNodes["template-node-cold-zero"])
 }
 
 func Test_SchedulerTerminatingPodRetainsCache(t *testing.T) {

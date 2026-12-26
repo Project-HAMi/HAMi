@@ -446,6 +446,22 @@ func TestReconcileServers_KeepsServersWhenClientsCannotBeListed(t *testing.T) {
 	assert.DeepEqual(t, serverNames(t, c), []string{server.Name})
 }
 
+// The scheduler registers the RemoteGPU backend even when the chart leaves
+// remotegpu out, and the chart then grants no access to the records. An
+// unconfigured backend must not call the API, as GetNodeDevices does not.
+func TestReconcileServers_DisabledWhenUnconfigured(t *testing.T) {
+	c := fake.NewSimpleClientset()
+	prev := client.GetClient()
+	client.KubeClient = c
+	t.Setenv(podNamespaceEnv, "hami")
+	t.Cleanup(func() { client.KubeClient = prev })
+	dev := InitRemoteGPUDevice(RemoteGPUConfig{})
+	t.Cleanup(func() { InitRemoteGPUDevice(testConfig()) })
+
+	dev.ReconcileServers(context.Background())
+	assert.Equal(t, len(c.Actions()), 0)
+}
+
 // recordNames lists the server records in the scheduler's namespace.
 func recordNames(t *testing.T, c *fake.Clientset) []string {
 	t.Helper()

@@ -1,0 +1,190 @@
+suite: Device commonWord validation
+templates:
+  - scheduler/device-configmap.yaml
+tests:
+  - it: accepts the default configuration
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: accepts the default definitions with both vendors enabled
+    set:
+      devices.ascend.enabled: true
+      devices.iluvatar.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: rejects a collision with a built-in device
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "NVIDIA"'
+  - it: rejects duplicates across enabled vendors
+    set:
+      devices.ascend.enabled: true
+      devices.ascend.configs:
+        - commonWord: shared
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: shared
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "shared"'
+  - it: ignores definitions for a disabled vendor
+    set:
+      devices.iluvatar.enabled: false
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: honors an enable flag in extender extraArgs
+    set:
+      devices.iluvatar.enabled: false
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=true
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "NVIDIA"'
+  - it: honors a disabling flag in extender extraArgs
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=false
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: ignores flags after the end-of-options marker
+    set:
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --
+        - --enable-iluvatar=true
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: rejects invalid mixed-case boolean flags
+    set:
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=tRuE
+    asserts:
+      - failedTemplate:
+          errorMessage: 'invalid boolean flag "--enable-iluvatar=tRuE"'
+  - it: defers validation for environment-dependent Iluvatar enablement
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: defers validation for environment-dependent Ascend enablement
+    set:
+      devices.ascend.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-ascend=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: still validates another statically enabled vendor
+    set:
+      devices.ascend.enabled: true
+      devices.ascend.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "NVIDIA"'
+  - it: honors a static flag after an environment-dependent flag
+    set:
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+        - --enable-iluvatar=true
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "NVIDIA"'
+  - it: defers validation when the final flag depends on the environment
+    set:
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      scheduler.extender.extraArgs:
+        - --enable-iluvatar=true
+        - --enable-iluvatar=$(NODE_SELECTOR_VENDOR_FLAG)
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: checks the effective custom device config
+    set:
+      devices.iluvatar.enabled: true
+      device-config.content: |
+        iluvatars:
+          - commonWord: duplicate
+          - commonWord: duplicate
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "duplicate"'
+  - it: ignores overridden chart device definitions
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: NVIDIA
+      device-config.content: |
+        iluvatars:
+          - commonWord: custom
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: accepts numeric values in chart device definitions
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: 0
+        - commonWord: 123
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: preserves numeric scalar spelling in custom device config
+    set:
+      devices.iluvatar.enabled: true
+      device-config.content: |
+        iluvatars:
+          - commonWord: 0001
+          - commonWord: 123456789012345678901234567890
+          - commonWord: 1e3
+    asserts:
+      - matchRegex:
+          path: data["device-config.yaml"]
+          pattern: 'commonWord: 0001\n.*commonWord: 123456789012345678901234567890\n.*commonWord: 1e3'
+  - it: rejects duplicate quoted numeric identifiers
+    set:
+      devices.iluvatar.enabled: true
+      device-config.content: |
+        iluvatars:
+          - commonWord: "0001"
+          - commonWord: "0001"
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "0001"'
+  - it: leaves mixed numeric and string duplicates for runtime validation
+    set:
+      devices.iluvatar.enabled: true
+      device-config.content: |
+        iluvatars:
+          - commonWord: 0001
+          - commonWord: "0001"
+    asserts:
+      - hasDocuments:
+          count: 1

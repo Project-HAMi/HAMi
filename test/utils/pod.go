@@ -116,8 +116,9 @@ func WaitForPodRunning(clientSet kubernetes.Interface, namespace, podName string
 			return true, nil
 		}
 
-		// Check if the Pod is in a Failed or Unknown state
-		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodUnknown {
+		// Keep failing fast for legacy pods that report the Unknown phase.
+		const legacyPodUnknown corev1.PodPhase = "Unknown"
+		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == legacyPodUnknown {
 			return false, fmt.Errorf("pod %s/%s is in failed or unknown state: %s", namespace, podName, pod.Status.Phase)
 		}
 

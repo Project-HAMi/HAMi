@@ -17,10 +17,10 @@ limitations under the License.
 package scheduler
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -63,9 +63,19 @@ type superpodContext struct {
 	// podRequest is the current pod's single-pod device request, resolved
 	// during the filter stage.
 	podRequest int64
-	// totalPods is the whole task's replica count, resolved during the filter
-	// stage for unanchored capacity validation.
+	// totalPods is the whole task's admitted pod-count total, resolved during the
+	// filter stage. It is either the recorded admitted total or the task's
+	// resolved total request.
 	totalPods int64
+	// AdmittedTotal is the pod-count total already recorded for this task by a
+	// previous superpod admission. Zero means no recorded admission exists.
+	AdmittedTotal int64
+	// AnchoredPlacedPods is the number of other task pods that hold devices in
+	// anchored superpods, used to validate remaining demand on join.
+	AnchoredPlacedPods int64
+	// demandPods is the number of pod copies that must fit in the target
+	// superpod during this filter pass (remaining demand).
+	demandPods int64
 	// superpodCapacities maps each candidate superpod to its number of fitting
 	// copies of the current pod, populated during the filter stage.
 	superpodCapacities map[string]int64
@@ -104,9 +114,16 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 		// assigned-node annotation. Prefer that reservation to close the window
 		// where neither the informer nor the pod object shows the assignment.
 		nodeName := ""
+		// The cached copy carries the annotations Filter wrote, the informer
+		// copy may not have them yet.
+		admitted, holdsDevices := p, false
 		if s.podManager != nil {
 			if podInfo, ok := s.podManager.GetPod(p); ok {
 				nodeName = podInfo.NodeID
+				if podInfo.Pod != nil {
+					admitted = podInfo.Pod
+				}
+				holdsDevices = hasDevices(podInfo.Devices)
 			}
 		}
 		if nodeName == "" && !s.reservationReleased(p) {
@@ -127,6 +144,13 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 		if spid, ok := node.Labels[util.SuperPodIDLabel]; ok && spid != "" {
 			ctx.Superpods[spid] = struct{}{}
 			ctx.TaskAnchored = true
+			// Count the pods that collectAnchoredTaskReservations counts.
+			if holdsDevices {
+				ctx.AnchoredPlacedPods++
+				if total, ok := superpodAdmittedTotal(admitted); ok {
+					ctx.AdmittedTotal = max(ctx.AdmittedTotal, total)
+				}
+			}
 			if rack, ok := node.Labels[util.RackIDLabel]; ok && rack != "" {
 				ctx.PreferredRacks[rack] = struct{}{}
 			}
@@ -149,8 +173,9 @@ func (s *Scheduler) prepareSuperpodContext(task *corev1.Pod, userNodePolicy stri
 //     task into a superpod too small to fit the whole task. Under binpack,
 //     keep only the smallest superpod capacity that can hold the task.
 //   - Anchored: reject nodes outside the task's superpods so the task stays
-//     converged. The capacity check is skipped because the superpod was
-//     already validated when the task anchored into it.
+//     converged. The capacity check is skipped when a placed pod carries the
+//     admitted total. Otherwise the task was never validated, so its remaining
+//     pods must fit in the superpod it is in.
 //
 // In both modes, nodes without a superpodid label are rejected.
 func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, nodes *map[string]*NodeUsage, failedNodes map[string]string) error {
@@ -164,19 +189,39 @@ func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, 
 	}
 	ctx.podRequest = podRequest
 
-	if !taskAnchored {
+	hasRecordedTotal := ctx.AdmittedTotal > 0
+	if hasRecordedTotal {
+		ctx.totalPods = ctx.AdmittedTotal
+	} else {
 		ctx.totalPods, err = s.resolveSuperpodTotalRequest(task, ctx.podRequest)
 		if err != nil {
 			return fmt.Errorf("failed to resolve superpod total request for pod %s: %w", task.Name, err)
 		}
-		candidateSuperpods := make(map[string]struct{})
-		for nodeID, usage := range *nodes {
-			node := s.currentNode(nodeID, usage.Node)
-			if spid, ok := node.Labels[util.SuperPodIDLabel]; ok && spid != "" {
+	}
+
+	needsCapacityCheck := !taskAnchored || (!hasRecordedTotal && s.podLister != nil && s.podManager != nil)
+	if needsCapacityCheck && ctx.totalPods > 0 {
+		ctx.demandPods = ctx.totalPods
+		if taskAnchored {
+			// No placed pod has a recorded total: validate remaining demand in the
+			// superpod the task is already in, then record the total on success.
+			ctx.demandPods = max(ctx.totalPods-ctx.AnchoredPlacedPods, 0)
+		}
+		if ctx.demandPods > 0 {
+			candidateSuperpods := make(map[string]struct{})
+			for nodeID, usage := range *nodes {
+				node := s.currentNode(nodeID, usage.Node)
+				spid, ok := node.Labels[util.SuperPodIDLabel]
+				if !ok || spid == "" {
+					continue
+				}
+				if taskAnchored {
+					if _, inTask := ctx.Superpods[spid]; !inTask {
+						continue
+					}
+				}
 				candidateSuperpods[spid] = struct{}{}
 			}
-		}
-		if ctx.totalPods > 0 {
 			ctx.superpodCapacities, err = s.collectSuperpodCapacities(candidateSuperpods, task)
 			if err != nil {
 				return fmt.Errorf("failed to collect superpod capacities: %w", err)
@@ -186,6 +231,7 @@ func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, 
 			"taskid", ctx.TaskID,
 			"taskAnchored", taskAnchored,
 			"totalPods", ctx.totalPods,
+			"demandPods", ctx.demandPods,
 			"podRequest", ctx.podRequest)
 	}
 
@@ -237,7 +283,7 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 		node := s.currentNode(nodeID, usage.Node)
 		spid, ok := node.Labels[util.SuperPodIDLabel]
 		if !ok || spid == "" {
-			failedNodes[nodeID] = common.SuperpodNodeOutside
+			failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodNodeOutside: 1}, 1)
 			klog.V(5).InfoS(common.SuperpodNodeOutside,
 				"pod", klog.KObj(task), "node", nodeID,
 				"taskid", ctx.TaskID,
@@ -248,7 +294,7 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 		}
 		if ctx.TaskAnchored {
 			if _, inTask := ctx.Superpods[spid]; !inTask {
-				failedNodes[nodeID] = common.SuperpodMismatch
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodMismatch: 1}, 1)
 				klog.V(5).InfoS(common.SuperpodMismatch,
 					"pod", klog.KObj(task), "node", nodeID,
 					"taskid", ctx.TaskID,
@@ -256,6 +302,25 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 				delete(*nodes, nodeID)
 				rejected++
 				continue
+			}
+			// No recorded admission total: this task is anchored by placed pods that
+			// never passed superpod admission. Validate remaining demand in the
+			// anchored superpod before accepting a joining superpod-policy pod.
+			if ctx.AdmittedTotal == 0 && ctx.demandPods > 0 {
+				capacity := ctx.superpodCapacities[spid]
+				if capacity < ctx.demandPods {
+					failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodInsufficientCapacity: 1}, 1)
+					klog.V(5).InfoS(common.SuperpodInsufficientCapacity,
+						"pod", klog.KObj(task), "node", nodeID,
+						"taskid", ctx.TaskID,
+						"superpod", spid,
+						"capacity", capacity,
+						"demandPods", ctx.demandPods,
+						"podRequest", ctx.podRequest,
+						"totalPods", ctx.totalPods)
+					delete(*nodes, nodeID)
+					rejected++
+				}
 			}
 		} else {
 			if ctx.totalPods > 0 {
@@ -268,7 +333,7 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 					reason = common.SuperpodNotBestFit
 				}
 				if reason != "" {
-					failedNodes[nodeID] = reason
+					failedNodes[nodeID] = common.GenReason(map[string]int{reason: 1}, 1)
 					klog.V(5).InfoS(reason,
 						"pod", klog.KObj(task), "node", nodeID,
 						"taskid", ctx.TaskID,
@@ -621,29 +686,16 @@ func saturatingMultiply(a, b int64) int64 {
 
 // existingPodRequests accounts for resources still allocated during an in-place resize.
 func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
-	// Pod-level status totals already include overhead, unlike container requests.
-	statusIncludesOverhead := len(pod.Spec.Overhead) > 0 && pod.Status.Resources != nil &&
-		len(pod.Status.AllocatedResources) > 0 && resourcehelper.IsPodLevelRequestsSet(pod)
-	used := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{
+	return resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{
 		UseStatusResources: true,
 		InPlacePodLevelResourcesVerticalScalingEnabled: true,
-		ExcludeOverhead: statusIncludesOverhead,
 	})
-	if !statusIncludesOverhead || resourcehelper.IsPodResizeInfeasible(pod) {
-		return used
-	}
-
-	// Compare the full desired request (including overhead) with the status
-	// total for each resource. CPU and memory can resize in opposite directions.
-	for name, desired := range resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}) {
-		if desired.Cmp(used[name]) > 0 {
-			used[name] = desired
-		}
-	}
-	return used
 }
 
-func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage) (map[string]int64, error) {
+// hostResourceFitLimits returns how many copies of pod the CPU, memory, storage
+// and pod slots of each node have room for, next to the assigned pods and to the
+// expected ones.
+func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage, expected ...*device.PodInfo) (map[string]int64, error) {
 	limits := make(map[string]int64, len(nodes))
 	if pod == nil {
 		return limits, nil
@@ -693,6 +745,9 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 				addPod(podInfo.Pod, podInfo.NodeID)
 			}
 		}
+	}
+	for _, podInfo := range expected {
+		addPod(podInfo.Pod, podInfo.NodeID)
 	}
 
 	usedCPUByNode := make(map[string]int64)
@@ -779,7 +834,8 @@ func singleSuperpodPodRequest(pod *corev1.Pod) (int64, error) {
 
 // resolveTaskIDSuperpodTotal lists every ReplicaSet labeled with the given
 // taskid and returns the aggregate replica count of matching workloads that
-// request HAMi devices.
+// request HAMi devices. A template whose request cannot be read still asks for
+// devices, so its replicas count.
 func resolveTaskIDSuperpodTotal(replicaSetLister appslisters.ReplicaSetLister, namespace, taskID string) (int64, error) {
 	if replicaSetLister == nil || strings.TrimSpace(taskID) == "" {
 		return 0, nil
@@ -798,9 +854,8 @@ func resolveTaskIDSuperpodTotal(replicaSetLister appslisters.ReplicaSetLister, n
 		templatePod := &corev1.Pod{Spec: rs.Spec.Template.Spec}
 		podReq, err := singleSuperpodPodRequest(templatePod)
 		if err != nil {
-			return 0, fmt.Errorf("failed to parse ReplicaSet %q pod template request: %w", rs.Name, err)
-		}
-		if podReq <= 0 {
+			klog.ErrorS(err, "Cannot read the device request of a ReplicaSet template", "replicaSet", klog.KObj(rs))
+		} else if podReq <= 0 {
 			continue
 		}
 		total += int64(*rs.Spec.Replicas)
@@ -822,6 +877,11 @@ func (s *Scheduler) superpodOwnerReplicas(task *corev1.Pod) (int64, bool, error)
 	if request <= 0 {
 		return 0, false, nil
 	}
+	return s.ownerReplicas(task)
+}
+
+// ownerReplicas reads the replica count without looking at the pod's request.
+func (s *Scheduler) ownerReplicas(task *corev1.Pod) (int64, bool, error) {
 	owner := task.OwnerReferences[0]
 	klog.V(4).InfoS("Superpod total request: resolving from owner reference",
 		"ownerKind", owner.Kind, "ownerName", owner.Name)
@@ -885,6 +945,32 @@ func jobActivePods(job *batchv1.Job) int64 {
 	return max(active, 0)
 }
 
+func hasDevices(devices device.PodDevices) bool {
+	for _, containers := range devices {
+		for _, allocated := range containers {
+			if len(allocated) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func superpodAdmittedTotal(pod *corev1.Pod) (int64, bool) {
+	if pod == nil || pod.Annotations == nil {
+		return 0, false
+	}
+	raw, ok := pod.Annotations[util.SuperpodAdmittedTotalAnnotation]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 // resolveSuperpodTotalRequest derives the number of pods the whole task
 // requests, in priority order:
 //  1. Explicit hami.io/superpod-total-request label, expressed in device shares.
@@ -921,9 +1007,6 @@ func (s *Scheduler) resolveSuperpodTotalRequest(task *corev1.Pod, single int64) 
 				"taskid", taskid, "totalPods", total)
 			return total, nil
 		} else if resolveErr != nil {
-			if _, ok := errors.AsType[*device.ErrInvalidDeviceRequest](resolveErr); ok {
-				return 0, resolveErr
-			}
 			klog.V(4).ErrorS(resolveErr, "Superpod total request: failed to resolve task's ReplicaSets",
 				"taskid", taskid)
 		} else {
@@ -961,12 +1044,25 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 		return nil, fmt.Errorf("failed to calculate per-pod device requests: %w", err)
 	}
 	// Use the actual task so device usage reflects its policy, then apply the
-	// kube-scheduler hard filters before counting capacity.
-	_, overall, _, err := s.getNodesUsage(nil, currentTask)
+	// kube-scheduler hard filters before counting capacity. Devices held by a
+	// GPUReservation are taken, as Filter counts them. A simulation does not hold
+	// allocLock, so read the pods once.
+	podsInfo := s.podManager.ListPodsInfo()
+	entries, owners := s.expectReservationOwners(currentTask, resourceRequests, podsInfo)
+	_, overall, _, err := s.nodesUsageFrom(nil, currentTask, append(entries, podsInfo...), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to collect node usage: %w", err)
 	}
-	hostFitLimits, err := s.hostResourceFitLimits(currentTask, *overall)
+	// What is reserved for the other pods of the task is room for the task.
+	siblings := make(map[string]int64)
+	owners = slices.DeleteFunc(owners, func(owner *device.PodInfo) bool {
+		sibling := sameSuperpodTask(owner.Pod, currentTask)
+		if sibling {
+			siblings[owner.NodeID]++
+		}
+		return sibling
+	})
+	hostFitLimits, err := s.hostResourceFitLimits(currentTask, *overall, owners...)
 	if err != nil {
 		return nil, err
 	}
@@ -1003,7 +1099,7 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 			continue
 		}
 		fittingPods := s.countFittingPods(usage, currentTask, resourceRequests, hostFitLimits[nodeID])
-		capacities[spid] += fittingPods
+		capacities[spid] += min(fittingPods+siblings[nodeID], hostFitLimits[nodeID])
 	}
 	reservations, err := s.collectAnchoredTaskReservations(spids, *overall, currentTask)
 	if err != nil {
@@ -1020,6 +1116,42 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 		"capacities", capacities,
 		"reservations", reservations)
 	return capacities, nil
+}
+
+// superpodControllerTotal returns how many pods the task's controllers run
+// now. It returns zero when that is unknown: a pod has no controller, or its
+// controller cannot be resolved.
+func (s *Scheduler) superpodControllerTotal(key superpodTaskKey, pods map[string]*corev1.Pod) int64 {
+	total, err := resolveTaskIDSuperpodTotal(s.replicaSetLister, key.namespace, key.taskID)
+	if err != nil {
+		return 0
+	}
+	var owned int64
+	seen := make(map[string]struct{})
+	for _, pod := range pods {
+		if len(pod.OwnerReferences) == 0 {
+			return 0
+		}
+		owner := pod.OwnerReferences[0].Kind + "/" + pod.OwnerReferences[0].Name
+		if _, ok := seen[owner]; ok {
+			continue
+		}
+		seen[owner] = struct{}{}
+		// A request that cannot be read still asks for devices.
+		if request, err := singleSuperpodPodRequest(pod); err == nil && request <= 0 {
+			return 0
+		}
+		replicas, ok, err := s.ownerReplicas(pod)
+		if err != nil || !ok {
+			return 0
+		}
+		owned = saturatingAdd(owned, replicas)
+	}
+	return max(total, owned)
+}
+
+func sameSuperpodTask(a, b *corev1.Pod) bool {
+	return a.Namespace == b.Namespace && a.Labels[util.TaskIDLabel] == b.Labels[util.TaskIDLabel]
 }
 
 type superpodTaskKey struct {
@@ -1105,7 +1237,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		}
 	}
 
-	for _, usage := range overall {
+	for nodeID, usage := range overall {
 		if usage == nil {
 			continue
 		}
@@ -1129,6 +1261,13 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 				}
 				if key.taskID == "" || len(anchoredSuperpods[key]) == 0 {
 					continue
+				}
+				if _, allocated := s.podManager.GetPod(podInfo.Pod); !allocated {
+					// The owner of a reservation, it only joins its own superpods.
+					spid := s.currentNode(nodeID, usage.Node).Labels[util.SuperPodIDLabel]
+					if _, anchored := anchoredSuperpods[key][spid]; !anchored {
+						continue
+					}
 				}
 				hasAllocation := false
 				for _, containers := range podInfo.Devices {
@@ -1155,25 +1294,29 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 	}
 
 	for key, superpods := range anchoredSuperpods {
-		var representative *corev1.Pod
-		for _, pod := range taskPods[key] {
-			representative = pod
-			break
+		// Only a pod that holds devices proves an admission. A pod that skipped
+		// the webhook can carry the annotation without ever being scheduled here.
+		var recordedTotal int64
+		for podKey := range accountedPodsByTask[key] {
+			if _, allocated := s.podManager.GetPod(taskPods[key][podKey]); !allocated {
+				continue
+			}
+			if total, ok := superpodAdmittedTotal(taskPods[key][podKey]); ok {
+				recordedTotal = max(recordedTotal, total)
+			}
 		}
-		singleRequest, err := singleSuperpodPodRequest(representative)
-		if err != nil {
-			return nil, fmt.Errorf("failed to calculate request for anchored task %q in namespace %q: %w", key.taskID, key.namespace, err)
+		// Without a recorded total the task never passed superpod admission, so
+		// remaining stays at or below zero and it reserves nothing.
+		if desired := s.superpodControllerTotal(key, taskPods[key]); desired > 0 {
+			// A finished Job pod or a scale down no longer needs its share.
+			recordedTotal = min(recordedTotal, desired)
 		}
-		totalPods, err := s.resolveSuperpodTotalRequest(representative, singleRequest)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve total request for anchored task %q in namespace %q: %w", key.taskID, key.namespace, err)
-		}
-		remaining := totalPods - int64(len(accountedPodsByTask[key]))
+		remaining := recordedTotal - int64(len(accountedPodsByTask[key]))
 		if remaining <= 0 {
 			continue
 		}
 		for spid := range superpods {
-			reservations[spid] += remaining
+			reservations[spid] = saturatingAdd(reservations[spid], remaining)
 		}
 	}
 	return reservations, nil

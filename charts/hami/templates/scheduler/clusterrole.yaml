@@ -16,6 +16,9 @@ rules:
     resources: ["nodes"]
     verbs: ["get", "list", "patch", "watch"]
   - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "get", "list"]
   - apiGroups: [""]
@@ -39,6 +42,14 @@ rules:
   - apiGroups: ["authorization.k8s.io"]
     resources: ["subjectaccessreviews"]
     verbs: ["create"]
+  {{- if .Values.scheduler.gpuReservations.enabled }}
+  - apiGroups: ["hami.io"]
+    resources: ["gpureservations"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["hami.io"]
+    resources: ["gpureservations/status"]
+    verbs: ["patch"]
+  {{- end }}
 ---
 {{- if .Values.mockDevicePlugin.enabled }}
 apiVersion: rbac.authorization.k8s.io/v1

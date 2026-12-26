@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -141,6 +142,12 @@ var (
 		"Container device memory buffer size in bytes",
 		[]string{"namespace", "pod", "container", "vdevice_index", "device_uuid"}, nil,
 	)
+
+	ctrDeviceMemoryLimitRefusalsDesc = prometheus.NewDesc(
+		"hami_vgpu_memory_limit_refusals_total",
+		"Container device memory allocations refused by the vGPU memory limit",
+		[]string{"namespace", "pod", "container", "vdevice_index", "device_uuid"}, nil,
+	)
 )
 
 // Legacy metric descriptors (populated only when --legacy-metrics is enabled).
@@ -226,6 +233,7 @@ func (cc ClusterManagerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- ctrDeviceMemoryContextDesc
 	ch <- ctrDeviceMemoryModuleDesc
 	ch <- ctrDeviceMemoryBufferDesc
+	ch <- ctrDeviceMemoryLimitRefusalsDesc
 
 	if cc.ClusterManager.LegacyMetrics {
 		ch <- legacyHostGPUdesc
@@ -509,13 +517,26 @@ var (
 	inventoryUnavailableLogged atomic.Bool
 )
 
+// assignedPods returns the pods the scheduler placed on node. It labels them
+// with the node name, except when the name is too long for a label value, and
+// then names the node in the annotation only.
+func assignedPods(lister listerscorev1.PodLister, node string) ([]*corev1.Pod, error) {
+	pods, err := lister.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(pods, func(pod *corev1.Pod) bool {
+		return pod.Labels[util.AssignedNodeAnnotations] != node && pod.Annotations[util.AssignedNodeAnnotations] != node
+	}), nil
+}
+
 func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheus.Metric) error {
 	nodeName := os.Getenv(util.NodeNameEnvName)
 	if nodeName == "" {
 		return fmt.Errorf("node name environment variable %s is not set", util.NodeNameEnvName)
 	}
 
-	pods, err := cc.ClusterManager.PodLister.List(labels.SelectorFromSet(labels.Set{util.AssignedNodeAnnotations: nodeName}))
+	pods, err := assignedPods(cc.ClusterManager.PodLister, nodeName)
 	if err != nil {
 		klog.Errorf("Failed to list pods for node %s: %v", nodeName, err)
 		return fmt.Errorf("failed to list pods: %w", err)
@@ -604,6 +625,12 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 	return nil
 }
 
+// limitRefusalReader is implemented by usage that records allocations refused
+// by the memory limit (HAMi-core 1.3 and later).
+type limitRefusalReader interface {
+	DeviceMemoryLimitRefusals(idx int) (uint64, bool)
+}
+
 func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, pod *corev1.Pod, ctr corev1.Container, c *nvidia.ContainerUsage, nowSec int64) error {
 	// Validate inputs
 	if c == nil || c.Info == nil {
@@ -668,6 +695,14 @@ func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.M
 			klog.Errorf("Failed to send Device Memory buffer size metric: %v", err)
 			return err
 		}
+		if r, ok := c.Info.(limitRefusalReader); ok {
+			if refusals, recorded := r.DeviceMemoryLimitRefusals(i); recorded {
+				if err := sendMetric(ch, ctrDeviceMemoryLimitRefusalsDesc, prometheus.CounterValue, float64(refusals), labels...); err != nil {
+					klog.Errorf("Failed to send Device Memory limit refusals metric: %v", err)
+					return err
+				}
+			}
+		}
 
 		if lastKernelTime > 0 {
 			lastSec := max(nowSec-lastKernelTime, 0)
@@ -689,7 +724,7 @@ func (cc ClusterManagerCollector) collectPodAndContainerMigInfo(ch chan<- promet
 		return fmt.Errorf("node name environment variable %s is not set", util.NodeNameEnvName)
 	}
 
-	pods, err := cc.ClusterManager.PodLister.List(labels.SelectorFromSet(labels.Set{util.AssignedNodeAnnotations: nodeName}))
+	pods, err := assignedPods(cc.ClusterManager.PodLister, nodeName)
 	if err != nil {
 		klog.Errorf("Failed to list pods for node %s: %v", nodeName, err)
 		return fmt.Errorf("failed to list pods: %w", err)

@@ -68,6 +68,7 @@ Values are listed in the same order as in [values.yaml](values.yaml).
 | scheduler.priorityClassName | string | `"system-node-critical"` | Priority class for scheduler Pods. Set to an empty string on clusters that restrict system priority classes. |
 | scheduler.livenessProbe | bool | `false` | Add liveness probes to the scheduler containers. |
 | scheduler.leaderElect | bool | `true` | Enable leader election for the scheduler extender and kube-scheduler. Required for `replicas` above 1; it also adds a readiness probe, spreads replicas across nodes when possible, and allows the PodDisruptionBudget. Only the leader receives Service traffic. |
+| scheduler.gpuReservations.enabled | bool | `false` | Install the `GPUReservation` CRD and let the scheduler hold the GPU shares it names back for one Pod. Whoever may create these objects can block GPUs, so grant that only to trusted controllers such as gpu-descheduler. |
 | scheduler.replicas | int | `1` | Number of scheduler replicas. Used only when `leaderElect` is true; otherwise one replica runs. |
 | scheduler.podDisruptionBudget.minAvailable | int | `1` | Minimum available scheduler Pods for the PodDisruptionBudget, which is created only when `leaderElect` is true and `replicas` is above 1. Setting `podDisruptionBudget.maxUnavailable` uses that instead. |
 | scheduler.kubeScheduler.enabled | bool | `true` | Run a kube-scheduler container in the scheduler Pod, configured with `schedulerName` and the HAMi extender. When false, provide a scheduler named `schedulerName` that calls the extender yourself; the extender listens on loopback, so also change `--extender-bind` through `scheduler.extender.extraArgs`. |
@@ -190,7 +191,7 @@ Values are listed in the same order as in [values.yaml](values.yaml).
 | mockDevicePlugin.enabled | bool | `false` | Deploy the mock device plugin as a DaemonSet on all eligible nodes without node selectors. |
 | mockDevicePlugin.image.registry | string | `"docker.io"` | Image registry, overridden by `global.imageRegistry`. |
 | mockDevicePlugin.image.repository | string | `"projecthami/mock-device-plugin"` | Image repository for the mock-device-plugin. |
-| mockDevicePlugin.image.tag | string | `"1.0.1@sha256:61d08a5641251ed776e4701c0dcf05c2c2bed5a58b39b8a11ec85ca5e57e674a"` | Image tag (required), pinned by digest; does not inherit `global.imageTag`. |
+| mockDevicePlugin.image.tag | string | `"1.0.2@sha256:62061d1e4e3851ff850876368a1505ad23eeca3ed0ca5638e286ab3debf03024"` | Image tag (required), pinned by digest; does not inherit `global.imageTag`. |
 | mockDevicePlugin.image.pullPolicy | string | `"IfNotPresent"` | Image pull policy: `Always`, `IfNotPresent`, or `Never`. |
 | devices.metax.resourceCountName | string | `"metax-tech.com/gpu"` | Resource name for non-negative integer whole-GPU counts. Must match the vendor device plugin; `0` requests no device. |
 | devices.metax.resourceVCountName | string | `"metax-tech.com/sgpu"` | Resource name for non-negative integer sGPU counts in container limits. Required for sGPU memory or core requests; `0` requests no device. See [MetaX workload examples](https://project-hami.io/docs/next/userguide/metax-device/metax-sgpu/enable-metax-gpu-sharing#running-metax-jobs). |
