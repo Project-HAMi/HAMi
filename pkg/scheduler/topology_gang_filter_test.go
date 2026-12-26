@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1090,4 +1091,99 @@ func TestGangFilterInitBeforeSidecarFits(t *testing.T) {
 		p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
 	})
 	assert.NotEmpty(t, c.filter(first), "the later sidecar does not overlap the first init container")
+}
+
+// Members that share a card need no free card, only room on a used one.
+func TestGangHoldLeavesRoomForFractionalMembers(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		gpus          int
+		member, plain int64
+		deleteWaiter  bool
+		fits          bool
+	}{
+		{name: "one card with room for both", gpus: 1, member: 30, plain: 10, fits: true},
+		{name: "one card without room for both", gpus: 1, member: 50, plain: 10},
+		{name: "a second card takes the member", gpus: 2, member: 30, plain: 10, fits: true},
+		{name: "the deleted member is still counted", gpus: 1, member: 50, plain: 10, deleteWaiter: true},
+		{name: "the replacement still has room", gpus: 1, member: 30, plain: 10, deleteWaiter: true, fits: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:1], tt.gpus)
+			a := c.gang("a", 2, 1, tt.member)
+			c.place(a[0])
+			if tt.deleteWaiter {
+				c.remove(a[1].Name)
+				a[1] = nil
+			}
+			assert.Equal(t, tt.fits, c.filter(c.pod("plain", "", 0, 0, tt.plain)) != "")
+			if a[1] != nil {
+				c.place(a[1])
+			}
+		})
+	}
+}
+
+// A sidecar keeps its card while a later init container runs.
+func TestTopologyPodDeviceDemandByPhase(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:1], 1)
+	always := corev1.ContainerRestartPolicyAlways
+	container := func(gpus int64, restart *corev1.ContainerRestartPolicy) corev1.Container {
+		return corev1.Container{RestartPolicy: restart, Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu": *resource.NewQuantity(gpus, resource.DecimalSI),
+		}}}
+	}
+	sidecar, init := container(1, &always), container(2, nil)
+	for name, tt := range map[string]struct {
+		inits []corev1.Container
+		want  int
+	}{
+		"app":              {want: 1},
+		"init":             {inits: []corev1.Container{init}, want: 2},
+		"sidecar":          {inits: []corev1.Container{sidecar}, want: 2},
+		"sidecar and init": {inits: []corev1.Container{sidecar, init}, want: 3},
+		"init and sidecar": {inits: []corev1.Container{init, sidecar}, want: 2},
+	} {
+		pod := c.pod(strings.ReplaceAll(name, " ", "-"), "", 0, 0, 100, func(p *corev1.Pod) { p.Spec.InitContainers = tt.inits })
+		assert.Equal(t, tt.want, topologyPodDeviceNums(pod), name)
+	}
+}
+
+// The gang waits for an NVIDIA card. A Pod for another vendor does not take one.
+func TestTopologyGangHoldIgnoresOtherDeviceTypes(t *testing.T) {
+	newGangCluster(t, cceTopologyNodes()[:1], 1)
+	usage := map[string]*NodeUsage{"node0": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+		{Device: &device.DeviceUsage{ID: "gpu-0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Used: 1, Count: 1}},
+		{Device: &device.DeviceUsage{ID: "other-0", Type: "OTHER", DeviceVendor: "OTHER", Health: true, Count: 1}},
+	}}}}
+	claims := []topologyForeignClaim{{gangKey: "a", nodes: []string{"node0"}, remaining: 1}}
+	live := map[string]topologyGangHoldDemand{"a": {known: true, byType: map[string]int{nvidia.NvidiaGPUDevice: 1}}}
+	assert.True(t, (&Scheduler{}).topologyGangHoldAllows(nil, usage, claims, live, &corev1.Pod{}, "node0"))
+}
+
+// The victims give back the quota that the whole gang needs, also on the node
+// of the sibling.
+func TestGangPreemptReclaimsVictimQuota(t *testing.T) {
+	for _, tt := range []struct {
+		quota int64
+		fits  bool
+	}{{quota: 200, fits: true}, {quota: 199}} {
+		t.Run(fmt.Sprint(tt.quota), func(t *testing.T) {
+			c := newGangCluster(t, rackNodes(2), 1)
+			c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+			c.s.pdbSynced = func() bool { return true }
+			priority := func(value int32) func(*corev1.Pod) { return func(p *corev1.Pod) { p.Spec.Priority = &value } }
+			first := c.pod("a-0", "a", 2, 1, 100, priority(100))
+			c.pod("a-1", "a", 2, 1, 100, priority(100))
+			c.place(c.pod("low-0", "", 0, 0, 100, priority(0)), "node0")
+			c.place(c.pod("low-1", "", 0, 0, 100, priority(0)), "node1")
+			c.s.quotaManager.AddQuota(&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"}, Spec: corev1.ResourceQuotaSpec{
+				Hard: corev1.ResourceList{"limits.hami.io/gpucores": *resource.NewQuantity(tt.quota, resource.DecimalSI)},
+			}})
+			res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{"node0": {}, "node1": {}}})
+			require.NoError(t, err)
+			assert.Equal(t, tt.fits, len(res.NodeNameToMetaVictims) > 0)
+			assert.False(t, c.s.quotaManager.FitQuotaForPod(first, 0, 100, nvidia.NvidiaGPUDevice), "live quota must stay charged")
+		})
+	}
 }

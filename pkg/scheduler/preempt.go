@@ -567,10 +567,14 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 		klog.ErrorS(err, "Failed to build node usage for preemption", "pod", klog.KObj(pod), "node", nodeName)
 		return nil, false
 	}
-	prevIgnore := s.gangIgnoreUIDs
-	s.gangIgnoreUIDs = s.gangPreemptIgnoreUIDs(pod, gone, nodeName)
-	defer func() { s.gangIgnoreUIDs = prevIgnore }()
-	scores, err := s.calcScoreWithOptions(usage, resourceReqs, pod, failedNodes, false, true)
+	// The gang checks must ignore the victims the same way device usage does.
+	view := s.topologySnapshot()
+	if view != nil {
+		trial := *view
+		trial.ignore = s.gangPreemptIgnoreUIDs(pod, gone, nodeName)
+		view = &trial
+	}
+	scores, err := s.calcScoreFilteredView(usage, resourceReqs, pod, failedNodes, false, true, false, view)
 	if err != nil {
 		klog.ErrorS(err, "Failed to score node for preemption", "pod", klog.KObj(pod), "node", nodeName)
 		return nil, false

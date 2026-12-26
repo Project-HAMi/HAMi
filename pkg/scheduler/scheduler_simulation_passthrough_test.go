@@ -17,12 +17,15 @@ limitations under the License.
 package scheduler
 
 import (
+	"sync"
 	"testing"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	policylisters "k8s.io/client-go/listers/policy/v1"
+	"k8s.io/client-go/tools/cache"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -150,4 +153,31 @@ func Test_Filter_SimulationSkipsTopologyOnlyForUnlabeledNodes(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Assert(t, mixed.Nodes != nil && len(mixed.Nodes.Items) == 1, "mixed simulation must keep the unlabeled template")
 	assert.Equal(t, mixed.Nodes.Items[0].Name, "template-node")
+}
+
+// The autoscaler simulation does not take allocLock, so it must not share the
+// victims of a concurrent Preempt.
+func Test_Filter_SimulationDuringPreempt(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	priority := int32(100)
+	high := func(p *corev1.Pod) { p.Spec.Priority = &priority }
+	first := c.pod("a-0", "a", 2, 1, 100, high)
+	c.pod("a-1", "a", 2, 1, 100, high)
+	c.place(c.pod("low-0", "", 0, 0, 100), "node0")
+	c.place(c.pod("low-1", "", 0, 0, 100), "node1")
+	nodes := &corev1.NodeList{Items: []corev1.Node{simulationGPUNode(cceTopologyNodes()[0]), simulationGPUNode(cceTopologyNodes()[1])}}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 20 {
+			_, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{"node0": {}, "node1": {}}})
+			assert.Check(t, err)
+		}
+	})
+	for range 20 {
+		_, err := c.s.Filter(extenderv1.ExtenderArgs{Pod: first, Nodes: nodes})
+		assert.NilError(t, err)
+	}
+	wg.Wait()
 }

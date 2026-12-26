@@ -121,10 +121,6 @@ type Scheduler struct {
 	// topologyClaimsRestored is false until this replica rebuilt the claims of
 	// half placed gangs after it started or became leader.
 	topologyClaimsRestored atomic.Bool
-	// gangIgnoreUIDs are the victims a Preempt call is simulating away. Gang
-	// feasibility must ignore them the same way device usage already does.
-	// Guarded by allocLock.
-	gangIgnoreUIDs map[k8stypes.UID]struct{}
 	// Preempt reads PodDisruptionBudgets, and looks up pods by UID.
 	pdbLister  policylisters.PodDisruptionBudgetLister
 	pdbSynced  cache.InformerSynced

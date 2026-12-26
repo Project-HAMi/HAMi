@@ -19,6 +19,7 @@ package scheduler
 import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -32,6 +33,9 @@ type topologyView struct {
 	tree        *topology.Tree
 	tiers       []topology.Tier
 	domainNodes map[string][]string
+	// ignore holds the victims a Preempt call simulates away. It is set only on
+	// the private copy of that call, so concurrent simulations never see it.
+	ignore map[k8stypes.UID]struct{}
 }
 
 // rebuildTopology replaces the cached hierarchy with one built from nodes. It
