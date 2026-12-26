@@ -45,6 +45,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
+	"github.com/Project-HAMi/HAMi/pkg/device/metax"
 	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
@@ -819,6 +820,111 @@ func TestFitResourceQuotaAMDCoresAreNotComparedAsPercent(t *testing.T) {
 		{
 			name: "no memory request in a namespace already over its memory quota",
 			pod:  amdPod("amd-mem-over", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := fitResourceQuota(tc.pod); (err == nil) != tc.fit {
+				t.Errorf("fitResourceQuota() error = %v, want fit %v", err, tc.fit)
+			}
+		})
+	}
+}
+
+// Metax sGPU online pods are charged 0 cores in Fit and AddResourceUsage, so
+// admission must not deny them against the vcore quota while still enforcing
+// memory quota and offline/normal core quotas.
+func TestFitResourceQuotaMetaxOnlineDoesNotChargeCores(t *testing.T) {
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{
+		MetaxConfig: metax.MetaxConfig{
+			ResourceCountName:   "metax-tech.com/gpu",
+			ResourceVCountName:  "metax-tech.com/sgpu",
+			ResourceVCoreName:   "metax-tech.com/vcore",
+			ResourceVMemoryName: "metax-tech.com/vmemory",
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	qm := device.NewQuotaManager()
+	addQuota(t, qm, "metax-cores-tight", "metax-tech.com/vcore", "50")
+	addQuota(t, qm, "metax-cores-zero", "metax-tech.com/vcore", "0")
+	addQuota(t, qm, "metax-mem", "metax-tech.com/vmemory", "8")
+	qm.Quotas["metax-mem-over"] = &device.DeviceQuota{
+		"metax-tech.com/vmemory": &device.Quota{Used: 9 * metax.MemoryFactor, Limit: 8 * metax.MemoryFactor, LimitSet: true},
+	}
+
+	metaxPod := func(ns, appClass string, limits corev1.ResourceList) *corev1.Pod {
+		var annos map[string]string
+		if appClass != "" {
+			annos = map[string]string{metax.MetaxSGPUAppClass: appClass}
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "metax-pod", Namespace: ns, Annotations: annos},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:      "container1",
+					Resources: corev1.ResourceRequirements{Limits: limits},
+				}},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name string
+		pod  *corev1.Pod
+		fit  bool
+	}{
+		{
+			name: "online pod with default vcore fits tight core quota",
+			pod:  metaxPod("metax-cores-tight", metax.Online, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "online pod with explicit vcore fits tight core quota",
+			pod: metaxPod("metax-cores-tight", metax.Online, corev1.ResourceList{
+				"metax-tech.com/sgpu":  resource.MustParse("1"),
+				"metax-tech.com/vcore": resource.MustParse("80"),
+			}),
+			fit: true,
+		},
+		{
+			name: "online pod fits zero core quota",
+			pod:  metaxPod("metax-cores-zero", metax.Online, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "offline pod is still checked against core quota",
+			pod:  metaxPod("metax-cores-tight", metax.Offline, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "normal pod is still checked against core quota",
+			pod:  metaxPod("metax-cores-tight", "", corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "online pod within memory quota",
+			pod: metaxPod("metax-mem", metax.Online, corev1.ResourceList{
+				"metax-tech.com/sgpu":    resource.MustParse("1"),
+				"metax-tech.com/vmemory": resource.MustParse("4"),
+			}),
+			fit: true,
+		},
+		{
+			name: "online pod over memory quota is still denied",
+			pod: metaxPod("metax-mem", metax.Online, corev1.ResourceList{
+				"metax-tech.com/sgpu":    resource.MustParse("1"),
+				"metax-tech.com/vmemory": resource.MustParse("16"),
+			}),
+			fit: false,
+		},
+		{
+			name: "online pod with no memory request in namespace already over memory quota is denied",
+			pod:  metaxPod("metax-mem-over", metax.Online, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
 			fit:  false,
 		},
 	}
