@@ -353,7 +353,12 @@ func (s *Scheduler) topologyHardGangNeedsLease(pod *corev1.Pod) (group string, s
 // topologyPlanFor resolves the placement rules that apply to task, or nil when
 // the feature is off, the pod did not opt in, or the pod is part of no group.
 func (s *Scheduler) topologyPlanFor(task *corev1.Pod) *topologyPlan {
-	view := s.topologySnapshot()
+	return s.topologyPlanForView(task, s.topologySnapshot())
+}
+
+// topologyPlanForView is topologyPlanFor against an explicit hierarchy. Simulation
+// uses a view that also contains labeled request nodes the live snapshot may miss.
+func (s *Scheduler) topologyPlanForView(task *corev1.Pod, view *topologyView) *topologyPlan {
 	if view == nil {
 		return nil
 	}

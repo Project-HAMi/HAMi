@@ -579,6 +579,10 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 }
 
 func (s *Scheduler) calcScoreFiltered(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool, skipHardTopology bool) (*policy.NodeScoreList, error) {
+	return s.calcScoreFilteredView(nodes, resourceReqs, task, failedNodes, recordEvents, detailedFailureReason, skipHardTopology, nil)
+}
+
+func (s *Scheduler) calcScoreFilteredView(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool, skipHardTopology bool, view *topologyView) (*policy.NodeScoreList, error) {
 	deviceScoringWeights, err := util.GetDeviceScoringWeightsByPod(task)
 	if err != nil {
 		return nil, err
@@ -600,7 +604,10 @@ func (s *Scheduler) calcScoreFiltered(nodes *map[string]*NodeUsage, resourceReqs
 	if !skipHardTopology {
 		// Soft/hard topology rules for this pod. The plan is nil, and both calls
 		// then do nothing, unless the pod opted in and belongs to a group.
-		topoPlan = s.topologyPlanFor(task)
+		if view == nil {
+			view = s.topologySnapshot()
+		}
+		topoPlan = s.topologyPlanForView(task, view)
 		s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
 		// claimLease is separate from recordEvents inside the gang filter. Live
 		// Filter is currently the only caller with recordEvents=true; simulation
@@ -610,7 +617,7 @@ func (s *Scheduler) calcScoreFiltered(nodes *map[string]*NodeUsage, resourceReqs
 			// candidate nodes out of FailedNodes.
 			return nil, err
 		}
-		s.applyTopologyGangHold(task, nodes, failedNodes, recordEvents)
+		s.applyTopologyGangHoldView(task, nodes, failedNodes, recordEvents, view)
 	}
 
 	wg := sync.WaitGroup{}

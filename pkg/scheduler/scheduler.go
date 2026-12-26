@@ -2648,15 +2648,35 @@ func (s *Scheduler) filterSimulation(args extenderv1.ExtenderArgs, resourceReqs 
 		"pod", klog.KObj(args.Pod),
 		"candidateNodes", len(*nodeUsage),
 		"failedNodes", len(failedNodes))
-	// Cluster autoscaler templates often lack topology labels. Hard topology
-	// would reject every simulated node and block scale-up, so simulation only
-	// checks device fit.
-	nodeScores, err := s.calcScoreFiltered(nodeUsage, resourceReqs, args.Pod, failedNodes, false, true, true)
-	if err != nil {
-		if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
-			return &extenderv1.ExtenderFilterResult{Error: waiting.Error()}, nil
+	// Cluster autoscaler templates often lack topology labels. Skip hard
+	// topology only for those nodes; labeled nodes still have to match the rack.
+	unlabeled := s.takeUnlabeledSimulationNodes(nodeUsage)
+	nodeScores := &policy.NodeScoreList{}
+	if len(*nodeUsage) > 0 {
+		labeledScores, err := s.calcScoreFilteredView(nodeUsage, resourceReqs, args.Pod, failedNodes, false, true, false, s.simulationTopologyView(args.Nodes))
+		if err != nil {
+			if waiting, ok := errors.AsType[*topologyGangWaitingError](err); ok {
+				if len(unlabeled) == 0 {
+					return &extenderv1.ExtenderFilterResult{Error: waiting.Error()}, nil
+				}
+			} else {
+				return nil, fmt.Errorf("calcScore failed %v for pod %v", err, args.Pod.Name)
+			}
+		} else if labeledScores != nil {
+			nodeScores = labeledScores
 		}
-		return nil, fmt.Errorf("calcScore failed %v for pod %v", err, args.Pod.Name)
+	}
+	if len(unlabeled) > 0 {
+		unlabeledScores, err := s.calcScoreFiltered(&unlabeled, resourceReqs, args.Pod, failedNodes, false, true, true)
+		if err != nil {
+			return nil, fmt.Errorf("calcScore failed %v for pod %v", err, args.Pod.Name)
+		}
+		if unlabeledScores != nil {
+			nodeScores.NodeList = append(nodeScores.NodeList, unlabeledScores.NodeList...)
+			if nodeScores.Policy == "" {
+				nodeScores.Policy = unlabeledScores.Policy
+			}
+		}
 	}
 	if len(nodeScores.NodeList) == 0 {
 		klog.V(3).InfoS("Simulation filter found no fit nodes",

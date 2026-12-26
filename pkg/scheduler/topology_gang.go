@@ -951,6 +951,10 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 // applyTopologyGangHold keeps ordinary Pods from taking the last device slots a
 // hard gang still needs. Surplus capacity in the claimed domain stays usable.
 func (s *Scheduler) applyTopologyGangHold(task *corev1.Pod, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool) {
+	s.applyTopologyGangHoldView(task, nodes, failedNodes, recordEvents, s.topologySnapshot())
+}
+
+func (s *Scheduler) applyTopologyGangHoldView(task *corev1.Pod, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool, view *topologyView) {
 	if s == nil || nodes == nil || len(*nodes) == 0 || s.topologyDomainLease == nil || task == nil {
 		return
 	}
@@ -958,7 +962,6 @@ func (s *Scheduler) applyTopologyGangHold(task *corev1.Pod, nodes *map[string]*N
 	if need <= 0 {
 		return
 	}
-	view := s.topologySnapshot()
 	if view == nil || view.tree == nil {
 		return
 	}
