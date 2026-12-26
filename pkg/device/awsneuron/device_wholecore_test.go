@@ -335,12 +335,13 @@ func Test_PatchAnnotations_EmitsAllInferentia1CoreIndexes(t *testing.T) {
 
 func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 	tests := []struct {
-		name         string
-		annotations  map[string]string
-		wantFit      bool
-		wantUUIDs    []string
-		wantExcluded string
-		wantReasons  []string
+		name          string
+		annotations   map[string]string
+		wantFit       bool
+		wantUUIDs     []string
+		wantExcluded  string
+		wantReasons   []string
+		notWantReason string
 	}{
 		{
 			name: "respects UUID inclusion",
@@ -363,8 +364,9 @@ func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 			annotations: map[string]string{
 				AWSNeuronUseUUID: "node1-AWSNeuron-0",
 			},
-			wantFit:     false,
-			wantReasons: []string{common.CardUUIDMismatch, common.NumaNotFit},
+			wantFit:       false,
+			wantReasons:   []string{common.CardUUIDMismatch},
+			notWantReason: common.NumaNotFit,
 		},
 		{
 			name: "fails when included devices are non-contiguous",
@@ -424,6 +426,9 @@ func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 				for _, r := range tt.wantReasons {
 					assert.Assert(t, strings.Contains(reason, r), "expected %s in reason: %s", r, reason)
 				}
+				if tt.notWantReason != "" {
+					assert.Assert(t, !strings.Contains(reason, tt.notWantReason), "unexpected %s in reason: %s", tt.notWantReason, reason)
+				}
 			}
 		})
 	}
@@ -432,6 +437,7 @@ func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 type deviceUsageState struct {
 	used      int64
 	usedcores int64
+	unhealthy bool
 }
 
 func Test_Fit_MultiDevice(t *testing.T) {
@@ -530,6 +536,24 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			notWantReason: common.NumaNotFit,
 		},
 		{
+			name:          "reports unhealthy devices when too few are left",
+			devices:       []deviceUsageState{{}, {unhealthy: true}},
+			resourceName:  "aws.amazon.com/neuron",
+			quantity:      "2",
+			wantFit:       false,
+			wantReason:    common.CardNotHealth,
+			notWantReason: common.NumaNotFit,
+		},
+		{
+			name:         "reports NumaNotFit when enough devices are free but not adjacent",
+			devices:      []deviceUsageState{{}, {used: 1, usedcores: 8}, {}, {used: 1, usedcores: 8}},
+			resourceName: "aws.amazon.com/neuron",
+			quantity:     "2",
+			annotations:  map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
+			wantFit:      false,
+			wantReason:   common.NumaNotFit,
+		},
+		{
 			name: "multi-device whole device request rejects partially occupied device",
 			devices: []deviceUsageState{
 				{used: 0, usedcores: 0},
@@ -558,7 +582,7 @@ func Test_Fit_MultiDevice(t *testing.T) {
 					Used:       tt.devices[i].used,
 					Usedcores:  tt.devices[i].usedcores,
 					Type:       r.Type,
-					Health:     true,
+					Health:     !tt.devices[i].unhealthy,
 					CustomInfo: maps.Clone(r.CustomInfo),
 				}
 			}

@@ -554,27 +554,24 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 		k.Nums = deviceCount
 	}
 	if k.Nums > 1 {
-		uuidMismatches := 0
-		mutexConflicts := 0
-		usable := 0
+		excluded := 0
 		candidates := make([]*device.DeviceUsage, len(devices))
 		for i, candidate := range devices {
 			copy := candidate.DeepCopy()
-			excluded := false
-			if !device.CheckUUID(pod.GetAnnotations(), copy.ID, AWSNeuronUseUUID, AWSNeuronNoUseUUID, neuron.CommonWord()) {
-				uuidMismatches++
-				copy.Health = false
-				excluded = true
-				klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", copy.ID)
+			why := ""
+			switch {
+			case !copy.Health:
+				why = common.CardNotHealth
+			case !device.CheckUUID(pod.GetAnnotations(), copy.ID, AWSNeuronUseUUID, AWSNeuronNoUseUUID, neuron.CommonWord()):
+				why = common.CardUUIDMismatch
+			case isMutex && copy.Used > 0:
+				why = common.ExclusiveDeviceAllocateConflict
 			}
-			if !excluded && copy.Health && isMutex && copy.Used > 0 {
-				mutexConflicts++
+			if why != "" {
+				excluded++
+				reason[why]++
 				copy.Health = false
-				excluded = true
-				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", copy.ID)
-			}
-			if !excluded && copy.Health && copy.Used == 0 {
-				usable++
+				klog.V(5).InfoS(why, "pod", klog.KObj(pod), "device", copy.ID)
 			}
 			candidates[i] = copy
 		}
@@ -583,13 +580,7 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 			alloc, masks = graphSelect(candidates, int(k.Nums)+1, remainingCores)
 		}
 		if len(alloc) == 0 {
-			if mutexConflicts > 0 {
-				reason[common.ExclusiveDeviceAllocateConflict] += mutexConflicts
-			}
-			if uuidMismatches > 0 {
-				reason[common.CardUUIDMismatch] += uuidMismatches
-			}
-			if mutexConflicts == 0 || usable >= int(k.Nums) {
+			if excluded == 0 || len(devices)-excluded >= int(k.Nums) {
 				reason[common.NumaNotFit]++
 				klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", k.Nums, "numa")
 			}
