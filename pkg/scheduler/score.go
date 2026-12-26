@@ -656,7 +656,9 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 			default:
 				if superpodCtx != nil {
 					currentNode := s.currentNode(nodeID, node.Node)
+					previousScore := result.score.Score
 					result.score.Score = applySuperpodRackBoost(superpodCtx, currentNode, nodeID, result.score.Score, userNodePolicy)
+					result.score.Breakdown.RackBoost += (result.score.Score - previousScore)
 				}
 				fitNodesMutex.Lock()
 				res.NodeList = append(res.NodeList, result.score)
