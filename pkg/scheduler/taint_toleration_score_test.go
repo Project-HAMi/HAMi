@@ -23,6 +23,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 )
 
@@ -224,4 +226,56 @@ func TestTaintTolerationUsesInformerTaints(t *testing.T) {
 		assert.Equal(t, picked, busyNode)
 		assertScoreNear(t, scores[busyNode], busyNodeGPUScore)
 	})
+}
+
+// --- score breakdown (#3575) -------------------------------------------------
+
+// TestScoreBreakdownSumsToScore checks that the terms kept in
+// NodeScore.Breakdown add up to the node score under both node policies, and
+// that the affinity and taint terms carry the sign applied to the score.
+func TestScoreBreakdownSumsToScore(t *testing.T) {
+	tests := []struct {
+		name         string
+		annotations  map[string]string
+		wantAffinity float32
+		wantTaint    float32
+	}{
+		{name: "binpack", annotations: nil, wantAffinity: 100, wantTaint: -50},
+		{name: "spread", annotations: spreadAnnotation(), wantAffinity: -100, wantTaint: 50},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			withTaintWeight(t, 50)
+			withAffinityWeight(t, 100)
+			// idleNode carries rack=r1 (preferred) and the training taint.
+			nodes := taintNode(newNodeAffinityTestNodes(), idleNode, trainingTaint())
+			requests := device.PodDeviceRequests{{
+				"hami.io/vgpu-devices-to-allocate": {
+					Nums: 1, Type: nvidia.NvidiaGPUDevice, Memreq: 10000, Coresreq: 10,
+				},
+			}}
+			pod := newNodeAffinityTestPod(100, tc.annotations)
+
+			// calcScore is the path the live Filter takes.
+			scores, err := (&Scheduler{}).calcScore(nodes, requests, pod, map[string]string{})
+			assert.NilError(t, err)
+			assert.Equal(t, len(scores.NodeList), 2)
+
+			for _, ns := range scores.NodeList {
+				assertScoreNear(t, ns.Breakdown.Sum(), ns.Score)
+				switch ns.NodeID {
+				case idleNode:
+					assertScoreNear(t, ns.Breakdown.Usage, 0)
+					assertScoreNear(t, ns.Breakdown.NodeAffinity, tc.wantAffinity)
+					assertScoreNear(t, ns.Breakdown.TaintToleration, tc.wantTaint)
+				case busyNode:
+					assertScoreNear(t, ns.Breakdown.Usage, busyNodeGPUScore)
+					assertScoreNear(t, ns.Breakdown.NodeAffinity, 0)
+					assertScoreNear(t, ns.Breakdown.TaintToleration, 0)
+				default:
+					t.Fatalf("unexpected node %s", ns.NodeID)
+				}
+			}
+		})
+	}
 }
