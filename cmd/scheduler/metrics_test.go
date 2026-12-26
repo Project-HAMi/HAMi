@@ -92,6 +92,11 @@ type fakeMetricsProvider struct {
 	isSynced     bool
 	lastSyncTime int64
 	outcome      *versionmetrics.SchedulerOutcomeMetrics
+	reserved     map[string]map[string]int64
+}
+
+func (f *fakeMetricsProvider) HeldReservationMemory() map[string]map[string]int64 {
+	return f.reserved
 }
 
 func (f *fakeMetricsProvider) InspectAllNodesUsage() *map[string]*schedulerpkg.NodeUsage {
@@ -1607,5 +1612,34 @@ hami_vgpu_memory_allocated_bytes{device_uuid="teco-0",namespace="default",node="
 		"hami_vgpu_memory_allocated_bytes",
 	); err != nil {
 		t.Fatalf("unexpected collecting result:\n%s", err)
+	}
+}
+
+// TestReservedMemoryMetric checks that memory held by GPU reservations is
+// reported per device, next to the memory allocated from pods, so a device that
+// looks empty can still be told apart from one that is free.
+func TestReservedMemoryMetric(t *testing.T) {
+	provider := &fakeMetricsProvider{
+		nodeUsage: map[string]*schedulerpkg.NodeUsage{
+			"gpu-node": {
+				Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-node"}},
+				Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+					{Device: &device.DeviceUsage{ID: "GPU-1", Index: 0, Type: "NVIDIA", Totalmem: 8192}},
+					{Device: &device.DeviceUsage{ID: "GPU-2", Index: 1, Type: "NVIDIA", Totalmem: 8192}},
+				}},
+			},
+		},
+		quotaManager: device.NewQuotaManager(),
+		podManager:   device.NewPodManager(),
+		reserved:     map[string]map[string]int64{"gpu-node": {"GPU-1": 6000}},
+	}
+	collector := ClusterManagerCollector{ClusterManager: &ClusterManager{}, metricsProvider: provider}
+	if err := promtestutil.CollectAndCompare(collector, strings.NewReader(`
+# HELP hami_gpu_memory_reserved_bytes Device memory held by GPU reservations for a certain GPU
+# TYPE hami_gpu_memory_reserved_bytes gauge
+hami_gpu_memory_reserved_bytes{device_index="0",device_type="NVIDIA",device_uuid="GPU-1",node="gpu-node"} 6.291456e+09
+hami_gpu_memory_reserved_bytes{device_index="1",device_type="NVIDIA",device_uuid="GPU-2",node="gpu-node"} 0
+`), "hami_gpu_memory_reserved_bytes"); err != nil {
+		t.Fatal(err)
 	}
 }

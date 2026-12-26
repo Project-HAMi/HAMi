@@ -45,6 +45,9 @@ type ClusterManager struct {
 
 type schedulerMetricsProvider interface {
 	InspectAllNodesUsage() *map[string]*schedulerpkg.NodeUsage
+	// HeldReservationMemory returns the memory in MiB that held GPU
+	// reservations keep out of use, keyed by node name and device UUID.
+	HeldReservationMemory() map[string]map[string]int64
 	GetQuotaManager() *device.QuotaManager
 	GetPodManager() *device.PodManager
 	// GetLeaderManager returns the leader election manager so the collector
@@ -237,6 +240,11 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 		"Device core limit for a certain GPU",
 		[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
 	)
+	nodevGPUMemoryReservedDesc := prometheus.NewDesc(
+		"hami_gpu_memory_reserved_bytes",
+		"Device memory held by GPU reservations for a certain GPU",
+		[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
+	)
 	nodevGPUMemoryAllocatedDesc := prometheus.NewDesc(
 		"hami_gpu_memory_allocated_bytes",
 		"Device memory allocated for a certain GPU",
@@ -322,6 +330,9 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 		)
 	}
 
+	// Reservations hold memory that pods do not account for, so report it per device.
+	reserved := cc.metricsProvider.HeldReservationMemory()
+
 	for nodeID, val := range *nu {
 		for _, devs := range val.Devices.DeviceLists {
 			if devs.Device.Type == remotegpu.RemoteGPUCommonWord {
@@ -376,6 +387,9 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 			}
 			if err := sendMetric(ch, nodevGPUCoreLimitDesc, prometheus.GaugeValue, coreLimit, nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUCoreLimitDesc metric: %v", err)
+			}
+			if err := sendMetric(ch, nodevGPUMemoryReservedDesc, prometheus.GaugeValue, mibToBytes(reserved[nodeID][devs.Device.ID]), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
+				klog.V(4).Infof("Failed to send nodevGPUMemoryReservedDesc metric: %v", err)
 			}
 			if err := sendMetric(ch, nodevGPUMemoryAllocatedDesc, prometheus.GaugeValue, mibToBytes(devs.Device.Usedmem), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), fmt.Sprint(devs.Device.Totalcore), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUMemoryAllocatedDesc metric: %v", err)
