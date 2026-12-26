@@ -406,3 +406,20 @@ func Test_syncReservations_PodSelectorKeepsReservationWhenOtherMatchingPodsPlace
 	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "reservation must still block unrelated pods")
 	assert.Assert(t, filterOn(t, s, intended, moveNodeX), "intended matching pod should still fit on reserved node")
 }
+
+func Test_syncReservations_PodSelectorReleasesWhenMatchingPodBindsReservedDevice(t *testing.T) {
+	r := reserving("r", "", 6000)
+	r.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+
+	bound := asking("bound", 0, 6000)
+	bound.Labels = map[string]string{"app": "x"}
+	bound.CreationTimestamp = r.CreationTimestamp
+	bound.Spec.NodeName = moveNodeX
+	bound.Annotations = device.EncodePodDevices(device.SupportDevices, device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU, Type: nvidia.NvidiaGPUDevice, Usedmem: 6000}}},
+	})
+
+	s := nominationScheduler(t, bound)
+	phase, _ := withReservations(t, s, r)("r")
+	assert.Equal(t, phase, reservationReleased)
+}
