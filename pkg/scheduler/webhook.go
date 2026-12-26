@@ -37,6 +37,8 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
+	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
+	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
@@ -191,6 +193,13 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 			return admission.Denied("pod has node assigned")
 		}
 	}
+	// Known only now that a pod requesting a device names this scheduler. A pod
+	// that requests none may use a key as plain as assigned-containers.
+	if annotation, found := vendorSchedulerAnnotation(pod); found {
+		klog.Warningf(template+" - Denying admission as pod presets %s", pod.Namespace, pod.Name, pod.UID, annotation)
+		tracing.SetError(span, "pod presets "+annotation)
+		return admission.Denied(fmt.Sprintf("annotation %s is written by the scheduler and cannot be set when creating a pod", annotation))
+	}
 	if err := fitResourceQuota(pod); err != nil {
 		tracing.SetError(span, err.Error())
 		return admission.Denied(err.Error())
@@ -253,6 +262,9 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 	// known by its request, as its hami.io/remote-gpu label may be gone.
 	if skipped, skips := oldPod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue, pod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue; skipped != skips {
 		guarded, found := schedulerOwnedAnnotation(pod)
+		if !found {
+			guarded, found = vendorSchedulerAnnotation(pod)
+		}
 		if !found && remoteGPU {
 			guarded, found = "a request for "+remotegpu.RemoteGPUResourceCount, true
 		} else if !found && (oldPod.Labels[remotegpu.RemoteGPUPodLabel] == "true" || pod.Labels[remotegpu.RemoteGPUPodLabel] == "true") {
@@ -297,6 +309,16 @@ func usesOtherScheduler(pod *corev1.Pod) bool {
 	return pod.Spec.SchedulerName != "" &&
 		(pod.Spec.SchedulerName != corev1.DefaultSchedulerName || !config.ForceOverwriteDefaultScheduler) &&
 		(len(config.SchedulerName) == 0 || pod.Spec.SchedulerName != config.SchedulerName)
+}
+
+// usesThisScheduler reports whether an admitted pod goes to this scheduler.
+// Unlike with usesOtherScheduler, one left on default-scheduler because it
+// requests no device does not count.
+func usesThisScheduler(pod *corev1.Pod) bool {
+	if len(config.SchedulerName) == 0 {
+		return !usesOtherScheduler(pod)
+	}
+	return pod.Spec.SchedulerName == config.SchedulerName
 }
 
 func remoteGPUSelectorChanged(oldPod, pod *corev1.Pod) bool {
@@ -381,12 +403,59 @@ func schedulerOwnedAnnotation(pod *corev1.Pod) (string, bool) {
 	return "", false
 }
 
+// vendorSchedulerAnnotationKeys lists annotations the scheduler writes for a
+// vendor's device plugin, which serves devices from them. The vendor's own
+// scheduler writes the same keys on the pods it places, so they are guarded
+// only on pods this scheduler places.
+func vendorSchedulerAnnotationKeys() []string {
+	return []string{
+		// Enflame's gcushare device plugin picks the card, the DRS profile
+		// and the pod to serve first from these.
+		enflame.PodHasAssignedGCU,
+		enflame.PodAssignedGCUTime,
+		enflame.PodAssignedGCUIdx,
+		enflame.PodAssignedGCUID,
+		enflame.PodAssignedGCUMin,
+		enflame.PodRequestGCUSize,
+		enflame.AssignedContainers,
+		// Cambricon's device plugin creates the sMLU from the card, cores
+		// and memory in the profile, for the pod it finds not yet assigned.
+		cambricon.DsmluProfile,
+		cambricon.DsmluResourceAssigned,
+		// The plugin writes this one itself and destroys the sMLU it names
+		// when the pod is deleted, so a forged value destroys another pod's.
+		cambricon.DsmluProfileAndInstance,
+	}
+}
+
+// vendorSchedulerAnnotation reports a vendor annotation carried by a pod this
+// scheduler places.
+func vendorSchedulerAnnotation(pod *corev1.Pod) (string, bool) {
+	if !usesThisScheduler(pod) {
+		return "", false
+	}
+	for _, key := range vendorSchedulerAnnotationKeys() {
+		if _, ok := pod.Annotations[key]; ok {
+			return key, true
+		}
+	}
+	return "", false
+}
+
 // changedSchedulerOwnedAnnotation reports a scheduler-owned annotation the
 // update adds, rewrites or drops.
 func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) {
+	// A key added or dropped with an empty value is a change too.
 	for _, key := range schedulerOwnedAnnotationKeys() {
-		if oldPod.Annotations[key] != newPod.Annotations[key] {
+		if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
 			return key, true
+		}
+	}
+	if usesThisScheduler(newPod) {
+		for _, key := range vendorSchedulerAnnotationKeys() {
+			if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
+				return key, true
+			}
 		}
 	}
 	// Not in schedulerOwnedAnnotationKeys, so a pod created with this one is

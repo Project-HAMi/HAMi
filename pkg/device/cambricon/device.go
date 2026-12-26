@@ -59,6 +59,9 @@ const (
 	DsmluLockTime         = "cambricon.com/dsmlu.lock"
 	DsmluProfile          = "CAMBRICON_DSMLU_PROFILE"
 	DsmluResourceAssigned = "CAMBRICON_DSMLU_ASSIGNED"
+	// DsmluProfileAndInstance is written by the device plugin, which destroys
+	// the sMLU instance it names when the pod is deleted.
+	DsmluProfileAndInstance = "CAMBRICON_DSMLU_PROFILE_INSTANCE"
 	// MemoryFactor converts the vmemory unit used in the pod spec into the MiB
 	// HAMi accounts internally. One cambricon.com/mlu.smlu.vmemory is 256 MiB.
 	MemoryFactor = 256
