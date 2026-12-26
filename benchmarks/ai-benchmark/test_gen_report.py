@@ -46,3 +46,6 @@ class EmptySamplesTest(unittest.TestCase):
     def test_no_output_exits_with_a_message(self):
         with self.assertRaisesRegex(SystemExit, "nothing to report"):
             self.report(empty=[[], []])
+
+    def test_two_requests_survive_trimming(self):
+        self.assertIn("clean mean TTFT: `1.5000`", self.report(two=[[1, 2], [2, 4]]))

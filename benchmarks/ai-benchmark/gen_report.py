@@ -57,7 +57,9 @@ def compute_stats(rows):
 def trimmed(x, pct=5):
     lo = np.percentile(x, pct)
     hi = np.percentile(x, 100 - pct)
-    return x[(x >= lo) & (x <= hi)]
+    kept = x[(x >= lo) & (x <= hi)]
+    # Trimming two distinct samples would discard both.
+    return kept if kept.size else x
 
 def mad_filter(x, z=3.5):
     med = np.median(x)
