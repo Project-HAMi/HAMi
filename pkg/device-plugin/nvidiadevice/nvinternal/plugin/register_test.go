@@ -171,7 +171,7 @@ func TestGetAPIDevicesShutsDownAfterNVMLInit(t *testing.T) {
 	}
 }
 
-func TestGetAPIDevicesSkipsOnPerDeviceNVMLFailures(t *testing.T) {
+func TestGetAPIDevicesPerDeviceNVMLFailures(t *testing.T) {
 	originalInit := nvmlInit
 	originalShutdown := nvml.Shutdown
 	originalGetHandleByUUID := nvml.DeviceGetHandleByUUID
@@ -188,10 +188,16 @@ func TestGetAPIDevicesSkipsOnPerDeviceNVMLFailures(t *testing.T) {
 		name            string
 		getHandleReturn nvml.Return
 		device          *nvmlmock.Device
+		wantErr         bool
 	}{
 		{
 			name:            "DeviceGetHandleByUUID fails",
 			getHandleReturn: nvml.ERROR_UNINITIALIZED,
+			wantErr:         true,
+		},
+		{
+			name:            "DeviceGetHandleByUUID reports a lost GPU",
+			getHandleReturn: nvml.ERROR_GPU_IS_LOST,
 			device:          &nvmlmock.Device{},
 		},
 		{
@@ -259,6 +265,10 @@ func TestGetAPIDevicesSkipsOnPerDeviceNVMLFailures(t *testing.T) {
 				return rm.Devices{testUUID: &rm.Device{}}
 			}}}
 			devices, err := plugin.getAPIDevices()
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
 			if err != nil {
 				t.Fatalf("getAPIDevices returned unexpected error on per-device failure: %v", err)
 			}
@@ -805,7 +815,12 @@ func TestRegisterInAnnotationDoesNotPoisonCacheOnScoreError(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
 	client.KubeClient = fake.NewSimpleClientset(node)
 
-	plugin := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return rm.Devices{} }}}
+	originalHandle := nvml.DeviceGetHandleByUUID
+	nvml.DeviceGetHandleByUUID = fakeT4Handle
+	defer func() { nvml.DeviceGetHandleByUUID = originalHandle }()
+	plugin := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+		return rm.Devices{"GPU-0": {Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}}
+	}}}
 
 	changed, err := plugin.RegisterInAnnotation()
 	if err == nil {
@@ -1235,4 +1250,88 @@ func TestRegisterMPSV3SchedulingMetadata(t *testing.T) {
 			require.Nil(t, registered[0].CustomInfo)
 		})
 	}
+}
+
+func TestRegisterWithdrawsLastLostGPUWithTopology(t *testing.T) {
+	t.Setenv("ENABLE_TOPOLOGY_SCORE", "true")
+	initFn, shutdown, handle, score := nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID, calculateGPUScore
+	oldClient, oldNode := client.KubeClient, util.NodeName
+	t.Cleanup(func() {
+		nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID, calculateGPUScore = initFn, shutdown, handle, score
+		client.KubeClient, util.NodeName = oldClient, oldNode
+	})
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	nvml.DeviceGetHandleByUUID = fakeT4Handle
+	healthyScore := func([]string) (nvidia.ListDeviceScore, bool, error) {
+		return nvidia.ListDeviceScore{{UUID: "GPU-0", Score: map[string]int{}}}, false, nil
+	}
+	calculateGPUScore = healthyScore
+	util.NodeName = "gpu-node"
+	cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: util.NodeName}})
+	client.KubeClient = cs
+	devices := rm.Devices{"GPU-0": {Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}}
+	p := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return devices }}}
+	changed, err := p.RegisterInAnnotation()
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Contains(t, p.deviceCache, "GPU-0")
+	inventory, topology := p.deviceCache, p.topologyScoreCache
+	checkAnnotations := func(wantInventory, wantTopology string) {
+		t.Helper()
+		node, err := cs.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, wantInventory, node.Annotations[nvidia.RegisterAnnos])
+		require.Equal(t, wantTopology, node.Annotations[nvidia.RegisterGPUPairScore])
+	}
+	// A timeout is inconclusive even if another device is definitely lost.
+	nvml.DeviceGetHandleByUUID = func(id string) (nvml.Device, nvml.Return) {
+		if id == "GPU-1" {
+			return nil, nvml.ERROR_GPU_IS_LOST
+		}
+		return nil, nvml.ERROR_TIMEOUT
+	}
+	for _, mixed := range []bool{false, true} {
+		if mixed {
+			devices["GPU-1"] = &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-1"}}
+		}
+		changed, err = p.RegisterInAnnotation()
+		require.Error(t, err)
+		require.False(t, changed)
+		checkAnnotations(inventory, topology)
+	}
+	delete(devices, "GPU-1")
+
+	// The resource manager still knows the card, but NVML can no longer open it.
+	nvml.DeviceGetHandleByUUID = func(string) (nvml.Device, nvml.Return) { return nil, nvml.ERROR_GPU_IS_LOST }
+	lib := &nvmlmock.Interface{
+		DeviceGetCountFunc:         func() (int, nvml.Return) { return 1, nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) { return nil, nvml.ERROR_GPU_IS_LOST },
+	}
+	calculateGPUScore = func(ids []string) (nvidia.ListDeviceScore, bool, error) {
+		return nvidia.CalculateGPUScoreWithNVML(lib, ids)
+	}
+	changed, err = p.RegisterInAnnotation()
+	node, getErr := cs.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	cards, decodeErr := (&nvidia.NvidiaGPUDevices{}).GetNodeDevices(*node)
+	require.NoError(t, decodeErr)
+	require.Empty(t, cards, "stale GPU remains registered after loss: %v", err)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.JSONEq(t, "[]", node.Annotations[nvidia.RegisterGPUPairScore])
+	checkAnnotations("[]", "[]")
+
+	nvml.DeviceGetHandleByUUID, calculateGPUScore = fakeT4Handle, healthyScore
+	changed, err = p.RegisterInAnnotation()
+	require.NoError(t, err)
+	require.True(t, changed)
+	checkAnnotations(inventory, topology)
+
+	// A resource manager with all cards filtered out has no discovery errors.
+	clear(devices)
+	changed, err = p.RegisterInAnnotation()
+	require.NoError(t, err)
+	require.True(t, changed)
+	checkAnnotations("[]", "[]")
 }
