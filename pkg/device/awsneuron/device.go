@@ -567,7 +567,7 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 				excluded = true
 				klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", copy.ID)
 			}
-			if isMutex && copy.Used > 0 {
+			if !excluded && copy.Health && isMutex && copy.Used > 0 {
 				mutexConflicts++
 				copy.Health = false
 				excluded = true

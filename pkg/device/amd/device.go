@@ -658,12 +658,12 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 	if !topology && numaPartialCount > 0 {
 		if usableCount >= int(originReq) {
 			reason[common.NumaNotFit] += numaPartialCount
-		} else if len(tmpDevs[k.Type]) == 0 && usableCount > 0 {
+		} else if usableCount > 0 {
 			reason[common.AllocatedCardsInsufficientRequest] = usableCount
 			klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", usableCount)
 		}
 	}
-	if len(tmpDevs[k.Type]) > 0 {
+	if _, ok := reason[common.AllocatedCardsInsufficientRequest]; !ok && len(tmpDevs[k.Type]) > 0 {
 		reason[common.AllocatedCardsInsufficientRequest] = len(tmpDevs[k.Type])
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
 	}

@@ -444,8 +444,9 @@ func Test_Fit_MultiDevice(t *testing.T) {
 		annotations  map[string]string
 		wantFit      bool
 		wantMasks    []int64
-		wantAssigned string
-		wantReason   string
+		wantAssigned  string
+		wantReason    string
+		notWantReason string
 	}{
 		{
 			name: "permits partially occupied final device",
@@ -523,9 +524,10 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			},
 			resourceName: "aws.amazon.com/neuroncore",
 			quantity:     "5",
-			annotations:  map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
-			wantFit:      false,
-			wantReason:   common.ExclusiveDeviceAllocateConflict,
+			annotations:   map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
+			wantFit:       false,
+			wantReason:    common.ExclusiveDeviceAllocateConflict,
+			notWantReason: common.NumaNotFit,
 		},
 		{
 			name: "multi-device whole device request rejects partially occupied device",
@@ -581,6 +583,9 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			if !tt.wantFit {
 				if tt.wantReason != "" {
 					assert.Assert(t, strings.Contains(reason, tt.wantReason), "expected %s in reason: %s", tt.wantReason, reason)
+				}
+				if tt.notWantReason != "" {
+					assert.Assert(t, !strings.Contains(reason, tt.notWantReason), "unexpected %s in reason: %s", tt.notWantReason, reason)
 				}
 				return
 			}
