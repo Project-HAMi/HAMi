@@ -100,6 +100,16 @@ func (r *gpuReservation) owns(pod *corev1.Pod) bool {
 		!pod.CreationTimestamp.Before(&r.CreationTimestamp)
 }
 
+// selectorError returns why the podSelector cannot select any pod, or nil.
+// Such a reservation has no owner, so it holds nothing back.
+func (r *gpuReservation) selectorError() error {
+	if r.Spec.PodUID != "" || r.Spec.PodSelector == nil {
+		return nil
+	}
+	_, err := metav1.LabelSelectorAsSelector(r.Spec.PodSelector)
+	return err
+}
+
 // usesReservedDevices reports whether a pod on node with devices uses any of
 // the reservation's devices.
 func (r *gpuReservation) usesReservedDevices(node string, devices device.PodDevices) bool {
@@ -269,7 +279,7 @@ func (s *Scheduler) reservationsAgainst(task *corev1.Pod, podsInfo []*device.Pod
 		return nil
 	}
 	return slices.DeleteFunc(active, func(r *gpuReservation) bool {
-		return r.expired() || r.owns(task) || r.consumed(podsInfo)
+		return r.expired() || r.selectorError() != nil || r.owns(task) || r.consumed(podsInfo)
 	})
 }
 
@@ -574,6 +584,9 @@ func (s *Scheduler) syncReservations() {
 func (s *Scheduler) reservationOver(r *gpuReservation, podsInfo []*device.PodInfo) string {
 	if r.expired() {
 		return "the time limit has passed"
+	}
+	if err := r.selectorError(); err != nil {
+		return fmt.Sprintf("the podSelector selects no pod: %v", err)
 	}
 	pods, err := s.podLister.Pods(r.Namespace).List(labels.Everything())
 	if err != nil {

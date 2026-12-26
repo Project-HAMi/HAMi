@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -377,6 +378,31 @@ func Test_gpuReservation_podSelectorRequiresReservedDevice(t *testing.T) {
 	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX, Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "other-gpu"}}}}}}))
 	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX}}))
 	assert.Assert(t, r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX, Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU}}}}}}))
+}
+
+// A podSelector that cannot be parsed selects no pod, so the reservation would
+// hold the GPU back from every pod, its own included, until the time limit.
+func Test_syncReservations_ReleasesAnInvalidPodSelector(t *testing.T) {
+	for name, selector := range map[string]*metav1.LabelSelector{
+		"operator in lower case": {MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app", Operator: "in", Values: []string{"x"}}}},
+		"In without values":      {MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app", Operator: metav1.LabelSelectorOpIn}}},
+		"label value with space": {MatchLabels: map[string]string{"app": "x y"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := reserving("r", "", 6000)
+			r.Spec.PodSelector = selector
+			owner := asking("owner", 0, 6000)
+			owner.Labels = map[string]string{"app": "x"}
+			owner.CreationTimestamp = r.CreationTimestamp
+			s := nominationScheduler(t, owner)
+			sync := withReservations(t, s, r)
+
+			assert.Assert(t, filterOn(t, s, owner, moveNodeX), "the reservation holds nothing back")
+			phase, message := sync("r")
+			assert.Equal(t, phase, reservationReleased)
+			assert.Assert(t, strings.Contains(message, "podSelector"), message)
+		})
+	}
 }
 
 func Test_syncReservations_PodSelectorKeepsReservationWhenOtherMatchingPodsPlaceElsewhere(t *testing.T) {
