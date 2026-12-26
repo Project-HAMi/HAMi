@@ -275,6 +275,32 @@ func (s *Scheduler) activeReservations() []*gpuReservation {
 	return active
 }
 
+// HeldReservationMemory returns the memory in MiB that held GPU reservations
+// keep out of use, keyed by node name and device UUID. Filter counts that
+// memory as used, so the metrics collector reports it next to the memory
+// allocated from pods; without it a device that looks empty can still reject
+// pods.
+func (s *Scheduler) HeldReservationMemory() map[string]map[string]int64 {
+	held := make(map[string]map[string]int64)
+	for _, r := range s.activeReservations() {
+		if r.Status.Phase != reservationHeld {
+			continue
+		}
+		for _, d := range r.Spec.Devices {
+			if d.MemoryMiB <= 0 {
+				continue
+			}
+			devices, ok := held[r.Spec.NodeName]
+			if !ok {
+				devices = make(map[string]int64)
+				held[r.Spec.NodeName] = devices
+			}
+			devices[d.UUID] += d.MemoryMiB
+		}
+	}
+	return held
+}
+
 // reservationsAgainst returns the reservations that count for task next to
 // podsInfo. The members of a gang are no exception: their reservations keep each
 // other out.

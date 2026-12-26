@@ -488,3 +488,68 @@ func Test_syncReservations_PodSelectorReleasesWhenMatchingPodBindsReservedDevice
 	phase, _ := withReservations(t, s, r)("r")
 	assert.Equal(t, phase, reservationReleased)
 }
+
+// reservationListerWith gives a lister the reservations as they are, phases
+// included, without running the leader's sync.
+func reservationListerWith(t *testing.T, reservations ...*gpuReservation) cache.GenericLister {
+	t.Helper()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, r := range reservations {
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(r)
+		assert.NilError(t, err)
+		obj := &unstructured.Unstructured{Object: content}
+		obj.SetAPIVersion("hami.io/v1alpha1")
+		obj.SetKind("GPUReservation")
+		assert.NilError(t, indexer.Add(obj))
+	}
+	return cache.NewGenericLister(indexer, gpuReservations.GroupResource())
+}
+
+func Test_HeldReservationMemory(t *testing.T) {
+	withPhase := func(r *gpuReservation, phase string) *gpuReservation {
+		r.Status.Phase = phase
+		return r
+	}
+	tests := []struct {
+		name         string
+		reservations []*gpuReservation
+		want         map[string]map[string]int64
+	}{
+		{
+			name: "no reservations",
+			want: map[string]map[string]int64{},
+		},
+		{
+			name:         "a held reservation counts",
+			reservations: []*gpuReservation{withPhase(reserving("held", "owner", 6000), reservationHeld)},
+			want:         map[string]map[string]int64{moveNodeX: {reservedGPU: 6000}},
+		},
+		{
+			name:         "a released reservation does not count",
+			reservations: []*gpuReservation{withPhase(reserving("released", "owner", 6000), reservationReleased)},
+			want:         map[string]map[string]int64{},
+		},
+		{
+			name:         "a reservation without a phase does not count",
+			reservations: []*gpuReservation{reserving("pending", "owner", 6000)},
+			want:         map[string]map[string]int64{},
+		},
+		{
+			name: "reservations on the same device add up",
+			reservations: []*gpuReservation{
+				withPhase(reserving("first", "owner", 1000), reservationHeld),
+				withPhase(reserving("second", "other", 2000), reservationHeld),
+			},
+			want: map[string]map[string]int64{moveNodeX: {reservedGPU: 3000}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Scheduler{}
+			if len(tt.reservations) > 0 {
+				s.reservationLister = reservationListerWith(t, tt.reservations...)
+			}
+			assert.DeepEqual(t, s.HeldReservationMemory(), tt.want)
+		})
+	}
+}
