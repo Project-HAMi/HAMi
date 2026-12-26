@@ -341,6 +341,20 @@ func migProfileName(lib nvml.Interface, dev nvml.Device, model string, profileID
 	return name
 }
 
+func nodeCapacityMatches(node *corev1.Node, resources corev1.ResourceList) bool {
+	for name, want := range resources {
+		capacity, ok := node.Status.Capacity[name]
+		if !ok || capacity.Cmp(want) != 0 {
+			return false
+		}
+		allocatable, ok := node.Status.Allocatable[name]
+		if !ok || allocatable.Cmp(want) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // RegisterInAnnotation scans devices and patches node annotations.
 // Returns (changed, error) where changed indicates whether the annotation was actually updated.
 func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
@@ -381,9 +395,11 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			corev1.ResourceName(memName):  *resource.NewQuantity(totalMemory, resource.DecimalSI),
 			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
 		}
-		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
-		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
-			klog.Errorf("failed to patch node status capacity: %v", patchErr)
+		if !nodeCapacityMatches(node, resList) {
+			klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
+			if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
+				klog.Errorf("failed to patch node status capacity: %v", patchErr)
+			}
 		}
 	}
 
