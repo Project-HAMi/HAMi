@@ -353,6 +353,10 @@ func setupRemoteGPUScheduler(t *testing.T, objects ...runtime.Object) *remotegpu
 	prevInReq := device.InRequestDevices
 	prevSupport := device.SupportDevices
 	prevHandshake := util.HandshakeAnnos
+	prevCount, prevMemory := remotegpu.RemoteGPUResourceCount, remotegpu.RemoteGPUResourceMemory
+	prevLib, prevClientImage := remotegpu.RemoteGPULibImage, remotegpu.RemoteGPUClientImage
+	prevSession := remotegpu.RemoteGPUSessionImage
+	prevSecrets := remotegpu.RemoteGPUSessionImagePullSecrets
 	t.Cleanup(func() {
 		client.KubeClient = prevClient
 		device.DevicesMap = prevMap
@@ -360,6 +364,10 @@ func setupRemoteGPUScheduler(t *testing.T, objects ...runtime.Object) *remotegpu
 		device.InRequestDevices = prevInReq
 		device.SupportDevices = prevSupport
 		util.HandshakeAnnos = prevHandshake
+		remotegpu.RemoteGPUResourceCount, remotegpu.RemoteGPUResourceMemory = prevCount, prevMemory
+		remotegpu.RemoteGPULibImage, remotegpu.RemoteGPUClientImage = prevLib, prevClientImage
+		remotegpu.RemoteGPUSessionImage = prevSession
+		remotegpu.RemoteGPUSessionImagePullSecrets = prevSecrets
 	})
 
 	client.KubeClient = fake.NewClientset(objects...)
@@ -1001,15 +1009,14 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 }
 
 func TestRemoteGPU_PendingBookingUsesInitPeak(t *testing.T) {
+	resetQuotaManager(t)
 	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
 	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
 	first := remoteGPUPod("first", 1, 5000)
 	first.Spec.InitContainers = []corev1.Container{remoteGPUContainer("warmup", 1, 30000)}
 	large, exact := remoteGPUPod("large", 1, 10001), remoteGPUPod("exact", 1, 10000)
 	setupRemoteGPUScheduler(t, server, a, b, first, large, exact)
-	prev := remotegpu.RemoteGPULibImage
 	remotegpu.RemoteGPULibImage = "projecthami/hami:test"
-	t.Cleanup(func() { remotegpu.RemoteGPULibImage = prev })
 	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, large, exact)
 
 	// Before Bind, the other client must see 40000 - max(30000, 5000) MiB free.
