@@ -346,5 +346,6 @@ func (ns *NodeScore) AddTaintTolerationScore(count, maxCount int, policy string,
 		penalty = -penalty
 	}
 	ns.Score -= penalty
+	ns.Breakdown.TaintToleration -= penalty
 	klog.V(2).Infof("node %s untolerated PreferNoSchedule taints %d/%d, penalty %f, score %f", ns.NodeID, count, maxCount, penalty, ns.Score)
 }
