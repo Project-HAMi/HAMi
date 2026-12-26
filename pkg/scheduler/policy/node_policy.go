@@ -37,7 +37,22 @@ type NodeScore struct {
 	Node    *corev1.Node
 	Devices device.PodDevices
 	// Score recode every node all device user/allocate score
-	Score float32
+	Score     float32
+	Breakdown ScoreBreakdown
+}
+
+// ScoreBreakdown holds the signed value each term actually added to Score. Their Sum is Score.
+type ScoreBreakdown struct {
+	Usage           float32
+	Device          float32
+	NodeAffinity    float32
+	RackBoost       float32
+	TaintToleration float32
+	Topology        float32
+}
+
+func (sb ScoreBreakdown) Sum() float32 {
+	return sb.Usage + sb.Device + sb.NodeAffinity + sb.RackBoost + sb.TaintToleration + sb.Topology
 }
 
 type NodeScoreList struct {
@@ -149,6 +164,7 @@ func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string
 		devScore += score
 	}
 	ns.Score += devScore
+	ns.Breakdown.Device += devScore
 	klog.V(2).Infof("node %s default score is %f, computer override score is %f", ns.NodeID, ns.Score-devScore, ns.Score)
 }
 
@@ -178,6 +194,7 @@ func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 	}
 	if total == 0 || totalCore == 0 {
 		ns.Score = 0
+		ns.Breakdown.Usage = ns.Score
 		return
 	}
 	useScore := float32(used) / float32(total)
@@ -190,6 +207,7 @@ func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 		memScore = float32(usedMem) / float32(totalMem)
 	}
 	ns.Score = float32(util.Weight) * (useScore + coreScore + memScore)
+	ns.Breakdown.Usage = ns.Score
 	klog.V(2).Infof("node %s computer default score is %f", ns.NodeID, ns.Score)
 }
 
@@ -268,6 +286,7 @@ func (ns *NodeScore) AddNodeAffinityScore(pref *PreferredNodeAffinity, policy st
 		bonus = -bonus
 	}
 	ns.Score += bonus
+	ns.Breakdown.NodeAffinity += bonus
 	klog.V(2).Infof("node %s affinity matched %d/%d, bonus %f, score %f", ns.NodeID, matched, pref.totalWeight, bonus, ns.Score)
 }
 
