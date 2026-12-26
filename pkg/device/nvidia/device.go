@@ -588,10 +588,10 @@ func (dev *NvidiaGPUDevices) defaultExclusiveCoreIfNeeded(ctr *corev1.Container)
 	if qty, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryPercentageName)); ok {
 		pct, valid := qty.AsInt64()
 		exclusive = valid && pct == 100
-	} else if dev.config.ResourceMemoryName == "" {
-		exclusive = true
-	} else if _, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName)); !ok {
-		exclusive = true
+	} else if dev.config.DefaultMemory == 0 {
+		// With a default memory the container gets that amount, not the whole GPU.
+		_, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName))
+		exclusive = !ok
 	}
 
 	if !exclusive {

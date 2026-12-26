@@ -364,6 +364,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		ResourceCoreName:             "nvidia.com/gpucores",
 		DefaultGPUNum:                1,
 	}
+	defaultMemoryConfig := defaultConfig
+	defaultMemoryConfig.DefaultMemory = 2000
 
 	tests := []struct {
 		name             string
@@ -408,6 +410,24 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 			config: defaultConfig,
 			limits: corev1.ResourceList{
 				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore:   true,
+			expectCore: 100,
+		},
+		{
+			name:   "no memory fields with a default memory stays shareable",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore: false,
+		},
+		{
+			name:   "full percentage with a default memory is exclusive",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":               resource.MustParse("1"),
+				"nvidia.com/gpumem-percentage": resource.MustParse("100"),
 			},
 			wantCore:   true,
 			expectCore: 100,
