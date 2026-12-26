@@ -184,6 +184,8 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		return "", err
 	}
 	klog.Infof("Device Plugin Configs: %v", fmt.Sprintf("%v", deviceConfigs))
+	var filterDevice *nvidia.FilterDevice
+	preferredAllocation := false
 	for _, val := range selectNodeConfigs(deviceConfigs.Nodeconfig, os.Getenv(util.NodeNameEnvName), nodeLabels) {
 		if val.Name != "" {
 			klog.Infof("Reading config from file %s", val.Name)
@@ -205,14 +207,14 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 			return "", err
 		}
 		if val.FilterDevice != nil && (len(val.FilterDevice.UUID) > 0 || len(val.FilterDevice.Index) > 0) {
-			nvidia.DevicePluginFilterDevice = val.FilterDevice
+			filterDevice = val.FilterDevice
 		}
 		if len(val.OperatingMode) > 0 {
 			mode = val.OperatingMode
 		}
 		// Only an entry that sets the field changes it, so a later selector cannot clear an earlier true.
 		if val.EnableGetPreferredAllocation != nil {
-			enableGetPreferredAllocation = *val.EnableGetPreferredAllocation
+			preferredAllocation = *val.EnableGetPreferredAllocation
 		}
 		klog.Infof("FilterDevice: %v", val.FilterDevice)
 	}
@@ -220,6 +222,8 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		return "", fmt.Errorf("unknown operatingmode %q (want %s, %s, %s, or %s)",
 			mode, nvidia.HamiCoreMode, nvidia.MigMode, nvidia.RemoteMode, nvidia.CgroupMode)
 	}
+	nvidia.DevicePluginFilterDevice = filterDevice
+	enableGetPreferredAllocation = preferredAllocation
 	return mode, nil
 }
 
