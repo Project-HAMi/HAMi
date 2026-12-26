@@ -434,17 +434,27 @@ func (dev *AMDDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, 
 	return nil
 }
 
-// fitQuota checks the pod's total AMD memory, this candidate card included,
-// against the namespace ResourceQuota. Only memory is checked: the core quota
-// counts the CUs the plugin masks while a request is a percentage.
-func fitQuota(pod *corev1.Pod, allocated *device.PodDevices, tentative device.ContainerDevices, candidate device.ContainerDevice) bool {
-	mem, _ := device.PodQuotaUsage(pod, allocated, AMDDevice, tentative, candidate)
-	return device.GetLocalCache().FitQuotaForPod(pod, mem, 0, AMDDevice)
+// quotaUsage is what a pod takes of its namespace ResourceQuota: memory, and the
+// CUs that its percentage is on the chosen cards.
+type quotaUsage struct{ mem, cores int64 }
+
+func (u quotaUsage) plus(o quotaUsage) quotaUsage {
+	return quotaUsage{u.mem + o.mem, u.cores + o.cores}
 }
 
-func quotaMemory(pod *corev1.Pod, allocated *device.PodDevices, cur device.ContainerDevices) int64 {
-	mem, _ := device.PodQuotaUsage(pod, allocated, AMDDevice, cur)
-	return mem
+func (u quotaUsage) fits(pod *corev1.Pod) bool {
+	return device.GetLocalCache().FitQuotaForPod(pod, u.mem, u.cores, AMDDevice)
+}
+
+// fitQuota checks what the pod uses, this candidate card included, against the
+// namespace ResourceQuota.
+func fitQuota(pod *corev1.Pod, allocated *device.PodDevices, tentative device.ContainerDevices, candidate device.ContainerDevice) bool {
+	return podQuotaUsage(pod, allocated, tentative, candidate).fits(pod)
+}
+
+func podQuotaUsage(pod *corev1.Pod, allocated *device.PodDevices, cur device.ContainerDevices, candidates ...device.ContainerDevice) quotaUsage {
+	mem, cores := device.PodQuotaUsage(pod, allocated, AMDDevice, cur, candidates...)
+	return quotaUsage{mem, cores}
 }
 
 // CordonedDevices returns devices excluded from placement on this node.
@@ -478,6 +488,8 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 	k := request
 	originReq := k.Nums
 	prevnuma := -1
+	numaPartialCount := 0
+	usableCount := 0
 	klog.InfoS("Allocating device for container request", "pod", klog.KObj(pod), "card request", k)
 	tmpDevs := make(map[string]device.ContainerDevices)
 	reason := make(map[string]int)
@@ -517,7 +529,7 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 		// numa-bind: a run of GPUs must share one NUMA node, so a new node starts the run over.
 		if numa && !topology && prevnuma != dev.Numa {
 			if k.Nums != originReq {
-				reason[common.NumaNotFit] += len(tmpDevs[k.Type])
+				numaPartialCount += len(tmpDevs[k.Type])
 				klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", dev.ID, "k.nums", k.Nums, "prevnuma", prevnuma, "device numa", dev.Numa)
 			}
 			k.Nums = originReq
@@ -547,10 +559,11 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 		if topology {
 			quotaDevs = nil
 		}
-		candidate := device.ContainerDevice{UUID: dev.ID, Type: AMDDevice, Usedmem: memReq}
+		coreReq := requestedCores(dev, memReq, k.Coresreq)
+		candidate := device.ContainerDevice{UUID: dev.ID, Type: AMDDevice, Usedmem: memReq, Usedcores: coreReq}
 		if !fitQuota(pod, allocated, quotaDevs[AMDDevice], candidate) {
 			reason[common.ResourceQuotaNotFit]++
-			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "memreq", memReq)
+			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "memreq", memReq, "request cores", coreReq)
 			continue
 		}
 		if dev.Totalmem-dev.Usedmem < memReq {
@@ -563,7 +576,6 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 			reason[common.CardInsufficientCore]++
 			continue
 		}
-		coreReq := requestedCores(dev, memReq, k.Coresreq)
 		if dev.Totalcore-dev.Usedcores < coreReq {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coreReq)
@@ -609,6 +621,7 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 				Usedmem:   memReq,
 				Usedcores: coreReq,
 			})
+			usableCount++
 		}
 		if k.Nums == 0 && !topology {
 			klog.V(4).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs)
@@ -618,27 +631,25 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 	if topology && len(tmpDevs[k.Type]) >= int(originReq) {
 		var quota *combinationQuota
 		quotaRejected := false
-		fitsMemory := func(mem int64) bool {
-			return device.GetLocalCache().FitQuotaForPod(pod, mem, 0, AMDDevice)
-		}
 		// If all candidates fit together, every subset fits and scoring needs no quota checks.
-		if !fitsMemory(quotaMemory(pod, allocated, tmpDevs[k.Type])) {
-			baseMemory := quotaMemory(pod, allocated, nil)
-			quota = &combinationQuota{cost: make(map[string]int64, len(tmpDevs[k.Type]))}
+		if !podQuotaUsage(pod, allocated, tmpDevs[k.Type]).fits(pod) {
+			base := podQuotaUsage(pod, allocated, nil)
+			quota = &combinationQuota{cost: make(map[string]quotaUsage, len(tmpDevs[k.Type]))}
 			for _, c := range tmpDevs[k.Type] {
-				// Collapsed memory is additive across UUIDs. Init memory on this UUID
+				// Collapsed usage is additive across UUIDs. Init usage on this UUID
 				// may already cover part or all of the request, so cache the increment.
-				quota.cost[c.UUID] = quotaMemory(pod, allocated, device.ContainerDevices{c}) - baseMemory
+				with := podQuotaUsage(pod, allocated, device.ContainerDevices{c})
+				quota.cost[c.UUID] = quotaUsage{with.mem - base.mem, with.cores - base.cores}
 			}
-			quota.fits = func(mem int64) bool {
-				ok := fitsMemory(baseMemory + mem)
+			quota.fits = func(added quotaUsage) bool {
+				ok := base.plus(added).fits(pod)
 				quotaRejected = quotaRejected || !ok
 				return ok
 			}
 		}
 		if best, ok := bestLinkedCombination(devices, tmpDevs[k.Type], int(originReq), assertNuma(pod.GetAnnotations()), quota); ok {
 			// Quota may have changed while scoring; recheck the selected allocation.
-			if !fitsMemory(quotaMemory(pod, allocated, best)) {
+			if !podQuotaUsage(pod, allocated, best).fits(pod) {
 				reason[common.ResourceQuotaNotFit]++
 				return false, tmpDevs, common.GenReason(reason, len(devices))
 			}
@@ -652,7 +663,15 @@ func (amddevice *AMDDevices) fit(devices []*device.DeviceUsage, request device.C
 		}
 		reason[common.NumaNotFit] += len(tmpDevs[k.Type])
 	}
-	if len(tmpDevs[k.Type]) > 0 {
+	if !topology && numaPartialCount > 0 {
+		if usableCount >= int(originReq) {
+			reason[common.NumaNotFit] += numaPartialCount
+		} else if usableCount > 0 {
+			reason[common.AllocatedCardsInsufficientRequest] = usableCount
+			klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", usableCount)
+		}
+	}
+	if _, ok := reason[common.AllocatedCardsInsufficientRequest]; !ok && len(tmpDevs[k.Type]) > 0 {
 		reason[common.AllocatedCardsInsufficientRequest] = len(tmpDevs[k.Type])
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
 	}
@@ -667,8 +686,8 @@ const (
 )
 
 type combinationQuota struct {
-	cost map[string]int64
-	fits func(int64) bool
+	cost map[string]quotaUsage
+	fits func(quotaUsage) bool
 }
 
 // bestLinkedCombination picks n of the candidate GPUs that are most tightly
@@ -741,16 +760,17 @@ func bestInGroup(byID map[string]*device.DeviceUsage, group device.ContainerDevi
 		first := slices.Clone(group[:n])
 		if quota != nil {
 			fits := func(chosen device.ContainerDevices) bool {
-				var mem int64
+				var sum quotaUsage
 				for _, c := range chosen {
-					mem += quota.cost[c.UUID]
+					sum = sum.plus(quota.cost[c.UUID])
 				}
-				return quota.fits(mem)
+				return quota.fits(sum)
 			}
 			if !fits(first) {
 				ordered := slices.Clone(group)
 				slices.SortStableFunc(ordered, func(a, b device.ContainerDevice) int {
-					return cmp.Compare(quota.cost[a.UUID], quota.cost[b.UUID])
+					ca, cb := quota.cost[a.UUID], quota.cost[b.UUID]
+					return cmp.Or(cmp.Compare(ca.mem, cb.mem), cmp.Compare(ca.cores, cb.cores))
 				})
 				copy(first, ordered[:n])
 				if !fits(first) {
@@ -763,10 +783,10 @@ func bestInGroup(byID map[string]*device.DeviceUsage, group device.ContainerDevi
 	var best device.ContainerDevices
 	bestScore := -1
 	pick := make(device.ContainerDevices, 0, n)
-	var walk func(start, score int, mem int64)
-	walk = func(start, score int, mem int64) {
+	var walk func(start, score int, sum quotaUsage)
+	walk = func(start, score int, sum quotaUsage) {
 		if len(pick) == n {
-			if score > bestScore && (quota == nil || quota.fits(mem)) {
+			if score > bestScore && (quota == nil || quota.fits(sum)) {
 				if best == nil {
 					best = make(device.ContainerDevices, n)
 				}
@@ -781,16 +801,16 @@ func bestInGroup(byID map[string]*device.DeviceUsage, group device.ContainerDevi
 			for _, p := range pick {
 				addedScore += pairScore(byID[p.UUID], byID[c.UUID])
 			}
-			var addedMemory int64
+			var added quotaUsage
 			if quota != nil {
-				addedMemory = quota.cost[c.UUID]
+				added = quota.cost[c.UUID]
 			}
 			pick = append(pick, c)
-			walk(i+1, score+addedScore, mem+addedMemory)
+			walk(i+1, score+addedScore, sum.plus(added))
 			pick = pick[:len(pick)-1]
 		}
 	}
-	walk(0, 0, 0)
+	walk(0, 0, quotaUsage{})
 	return best, bestScore
 }
 

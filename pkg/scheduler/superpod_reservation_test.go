@@ -378,6 +378,31 @@ func TestSuperpodCapacityEndsAllReservationsOfAnOwner(t *testing.T) {
 	assert.Equal(t, capacities["sp-1"], int64(6))
 }
 
+// b1 matches the reservations of both nodes and can only use up one of them.
+func TestSuperpodCapacityKeepsASelectorReservationOnAnotherNode(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	sp1 := map[string]string{util.SuperPodIDLabel: "sp-1"}
+	s.registerSuperpodNode("n1", sp1, 1, 10)
+	s.registerSuperpodNode("n2", sp1, 1, 10)
+	b := reservedReplicas("b", 2)
+	b[0].Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}
+	b[1].Labels["reserved"] = "yes"
+	s.podLister = newTestPodLister(t, b...)
+	s.podManager.AddPod(b[0], "n1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}}})
+	r1, r2 := reservingOn("r1", "n1", "n1-gpu0", 3000), reservingOn("r2", "n2", "n2-gpu0", 3000)
+	for _, r := range []*gpuReservation{r1, r2} {
+		r.Spec.PodUID, r.Spec.PodSelector = "", &metav1.LabelSelector{MatchLabels: map[string]string{"reserved": "yes"}}
+	}
+	withReservations(t, s, r1, r2)
+
+	for _, state := range []string{"b1 waits", "b1 has its devices"} {
+		capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, gpuPodOf1000MiB())
+		assert.NilError(t, err)
+		assert.Equal(t, capacities["sp-1"], int64(11), state)
+		s.podManager.AddPod(b[1], "n1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}}})
+	}
+}
+
 // Two reservations of 3000 MiB name the same victim, which only has 3000 MiB.
 func TestReservationsShareAVictimOnce(t *testing.T) {
 	s := newSuperpodTestScheduler()
