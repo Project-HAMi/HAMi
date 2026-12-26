@@ -55,6 +55,12 @@ type QuotaManager struct {
 	// far. hypoN keeps the lookup off the live scheduling path.
 	hypothetical sync.Map
 	hypoN        atomic.Int32
+	// containerSlots maps a Pod being refitted to the container index its
+	// candidate devices occupy in allocated, so PodQuotaUsage evaluates
+	// CollapseInitContainerUsage at the container's real position rather than
+	// appending it as an app container.
+	containerSlots sync.Map
+	slotN          atomic.Int32
 }
 
 // HypotheticalUsage is the quota one gang simulation has booked. Only the Pods
@@ -107,6 +113,38 @@ func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentati
 	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
 }
 
+// WithQuotaContainerSlot associates pod with containerIndex while Fit evaluates
+// candidate devices for that container inside an existing PodDevices layout.
+// Callers must pass a private *corev1.Pod pointer and invoke the returned
+// cleanup function when the fit finishes.
+func WithQuotaContainerSlot(pod *corev1.Pod, containerIndex int) func() {
+	if pod == nil || containerIndex < 0 {
+		return func() {}
+	}
+	q := GetLocalCache()
+	q.slotN.Add(1)
+	q.containerSlots.Store(pod, containerIndex)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			q.containerSlots.Delete(pod)
+			q.slotN.Add(-1)
+		})
+	}
+}
+
+func (q *QuotaManager) containerSlotFor(pod *corev1.Pod) (int, bool) {
+	if q.slotN.Load() == 0 || pod == nil {
+		return 0, false
+	}
+	value, ok := q.containerSlots.Load(pod)
+	if !ok {
+		return 0, false
+	}
+	idx, ok := value.(int)
+	return idx, ok
+}
+
 // PodQuotaUsage returns the memory and cores of devType that the pod would
 // use if the current container got the tentative devices plus the candidates.
 // It is the usage FitPodQuota checks, for backends that check only part of it.
@@ -120,7 +158,18 @@ func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tenta
 	}
 	cur := append(ContainerDevices{}, tentative...)
 	cur = append(cur, candidates...)
-	hypo[devType] = append(hypo[devType], cur)
+	if slot, ok := GetLocalCache().containerSlotFor(pod); ok {
+		single := hypo[devType]
+		if slot >= len(single) {
+			padded := make(PodSingleDevice, slot+1)
+			copy(padded, single)
+			single = padded
+		}
+		single[slot] = cur
+		hypo[devType] = single
+	} else {
+		hypo[devType] = append(hypo[devType], cur)
+	}
 
 	for _, ctrDevs := range CollapseInitContainerUsage(pod, hypo)[devType] {
 		for _, val := range ctrDevs {

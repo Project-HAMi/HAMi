@@ -1029,3 +1029,56 @@ func TestBinaryMemoryQuotaOptIn(t *testing.T) {
 		t.Fatalf("unexpected memory limits: %v", limits)
 	}
 }
+
+func TestPodQuotaUsageWithContainerSlot(t *testing.T) {
+	initTest()
+	const dev = "NVIDIA"
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "slot-ns"},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "sidecar", RestartPolicy: &always},
+				{Name: "init-1"},
+			},
+			Containers: []corev1.Container{{Name: "app-0"}},
+		},
+	}
+	// Slot 1 (init-1) is cleared while being refitted onto GPU-b (shared with app-0).
+	allocated := PodDevices{dev: {
+		{{UUID: "GPU-a", Usedmem: 4000, Usedcores: 10}},
+		nil,
+		{{UUID: "GPU-b", Usedmem: 4000, Usedcores: 10}},
+	}}
+	candidate := ContainerDevice{UUID: "GPU-b", Usedmem: 4000, Usedcores: 10}
+
+	release := WithQuotaContainerSlot(pod, 1)
+	defer release()
+
+	// At slot 1 (init-1 on GPU-b), init-1 and app-0 collapse to max(4000, 4000) = 4000
+	// on GPU-b plus sidecar (4000) on GPU-a = 8000.
+	mem, core := PodQuotaUsage(pod, &allocated, dev, nil, candidate)
+	if mem != 8000 || core != 20 {
+		t.Fatalf("PodQuotaUsage with container slot 1 = (%d, %d), want (8000, 20)", mem, core)
+	}
+	if allocated[dev][1] != nil {
+		t.Fatal("PodQuotaUsage mutated allocated slice")
+	}
+
+	// Unrelated pod pointers are unaffected and append candidate as an app slot (4000+4000 on GPU-b -> 12000).
+	otherPod := pod.DeepCopy()
+	otherMem, otherCore := PodQuotaUsage(otherPod, &allocated, dev, nil, candidate)
+	if otherMem != 12000 || otherCore != 30 {
+		t.Fatalf("otherPod unexpectedly saw pod's slot: got (%d, %d), want (12000, 30)", otherMem, otherCore)
+	}
+
+	release()
+	if GetLocalCache().slotN.Load() != 0 {
+		t.Fatalf("slotN = %d after release, want 0", GetLocalCache().slotN.Load())
+	}
+	// Releasing twice is idempotent and must not underflow slotN.
+	release()
+	if GetLocalCache().slotN.Load() != 0 {
+		t.Fatalf("slotN = %d after duplicate release, want 0", GetLocalCache().slotN.Load())
+	}
+}
