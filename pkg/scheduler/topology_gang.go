@@ -990,12 +990,8 @@ func (s *Scheduler) applyTopologyGangFilter(plan *topologyPlan, task *corev1.Pod
 	return nil
 }
 
-// applyTopologyGangHold keeps ordinary Pods from taking the last device slots a
+// applyTopologyGangHoldView keeps ordinary Pods from taking the last device slots a
 // hard gang still needs. Surplus capacity in the claimed domain stays usable.
-func (s *Scheduler) applyTopologyGangHold(task *corev1.Pod, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool) {
-	s.applyTopologyGangHoldView(task, nodes, failedNodes, recordEvents, s.topologySnapshot())
-}
-
 func (s *Scheduler) applyTopologyGangHoldView(task *corev1.Pod, nodes *map[string]*NodeUsage, failedNodes map[string]string, recordEvents bool, view *topologyView) {
 	if s == nil || nodes == nil || len(*nodes) == 0 || s.topologyDomainLease == nil || task == nil {
 		return
@@ -1096,7 +1092,7 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 		}
 		freeByType := map[string]int{}
 		free := 0
-		for _, domainNode := range topologyClaimNodes(tree, claim) {
+		for _, domainNode := range claim.nodes {
 			for typ, count := range topologyGangFreeExclusiveByType(usage[domainNode]) {
 				freeByType[typ] += count
 				free += count
@@ -1127,15 +1123,15 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 				continue
 			}
 			// Whole free cards are too few, but shared cards may still have room.
-			live, claimNodes := liveDemand[claim.gangKey], topologyClaimNodes(tree, claim)
+			live := liveDemand[claim.gangKey]
 			fits, checked := live.fits[claim.domain]
 			if !checked {
-				fits = s.topologyGangFitsBeside(claimNodes, usage, live.members, nil, "")
+				fits = s.topologyGangFitsBeside(claim.nodes, usage, live.members, nil, "")
 				if live.fits != nil {
 					live.fits[claim.domain] = fits
 				}
 			}
-			if !fits || !s.topologyGangFitsBeside(claimNodes, usage, live.members, task, nodeID) {
+			if !fits || !s.topologyGangFitsBeside(claim.nodes, usage, live.members, task, nodeID) {
 				return false
 			}
 			break
@@ -1341,19 +1337,6 @@ func topologyClaimCoversNode(tree *topology.Tree, claim topologyForeignClaim, no
 		}
 	}
 	return false
-}
-
-func topologyClaimNodes(tree *topology.Tree, claim topologyForeignClaim) []string {
-	if len(claim.nodes) > 0 {
-		return claim.nodes
-	}
-	if tree == nil || claim.domain == "" {
-		return nil
-	}
-	if nodes := topologyGangDomainNodeIndex(tree)[claim.domain]; len(nodes) > 0 {
-		return nodes
-	}
-	return nil
 }
 
 func topologyGangFreeExclusiveByType(usage *NodeUsage) map[string]int {

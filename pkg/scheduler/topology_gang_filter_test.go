@@ -1187,3 +1187,47 @@ func TestGangPreemptReclaimsVictimQuota(t *testing.T) {
 		})
 	}
 }
+
+// After a restart no waiting member is left to rebuild the claim from, so the
+// bound members have to keep the place of the deleted one.
+func TestGangClaimSurvivesRestartWithoutWaitingMember(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		drop func(*gangCluster, *corev1.Pod)
+		held bool
+	}{
+		{name: "deleted", drop: func(c *gangCluster, p *corev1.Pod) { c.remove(p.Name) }, held: true},
+		{name: "succeeded", drop: func(c *gangCluster, p *corev1.Pod) { c.finish(p.Name) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+			a := c.gang("a", 2, 1, 100)
+			c.place(a[0])
+			c.place(a[1])
+			tt.drop(c, a[1])
+			topologyView := c.s.topology.Load()
+			c.s.onStoppedLeading()
+			c.s.topologyDomainLease.Clear()
+			c.s.topology.Store(topologyView)
+			c.s.synced.Store(true)
+
+			assert.Equal(t, tt.held, c.filter(c.pod("plain", "", 0, 0, 100)) == "")
+			if tt.held {
+				c.place(c.pod("a-new", "a", 2, 1, 100))
+			}
+		})
+	}
+}
+
+// What cannot be placed for sure keeps the hold.
+func TestTopologyGangFitsBesideRefusesWhatItCannotPlace(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:1], 1)
+	usage := map[string]*NodeUsage{}
+	plain := c.pod("plain", "", 0, 0, 10)
+	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, nil, plain, "node0"), "no known member")
+	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, []*corev1.Pod{plain}, plain, "node0"), "no usage for the node")
+	invalid := c.pod("invalid", "", 0, 0, 10, func(p *corev1.Pod) {
+		p.Annotations = map[string]string{util.DeviceScoringWeightsAnnotationKey: "invalid"}
+	})
+	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, []*corev1.Pod{invalid}, nil, ""), "unreadable weights")
+}
