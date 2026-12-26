@@ -16,6 +16,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math/bits"
@@ -465,6 +466,66 @@ func allocateAppContainers(score *policy.NodeScore, appNodeCopy *NodeUsage, reso
 	return "", true
 }
 
+// retryAppContainers tries the larger explicit memory requests first after the
+// normal placement fails. Only ordinary NVIDIA app containers are eligible:
+// their quota usage is independent of app order and Fit changes only the copy
+// of node usage. Init phases and other device modes need their own semantics.
+func retryAppContainers(node *NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, nodeInfo *device.NodeInfo, allocTypes map[string]struct{}, nodeID string, weights util.DeviceScoringWeights) (*NodeUsage, device.PodDevices, bool) {
+	if task == nil || len(task.Spec.InitContainers) != 0 || len(resourceReqs) != len(task.Spec.Containers) || len(resourceReqs) < 2 {
+		return nil, nil, false
+	}
+	if _, ok := device.GetDevices()[nvidia.NvidiaGPUDevice].(*nvidia.NvidiaGPUDevices); !ok {
+		return nil, nil, false
+	}
+	if util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, task), util.GPUSchedulerPolicyTopology) {
+		return nil, nil, false
+	}
+	for _, dl := range node.Devices.DeviceLists {
+		if dl.Device != nil && matchesDevice(dl.Device, nvidia.NvidiaGPUDevice, dl.Device.ID) && dl.Device.Mode != nvidia.HamiCoreMode {
+			return nil, nil, false
+		}
+	}
+	order := make([]int, len(resourceReqs))
+	for i, requests := range resourceReqs {
+		order[i] = i
+		if len(requests) == 0 {
+			continue
+		}
+		req, ok := requests[nvidia.NvidiaGPUDevice]
+		if !ok || len(requests) != 1 || req.Type != nvidia.NvidiaGPUDevice || req.Nums != 1 || req.Memreq <= 0 || req.MemPercentagereq != 101 {
+			return nil, nil, false
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(resourceReqs[b][nvidia.NvidiaGPUDevice].Memreq, resourceReqs[a][nvidia.NvidiaGPUDevice].Memreq)
+	})
+	changed := false
+	requests := make(device.PodDeviceRequests, len(order))
+	for i, original := range order {
+		requests[i] = resourceReqs[original]
+		changed = changed || i != original
+	}
+	if !changed {
+		return nil, nil, false
+	}
+	trial := node.DeepCopy()
+	score := policy.NodeScore{Devices: make(device.PodDevices)}
+	if _, fit := allocateAppContainers(&score, trial, requests, task, nodeInfo, allocTypes, 0, nodeID, weights); !fit {
+		return nil, nil, false
+	}
+	for typ, rows := range score.Devices {
+		if len(rows) != len(order) {
+			return nil, nil, false
+		}
+		original := make(device.PodSingleDevice, len(rows))
+		for i, index := range order {
+			original[index] = rows[i]
+		}
+		score.Devices[typ] = original
+	}
+	return trial, score.Devices, true
+}
+
 // neuronReservedCores counts the core identities reserved after Fit resolves
 // the node's geometry, using the same accounting as the pod and quota caches.
 func neuronReservedCores(pod *corev1.Pod, allocations device.PodSingleDevice) int64 {
@@ -544,7 +605,11 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 	}
 
 	if reason, fit := allocateAppContainers(&score, appNodeCopy, resourceReqs, task, nodeInfo, allocTypes, numInitContainers, nodeID, weights); !fit {
-		return nodeScoreResult{reason: reason}
+		var retried bool
+		appNodeCopy, score.Devices, retried = retryAppContainers(node, resourceReqs, task, nodeInfo, allocTypes, nodeID, weights)
+		if !retried {
+			return nodeScoreResult{reason: reason}
+		}
 	}
 	if cores := neuronReservedCores(task, score.Devices[awsneuron.AWSNeuronDevice]); cores > 0 &&
 		!s.quotaManager.FitQuotaForPod(task, 0, cores, awsneuron.AWSNeuronDevice) {
