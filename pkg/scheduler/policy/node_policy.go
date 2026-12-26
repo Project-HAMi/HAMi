@@ -164,6 +164,7 @@ func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string
 		devScore += score
 	}
 	ns.Score += devScore
+	ns.Breakdown.Device += devScore
 	klog.V(2).Infof("node %s default score is %f, computer override score is %f", ns.NodeID, ns.Score-devScore, ns.Score)
 }
 
