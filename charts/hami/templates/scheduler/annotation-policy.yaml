@@ -1,0 +1,54 @@
+{{- /* The hami.io/webhook: ignore label on a pod or its namespace keeps the pod
+       away from webhook.yaml, and so do the other selectors there. This policy
+       has no selector, so on every pod only HAMi's components can write the
+       annotations devices are handed out from. They are known the same way as
+       in pkg/scheduler/webhook.go: they may patch nodes. Go tests in
+       pkg/scheduler check that the keys here cover the ones guarded there. */}}
+{{- if and .Values.scheduler.admissionWebhook.enabled (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "hami-vgpu.scheduler.webhook" . }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  variables:
+  - name: old
+    expression: "request.operation == 'UPDATE' ? oldObject.metadata.?annotations.orValue({}) : {}"
+  - name: new
+    expression: "object.metadata.?annotations.orValue({})"
+  - name: ownKeys
+    expression: >-
+      ['hami.io/vgpu-node', 'hami.io/vgpu-time', 'hami.io/bind-time', 'hami.io/bind-phase',
+      'hami.io/vgpu-allocation-id', 'hami.io/superpod-admitted-total', 'hami.io/vgpu-mig-allocations',
+      'hami.io/lupine-endpoint', 'hami.io/lupine-server-devices', 'CAMBRICON_DSMLU_PROFILE_INSTANCE']
+  # The vendor's own scheduler writes these too, on the pods it places.
+  - name: vendorKeys
+    expression: >-
+      object.spec.?schedulerName.orValue('') != {{ .Values.schedulerName | squote }} ? [] :
+      ['enflame.com/gcu-assigned', 'enflame.com/gcu-assigned-time', 'enflame.com/gcu-assigned-index',
+      'enflame.com/gcu-assigned-id', 'enflame.com/gcu-assigned-minor', 'enflame.com/gcu-request-size',
+      'assigned-containers', 'CAMBRICON_DSMLU_PROFILE', 'CAMBRICON_DSMLU_ASSIGNED']
+  - name: changed
+    expression: >-
+      (variables.new.map(k, k) + variables.old.map(k, k)).filter(k,
+      (k in variables.ownKeys || k in variables.vendorKeys || k.matches('^hami[.]io/.+-(allocated|devices-to-allocate)$')) &&
+      !(k in variables.new && k in variables.old && variables.new[k] == variables.old[k]))
+  validations:
+  - expression: "size(variables.changed) == 0 || authorizer.group('').resource('nodes').check('patch').allowed()"
+    messageExpression: "'annotation ' + variables.changed[0] + ' is written by HAMi and cannot be set by ' + request.userInfo.username"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "hami-vgpu.scheduler.webhook" . }}
+spec:
+  policyName: {{ include "hami-vgpu.scheduler.webhook" . }}
+  validationActions: ["Deny"]
+{{- end }}

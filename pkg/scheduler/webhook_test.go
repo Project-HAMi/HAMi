@@ -22,6 +22,8 @@ import (
 	"flag"
 	"maps"
 	"net/http"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -2968,5 +2970,27 @@ func TestRemoteGPULabelsOfARemoteGPUPod(t *testing.T) {
 				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
 			}
 		})
+	}
+}
+
+// The chart's ValidatingAdmissionPolicy guards the same annotations on pods that
+// skip the webhook, so a key added here has to be added there.
+func TestAnnotationPolicyCoversGuardedKeys(t *testing.T) {
+	raw, err := os.ReadFile("../../charts/hami/templates/scheduler/annotation-policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pattern := regexp.MustCompile(`k\.matches\('([^']+)'\)`).FindSubmatch(raw)
+	if pattern == nil {
+		t.Fatal("the policy has no k.matches pattern")
+	}
+	perDevice := regexp.MustCompile(string(pattern[1]))
+	if err := initTestDevices(t, defaultTestDeviceConfig()); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range append(schedulerOwnedAnnotationKeys(), vendorSchedulerAnnotationKeys()...) {
+		if !perDevice.MatchString(key) && !strings.Contains(string(raw), "'"+key+"'") {
+			t.Errorf("annotation-policy.yaml does not guard %s", key)
+		}
 	}
 }

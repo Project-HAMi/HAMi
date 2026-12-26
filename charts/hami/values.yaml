@@ -195,7 +195,9 @@ scheduler:
   tolerations: []
   admissionWebhook:
     # -- Install the mutating admission webhook. It rejects Pods that preset HAMi allocation annotations, and for Pods that request devices it applies
-    # each device backend's admission changes, sets `schedulerName`, checks ResourceQuota, and rejects privileged containers. When false, Pods that should
+    # each device backend's admission changes, sets `schedulerName`, checks ResourceQuota, and rejects privileged containers. On Kubernetes 1.30 and later,
+    # a ValidatingAdmissionPolicy is installed with it, which lets only users who may patch nodes, such as HAMi's components, write those annotations,
+    # also on Pods and in namespaces that skip the webhook. When false, Pods that should
     # use HAMi must set `schedulerName` and their device settings themselves, and the scheduler serves its HTTP port without TLS.
     enabled: true
     customURL:

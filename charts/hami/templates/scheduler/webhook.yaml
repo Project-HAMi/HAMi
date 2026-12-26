@@ -30,12 +30,11 @@ webhooks:
       matchLabels:
         {{- toYaml .Values.scheduler.admissionWebhook.namespaceSelector.matchLabels | nindent 8 }}
       {{- end }}
-      {{- /* Known gap, tracked in issue #3041: a namespace carrying this
-             label skips admission entirely, at the API server, before any
-             HAMi code runs. A pod placed there could carry the hami.io/
-             allocation annotations PR #3042 otherwise denies at create time.
-             Restrict who may set this label with policy (OPA/Kyverno,
-             PodSecurity admission) if that matters in your cluster. */}}
+      {{- /* A namespace carrying this label skips admission entirely, at the
+             API server, before any HAMi code runs. annotation-policy.yaml still
+             keeps the allocation annotations of its pods to HAMi, but only on
+             Kubernetes 1.30 and later. On older clusters restrict who may set
+             this label with policy (OPA/Kyverno) if that matters. */}}
       matchExpressions:
       - key: hami.io/webhook
         operator: NotIn
@@ -56,9 +55,9 @@ webhooks:
       matchLabels:
         {{- toYaml .Values.scheduler.admissionWebhook.objectSelector.matchLabels | nindent 8 }}
       {{- end }}
-      {{- /* Same gap as the namespaceSelector note above, at the object
-             level: a pod carrying this label skips admission regardless of
-             its namespace. See issue #3041. */}}
+      {{- /* Same as the namespaceSelector note above, at the object level: a
+             pod carrying this label skips admission regardless of its
+             namespace. */}}
       matchExpressions:
       - key: hami.io/webhook
         operator: NotIn
