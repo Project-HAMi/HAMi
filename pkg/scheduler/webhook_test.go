@@ -2197,6 +2197,31 @@ func TestVendorAnnotationsLeftToOtherSchedulers(t *testing.T) {
 	}
 }
 
+// A default-scheduler pod goes to HAMi only when it requests a device. One that
+// requests none may carry the same keys for its own use.
+func TestVendorAnnotationsOnDefaultSchedulerPods(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t)
+	force := config.ForceOverwriteDefaultScheduler
+	config.ForceOverwriteDefaultScheduler = true
+	t.Cleanup(func() { config.ForceOverwriteDefaultScheduler = force })
+	plainPod := func(value string) *corev1.Pod {
+		pod := scheduledGPUPod(corev1.DefaultSchedulerName, map[string]string{enflame.AssignedContainers: value})
+		pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		return pod
+	}
+
+	if resp := admitPod(t, scheduledGPUPod(corev1.DefaultSchedulerName, map[string]string{enflame.AssignedContainers: "a"})); resp.Allowed {
+		t.Error("a pod requesting a device was admitted with a preset vendor annotation")
+	}
+	if resp := admitPod(t, plainPod("a")); !resp.Allowed {
+		t.Errorf("a pod requesting no device was denied: %v", resp.Result)
+	}
+	if resp := updatePod(t, plainPod("a"), plainPod("b"), "kubernetes-admin"); !resp.Allowed {
+		t.Errorf("an update of a pod requesting no device was denied: %v", resp.Result)
+	}
+}
+
 // Enflame's device plugin marks each container as it allocates it. It holds
 // patch on nodes for the capacity it reports, so it still passes.
 func TestEnflameDevicePluginUpdateAllowed(t *testing.T) {
