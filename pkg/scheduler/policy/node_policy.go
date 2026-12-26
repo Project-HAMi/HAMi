@@ -37,7 +37,22 @@ type NodeScore struct {
 	Node    *corev1.Node
 	Devices device.PodDevices
 	// Score recode every node all device user/allocate score
-	Score float32
+	Score     float32
+	Breakdown ScoreBreakdown
+}
+
+// ScoreBreakdown holds the signed value each term actually added to Score. Their Sum is Score.
+type ScoreBreakdown struct {
+	Usage           float32
+	Device          float32
+	NodeAffinity    float32
+	RackBoost       float32
+	TaintToleration float32
+	Topology        float32
+}
+
+func (sb ScoreBreakdown) Sum() float32 {
+	return sb.Usage + sb.Device + sb.NodeAffinity + sb.RackBoost + sb.TaintToleration + sb.Topology
 }
 
 type NodeScoreList struct {
