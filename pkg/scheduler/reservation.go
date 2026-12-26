@@ -100,10 +100,41 @@ func (r *gpuReservation) owns(pod *corev1.Pod) bool {
 		!pod.CreationTimestamp.Before(&r.CreationTimestamp)
 }
 
-// consumed reports whether the owner has devices, which then count instead of
-// the reservation.
+// usesReservedDevices reports whether a pod on node with devices uses any of
+// the reservation's devices.
+func (r *gpuReservation) usesReservedDevices(node string, devices device.PodDevices) bool {
+	if r.Spec.NodeName != node {
+		return false
+	}
+	for _, containers := range devices {
+		for _, used := range slices.Concat(containers...) {
+			if slices.ContainsFunc(r.Spec.Devices, func(d reservedDevice) bool { return d.UUID == used.UUID }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// consumedBy reports whether pod running on node with devices has taken this
+// reservation. For podUID reservations, any device allocation for that pod
+// consumes it; for podSelector reservations, it must use a reserved device.
+func (r *gpuReservation) consumedBy(pod *corev1.Pod, node string, devices device.PodDevices) bool {
+	if !r.owns(pod) {
+		return false
+	}
+	if r.Spec.PodUID != "" {
+		return true
+	}
+	return r.usesReservedDevices(node, devices)
+}
+
+// consumed reports whether an owner has taken the reservation, its devices then
+// count instead.
 func (r *gpuReservation) consumed(podsInfo []*device.PodInfo) bool {
-	return slices.ContainsFunc(podsInfo, func(pi *device.PodInfo) bool { return r.owns(pi.Pod) })
+	return slices.ContainsFunc(podsInfo, func(pi *device.PodInfo) bool {
+		return r.consumedBy(pi.Pod, pi.NodeID, pi.Devices)
+	})
 }
 
 func (r *gpuReservation) expired() bool {
@@ -332,13 +363,15 @@ func (s *Scheduler) expectReservationOwners(task *corev1.Pod, requests device.Po
 			expected[j] = true
 			placed = append(placed, owner)
 			for k, r := range reservations {
-				over[k] = over[k] || r.owns(pods[j]) && (reservedFor[k] < 0 || reservedFor[k] == j)
+				over[k] = over[k] || r.consumedBy(owner.Pod, owner.NodeID, owner.Devices) && (reservedFor[k] < 0 || reservedFor[k] == j)
 			}
 		}
 	}
-	// As in consumed, any owner with devices ends a reservation.
+	// As in consumed, an owner can also end a reservation meant for another pod.
 	for i, r := range reservations {
-		over[i] = over[i] || slices.ContainsFunc(placed, func(owner gpuClaim) bool { return r.owns(owner.Pod) })
+		over[i] = over[i] || slices.ContainsFunc(placed, func(owner gpuClaim) bool {
+			return r.consumedBy(owner.Pod, owner.NodeID, owner.Devices)
+		})
 	}
 
 	// Where the pod does not fit, the reservation still costs task the room of a
@@ -500,7 +533,7 @@ func (s *Scheduler) syncReservations() {
 	var counted []*gpuReservation
 	podsInfo := s.podManager.ListPodsInfo()
 	for _, r := range s.activeReservations() {
-		if reason := s.reservationOver(r); reason != "" {
+		if reason := s.reservationOver(r, podsInfo); reason != "" {
 			changed[r] = gpuReservationStatus{reservationReleased, reason}
 			continue
 		}
@@ -538,7 +571,7 @@ func (s *Scheduler) syncReservations() {
 }
 
 // reservationOver returns why the reservation is not needed any more, or "".
-func (s *Scheduler) reservationOver(r *gpuReservation) string {
+func (s *Scheduler) reservationOver(r *gpuReservation, podsInfo []*device.PodInfo) string {
 	if r.expired() {
 		return "the time limit has passed"
 	}
@@ -547,7 +580,22 @@ func (s *Scheduler) reservationOver(r *gpuReservation) string {
 		return ""
 	}
 	for _, pod := range pods {
-		if pod.Spec.NodeName != "" && r.owns(pod) {
+		if pod.Spec.NodeName == "" || !r.owns(pod) {
+			continue
+		}
+		if r.Spec.PodUID != "" {
+			return fmt.Sprintf("pod %s runs on node %s", pod.Name, pod.Spec.NodeName)
+		}
+		if pod.Spec.NodeName != r.Spec.NodeName {
+			continue
+		}
+		var devs device.PodDevices
+		if idx := slices.IndexFunc(podsInfo, func(pi *device.PodInfo) bool { return pi.UID == pod.UID }); idx >= 0 {
+			devs = podsInfo[idx].Devices
+		} else if decoded, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations); err == nil {
+			devs = decoded
+		}
+		if r.usesReservedDevices(pod.Spec.NodeName, devs) {
 			return fmt.Sprintf("pod %s runs on node %s", pod.Name, pod.Spec.NodeName)
 		}
 	}
