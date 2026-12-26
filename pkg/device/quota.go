@@ -200,6 +200,11 @@ func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreReso
 	if dq == nil {
 		return true
 	}
+	// Usage can already be over the core limit, for example after the limit is
+	// lowered. A pod that asks for no cores adds nothing to it. Read this before
+	// simulated usage is added below. Memory is always checked, because a request
+	// of 0 can stand for a whole card whose size is not known yet.
+	wantsCores := coresreq > 0
 	hypo := q.hypotheticalFor(pod)
 	memreq += hypo.used(pod.Namespace, memResourceName)
 	coresreq += hypo.used(pod.Namespace, coreResourceName)
@@ -212,7 +217,7 @@ func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreReso
 		}
 	}
 	coreQuota, ok := (*dq)[coreResourceName]
-	if ok && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
+	if ok && wantsCores && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
 		klog.V(4).InfoS("resourceCores quota not fitted", "limit", coreQuota.Limit, "used", coreQuota.Used, "alloc", coresreq)
 		return false
 	}

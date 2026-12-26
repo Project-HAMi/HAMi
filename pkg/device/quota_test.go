@@ -222,6 +222,53 @@ func TestFitQuotaExplicitZeroBlocks(t *testing.T) {
 	}
 }
 
+// Usage can be above a limit, for example after the limit is lowered. A pod
+// that asks for no cores must not be refused by the core quota then.
+func TestFitQuotaZeroCoreRequest(t *testing.T) {
+	const (
+		dev = "NVIDIA"
+		ns  = "zero-cores"
+	)
+	for _, tt := range []struct {
+		name      string
+		mem       Quota
+		cores     Quota
+		simulated int64
+		memreq    int64
+		coresreq  int64
+		want      bool
+	}{
+		{name: "no cores, usage over the limit", cores: Quota{Used: 80, Limit: 50}, memreq: 100, want: true},
+		{name: "one core, usage over the limit", cores: Quota{Used: 80, Limit: 50}, memreq: 100, coresreq: 1},
+		{name: "one core, quota used up", cores: Quota{Used: 50, Limit: 50}, memreq: 100, coresreq: 1},
+		{name: "one core, limit of 0", memreq: 100, coresreq: 1},
+		{name: "no cores, simulated usage goes over the limit", cores: Quota{Used: 30, Limit: 50}, simulated: 30, memreq: 100, want: true},
+		{name: "one core, simulated usage goes over the limit", cores: Quota{Used: 30, Limit: 50}, simulated: 30, memreq: 100, coresreq: 1},
+		{name: "no cores, memory over the limit", mem: Quota{Used: 950}, cores: Quota{Used: 80, Limit: 50}, memreq: 100},
+		{name: "no memory amount, memory usage over the limit", mem: Quota{Used: 1100}, cores: Quota{Limit: 50}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			initTest()
+			qm := NewQuotaManager()
+			t.Cleanup(qm.Reset)
+			tt.mem.Limit, tt.mem.LimitSet, tt.cores.LimitSet = 1000, true, true
+			qm.Quotas[ns] = &DeviceQuota{
+				"nvidia.com/gpumem":  &tt.mem,
+				"nvidia.com/gpucore": &tt.cores,
+			}
+			pod := nsPod(ns)
+			if tt.simulated > 0 {
+				hypo := qm.OpenHypothetical(pod)
+				defer hypo.Close()
+				hypo.Add(pod, PodDevices{dev: {{{Usedcores: tt.simulated}}}})
+			}
+			if got := qm.FitQuotaForPod(pod, tt.memreq, tt.coresreq, dev); got != tt.want {
+				t.Errorf("FitQuotaForPod() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFitQuotaUsesScaledLimit(t *testing.T) {
 	initScaledTest()
 	qm := NewQuotaManager()

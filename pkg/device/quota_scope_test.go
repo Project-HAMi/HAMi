@@ -324,6 +324,27 @@ func TestScopedQuotaCores(t *testing.T) {
 	}
 }
 
+// A scoped core quota whose usage is over its limit must not refuse a pod that
+// asks for no cores.
+func TestScopedQuotaZeroCoreRequest(t *testing.T) {
+	initTest()
+	qm := newScopeTestManager()
+	q := scopedMemQuota("high", "1000", nil, priorityIn("high"))
+	q.Spec.Hard["limits.nvidia.com/gpucore"] = resource.MustParse("50")
+	qm.AddQuota(q)
+	qm.AddUsage(scopePod("a", "high"), PodDevices{"NVIDIA": PodSingleDevice{{{UUID: "GPU-0", Type: "NVIDIA", Usedmem: 100, Usedcores: 80}}}})
+
+	if !qm.FitQuotaForPod(scopePod("new", "high"), 100, 0, "NVIDIA") {
+		t.Error("a pod that asks for no cores is refused by the scoped core limit")
+	}
+	if qm.FitQuotaForPod(scopePod("new", "high"), 100, 1, "NVIDIA") {
+		t.Error("a core request over the scoped limit fits")
+	}
+	if qm.FitQuotaForPod(scopePod("new", "high"), 901, 0, "NVIDIA") {
+		t.Error("a memory request over the scoped limit fits")
+	}
+}
+
 // Scoped limits are scaled by the backend's memoryFactor, like namespace limits.
 func TestScopedQuotaMemoryFactor(t *testing.T) {
 	initScaledTest()
