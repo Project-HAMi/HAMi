@@ -1236,3 +1236,62 @@ func TestRegisterMPSV3SchedulingMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestListAndWatchHealthDuringRegistration(t *testing.T) {
+	initFn, shutdown, handle := nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID
+	t.Cleanup(func() {
+		nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID = initFn, shutdown, handle
+	})
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	card := &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}
+	devices := rm.Devices{card.ID: card}
+	p := &NvidiaDevicePlugin{
+		rm:     &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return devices }},
+		health: make(chan *rm.Device),
+		stop:   make(chan any),
+	}
+	// End the stream after kubelet receives the unhealthy update.
+	stream := &mockListAndWatchServer{sendErrs: []error{nil, fmt.Errorf("stream closed")}}
+	done := make(chan error, 1)
+	go func() { done <- p.ListAndWatch(&kubeletdevicepluginv1beta1.Empty{}, stream) }()
+	// Deliver the event while registration is querying the device.
+	nvml.DeviceGetHandleByUUID = func(id string) (nvml.Device, nvml.Return) {
+		p.health <- card
+		return fakeT4Handle(id)
+	}
+	_, err := p.getAPIDevices()
+	require.NoError(t, <-done)
+	require.NoError(t, err)
+	require.Len(t, stream.sent, 2)
+	for _, d := range stream.sent[1].Devices {
+		require.Equal(t, kubeletdevicepluginv1beta1.Unhealthy, d.Health)
+	}
+	nvml.DeviceGetHandleByUUID = fakeT4Handle
+	cards, err := p.getAPIDevices()
+	require.NoError(t, err)
+	require.Len(t, *cards, 1)
+	require.False(t, (*cards)[0].Health)
+	require.Equal(t, kubeletdevicepluginv1beta1.Healthy, card.Health, "resource manager inventory must remain immutable")
+	require.NoError(t, p.Stop())
+	require.Equal(t, kubeletdevicepluginv1beta1.Healthy, p.Devices()[card.ID].Health)
+}
+
+func TestHealthSnapshotsDoNotAliasInventory(t *testing.T) {
+	for _, id := range []string{"GPU-0", "MIG-0"} {
+		t.Run(id, func(t *testing.T) {
+			card := &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: id, Health: "Healthy"}}
+			p := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+				return rm.Devices{id: card}
+			}}}
+			p.Devices()[id].Health = "Unhealthy"
+			require.Equal(t, "Healthy", card.Health)
+			// An unhealthy MPS manager overrides the kubelet response only.
+			p.mpsV3 = &mpsV3Manager{}
+			reported := p.apiDevices()
+			require.NotEmpty(t, reported)
+			require.Equal(t, "Unhealthy", reported[0].Health)
+			require.Equal(t, "Healthy", card.Health)
+		})
+	}
+}

@@ -167,6 +167,8 @@ type NvidiaDevicePlugin struct {
 
 	imexChannels imex.Channels
 
+	unhealthy sync.Map // device IDs reported unhealthy by ListAndWatch
+
 	server *grpc.Server
 	health chan *rm.Device
 	stop   chan any
@@ -476,6 +478,8 @@ func (plugin *NvidiaDevicePlugin) initialize() {
 }
 
 func (plugin *NvidiaDevicePlugin) cleanup() {
+	// stopLocked has drained the RPC handlers and workers for this run.
+	plugin.unhealthy.Clear()
 	plugin.server = nil
 	plugin.health = nil
 	plugin.stop = nil
@@ -485,9 +489,21 @@ func (plugin *NvidiaDevicePlugin) cleanup() {
 	plugin.ackDisableWatchAndRegister = nil
 }
 
-// Devices returns the full set of devices associated with the plugin.
+// Devices overlays health updates without mutating the resource manager's
+// devices, which registration and kubelet can read concurrently.
 func (plugin *NvidiaDevicePlugin) Devices() rm.Devices {
-	return plugin.rm.Devices()
+	inventory := plugin.rm.Devices()
+	devices := make(rm.Devices, len(inventory))
+	for id, d := range inventory {
+		// MIG responses expose the embedded Device directly, and MPS can
+		// override its health. Paths and topology are read-only here.
+		snapshot := *d
+		if _, unhealthy := plugin.unhealthy.Load(id); unhealthy {
+			snapshot.Health = kubeletdevicepluginv1beta1.Unhealthy
+		}
+		devices[id] = &snapshot
+	}
+	return devices
 }
 
 // Start starts the gRPC server, registers the device plugin with the Kubelet,and starts the device healthchecks.
@@ -1303,7 +1319,7 @@ func (plugin *NvidiaDevicePlugin) ListAndWatch(e *kubeletdevicepluginv1beta1.Emp
 			}
 		case d := <-plugin.health:
 			// FIXME: there is no way to recover from the Unhealthy state.
-			d.Health = kubeletdevicepluginv1beta1.Unhealthy
+			plugin.unhealthy.Store(d.ID, struct{}{})
 			klog.Infof("'%s' device marked unhealthy: %s", plugin.rm.Resource(), d.ID)
 			if err := send(false); err != nil {
 				klog.Errorf("Failed to send health-update ListAndWatch response: %v", err)
