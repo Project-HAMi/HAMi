@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	resourcehelper "k8s.io/component-helpers/resource"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
@@ -631,37 +632,7 @@ func topologyGangPodRequests(pod *corev1.Pod) corev1.ResourceList {
 	if pod == nil {
 		return corev1.ResourceList{}
 	}
-	var sidecars, inits []corev1.ResourceList
-	for i := range pod.Spec.InitContainers {
-		ctr := &pod.Spec.InitContainers[i]
-		if util.IsSidecarContainer(ctr) {
-			sidecars = append(sidecars, ctr.Resources.Requests)
-			continue
-		}
-		inits = append(inits, ctr.Resources.Requests)
-	}
-	base := corev1.ResourceList{}
-	for i := range pod.Spec.Containers {
-		base = topologyGangAddRequests(base, pod.Spec.Containers[i].Resources.Requests)
-	}
-	for _, req := range sidecars {
-		base = topologyGangAddRequests(base, req)
-	}
-	if pod.Spec.Overhead != nil {
-		base = topologyGangAddRequests(base, pod.Spec.Overhead)
-	}
-	best := base
-	for _, initReq := range inits {
-		trial := topologyGangAddRequests(nil, initReq)
-		for _, side := range sidecars {
-			trial = topologyGangAddRequests(trial, side)
-		}
-		if pod.Spec.Overhead != nil {
-			trial = topologyGangAddRequests(trial, pod.Spec.Overhead)
-		}
-		best = topologyGangMaxRequests(best, trial)
-	}
-	return best
+	return resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
 }
 
 func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
@@ -683,17 +654,6 @@ func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
 		dst[name] = next
 	}
 	return dst
-}
-
-func topologyGangMaxRequests(left, right corev1.ResourceList) corev1.ResourceList {
-	out := cloneResourceList(left)
-	for name, qty := range right {
-		cur, ok := out[name]
-		if !ok || qty.Cmp(cur) > 0 {
-			out[name] = qty
-		}
-	}
-	return out
 }
 
 func cloneResourceList(in corev1.ResourceList) corev1.ResourceList {

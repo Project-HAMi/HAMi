@@ -651,6 +651,46 @@ func TestGangExtraPodIgnoresOldAdmission(t *testing.T) {
 	c.place(extra)
 }
 
+func TestGangFilterInitBeforeSidecarFits(t *testing.T) {
+	nodes := cceTopologyNodes()[:1]
+	nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+	c := newGangCluster(t, nodes, 2)
+	first := c.pod("first", "init-order", 2, 1, 50)
+	c.pod("second", "init-order", 2, 1, 50, func(p *corev1.Pod) {
+		always := corev1.ContainerRestartPolicyAlways
+		cpu := func(q string) corev1.ResourceRequirements {
+			return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(q)}}
+		}
+		p.Spec.InitContainers = []corev1.Container{{Name: "init", Resources: cpu("4")}, {Name: "sidecar", RestartPolicy: &always, Resources: cpu("4")}}
+		p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	})
+	assert.NotEmpty(t, c.filter(first), "the later sidecar does not overlap the first init container")
+}
+
+func TestGangFilterPodLevelRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cpu  string
+		fits bool
+	}{
+		{name: "exceeds node capacity", cpu: "5"},
+		{name: "fits node capacity", cpu: "4", fits: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := cceTopologyNodes()[:1]
+			nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}
+			c := newGangCluster(t, nodes, 2)
+			podResources := func(p *corev1.Pod) {
+				p.Spec.Resources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(tc.cpu)}}
+				p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+			}
+			first := c.pod("first", "pod-level", 2, 1, 50, podResources)
+			c.pod("second", "pod-level", 2, 1, 50, podResources)
+			assert.Equal(t, tc.fits, c.filter(first) != "")
+		})
+	}
+}
+
 func TestGangFilterRejectsMissingHugepages(t *testing.T) {
 	nodes := cceTopologyNodes()[:1]
 	nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
