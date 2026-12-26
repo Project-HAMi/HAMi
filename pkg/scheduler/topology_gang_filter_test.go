@@ -1231,3 +1231,26 @@ func TestTopologyGangFitsBesideRefusesWhatItCannotPlace(t *testing.T) {
 	})
 	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, []*corev1.Pod{invalid}, nil, ""), "unreadable weights")
 }
+
+// The claim of a one-node rack moves to that node when the rack joins another
+// one. Neither gang may then block the other until the TTL.
+func TestGangsRecoverAfterRacksMerge(t *testing.T) {
+	nodes := rackNodes(3)
+	nodes[2].Labels["test-tier-1"] = "other"
+	c := newGangCluster(t, nodes, 1)
+	x, y := c.gang("x", 2, 1, 100), c.gang("y", 2, 1, 50)
+	c.place(x[0], "node0")
+	c.place(x[1], "node1")
+	c.place(y[0], "node2")
+	c.place(y[1], "node2")
+	c.remove(x[1].Name)
+	c.remove(y[1].Name)
+
+	merged := rackNodes(3)
+	for _, node := range merged {
+		require.NoError(t, c.nodeIndexer.Update(node))
+	}
+	c.s.rebuildTopology(merged)
+	c.place(c.pod("x-new", "x", 2, 1, 100))
+	c.place(c.pod("y-new", "y", 2, 1, 50))
+}

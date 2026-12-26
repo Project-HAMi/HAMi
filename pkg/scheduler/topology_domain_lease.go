@@ -464,6 +464,29 @@ func (s *topologyDomainLeaseStore) Reconcile(tree *topology.Tree) {
 		s.claims[m.to] = m.claim
 		klog.V(4).InfoS("Topology domain lease remapped after rebuild", "from", m.from, "to", m.to, "group", m.claim.gangKey)
 	}
+	s.dropOverlapsLocked()
+}
+
+// dropOverlapsLocked drops claims of different gangs that share a node after a
+// rebuild. A rack that joins another one can leave its claim on a single node
+// inside the merged rack, so the two keys differ and both gangs would wait for
+// each other until the TTL. A claim with a Bind in flight stays.
+func (s *topologyDomainLeaseStore) dropOverlapsLocked() {
+	owner := make(map[string]string)
+	shared := make(map[string]bool)
+	for _, claim := range s.claims {
+		for _, nodeID := range claim.nodes {
+			if gang, ok := owner[nodeID]; ok && gang != claim.gangKey {
+				shared[nodeID] = true
+			}
+			owner[nodeID] = claim.gangKey
+		}
+	}
+	for domain, claim := range s.claims {
+		if !claim.pinned() && slices.ContainsFunc(claim.nodes, func(nodeID string) bool { return shared[nodeID] }) {
+			s.dropClaimLocked(domain, claim, "Topology domain lease dropped for an overlap after rebuild")
+		}
+	}
 }
 
 func (s *topologyDomainLeaseStore) gcLocked() {
