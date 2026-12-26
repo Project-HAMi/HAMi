@@ -110,8 +110,12 @@ func (dev *AMDDevices) CommonWord() string {
 
 func (dev *AMDDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	_, ok := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
-	if ok {
-		core, coreRequested := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCoreName)]
+	if dev.resourceCoreName != "" {
+		coreName := corev1.ResourceName(dev.resourceCoreName)
+		core, coreRequested := ctr.Resources.Limits[coreName]
+		if !coreRequested {
+			core, coreRequested = ctr.Resources.Requests[coreName]
+		}
 		if coreRequested {
 			corePercentage, coreIsInteger := core.AsInt64()
 			if !coreIsInteger || corePercentage < 1 || corePercentage > 100 {

@@ -113,6 +113,42 @@ func Test_MutateAdmission(t *testing.T) {
 			wantErr: "must be an integer percentage between 1 and 100",
 		},
 		{
+			name: "rejects zero core percentage without gpu count",
+			ctr: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"amd.com/gpu-core-pct": *resource.NewQuantity(0, resource.DecimalSI),
+					},
+				},
+			},
+			wantErr: "must be an integer percentage between 1 and 100",
+		},
+		{
+			name: "rejects fractional core percentage in requests",
+			ctr: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						"amd.com/gpu-core-pct": resource.MustParse("1.5"),
+					},
+				},
+			},
+			wantErr: "must be an integer percentage between 1 and 100",
+		},
+		{
+			name: "rejects core percentage above 100 in requests with gpu count in limits",
+			ctr: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"amd.com/gpu": *resource.NewQuantity(1, resource.DecimalSI),
+					},
+					Requests: corev1.ResourceList{
+						"amd.com/gpu-core-pct": *resource.NewQuantity(101, resource.DecimalSI),
+					},
+				},
+			},
+			wantErr: "must be an integer percentage between 1 and 100",
+		},
+		{
 			name: "accepts partial memory without a core percentage",
 			ctr: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
