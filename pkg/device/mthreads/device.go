@@ -449,7 +449,8 @@ func (dev *MthreadsDevices) GenerateResourceRequests(ctr *corev1.Container) (dev
 				// 100. Here a total is count*16, which for 2 to 6 cards is 32 to
 				// 96, all at or below 100, so gating on > 100 would leave those
 				// totals undivided and report 16 times too many cores per card.
-				// The per card limit is still enforced, just after the division.
+				// The per card limit, the 16 cores of a card that Fit compares
+				// against, is still enforced, just after the division.
 				if n > 1 {
 					if corenums%n != 0 {
 						klog.ErrorS(nil, "mthreads core request does not divide evenly across the requested devices", "container", ctr.Name, "request", core.String(), "devices", n)
@@ -457,9 +458,9 @@ func (dev *MthreadsDevices) GenerateResourceRequests(ctr *corev1.Container) (dev
 					}
 					corenums /= n
 				}
-				if corenums > 100 {
+				if corenums > coresPerMthreadsGPU {
 					klog.ErrorS(nil, "mthreads core request exceeds the per card limit", "container", ctr.Name, "request", core.String())
-					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "mthreads", Reason: fmt.Sprintf("core request %d exceeds the per card limit of 100", corenums)}
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "mthreads", Reason: fmt.Sprintf("core request %d exceeds the per card limit of %d", corenums, coresPerMthreadsGPU)}
 				}
 				corenum = corenums
 			}
