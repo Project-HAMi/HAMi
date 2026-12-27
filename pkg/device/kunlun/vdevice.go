@@ -69,10 +69,8 @@ func (dev *KunlunVDevices) trimMemory(m int64) int64 {
 	return KunlunMaxMemory
 }
 
-// checkVXPUMemory refuses a vxpu-memory request larger than a whole XPU.
-// trimMemory would round it down to a whole card, so the pod would get less
-// memory than it asked for. The value is in MB, so a byte quantity such as
-// 24Gi ends up here too.
+// checkVXPUMemory refuses more memory than a whole XPU has, which trimMemory
+// would silently round down.
 func checkVXPUMemory(resourceName string, memnums int64) error {
 	if memnums > KunlunMaxMemory {
 		return fmt.Errorf("%s request %d is larger than a whole XPU (%d); the value is in MB, not bytes", resourceName, memnums, KunlunMaxMemory)

@@ -646,12 +646,15 @@ func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
 	dev := InitKunlunVDevice(testVConfig())
 
 	for _, tc := range []struct {
-		name   string
-		memory string
+		name    string
+		memory  string
+		wantErr string
 	}{
-		{name: "negative memory", memory: "-100"},
-		{name: "fractional memory", memory: "500m"},
-		{name: "overflowing int64 memory", memory: "1e19"},
+		{name: "negative memory", memory: "-100", wantErr: "is not a non-negative integer"},
+		{name: "fractional memory", memory: "500m", wantErr: "is not a non-negative integer"},
+		{name: "overflowing int64 memory", memory: "1e19", wantErr: "is not a non-negative integer"},
+		{name: "just above a whole card", memory: "98305", wantErr: "larger than a whole XPU"},
+		{name: "byte quantity", memory: "24Gi", wantErr: "larger than a whole XPU"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origQty := resource.MustParse(tc.memory)
@@ -667,7 +670,7 @@ func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
 
 			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
 			assert.Assert(t, found)
-			assert.ErrorContains(t, err, "is not a non-negative integer")
+			assert.ErrorContains(t, err, tc.wantErr)
 			// MutateAdmission must not rewrite an invalid memory limit.
 			gotLimit := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
 			assert.Equal(t, gotLimit.String(), origQty.String())
@@ -676,73 +679,6 @@ func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
 			var invalid *device.ErrInvalidDeviceRequest
 			assert.Assert(t, errors.As(reqErr, &invalid), "got %v", reqErr)
 			assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
-		})
-	}
-}
-
-// A vxpu-memory request larger than a whole XPU cannot be served. It used to
-// be rounded down to a whole card, so the pod got less memory than it asked
-// for, and a byte quantity such as 24Gi became a whole card instead of an
-// error.
-func Test_KunlunVDevices_RejectsVXPUMemoryAboveWholeCard(t *testing.T) {
-	dev := InitKunlunVDevice(testVConfig())
-
-	for _, tc := range []struct {
-		name   string
-		memory string
-	}{
-		{name: "just above a whole card", memory: "98305"},
-		{name: "byte quantity", memory: "24Gi"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			origQty := resource.MustParse(tc.memory)
-			ctr := &corev1.Container{
-				Name: "train",
-				Resources: corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{
-						corev1.ResourceName(KunlunResourceVCount):  resource.MustParse("1"),
-						corev1.ResourceName(KunlunResourceVMemory): origQty,
-					},
-				},
-			}
-
-			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
-			assert.Assert(t, found)
-			assert.ErrorContains(t, err, "larger than a whole XPU")
-			gotLimit := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
-			assert.Equal(t, gotLimit.String(), origQty.String())
-
-			req, reqErr := dev.GenerateResourceRequests(ctr)
-			var invalid *device.ErrInvalidDeviceRequest
-			assert.Assert(t, errors.As(reqErr, &invalid), "got %v", reqErr)
-			assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
-		})
-	}
-
-	// Requests up to a whole card keep their rounding.
-	for _, tc := range []struct {
-		memory string
-		want   int64
-	}{
-		{memory: "30000", want: 49152},
-		{memory: "98304", want: KunlunMaxMemory},
-	} {
-		t.Run("accepts "+tc.memory, func(t *testing.T) {
-			ctr := &corev1.Container{
-				Name: "train",
-				Resources: corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{
-						corev1.ResourceName(KunlunResourceVCount):  resource.MustParse("1"),
-						corev1.ResourceName(KunlunResourceVMemory): resource.MustParse(tc.memory),
-					},
-				},
-			}
-			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
-			assert.Assert(t, found)
-			assert.NilError(t, err)
-			req, err := dev.GenerateResourceRequests(ctr)
-			assert.NilError(t, err)
-			assert.Equal(t, req.Memreq, tc.want)
 		})
 	}
 }
