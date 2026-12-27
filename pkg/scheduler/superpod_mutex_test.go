@@ -158,8 +158,10 @@ func TestCountFittingPodsRemoteGPU(t *testing.T) {
 		{name: "containers too big to share a card", gpus: 1, memory: 5000, containers: 2, used: []int64{0, 0}, want: 1},
 		{name: "containers share a whole card", gpus: 1, memory: 5000, noLibrary: true, containers: 2, used: []int64{0}, want: 1},
 		{name: "containers small enough to share a card", gpus: 1, memory: 3000, containers: 2, used: []int64{0, 0}, want: 2},
+		{name: "containers share a whole card under binpack", policy: "binpack", servers: []string{"a", "b"}, gpus: 1, containers: 2, used: []int64{0, 0}, want: 2},
+		{name: "a used card is not given whole under binpack", policy: "binpack", gpus: 1, containers: 1, used: []int64{1, 0}, want: 1},
 		{name: "a pod does not span servers", servers: []string{"a", "b"}, gpus: 2, containers: 1, used: []int64{0, 0}, want: 0},
-		{name: "a pod does not span servers under binpack", policy: "binpack", servers: []string{"a", "b"}, gpus: 2, containers: 1, used: []int64{9, 9}, want: 0},
+		{name: "a pod does not span servers under binpack", policy: "binpack", servers: []string{"a", "b"}, gpus: 2, memory: 100, containers: 1, used: []int64{9, 9}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := remotegpu.RemoteGPULibImage

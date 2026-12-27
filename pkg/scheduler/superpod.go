@@ -436,6 +436,10 @@ func (s *Scheduler) countFittingPods(
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
+		// A card taken whole serves one pod, as under the mutex policy, and all
+		// containers of that pod.
+		someWhole, allWhole := wholeRemoteCards(resourceRequests, deviceType)
+		exclusive := mutex || allWhole
 		type capacityPool struct {
 			deviceCapacities []int64
 			availableSlots   int64
@@ -461,7 +465,7 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			slots := max(usage.Count-usage.Used, 0)
-			if mutex {
+			if exclusive {
 				// An idle card takes one pod, a used one none.
 				slots = min(slots, max(1-usage.Used, 0))
 			}
@@ -531,11 +535,11 @@ func (s *Scheduler) countFittingPods(
 		var typeFit int64
 		for _, pool := range pools {
 			slotsPerPod := demand.slots
-			if mutex {
+			if exclusive {
 				// The containers of a RemoteGPU pod share the cards it holds,
 				// as far as their memory allows when no card is taken whole.
 				slotsPerPod = demand.minDevices
-				if !takesWholeRemoteCard(resourceRequests, deviceType) {
+				if !someWhole {
 					slotsPerPod = max(slotsPerPod, ceilDiv(demand.memory, max(pool.largestCard, 1)))
 				}
 			}
@@ -547,12 +551,20 @@ func (s *Scheduler) countFittingPods(
 	return min(fittingPods, max(hostFitLimit, 0))
 }
 
-// takesWholeRemoteCard reports whether a container gets its remote cards whole:
-// it names no memory, or HAMi-core is not there to enforce it.
-func takesWholeRemoteCard(requests device.PodDeviceRequests, deviceType string) bool {
-	return remotegpu.RemoteGPULibImage == "" || slices.ContainsFunc(requests, func(ctr device.ContainerDeviceRequests) bool {
-		return ctr[deviceType].Nums > 0 && ctr[deviceType].Memreq == 0
-	})
+// wholeRemoteCards reports whether some and whether all containers get their
+// remote cards whole: they name no memory, or HAMi-core is not there to enforce it.
+func wholeRemoteCards(requests device.PodDeviceRequests, deviceType string) (some, all bool) {
+	if !remoteDeviceType(deviceType) {
+		return false, false
+	}
+	all = true
+	for _, ctr := range requests {
+		if request := ctr[deviceType]; request.Nums > 0 {
+			whole := request.Memreq == 0 || remotegpu.RemoteGPULibImage == ""
+			some, all = some || whole, all && whole
+		}
+	}
+	return some, all
 }
 
 // countPodsByFit replays backend placement on private device copies. Core
