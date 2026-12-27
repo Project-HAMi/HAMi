@@ -513,23 +513,23 @@ func podHoldsCard(allocated *device.PodDevices) bool {
 	return false
 }
 
-// podDemandOn returns the most memory and cores the pod holds at once on its
-// one card dev. Sidecars keep theirs while the later containers run, an
+// podDemandOn returns the most memory, cores and slots the pod holds at once on
+// its one card dev. Sidecars keep theirs while the later containers run, an
 // ordinary init container gives them back. alone is set when a container asks
 // for all cores. ok is false when a container asks for more than one card,
 // since such a pod cannot share one card.
-func (mth *MthreadsDevices) podDemandOn(pod *corev1.Pod, dev *device.DeviceUsage) (peakMem, peakCores int64, alone, ok bool) {
+func (mth *MthreadsDevices) podDemandOn(pod *corev1.Pod, dev *device.DeviceUsage) (peakMem, peakCores, peakSlots int64, alone, ok bool) {
 	if pod == nil {
-		return 0, 0, false, false
+		return 0, 0, 0, false, false
 	}
-	var runMem, runCores int64
+	var runMem, runCores, runSlots int64
 	for i, ctr := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
 		req, err := mth.GenerateResourceRequests(&ctr)
 		if err != nil || req.Nums == 0 {
 			continue
 		}
 		if req.Nums > 1 {
-			return 0, 0, false, false
+			return 0, 0, 0, false, false
 		}
 		alone = alone || req.Coresreq == dev.Totalcore
 		mem := req.Memreq
@@ -537,16 +537,18 @@ func (mth *MthreadsDevices) podDemandOn(pod *corev1.Pod, dev *device.DeviceUsage
 			mem = dev.Totalmem * req.MemPercentagereq / 100
 		}
 		if runMem > math.MaxInt64-mem || runCores > math.MaxInt64-req.Coresreq {
-			return 0, 0, false, false
+			return 0, 0, 0, false, false
 		}
 		peakMem = max(peakMem, runMem+mem)
 		peakCores = max(peakCores, runCores+req.Coresreq)
+		peakSlots = max(peakSlots, runSlots+1)
 		if i >= len(pod.Spec.InitContainers) || util.IsSidecarContainer(&ctr) {
 			runMem += mem
 			runCores += req.Coresreq
+			runSlots++
 		}
 	}
-	return peakMem, peakCores, alone, true
+	return peakMem, peakCores, peakSlots, alone, true
 }
 
 func (dev *MthreadsDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
@@ -650,8 +652,13 @@ func (mth *MthreadsDevices) Fit(devices []*device.DeviceUsage, request device.Co
 		}
 		alone := k.Coresreq == dev.Totalcore
 		if !pinned {
-			if podMem, podCores, podAlone, ok := mth.podDemandOn(pod, dev); ok {
+			if podMem, podCores, podSlots, podAlone, ok := mth.podDemandOn(pod, dev); ok {
 				alone = alone || podAlone
+				if dev.Count-dev.Used < podSlots {
+					reason[common.CardTimeSlicingExhausted]++
+					klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used, "pod containers", podSlots)
+					continue
+				}
 				if dev.Totalmem-dev.Usedmem < podMem {
 					reason[common.CardInsufficientMemory]++
 					klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "pod memory", podMem)
