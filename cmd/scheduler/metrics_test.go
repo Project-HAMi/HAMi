@@ -41,6 +41,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
@@ -1674,5 +1675,164 @@ hami_gpu_memory_reserved_bytes{device_index="0",device_type="NVIDIA",device_uuid
 		"hami_gpu_memory_reserved_bytes",
 	); err != nil {
 		t.Fatalf("unexpected collecting result:\n%s", err)
+	}
+}
+
+// useCordonTestBackends registers the three backends that implement
+// device.CordonAware and one, tecorigin, that does not.
+func useCordonTestBackends(t *testing.T) {
+	t.Helper()
+	prevDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = prevDevices })
+	device.DevicesMap = map[string]device.Devices{
+		nvidia.NvidiaGPUDevice:    &nvidia.NvidiaGPUDevices{},
+		amd.AMDCommonWord:         &amd.AMDDevices{},
+		googletpu.GoogleTPUDevice: &googletpu.GoogleTPUDevices{},
+		tecorigin.TecoDevice:      tecorigin.InitTecoDevice(tecorigin.TecoConfig{}),
+	}
+}
+
+// cordonTestUsage builds a node snapshot with the given hami.io/device-cordon
+// value and devices.
+func cordonTestUsage(cordon string, devices ...*device.DeviceUsage) *schedulerpkg.NodeUsage {
+	lists := make([]*policy.DeviceListsScore, 0, len(devices))
+	for _, d := range devices {
+		lists = append(lists, &policy.DeviceListsScore{Device: d})
+	}
+	return &schedulerpkg.NodeUsage{
+		Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{common.DeviceCordonAnnotation: cordon},
+		}},
+		Devices: policy.DeviceUsageList{DeviceLists: lists},
+	}
+}
+
+func cordonTestDevice(id string, index uint, vendor, deviceType string) *device.DeviceUsage {
+	return &device.DeviceUsage{ID: id, Index: index, DeviceVendor: vendor, Type: deviceType, Health: true}
+}
+
+const cordonedMetricHeader = `
+# HELP hami_gpu_cordoned Whether a certain GPU is cordoned with the hami.io/device-cordon node annotation (1 = cordoned, 0 = not cordoned)
+# TYPE hami_gpu_cordoned gauge
+`
+
+func TestGPUCordonedMetric(t *testing.T) {
+	useCordonTestBackends(t)
+
+	// The NVIDIA and TPU device types differ from their vendor, as they do on
+	// real nodes, so the backend has to be chosen by DeviceVendor.
+	provider := &fakeMetricsProvider{
+		nodeUsage: map[string]*schedulerpkg.NodeUsage{
+			"nvidia-node": cordonTestUsage(" GPU-1 ,teco-0,GPU-absent",
+				cordonTestDevice("GPU-0", 0, nvidia.NvidiaGPUDevice, "NVIDIA-Tesla T4"),
+				cordonTestDevice("GPU-1", 1, nvidia.NvidiaGPUDevice, "NVIDIA-Tesla T4"),
+				cordonTestDevice("teco-0", 0, tecorigin.TecoDevice, tecorigin.TecoCommonWord),
+				cordonTestDevice("other-0", 0, "unregistered", "unregistered"),
+			),
+			"amd-node": cordonTestUsage("amd-0",
+				cordonTestDevice("amd-0", 0, amd.AMDCommonWord, amd.AMDDevice),
+				cordonTestDevice("amd-1", 1, amd.AMDCommonWord, amd.AMDDevice),
+			),
+			"tpu-node": cordonTestUsage("chip-1",
+				cordonTestDevice("chip-0", 0, googletpu.GoogleTPUDevice, "TPU-v5-lite"),
+				cordonTestDevice("chip-1", 1, googletpu.GoogleTPUDevice, "TPU-v5-lite"),
+			),
+			// A cordon list applies only to its own node's devices.
+			"empty-node": cordonTestUsage("GPU-0"),
+			"cpu-node":   {},
+		},
+		quotaManager: device.NewQuotaManager(),
+		podManager:   device.NewPodManager(),
+	}
+	collector := ClusterManagerCollector{ClusterManager: &ClusterManager{}, metricsProvider: provider}
+
+	if err := promtestutil.CollectAndCompare(collector, strings.NewReader(cordonedMetricHeader+`
+hami_gpu_cordoned{device_index="0",device_type="AMD",device_uuid="amd-0",node="amd-node"} 1
+hami_gpu_cordoned{device_index="0",device_type="NVIDIA-Tesla T4",device_uuid="GPU-0",node="nvidia-node"} 0
+hami_gpu_cordoned{device_index="0",device_type="TPU-v5-lite",device_uuid="chip-0",node="tpu-node"} 0
+hami_gpu_cordoned{device_index="1",device_type="AMD",device_uuid="amd-1",node="amd-node"} 0
+hami_gpu_cordoned{device_index="1",device_type="NVIDIA-Tesla T4",device_uuid="GPU-1",node="nvidia-node"} 1
+hami_gpu_cordoned{device_index="1",device_type="TPU-v5-lite",device_uuid="chip-1",node="tpu-node"} 1
+`), "hami_gpu_cordoned"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alerting rules join the two metrics, so each cordon series must carry the
+	// same labels as the memory limit series of its device.
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(collector)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	series := make(map[string]map[string]map[string]string)
+	for _, family := range families {
+		byDevice := make(map[string]map[string]string)
+		for _, metric := range family.GetMetric() {
+			labels := make(map[string]string)
+			for _, pair := range metric.GetLabel() {
+				labels[pair.GetName()] = pair.GetValue()
+			}
+			byDevice[labels["device_uuid"]] = labels
+		}
+		series[family.GetName()] = byDevice
+	}
+	for uuid, labels := range series["hami_gpu_cordoned"] {
+		if limit := series["hami_gpu_memory_limit_bytes"][uuid]; !maps.Equal(labels, limit) {
+			t.Errorf("labels of %s: hami_gpu_cordoned %v, hami_gpu_memory_limit_bytes %v", uuid, labels, limit)
+		}
+	}
+}
+
+// The metric is rebuilt from the snapshot on every scrape, so a cordon change
+// replaces the value and a removed device or node leaves no series behind.
+func TestGPUCordonedMetricChanges(t *testing.T) {
+	useCordonTestBackends(t)
+
+	gpu0 := cordonTestDevice("GPU-0", 0, nvidia.NvidiaGPUDevice, nvidia.NvidiaGPUDevice)
+	gpu1 := cordonTestDevice("GPU-1", 1, nvidia.NvidiaGPUDevice, nvidia.NvidiaGPUDevice)
+	provider := &fakeMetricsProvider{
+		quotaManager: device.NewQuotaManager(),
+		podManager:   device.NewPodManager(),
+	}
+	collector := ClusterManagerCollector{ClusterManager: &ClusterManager{}, metricsProvider: provider}
+
+	gpu0Series := `hami_gpu_cordoned{device_index="0",device_type="NVIDIA",device_uuid="GPU-0",node="node-1"} `
+	gpu1Series := `hami_gpu_cordoned{device_index="1",device_type="NVIDIA",device_uuid="GPU-1",node="node-1"} `
+	for _, step := range []struct {
+		name  string
+		nodes map[string]*schedulerpkg.NodeUsage
+		want  string
+	}{
+		{
+			name:  "uncordoned",
+			nodes: map[string]*schedulerpkg.NodeUsage{"node-1": cordonTestUsage("", gpu0, gpu1)},
+			want:  cordonedMetricHeader + gpu0Series + "0\n" + gpu1Series + "0\n",
+		},
+		{
+			name:  "cordoned",
+			nodes: map[string]*schedulerpkg.NodeUsage{"node-1": cordonTestUsage("GPU-0,GPU-1", gpu0, gpu1)},
+			want:  cordonedMetricHeader + gpu0Series + "1\n" + gpu1Series + "1\n",
+		},
+		{
+			name:  "one uncordoned",
+			nodes: map[string]*schedulerpkg.NodeUsage{"node-1": cordonTestUsage("GPU-1", gpu0, gpu1)},
+			want:  cordonedMetricHeader + gpu0Series + "0\n" + gpu1Series + "1\n",
+		},
+		{
+			name:  "cordoned device removed",
+			nodes: map[string]*schedulerpkg.NodeUsage{"node-1": cordonTestUsage("GPU-1", gpu0)},
+			want:  cordonedMetricHeader + gpu0Series + "0\n",
+		},
+		{
+			name:  "node removed",
+			nodes: map[string]*schedulerpkg.NodeUsage{},
+			want:  "",
+		},
+	} {
+		provider.nodeUsage = step.nodes
+		if err := promtestutil.CollectAndCompare(collector, strings.NewReader(step.want), "hami_gpu_cordoned"); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
 	}
 }

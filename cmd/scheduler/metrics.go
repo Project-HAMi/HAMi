@@ -231,9 +231,17 @@ var nodeGPUMemoryReservedDesc = prometheus.NewDesc(
 	[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
 )
 
+var nodeGPUCordonedDesc = prometheus.NewDesc(
+	"hami_gpu_cordoned",
+	"Whether a certain GPU is cordoned with the hami.io/device-cordon node annotation (1 = cordoned, 0 = not cordoned)",
+	[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
+)
+
 // collectNodeMetrics emits node-level GPU metrics (memory/core limits and
 // allocations, sharing counts, MIG instances and overview) for every device on
 // every node. AMD and core-mask core values are normalized to a percentage.
+// The cordon state is reported only for backends that implement
+// device.CordonAware, as the others still place pods on a cordoned device.
 func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric, nu *map[string]*schedulerpkg.NodeUsage, reservedMem map[string]map[string]int64, legacy bool) {
 	nodevGPUMemoryLimitDesc := prometheus.NewDesc(
 		"hami_gpu_memory_limit_bytes",
@@ -331,6 +339,12 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 	}
 
 	for nodeID, val := range *nu {
+		var annotations map[string]string
+		if val.Node != nil {
+			annotations = val.Node.Annotations
+		}
+		// Each backend parses the cordon list once per node, not once per device.
+		cordonedByVendor := make(map[string]map[string]struct{})
 		for _, devs := range val.Devices.DeviceLists {
 			if devs.Device.Type == remotegpu.RemoteGPUCommonWord {
 				// The lupine pool is handed to every client node, so reporting
@@ -391,6 +405,20 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 			if reservedMiB := reservedMem[nodeID][devs.Device.ID]; reservedMiB > 0 {
 				if err := sendMetric(ch, nodeGPUMemoryReservedDesc, prometheus.GaugeValue, mibToBytes(reservedMiB), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
 					klog.V(4).Infof("Failed to send nodeGPUMemoryReservedDesc metric: %v", err)
+				}
+			}
+			if backend, ok := device.GetDevices()[devs.Device.DeviceVendor].(device.CordonAware); ok {
+				cordoned, parsed := cordonedByVendor[devs.Device.DeviceVendor]
+				if !parsed {
+					cordoned = backend.CordonedDevices(annotations)
+					cordonedByVendor[devs.Device.DeviceVendor] = cordoned
+				}
+				value := 0.0
+				if _, isCordoned := cordoned[devs.Device.ID]; isCordoned {
+					value = 1
+				}
+				if err := sendMetric(ch, nodeGPUCordonedDesc, prometheus.GaugeValue, value, nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
+					klog.V(4).Infof("Failed to send nodeGPUCordonedDesc metric: %v", err)
 				}
 			}
 			if err := sendMetric(ch, nodevGPUSharedNumDesc, prometheus.GaugeValue, float64(devs.Device.Used), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
