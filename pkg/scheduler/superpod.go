@@ -473,11 +473,15 @@ func (s *Scheduler) countFittingPods(
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
 			coresPerSlot := ceilDiv(demand.cores, demand.slots)
-			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
-			// MPS v3 still charges cores, so keep the core constraint there.
-			timeSlicing := usage.Mode == nvidia.CgroupMode && !nvidia.UsesMPSV3Compute(usage)
-			if timeSlicing {
+			// cgroup time-slicing has no core quota and a MIG profile fixes the
+			// cores, matching NVIDIA Fit. MPS v3 still charges cores, all 100
+			// when the pod sets neither gpucores nor an SM count.
+			mpsV3 := nvidia.UsesMPSV3Compute(usage)
+			staticSMs, _ := nvidia.MPSV3RequestedSMs(pod.Annotations)
+			if usage.Mode == nvidia.MigMode || (usage.Mode == nvidia.CgroupMode && !mpsV3) {
 				coresPerSlot = 0
+			} else if mpsV3 && staticSMs == 0 && coresPerSlot == 0 {
+				coresPerSlot = 100
 			}
 			// As in NVIDIA Fit: a request for all 100 cores needs a GPU no pod
 			// uses, and a request without cores needs a GPU with cores left.
@@ -485,7 +489,7 @@ func (s *Scheduler) countFittingPods(
 				if usage.Totalcore == 100 && coresPerSlot == 100 && usage.Used > 0 {
 					deviceCapacity = 0
 				}
-				if usage.Totalcore != 0 && coresPerSlot == 0 && usage.Usedcores >= usage.Totalcore {
+				if usage.Totalcore != 0 && coresPerSlot == 0 && usage.Usedcores >= usage.Totalcore && !mpsV3 {
 					deviceCapacity = 0
 				}
 			}

@@ -30,13 +30,15 @@ import (
 // TestCountFittingPodsFollowsNvidiaCoreRules checks that the superpod
 // estimate refuses the GPUs NVIDIA Fit refuses: a whole-core request on a GPU
 // that already has a pod, and a request without cores on a GPU whose cores
-// are all taken.
+// are all taken. It must keep the GPUs Fit takes in MIG and MPS v3 mode.
 func TestCountFittingPodsFollowsNvidiaCoreRules(t *testing.T) {
 	resetSuperpodTestDevices(t)
 
+	var annotations map[string]string
 	fitCount := func(t *testing.T, node *NodeUsage, cores int64) (int64, bool) {
 		t.Helper()
 		pod := makeGPUPod("pod", "default", "task-1", 1)
+		pod.Annotations = annotations
 		pod.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = *resource.NewQuantity(cores, resource.BinarySI)
 		requests, err := device.Resourcereqs(pod)
 		assert.NilError(t, err)
@@ -62,5 +64,44 @@ func TestCountFittingPodsFollowsNvidiaCoreRules(t *testing.T) {
 		got, fit := fitCount(t, node, 0)
 		assert.Assert(t, !fit, "NVIDIA Fit should refuse the GPU with no cores left")
 		assert.Equal(t, int64(0), got)
+	})
+
+	t.Run("gpucores on a shared MIG GPU", func(t *testing.T) {
+		// The profile fixes the cores, so Fit ignores gpucores there.
+		for _, cores := range []int64{60, 100} {
+			node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 3)
+			gpu := node.Devices.DeviceLists[0].Device
+			gpu.Mode, gpu.Usedmem, gpu.Usedcores = nvidia.MigMode, 3000, 45
+			gpu.MigProfiles = []device.MigProfile{{Name: "1g.1gb", MemoryMB: 1000, Core: 15, SliceCount: 1, InstanceCount: 7,
+				Placements: []device.MigPlacement{{Start: 6, Size: 1}}}}
+			got, fit := fitCount(t, node, cores)
+			assert.Assert(t, fit, "NVIDIA Fit should take the free slice")
+			assert.Assert(t, got > 0)
+		}
+	})
+
+	mpsV3Node := func(usedcores int64) *NodeUsage {
+		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 0)
+		gpu := node.Devices.DeviceLists[0].Device
+		gpu.Mode, gpu.Usedcores = nvidia.CgroupMode, usedcores
+		gpu.CustomInfo = map[string]any{
+			nvidia.CgroupComputeModeKey: nvidia.CgroupComputeMPSV3,
+			nvidia.MPSV3ComputeModeKey:  nvidia.MPSV3NamespaceCap,
+			nvidia.MPSV3GeometryKey:     nvidia.MPSV3Geometry{SMs: 188, Chunk: 8},
+		}
+		return node
+	}
+
+	t.Run("MPS v3 request without cores takes the whole GPU", func(t *testing.T) {
+		got, fit := fitCount(t, mpsV3Node(0), 0)
+		assert.Assert(t, fit)
+		assert.Equal(t, int64(1), got)
+	})
+
+	t.Run("MPS v3 static SMs fit past the rounded core charges", func(t *testing.T) {
+		annotations = map[string]string{nvidia.MPSV3SMCountAnnotation: "8"}
+		got, fit := fitCount(t, mpsV3Node(100), 0)
+		assert.Assert(t, fit)
+		assert.Assert(t, got > 0)
 	})
 }
