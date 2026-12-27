@@ -682,3 +682,25 @@ func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
 		})
 	}
 }
+
+func Test_KunlunVDevices_Fit_SlotExhausted(t *testing.T) {
+	dev := InitKunlunVDevice(testVConfig())
+	req := device.ContainerDeviceRequest{Nums: 1, Type: XPUDevice, Memreq: 24576}
+
+	// Card has free memory and matching slice size (49152/2 == 24576), but all Count=2 slots are used.
+	exhausted := &device.DeviceUsage{
+		ID:       "xpu-0",
+		Index:    0,
+		Health:   true,
+		Count:    2,
+		Used:     2,
+		Usedmem:  49152,
+		Totalmem: KunlunMaxMemory,
+	}
+	assert.Assert(t, !FitVXPU(exhausted, req))
+
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"}}
+	ok, _, reason := dev.Fit([]*device.DeviceUsage{exhausted}, req, pod, nil, nil)
+	assert.Assert(t, !ok)
+	assert.Equal(t, reason, "1/1 CardTimeSlicingExhausted")
+}

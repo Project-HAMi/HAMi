@@ -1270,7 +1270,6 @@ func TestFit_RefusalsAcrossBackends(t *testing.T) {
 			want: common.CardTimeSlicingExhausted,
 			other: map[string]string{
 				enflame.EnflameGCUDevice: common.ExclusiveDeviceAllocateConflict,
-				kunlun.XPUDevice:         common.CardInsufficientMemory,
 			},
 			mark: func(d *device.DeviceUsage) { d.Used, d.Usedmem, d.Usedcores = d.Count, d.Totalmem, d.Totalcore },
 		},

@@ -303,6 +303,11 @@ func (dev *KunlunVDevices) Fit(devices []*device.DeviceUsage, request device.Con
 				klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", d.ID, "health", d.Health)
 				continue
 			}
+			if d.Count > 0 && d.Used >= d.Count {
+				failures[common.CardTimeSlicingExhausted]++
+				klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", d.ID, "count", d.Count, "used", d.Used)
+				continue
+			}
 			if isMutex && d.Used > 0 {
 				failures[common.ExclusiveDeviceAllocateConflict]++
 				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
@@ -361,6 +366,9 @@ func (dev *KunlunVDevices) Fit(devices []*device.DeviceUsage, request device.Con
 
 func FitVXPU(device *device.DeviceUsage, request device.ContainerDeviceRequest) bool {
 	if !device.Health {
+		return false
+	}
+	if device.Count > 0 && device.Used >= device.Count {
 		return false
 	}
 	if request.Memreq+device.Usedmem > device.Totalmem {
