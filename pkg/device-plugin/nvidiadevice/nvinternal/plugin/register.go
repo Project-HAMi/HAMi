@@ -343,13 +343,10 @@ func migProfileName(lib nvml.Interface, dev nvml.Device, model string, profileID
 
 func nodeCapacityMatches(node *corev1.Node, resources corev1.ResourceList) bool {
 	for name, want := range resources {
-		capacity, ok := node.Status.Capacity[name]
-		if !ok || capacity.Cmp(want) != 0 {
-			return false
-		}
-		allocatable, ok := node.Status.Allocatable[name]
-		if !ok || allocatable.Cmp(want) != 0 {
-			return false
+		for _, reported := range []corev1.ResourceList{node.Status.Capacity, node.Status.Allocatable} {
+			if got, ok := reported[name]; !ok || got.Cmp(want) != 0 {
+				return false
+			}
 		}
 	}
 	return true

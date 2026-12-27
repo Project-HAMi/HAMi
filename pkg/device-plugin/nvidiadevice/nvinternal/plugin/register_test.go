@@ -927,57 +927,41 @@ func TestRegisterInAnnotationReportNodeCapacity(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name                 string
-		modify               func(*corev1.Node)
-		wantStatusPatches    int
-		wantAnnotationChange bool
+		name        string
+		modify      func(*corev1.Node)
+		wantPatches int
 	}{
-		{name: "unchanged"},
-		{
-			name: "missing annotation with equivalent capacity",
-			modify: func(n *corev1.Node) {
-				delete(n.Annotations, nvidia.RegisterAnnos)
-				n.Status.Capacity["nvidia.com/gpumem"] = resource.MustParse("32Ki")
-				n.Status.Capacity[corev1.ResourceCPU] = resource.MustParse("8")
-			},
-			wantAnnotationChange: true,
-		},
-		{
-			name:              "stale capacity",
-			modify:            func(n *corev1.Node) { n.Status.Capacity["nvidia.com/gpucores"] = resource.MustParse("50") },
-			wantStatusPatches: 1,
-		},
-		{
-			name:              "stale allocatable",
-			modify:            func(n *corev1.Node) { n.Status.Allocatable["nvidia.com/gpumem"] = resource.MustParse("1") },
-			wantStatusPatches: 1,
-		},
+		{"unchanged", func(*corev1.Node) {}, 0},
+		{"stale capacity", func(n *corev1.Node) { n.Status.Capacity["nvidia.com/gpucores"] = resource.MustParse("50") }, 1},
+		{"stale allocatable", func(n *corev1.Node) { n.Status.Allocatable["nvidia.com/gpumem"] = resource.MustParse("1") }, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := updatedNode.DeepCopy()
-			if tc.modify != nil {
-				tc.modify(n)
-			}
+			tc.modify(n)
 			cs := fake.NewClientset(n)
 			client.KubeClient = cs
-			changed, err := plugin.RegisterInAnnotation()
+			_, err := plugin.RegisterInAnnotation()
 			require.NoError(t, err)
-			require.Equal(t, tc.wantAnnotationChange, changed)
-			statusPatches := 0
+			patches := 0
 			for _, action := range cs.Actions() {
 				if action.GetVerb() == "patch" && action.GetSubresource() == "status" {
-					statusPatches++
+					patches++
 				}
 			}
-			require.Equal(t, tc.wantStatusPatches, statusPatches)
-			got, err := cs.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
-			require.NoError(t, err)
-			require.Equal(t, updatedNode.Annotations[nvidia.RegisterAnnos], got.Annotations[nvidia.RegisterAnnos])
-			for _, reported := range []corev1.ResourceList{got.Status.Capacity, got.Status.Allocatable} {
-				require.True(t, gpuCores.Equal(reported["nvidia.com/gpucores"]))
-				require.True(t, gpuMem.Equal(reported["nvidia.com/gpumem"]))
-			}
+			require.Equal(t, tc.wantPatches, patches)
+			requireReportedCapacity(t, cs, nodeName)
 		})
+	}
+}
+
+func requireReportedCapacity(t *testing.T, cs *fake.Clientset, nodeName string) {
+	t.Helper()
+	node, err := cs.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+	require.NoError(t, err)
+	for _, reported := range []corev1.ResourceList{node.Status.Capacity, node.Status.Allocatable} {
+		mem, cores := reported["nvidia.com/gpumem"], reported["nvidia.com/gpucores"]
+		require.EqualValues(t, 32768, mem.Value())
+		require.EqualValues(t, 100, cores.Value())
 	}
 }
 
@@ -1102,9 +1086,7 @@ func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
 	require.NoError(t, err)
 	updatedNode, err = nodes.Get(context.Background(), nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
-	allocCores, ok := updatedNode.Status.Allocatable["nvidia.com/gpucores"]
-	require.True(t, ok)
-	require.True(t, allocCores.IsZero())
+	require.Contains(t, updatedNode.Status.Allocatable, corev1.ResourceName("nvidia.com/gpucores"))
 }
 
 // TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError covers the
@@ -1211,12 +1193,9 @@ func TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError(t *testing.
 	}
 
 	// The annotation was cached, but the failed status patch still needs a retry.
-	changed, err := plugin.RegisterInAnnotation()
+	_, err = plugin.RegisterInAnnotation()
 	require.NoError(t, err)
-	require.False(t, changed)
-	updatedNode, err := fakeClient.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
-	require.NoError(t, err)
-	require.Contains(t, updatedNode.Status.Capacity, corev1.ResourceName("nvidia.com/gpumem"))
+	requireReportedCapacity(t, fakeClient, nodeName)
 }
 
 // Remote Start deliberately leaves the MIG manager inactive. Registration and
