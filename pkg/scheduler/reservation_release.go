@@ -118,7 +118,7 @@ func (s *Scheduler) releaseOnSchedulingFailureLocked(oldPod, newPod *corev1.Pod)
 		// the separate RemoteGPU card and endpoint booking.
 		if len(pi.Devices[remotegpu.RemoteGPUCommonWord]) > 0 {
 			if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
-				remote.ReleaseReservation(newPod)
+				remote.ReleaseUnpinnedReservation(newPod)
 			}
 		}
 		delete(s.refitWrites, newPod.UID)

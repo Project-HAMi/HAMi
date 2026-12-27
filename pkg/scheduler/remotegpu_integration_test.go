@@ -1132,3 +1132,28 @@ func TestRemoteGPU_ClientServerClientWithUnchangedFleet(t *testing.T) {
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
 	assert.Equal(t, info.Devices[remotegpu.RemoteGPUDevice][0].ID, "gpu-a/GPU-a")
 }
+
+// A failure of an earlier attempt can arrive while Bind works with a newer
+// booking, which must keep its card.
+func TestRemoteGPU_LateFailureKeepsBookingOfRunningBind(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first, next := remoteGPUPod("first", 1, 0), remoteGPUPod("next", 1, 0)
+	setupRemoteGPUScheduler(t, server, a, b, first, next)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, next)
+
+	assert.Assert(t, filterOn(t, s, first, a.Name))
+	patched, err := s.kubeClient.CoreV1().Pods(first.Namespace).Get(t.Context(), first.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(first, patched)
+	pi, held := s.podManager.GetPod(first)
+	assert.Assert(t, held)
+	remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
+	assert.Assert(t, ok)
+	assert.NilError(t, remote.ValidateReservedServer(patched, pi.Devices)) // Bind pins the booking
+
+	s.onUpdatePod(patched, withSchedulingFailure(patched, "timed out waiting 10s at plugin Coscheduling"))
+	assert.Assert(t, !filterOn(t, s, next, b.Name), "the card belongs to the running Bind")
+	remote.UnpinReservation(patched, false)
+}

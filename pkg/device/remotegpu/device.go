@@ -411,6 +411,16 @@ func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
 }
 
+// ReleaseUnpinnedReservation is ReleaseReservation for a failure seen by the
+// informer. It can be late, so it must not take the booking a Bind works with.
+func (dev *RemoteGPUDevices) ReleaseUnpinnedReservation(pod *corev1.Pod) {
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	if key := podKey(pod); !dev.pool.binding[key] {
+		dev.pool.dropBookingLocked(key)
+	}
+}
+
 // UnpinReservation lets a booking pinned by ValidateReservedServer age out
 // again, from now if the pod bound.
 func (dev *RemoteGPUDevices) UnpinReservation(pod *corev1.Pod, bound bool) {
