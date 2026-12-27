@@ -146,6 +146,7 @@ func TestCountFittingPodsRemoteGPU(t *testing.T) {
 		servers    []string // of the cards, one server when unset
 		gpus       int64
 		memory     int64
+		noLibrary  bool // nothing enforces the memory, cards are taken whole
 		containers int
 		used       []int64
 		want       int64
@@ -155,11 +156,18 @@ func TestCountFittingPodsRemoteGPU(t *testing.T) {
 		{name: "two cards per pod", gpus: 2, containers: 1, used: []int64{0, 0, 0}, want: 1},
 		{name: "containers share a card", gpus: 1, containers: 2, used: []int64{0, 0}, want: 2},
 		{name: "containers too big to share a card", gpus: 1, memory: 5000, containers: 2, used: []int64{0, 0}, want: 1},
+		{name: "containers share a whole card", gpus: 1, memory: 5000, noLibrary: true, containers: 2, used: []int64{0}, want: 1},
 		{name: "containers small enough to share a card", gpus: 1, memory: 3000, containers: 2, used: []int64{0, 0}, want: 2},
 		{name: "a pod does not span servers", servers: []string{"a", "b"}, gpus: 2, containers: 1, used: []int64{0, 0}, want: 0},
 		{name: "a pod does not span servers under binpack", policy: "binpack", servers: []string{"a", "b"}, gpus: 2, containers: 1, used: []int64{9, 9}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			old := remotegpu.RemoteGPULibImage
+			t.Cleanup(func() { remotegpu.RemoteGPULibImage = old })
+			remotegpu.RemoteGPULibImage = "projecthami/hami:test"
+			if tc.noLibrary {
+				remotegpu.RemoteGPULibImage = ""
+			}
 			pod := makeGPUPod("worker", "default", "task", 1)
 			pod.Annotations = map[string]string{util.GPUSchedulerPolicyAnnotationKey: "mutex"}
 			if tc.policy != "" {

@@ -532,8 +532,12 @@ func (s *Scheduler) countFittingPods(
 		for _, pool := range pools {
 			slotsPerPod := demand.slots
 			if mutex {
-				// The containers of a RemoteGPU pod share cards as far as their memory allows.
-				slotsPerPod = max(demand.minDevices, ceilDiv(demand.memory, max(pool.largestCard, 1)))
+				// The containers of a RemoteGPU pod share the cards it holds,
+				// as far as their memory allows when no card is taken whole.
+				slotsPerPod = demand.minDevices
+				if !takesWholeRemoteCard(resourceRequests, deviceType) {
+					slotsPerPod = max(slotsPerPod, ceilDiv(demand.memory, max(pool.largestCard, 1)))
+				}
 			}
 			typeFit = saturatingAdd(typeFit, countPodsWithDistinctDevices(
 				pool.deviceCapacities, pool.availableSlots, slotsPerPod, demand.minDevices))
@@ -541,6 +545,14 @@ func (s *Scheduler) countFittingPods(
 		fittingPods = min(fittingPods, typeFit)
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
+}
+
+// takesWholeRemoteCard reports whether a container gets its remote cards whole:
+// it names no memory, or HAMi-core is not there to enforce it.
+func takesWholeRemoteCard(requests device.PodDeviceRequests, deviceType string) bool {
+	return remotegpu.RemoteGPULibImage == "" || slices.ContainsFunc(requests, func(ctr device.ContainerDeviceRequests) bool {
+		return ctr[deviceType].Nums > 0 && ctr[deviceType].Memreq == 0
+	})
 }
 
 // countPodsByFit replays backend placement on private device copies. Core
