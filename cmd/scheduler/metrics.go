@@ -225,6 +225,12 @@ var remoteGPUServers = func() []remotegpu.PoolServer {
 	return dev.InspectServers()
 }
 
+var nodeGPUMemoryReservedDesc = prometheus.NewDesc(
+	"hami_gpu_memory_reserved_bytes",
+	"Device memory held by active Held GPUReservations for a certain GPU",
+	[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
+)
+
 // collectNodeMetrics emits node-level GPU metrics (memory/core limits and
 // allocations, sharing counts, MIG instances and overview) for every device on
 // every node. AMD and core-mask core values are normalized to a percentage.
@@ -232,11 +238,6 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 	nodevGPUMemoryLimitDesc := prometheus.NewDesc(
 		"hami_gpu_memory_limit_bytes",
 		"Device memory limit for a certain GPU",
-		[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
-	)
-	nodeGPUMemoryReservedDesc := prometheus.NewDesc(
-		"hami_gpu_memory_reserved_bytes",
-		"Device memory held by active Held GPUReservations for a certain GPU",
 		[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
 	)
 	nodevGPUCoreLimitDesc := prometheus.NewDesc(
