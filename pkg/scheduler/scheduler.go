@@ -128,6 +128,9 @@ type Scheduler struct {
 	// GPUReservations, nil unless config.GPUReservations is set.
 	reservationLister cache.GenericLister
 	dynamicClient     dynamic.Interface
+	// deletedOwners records when pods were deleted while reservations are
+	// on, so a reservation for a pod UID that is gone is released.
+	deletedOwners deletedOwners
 	//Node Overview
 	overviewstatus map[string]*NodeUsage
 	// printedLog records the nodes whose devices have already been logged at
@@ -749,6 +752,9 @@ func (s *Scheduler) onDelPod(obj any) {
 	// allocation, keyed by the immutable UID, is the cleanup source of truth.
 	s.clearAllocateTimeout(pod)
 	s.clearFilterFailure(pod)
+	if s.reservationLister != nil {
+		s.deletedOwners.add(pod.UID, time.Now())
+	}
 	// A pending gang sibling may never have entered podManager. Reconcile
 	// that case before taking allocLock, and skip the lock entirely when the
 	// deleted Pod is not a hard gang. Still drop the reservation-release

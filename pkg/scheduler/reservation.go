@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +53,8 @@ const (
 
 	reservationSyncTimeout = 30 * time.Second
 	reservationInterval    = time.Second
+	// maxReservationTTL is the largest ttlSeconds the CRD accepts.
+	maxReservationTTL = time.Hour
 )
 
 var gpuReservations = schema.GroupVersionResource{Group: "hami.io", Version: "v1alpha1", Resource: "gpureservations"}
@@ -150,6 +153,35 @@ func (r *gpuReservation) consumed(podsInfo []*device.PodInfo) bool {
 	return slices.ContainsFunc(podsInfo, func(pi *device.PodInfo) bool {
 		return r.consumedBy(pi.Pod, pi.NodeID, pi.Devices)
 	})
+}
+
+// deletedOwners remembers the UIDs of deleted pods for as long as a
+// reservation can live. A podUID reservation names a pod that already exists,
+// so once that pod is deleted nothing can use the reservation any more.
+type deletedOwners struct {
+	mu   sync.Mutex
+	uids map[k8stypes.UID]time.Time
+}
+
+func (d *deletedOwners) add(uid k8stypes.UID, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.uids == nil {
+		d.uids = make(map[k8stypes.UID]time.Time)
+	}
+	for u, at := range d.uids {
+		if now.Sub(at) > maxReservationTTL {
+			delete(d.uids, u)
+		}
+	}
+	d.uids[uid] = now
+}
+
+func (d *deletedOwners) has(uid k8stypes.UID) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.uids[uid]
+	return ok
 }
 
 func (r *gpuReservation) expired() bool {
@@ -589,6 +621,9 @@ func (s *Scheduler) syncReservations() {
 func (s *Scheduler) reservationOver(r *gpuReservation, podsInfo []*device.PodInfo) string {
 	if r.expired() {
 		return "the time limit has passed"
+	}
+	if r.Spec.PodUID != "" && s.deletedOwners.has(r.Spec.PodUID) {
+		return fmt.Sprintf("pod %s was deleted", r.Spec.PodUID)
 	}
 	if err := r.selectorError(); err != nil {
 		return fmt.Sprintf("the podSelector selects no pod: %v", err)

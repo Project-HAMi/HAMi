@@ -175,6 +175,35 @@ func Test_syncReservations(t *testing.T) {
 	})
 }
 
+// A podUID reservation names a pod that exists, so once that pod is deleted
+// nothing can use the reservation and it is released before its TTL.
+func Test_syncReservations_ReleasesWhenTheOwnerIsDeleted(t *testing.T) {
+	owner, other := asking("owner", 0, 6000), asking("other", 0, 4000)
+	s := nominationScheduler(t, owner, other)
+	sync := withReservations(t, s, reserving("r", "owner", 6000), reserving("kept", "someone", 1000))
+
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "the reservation holds 6000 MiB")
+
+	s.onDelPod(owner)
+	phase, message = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, message, "pod owner was deleted")
+	assert.Assert(t, filterOn(t, s, other, moveNodeX), "the GPU is free again")
+	phase, message = sync("kept")
+	assert.Equal(t, phase, reservationHeld, "a reservation for another pod stays: %s", message)
+}
+
+func Test_deletedOwners_ForgetsAfterTheLongestTTL(t *testing.T) {
+	var d deletedOwners
+	start := time.Now()
+	d.add("old", start)
+	d.add("new", start.Add(maxReservationTTL+time.Second))
+	assert.Assert(t, !d.has("old"))
+	assert.Assert(t, d.has("new"))
+}
+
 // Released is final, so nothing is judged before the devices are known.
 func Test_syncReservations_WaitsForTheDevices(t *testing.T) {
 	s := nominationScheduler(t)
