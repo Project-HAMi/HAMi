@@ -44,6 +44,7 @@ func TestFilterSuperpodOtherHostResources(t *testing.T) {
 	}{
 		{name: "hugepages", resource: corev1.ResourceName("hugepages-2Mi"), node: "4Gi", resident: "2Gi", worker: "2Gi"},
 		{name: "extended resource", resource: corev1.ResourceName("rdma/hca"), node: "2", resident: "1", worker: "1"},
+		{name: "extended resource in the domain of a backend", resource: corev1.ResourceName("hami.io/hca"), node: "2", resident: "1", worker: "1"},
 		{name: "extended resource the node lacks", resource: corev1.ResourceName("rdma/hca"), worker: "1"},
 		{name: "hugepages the node lacks", resource: corev1.ResourceName("hugepages-1Gi"), worker: "1Gi"},
 	} {
@@ -103,6 +104,7 @@ func TestFilterSuperpodLeavesDeviceResourcesToTheDevices(t *testing.T) {
 	pod.Labels[util.SuperpodTotalRequestLabel] = "2"
 	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
 	// The API server copies the limits of extended resources to the requests.
+	pod.Spec.Containers[0].Resources.Limits["hami.io/gpumem-percentage"] = resource.MustParse("10")
 	pod.Spec.Containers[0].Resources.Requests = pod.Spec.Containers[0].Resources.Limits.DeepCopy()
 	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
 	// Each number alone has room for one worker of 30 cores and 1000 MiB.
