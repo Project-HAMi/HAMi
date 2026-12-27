@@ -126,8 +126,12 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (_ *extender
 		podsByNode[pi.NodeID] = append(podsByNode[pi.NodeID], pi)
 	}
 	// Devices held back for other nominated pods count as taken here too.
-	for _, reservation := range s.nominatedReservations(pod) {
+	nominated := s.nominatedReservations(pod)
+	for _, reservation := range nominated {
 		podsByNode[reservation.NodeID] = append(podsByNode[reservation.NodeID], reservation)
+	}
+	if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+		defer remote.HoldFrom(pod, nominated)()
 	}
 	plan := &preemptionPlan{pod: pod, nodes: make(map[string]plannedDevices), at: time.Now()}
 	for nodeName, proposed := range candidates {

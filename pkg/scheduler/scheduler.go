@@ -2639,7 +2639,8 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	}
 	s.restoreTopologyGangClaims()
 	// Devices held back for nominated pods and by reservations count as taken.
-	podsInfo := append(s.podManager.ListPodsInfoForNodes(args.NodeNames), s.nominatedReservations(pod)...)
+	nominated := s.nominatedReservations(pod)
+	podsInfo := append(s.podManager.ListPodsInfoForNodes(args.NodeNames), nominated...)
 	podsInfo = append(podsInfo, s.reservedFrom(pod, nil)...)
 	nodeUsage, _, failedNodes, err := s.nodesUsageFrom(args.NodeNames, pod, podsInfo, nil)
 	if err != nil {
@@ -2655,6 +2656,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	rgpu, hasRGPU := device.GetDevices()[remotegpu.RemoteGPUDevice].(*remotegpu.RemoteGPUDevices)
 	if hasRGPU {
 		fleetRev = rgpu.FleetRevision()
+		defer rgpu.HoldFrom(pod, nominated)()
 	}
 	nodeScores, err := s.calcScore(nodeUsage, resourceReqs, pod, failedNodes)
 	if err != nil {

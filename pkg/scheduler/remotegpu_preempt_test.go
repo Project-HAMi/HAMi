@@ -123,3 +123,81 @@ func TestRemoteGPU_PreemptFreesTheCardsOfItsVictims(t *testing.T) {
 		})
 	}
 }
+
+// Every client node offers the same remote cards, so what a preemption frees
+// for the nominated pod must not go to a less important pod on another node.
+func TestRemoteGPU_NominatedPodKeepsItsCardOnEveryNode(t *testing.T) {
+	const card = 40000
+	for _, tc := range []struct {
+		name          string
+		mem           int64 // what the nominated pod asks for, 0 for a whole card
+		far           int64 // what a pod on cpu-2 holds, if any
+		priority      int32
+		other         int64 // what the other pod asks for
+		wantOther     bool
+		wantNominated bool
+	}{
+		{name: "whole card", priority: 10, wantNominated: true},
+		{name: "same priority", priority: 1000, wantNominated: true},
+		{name: "higher priority", priority: 2000, wantOther: true},
+		{name: "share next to another pod does not fit", mem: 20000, far: 10000, priority: 10, other: 15000, wantNominated: true},
+		{name: "share next to another pod fits", mem: 20000, far: 10000, priority: 10, other: 10000, wantOther: true, wantNominated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := lupineServerNode("gpu-a", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-a", card)})
+			cpu1, cpu2 := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+			withPriority := func(pod *corev1.Pod, priority int32) *corev1.Pod {
+				pod.Spec.Priority = &priority
+				return pod
+			}
+			holder := func(name, node string, mem int64) *corev1.Pod {
+				pod := withPriority(remoteGPUPod(name, 1, mem), 10)
+				pod.Spec.NodeName = node
+				pod.Annotations = map[string]string{
+					util.AssignedNodeAnnotations: node,
+					remotegpu.AllocatedAnnos: device.EncodePodSingleDevice(device.PodSingleDevice{
+						{{UUID: "gpu-a/GPU-a", Type: remotegpu.RemoteGPUCommonWord, Usedmem: mem}},
+					}),
+				}
+				return pod
+			}
+			urgent := withPriority(remoteGPUPod("urgent", 1, tc.mem), 1000)
+			urgent.Status.NominatedNodeName = cpu1.Name
+			other := withPriority(remoteGPUPod("other", 1, tc.other), tc.priority)
+			victim := holder("victim", cpu1.Name, card-tc.far)
+			pods := []*corev1.Pod{urgent, other, victim}
+			if tc.far > 0 {
+				pods = append(pods, holder("far", cpu2.Name, tc.far))
+			}
+			objects := []runtime.Object{server, cpu1, cpu2}
+			for _, pod := range pods {
+				objects = append(objects, pod)
+			}
+			setupRemoteGPUScheduler(t, objects...)
+			previousLib := remotegpu.RemoteGPULibImage
+			remotegpu.RemoteGPULibImage = "hami:test" // lets pods share a card
+			t.Cleanup(func() { remotegpu.RemoteGPULibImage = previousLib })
+			s := remoteGPUBindScheduler(t, []*corev1.Node{server, cpu1, cpu2}, pods...)
+			withBudgets(t, s)
+			for _, pod := range pods[2:] {
+				s.onAddPod(pod)
+			}
+			fits := func(pod *corev1.Pod, node string) bool {
+				res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{node}})
+				assert.NilError(t, err)
+				return res.NodeNames != nil
+			}
+			res, err := s.Preempt(extenderv1.ExtenderPreemptionArgs{
+				Pod: urgent, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{cpu1.Name: {}},
+			})
+			assert.NilError(t, err)
+			assert.Equal(t, len(res.NodeNameToMetaVictims[cpu1.Name].Pods), 1)
+			assert.NilError(t, client.KubeClient.CoreV1().Pods(victim.Namespace).Delete(t.Context(), victim.Name, metav1.DeleteOptions{}))
+			s.onDelPod(victim)
+			time.Sleep(1100 * time.Millisecond) // the pool's limit on forced refreshes
+
+			assert.Equal(t, fits(other, cpu2.Name), tc.wantOther)
+			assert.Equal(t, fits(urgent, cpu1.Name), tc.wantNominated)
+		})
+	}
+}

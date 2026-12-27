@@ -446,6 +446,30 @@ func (dev *RemoteGPUDevices) AssumeGone(pod *corev1.Pod, gone map[types.UID]stru
 	}
 }
 
+// HoldFrom makes Fit for pod count the cards planned for nominated as taken,
+// until the returned function is called. The node usage has them only on the
+// node each is nominated to, while every client node offers the same cards.
+func (dev *RemoteGPUDevices) HoldFrom(pod *corev1.Pod, nominated []*device.PodInfo) func() {
+	shares := map[string][]share{}
+	for _, holder := range nominated {
+		for id, s := range allocationShares(holder.Pod, holder.RawDevices[RemoteGPUCommonWord]) {
+			shares[id] = append(shares[id], s)
+		}
+	}
+	if len(shares) == 0 {
+		return func() {}
+	}
+	key := podKey(pod)
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	dev.pool.promised[key] = shares
+	return func() {
+		dev.pool.mu.Lock()
+		defer dev.pool.mu.Unlock()
+		delete(dev.pool.promised, key)
+	}
+}
+
 // podUID is the identity a booking is filed under.
 func podUID(pod *corev1.Pod) types.UID {
 	if pod == nil {
@@ -860,7 +884,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	// Missing or changed cards and failed reservation reads must not be
 	// treated as free just because the caller's cached usage still reports
 	// them healthy. Cards and holders are read under one lock.
-	live, holders := dev.pool.allocationSnapshot(dev.pool.notCounted(pod)...)
+	live, holders := dev.pool.snapshotFor(pod)
 	whole := map[string]bool{}
 	for _, server := range dev.serversStillWhole(byServer, servers, live) {
 		whole[server] = true

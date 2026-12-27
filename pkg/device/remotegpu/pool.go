@@ -229,6 +229,9 @@ type pool struct {
 	// leaving holds the keys of the pods a preemption trial counts as gone, by
 	// the trial's own copy of the pod it places. See AssumeGone.
 	leaving map[*corev1.Pod][]string
+	// promised holds the shares a Fit for a pod, by its key, counts as taken
+	// though nobody holds them yet, by card. See HoldFrom.
+	promised map[string]map[string][]share
 }
 
 // heldEndpoint is an endpoint booked for a pod's server.
@@ -297,6 +300,7 @@ func newPool(defaultPort int) *pool {
 		binding:       map[string]bool{},
 		placements:    map[string]placement{},
 		leaving:       map[*corev1.Pod][]string{},
+		promised:      map[string]map[string][]share{},
 	}
 }
 
@@ -1126,13 +1130,7 @@ func (p *pool) usageLocked(id string, exclude ...string) cardUsage {
 		if pod != "" && slices.Contains(exclude, pod) {
 			continue
 		}
-		u.users += s.users
-		u.whole = u.whole || s.whole
-		if s.mem < 0 {
-			u.mem += p.cardMemLocked(id)
-		} else {
-			u.mem += s.mem
-		}
+		p.addShareLocked(&u, id, s)
 	}
 	for _, client := range p.busy[id] {
 		if !accountedFor(client, holders) {
@@ -1141,6 +1139,16 @@ func (p *pool) usageLocked(id string, exclude ...string) cardUsage {
 		}
 	}
 	return u
+}
+
+func (p *pool) addShareLocked(u *cardUsage, id string, s share) {
+	u.users += s.users
+	u.whole = u.whole || s.whole
+	if s.mem < 0 {
+		u.mem += p.cardMemLocked(id)
+	} else {
+		u.mem += s.mem
+	}
 }
 
 // accountedFor reports whether a client the server reports on a card is one of
@@ -1182,12 +1190,22 @@ func (p *pool) cardMemLocked(id string) int64 {
 	return 1 << 40
 }
 
-// notCounted returns the keys of the pods whose cards are free for pod: its own
-// and, in a preemption trial, those of the victims.
-func (p *pool) notCounted(pod *corev1.Pod) []string {
+// snapshotFor is allocationSnapshot as a Fit for pod sees it: what the pod itself
+// and the victims of its preemption trial hold is free, and what is promised to
+// other pods is taken.
+func (p *pool) snapshotFor(pod *corev1.Pod) (map[string]device.DeviceInfo, map[string]cardUsage) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]string{podKey(pod)}, p.leaving[pod]...)
+	cards, usage := p.allocationSnapshotLocked(append([]string{podKey(pod)}, p.leaving[pod]...)...)
+	for id, shares := range p.promised[podKey(pod)] {
+		if u, ok := usage[id]; ok {
+			for _, s := range shares {
+				p.addShareLocked(&u, id, s)
+			}
+			usage[id] = u
+		}
+	}
+	return cards, usage
 }
 
 // allocationSnapshot reads the current cards and what pods other than exclude
@@ -1197,6 +1215,10 @@ func (p *pool) notCounted(pod *corev1.Pod) []string {
 func (p *pool) allocationSnapshot(exclude ...string) (map[string]device.DeviceInfo, map[string]cardUsage) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.allocationSnapshotLocked(exclude...)
+}
+
+func (p *pool) allocationSnapshotLocked(exclude ...string) (map[string]device.DeviceInfo, map[string]cardUsage) {
 	cards := make(map[string]device.DeviceInfo, len(p.devices))
 	usage := make(map[string]cardUsage, len(p.devices))
 	for _, d := range p.devices {
