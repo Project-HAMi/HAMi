@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -1052,16 +1053,89 @@ func TestPool_ForeignReleaseAfterFailedScrape(t *testing.T) {
 	}
 }
 
+func TestPool_ForeignOccupancyAcrossScrapes(t *testing.T) {
+	tests := []struct {
+		name                         string
+		initialHolder, nextHolder    bool
+		initialClient, nextClient    bool
+		fail, baseline, releaseNudge bool
+	}{
+		{"holder removed, failed scrape", true, false, true, true, true, true, true},
+		{"holder added, failed scrape", false, true, true, true, true, true, true},
+		{"holder removed, successful scrape", true, false, true, true, false, true, true},
+		{"holder added, successful scrape", false, true, true, true, false, false, false},
+		{"foreign client arrives", false, false, false, true, false, true, true},
+		{"client leaves during failed scrape", false, false, true, false, true, true, true},
+		{"client arrives during failed scrape", false, false, false, true, true, false, false},
+		{"accounted client, failed scrape", true, true, true, true, true, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+			holder := holderPod("owner", "gpu-a/GPU-1", 1000, 0)
+			holder.Spec.Hostname = "host"
+			pods := func(hasHolder bool) []corev1.Pod {
+				if hasHolder {
+					return []corev1.Pod{holder}
+				}
+				return nil
+			}
+			report := func(client bool) map[string][]string {
+				if client {
+					return map[string][]string{"10.0.0.5:14833": {"GPU-1"}}
+				}
+				return map[string][]string{"10.0.0.5:14833": nil}
+			}
+			stubFleet(t, nodes, pods(tt.initialHolder), nil)
+			stubServerUsage(t, report(tt.initialClient))
+			nudged := make(chan []waiter, 1)
+			prev := nudgePods
+			nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+			t.Cleanup(func() { nudgePods = prev })
+			p := newPool(DefaultLupinePort)
+			p.snapshot(context.Background())
+			stubFleet(t, nodes, pods(tt.nextHolder), nil)
+			if !tt.fail {
+				stubServerUsage(t, report(tt.nextClient))
+			}
+			p.refreshNow(context.Background())
+			p.mu.Lock()
+			baseline := p.foreign["gpu-a/GPU-1"]
+			p.mu.Unlock()
+			assert.Equal(t, baseline, tt.baseline)
+			rev := p.revision()
+			p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "waiting", UID: "waiting"}}, rev)
+			stubServerUsage(t, report(false))
+			p.mu.Lock()
+			p.fetchedAt = time.Time{}
+			p.mu.Unlock()
+			p.snapshot(context.Background())
+			if tt.releaseNudge {
+				select {
+				case got := <-nudged:
+					assert.Equal(t, got[0].uid, types.UID("waiting"))
+				case <-time.After(time.Second):
+					t.Fatal("foreign client departure did not wake waiter")
+				}
+			} else {
+				assert.Equal(t, p.revision(), rev, "no foreign release occurred")
+			}
+		})
+	}
+}
+
 func TestPool_RetriesFailedNudgeWithoutFleetChange(t *testing.T) {
 	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
 	stubFleet(t, nodes, nil, nil)
 	busy := map[string][]string{"10.0.0.5:14833": {"GPU-1"}}
 	stubServerUsage(t, busy)
 	attempts := make(chan []waiter, 3)
+	var calls atomic.Int32
 	prev := nudgePods
 	nudgePods = func(pods []waiter, _ uint64) []waiter {
+		call := calls.Add(1)
 		attempts <- pods
-		if len(attempts) == 1 {
+		if call == 1 {
 			return pods
 		}
 		return nil

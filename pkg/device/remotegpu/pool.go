@@ -211,7 +211,7 @@ type pool struct {
 	inUse        map[string]map[string]share   // device ID -> pod key -> what a live pod holds
 	held         map[string]map[string]booking // device ID -> pod key -> booked since the last refresh
 	busy         map[string][]string           // device ID -> client IDs the server reports on it
-	foreign      map[string]bool               // foreign clients at each server's last successful scrape
+	foreign      map[string]bool               // observed foreign occupancy since the last successful scrape
 	scrapes      map[string]scrape             // lupine node name -> outcome of reading its /metrics
 	waiting      map[types.UID]waiter          // pods Fit refused since the fleet last changed
 	notifying    bool                          // one asynchronous nudge batch at a time
@@ -642,7 +642,7 @@ func (p *pool) refresh(ctx context.Context) {
 		}
 	}
 	for id := range busy {
-		if scrapes[serverOf(id)].up && p.usageLocked(id, "").foreign {
+		if p.usageLocked(id, "").foreign {
 			p.foreign[id] = true
 		}
 	}
