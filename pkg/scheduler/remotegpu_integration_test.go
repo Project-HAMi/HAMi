@@ -1073,3 +1073,28 @@ func TestRemoteGPU_ClientServerClientWithUnchangedFleet(t *testing.T) {
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
 	assert.Equal(t, info.Devices[remotegpu.RemoteGPUDevice][0].ID, "gpu-a/GPU-a")
 }
+
+// A Lupine server pod is created on the server's node directly, so
+// kube-scheduler never checks that node for the client pod and a cordon there
+// has to be applied by the fleet.
+func TestRemoteGPU_CordonedServerGetsNoNewPods(t *testing.T) {
+	cordoned := lupineServerNode("gpu-a", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	cordoned.Spec.Unschedulable = true
+	open := lupineServerNode("gpu-b", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-b", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	first, second := remoteGPUPod("first", 1, 0), remoteGPUPod("second", 1, 0)
+	setupRemoteGPUScheduler(t, cordoned, open, clientNode, first, second)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{cordoned, open, clientNode}, first, second)
+
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: first, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.Assert(t, res.NodeNames != nil, "%v", res.FailedNodes)
+	placed, err := client.KubeClient.CoreV1().Pods(first.Namespace).Get(t.Context(), first.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, strings.Contains(placed.Annotations[remotegpu.AllocatedAnnos], "gpu-b/GPU-b"),
+		"the pod must go to the open server, got %s", placed.Annotations[remotegpu.AllocatedAnnos])
+
+	res, err = s.Filter(extenderv1.ExtenderArgs{Pod: second, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.Assert(t, res.NodeNames == nil, "only the cordoned server has a free card")
+}

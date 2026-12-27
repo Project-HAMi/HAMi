@@ -655,6 +655,11 @@ func decodeNodeGPUs(n *corev1.Node) ([]*device.DeviceInfo, error) {
 		dup.ID = deviceID(n.Name, gpu.ID)
 		dup.DeviceVendor = RemoteGPUCommonWord
 		dup.Type = RemoteGPUCommonWord
+		// kube-scheduler checks a pod's client node only, so a cordon on the
+		// server is applied here. Its running clients keep their cards.
+		if n.Spec.Unschedulable {
+			dup.Health = false
+		}
 		// Count is the plugin's deviceSplitCount: how many containers may
 		// share the card when each asks for part of its memory.
 		if dup.Count < 1 {
