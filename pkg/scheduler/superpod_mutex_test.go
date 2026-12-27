@@ -136,3 +136,35 @@ func TestCountFittingPodsMutexSkipsRemoteGPUFit(t *testing.T) {
 	requests := device.PodDeviceRequests{{remotegpu.RemoteGPUDevice: {Nums: 1, Type: remotegpu.RemoteGPUDevice}}}
 	assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), int64(2))
 }
+
+func TestCountFittingPodsMutexRemoteGPU(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	device.DevicesMap[remotegpu.RemoteGPUDevice] = noFitDevices{device.DevicesMap[nvidia.NvidiaGPUDevice], t}
+	for _, tc := range []struct {
+		name       string
+		gpus       int64
+		containers int
+		used       []int64
+		want       int64
+	}{
+		{name: "one pod per idle card", gpus: 1, containers: 1, used: []int64{0, 0}, want: 2},
+		{name: "used card takes no pod", gpus: 1, containers: 1, used: []int64{1, 0}, want: 1},
+		{name: "two cards per pod", gpus: 2, containers: 1, used: []int64{0, 0, 0}, want: 1},
+		{name: "containers share a card", gpus: 1, containers: 2, used: []int64{0, 0}, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := makeGPUPod("worker", "default", "task", 1)
+			pod.Annotations = map[string]string{util.GPUSchedulerPolicyAnnotationKey: "mutex"}
+			node := makeNodeUsageWithPhysicalCount("node", nil, len(tc.used), 10, 0)
+			for i, entry := range node.Devices.DeviceLists {
+				entry.Device.Type, entry.Device.DeviceVendor = remotegpu.RemoteGPUDevice, remotegpu.RemoteGPUDevice
+				entry.Device.Used = tc.used[i]
+			}
+			var requests device.PodDeviceRequests
+			for range tc.containers {
+				requests = append(requests, device.ContainerDeviceRequests{remotegpu.RemoteGPUDevice: {Nums: tc.gpus, Type: remotegpu.RemoteGPUDevice}})
+			}
+			assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), tc.want)
+		})
+	}
+}

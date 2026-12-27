@@ -141,3 +141,37 @@ func TestCountFittingPodsMatchesAMDFit(t *testing.T) {
 		})
 	}
 }
+
+// Each container books its own compute units, so an average over the pod is wrong.
+func TestCountFittingPodsAMDMixedContainers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cores []string
+		want  int64
+	}{
+		{name: "one container without cores", cores: []string{"", "1"}, want: 4},
+		{name: "both containers with cores", cores: []string{"1", "1"}, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := initAMDSuperpodTestDevices(t, true)
+			_, info := amdSuperpodNode(t, backend, 1, 32, 2)
+			pod := amdPod(nil)
+			pod.Spec.Containers = nil
+			for i, cores := range tc.cores {
+				limits := map[string]string{"amd.com/gpu": "1", "amd.com/gpumem": "1000"}
+				if cores != "" {
+					limits["amd.com/gpucores"] = cores
+				}
+				container := amdPod(limits).Spec.Containers[0]
+				container.Name = fmt.Sprintf("c%d", i)
+				pod.Spec.Containers = append(pod.Spec.Containers, container)
+			}
+			requests, err := device.Resourcereqs(pod)
+			assert.NilError(t, err)
+			node := buildNodeUsage(info, pod)
+			card := node.Devices.DeviceLists[0].Device
+			card.Used, card.Usedcores, card.Usedmem = 1, 24, 1000
+			assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), tc.want)
+		})
+	}
+}

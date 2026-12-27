@@ -424,8 +424,10 @@ func (s *Scheduler) countFittingPods(
 			continue
 		}
 		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
+		// AMD books compute units and memory per container, so the pod's sum does not tell them.
+		_, resolved := device.GetDevices()[deviceType].(device.ScoringResourceRequests)
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
-		if coreMask || mutex && !remoteDeviceType(deviceType) {
+		if coreMask || resolved || mutex && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit))
 			continue
 		}
@@ -436,6 +438,11 @@ func (s *Scheduler) countFittingPods(
 		type capacityPool struct {
 			deviceCapacities []int64
 			availableSlots   int64
+		}
+		slotsPerPod := demand.slots
+		if mutex {
+			// The containers of a RemoteGPU pod can share the cards it holds.
+			slotsPerPod = demand.minDevices
 		}
 		pools := map[string]*capacityPool{}
 		poolFor := func(key string) *capacityPool {
@@ -457,6 +464,10 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			slots := max(usage.Count-usage.Used, 0)
+			if mutex {
+				// An idle card takes one pod, a used one none.
+				slots = min(slots, max(1-usage.Used, 0))
+			}
 			if slots == 0 {
 				continue
 			}
@@ -471,16 +482,11 @@ func (s *Scheduler) countFittingPods(
 				memoryPerSlot = saturatingAdd(memoryPerSlot,
 					max(saturatingMultiply(usage.Totalmem, percentPerSlot)/100, 1))
 			}
-			coresPerSlot := ceilDiv(demand.cores, demand.slots)
-			// AMD books compute units for a core percentage, and all memory when none is requested.
-			if resolver, ok := device.GetDevices()[deviceType].(device.ScoringResourceRequests); ok && usage.Totalcore > 0 {
-				memoryPerSlot, coresPerSlot = resolver.ScoringResources(usage,
-					device.ContainerDeviceRequest{Memreq: memoryPerSlot, Coresreq: coresPerSlot})
-			}
 			if memoryPerSlot > 0 {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
+			coresPerSlot := ceilDiv(demand.cores, demand.slots)
 			// cgroup time-slicing has no core quota and a MIG profile fixes the
 			// cores, matching NVIDIA Fit. MPS v3 still charges cores, all 100
 			// when the pod sets neither gpucores nor an SM count.
@@ -523,7 +529,7 @@ func (s *Scheduler) countFittingPods(
 		var typeFit int64
 		for _, pool := range pools {
 			typeFit = saturatingAdd(typeFit, countPodsWithDistinctDevices(
-				pool.deviceCapacities, pool.availableSlots, demand.slots, demand.minDevices))
+				pool.deviceCapacities, pool.availableSlots, slotsPerPod, demand.minDevices))
 		}
 		fittingPods = min(fittingPods, typeFit)
 	}
