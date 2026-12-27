@@ -30,8 +30,9 @@ function util::verify_go_version {
   if [[ "${go_version[2]}" == "devel" ]]; then
     return 0
   fi
-  util::vercomp "${go_version[2]#go}" "${MIN_Go_VERSION}"
-  if [[ $? -eq 2 ]]; then
+  local rc=0
+  util::vercomp "${go_version[2]#go}" "${MIN_Go_VERSION}" || rc=$?
+  if [[ ${rc} -eq 2 ]]; then
     echo "Detected go version: ${go_version[*]}."
     echo "Requires ${MIN_Go_VERSION} or greater."
     echo "Please install ${MIN_Go_VERSION} or later."
@@ -50,7 +51,7 @@ function util::vercomp {
     ver1[i]=0
   done
   for ((i=0; i<${#ver1[@]}; i++)); do
-    if [[ -z ${ver2[i]} ]]; then
+    if [[ -z ${ver2[i]:-} ]]; then
       ver2[i]=0
     fi
     if ((10#${ver1[i]} > 10#${ver2[i]})); then
