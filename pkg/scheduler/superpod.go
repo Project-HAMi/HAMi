@@ -29,7 +29,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	resourcehelper "k8s.io/component-helpers/resource"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
@@ -404,13 +406,13 @@ type devicePodDemand struct {
 // per-device memory/core headroom, and the node's remaining host resources.
 // Multi-GPU cgroup pods are counted only among cards that would receive the
 // same hard memory limit, matching NVIDIA Fit. A device counts when the pod or
-// one of the siblings accepts it.
+// a sibling that requests its type accepts it.
 func (s *Scheduler) countFittingPods(
 	node *NodeUsage,
 	pod *corev1.Pod,
 	resourceRequests device.PodDeviceRequests,
 	hostFitLimit int64,
-	siblings ...*corev1.Pod,
+	siblings ...superpodSibling,
 ) int64 {
 	if node == nil || node.Node == nil || pod == nil {
 		return 0
@@ -457,7 +459,9 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			if selector != nil && !selector.PodAcceptsDevice(pod, usage) &&
-				!slices.ContainsFunc(siblings, func(p *corev1.Pod) bool { return selector.PodAcceptsDevice(p, usage) }) {
+				!slices.ContainsFunc(siblings, func(p superpodSibling) bool {
+					return p.types[deviceType] && selector.PodAcceptsDevice(p.pod, usage)
+				}) {
 				continue
 			}
 			slots := max(usage.Count-usage.Used, 0)
@@ -1222,10 +1226,17 @@ func (s *Scheduler) superpodControllerTotal(key superpodTaskKey, pods map[string
 	return max(total, owned)
 }
 
+// superpodSibling stands for the waiting pods of a task that have the same
+// annotations. types holds the device types they request.
+type superpodSibling struct {
+	pod   *corev1.Pod
+	types map[string]bool
+}
+
 // waitingSuperpodSiblings returns the unbound pods of the task that request
-// devices and have other annotations than task. The task's total counts them
-// too, and they can pick other cards.
-func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) ([]*corev1.Pod, error) {
+// devices, one for each set of annotations other than task's. The task's total
+// counts them too, and they can pick other cards.
+func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) ([]superpodSibling, error) {
 	if s.podLister == nil {
 		return nil, nil
 	}
@@ -1234,13 +1245,70 @@ func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) ([]*corev1.Pod, er
 	if err != nil {
 		return nil, fmt.Errorf("failed to list the pods of the task: %w", err)
 	}
-	return slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
-		if p.UID == task.UID || p.Spec.NodeName != "" || util.IsPodTerminating(p) || maps.Equal(p.Annotations, task.Annotations) {
-			return true
+	if s.replicaSetLister != nil {
+		replicaSets, err := s.replicaSetLister.ReplicaSets(task.Namespace).List(selector)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list the ReplicaSets of the task: %w", err)
 		}
-		request, err := singleSuperpodPodRequest(p)
-		return err != nil || request <= 0
-	}), nil
+		created := map[types.UID]int32{}
+		for _, p := range pods {
+			if owner := metav1.GetControllerOf(p); owner != nil {
+				created[owner.UID]++
+			}
+		}
+		// The total counts replicas that have no pod yet, so take their
+		// annotations from the template.
+		for _, rs := range replicaSets {
+			if rs.Spec.Replicas != nil && *rs.Spec.Replicas > created[rs.UID] {
+				pods = append(pods, &corev1.Pod{ObjectMeta: rs.Spec.Template.ObjectMeta, Spec: rs.Spec.Template.Spec})
+			}
+		}
+	}
+	own := annotationsWithoutIndex(task)
+	var siblings []superpodSibling
+	for _, p := range pods {
+		if p.UID == task.UID || p.Spec.NodeName != "" || util.IsPodTerminating(p) {
+			continue
+		}
+		annotations := annotationsWithoutIndex(p)
+		if maps.Equal(annotations, own) {
+			continue
+		}
+		requested := requestedDeviceTypes(p)
+		if len(requested) == 0 {
+			continue
+		}
+		if i := slices.IndexFunc(siblings, func(o superpodSibling) bool { return maps.Equal(o.pod.Annotations, annotations) }); i >= 0 {
+			maps.Copy(siblings[i].types, requested)
+			continue
+		}
+		siblings = append(siblings, superpodSibling{pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}, types: requested})
+	}
+	return siblings, nil
+}
+
+// annotationsWithoutIndex drops the index that differs for every pod of an
+// Indexed Job and picks no card.
+func annotationsWithoutIndex(pod *corev1.Pod) map[string]string {
+	annotations := maps.Clone(pod.Annotations)
+	delete(annotations, batchv1.JobCompletionIndexAnnotation)
+	return annotations
+}
+
+func requestedDeviceTypes(pod *corev1.Pod) map[string]bool {
+	requests, err := device.Resourcereqs(pod)
+	if err != nil {
+		return nil
+	}
+	requested := map[string]bool{}
+	for _, ctr := range requests {
+		for deviceType, request := range ctr {
+			if request.Nums > 0 {
+				requested[deviceType] = true
+			}
+		}
+	}
+	return requested
 }
 
 func sameSuperpodTask(a, b *corev1.Pod) bool {

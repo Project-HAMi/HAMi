@@ -20,11 +20,16 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"strconv"
 	"testing"
 
 	"gotest.tools/v3/assert"
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -179,5 +184,84 @@ func TestCountFittingPodsFollowsDeviceAnnotations(t *testing.T) {
 			got := (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64)
 			assert.Equal(t, got > 0, tc.want)
 		})
+	}
+}
+
+// Every pod of an Indexed Job has its own index annotation. Checking the cards
+// against each of them made the estimate slow for large tasks.
+func TestWaitingSuperpodSiblingsKeepsOnePodPerChoice(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pods := make([]*corev1.Pod, 8)
+	for i := range pods {
+		pods[i] = makeGPUPod(fmt.Sprintf("worker-%d", i), "default", "task", 1)
+		pods[i].Labels[util.TaskIDLabel] = "task"
+		pods[i].Annotations = map[string]string{
+			batchv1.JobCompletionIndexAnnotation: strconv.Itoa(i),
+			nvidia.GPUInUse:                      []string{"H100", "A100"}[i%2],
+		}
+	}
+	s := newSuperpodTestScheduler()
+	s.podLister = newTestPodLister(t, pods...)
+
+	siblings, err := s.waitingSuperpodSiblings(pods[0])
+	assert.NilError(t, err)
+	assert.Equal(t, len(siblings), 1)
+	assert.Equal(t, siblings[0].pod.Annotations[nvidia.GPUInUse], "A100")
+}
+
+// The task's total counts replicas that have no pod yet, so the cards they
+// want count too.
+func TestWaitingSuperpodSiblingsReadsReplicaSetTemplates(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	first := makeGPUPod("h100-0", "default", "task", 1)
+	first.Labels[util.TaskIDLabel] = "task"
+	first.Annotations = map[string]string{nvidia.GPUInUse: "H100"}
+	bound := makeGPUPod("bound-0", "default", "task", 1)
+	bound.Labels[util.TaskIDLabel] = "task"
+	bound.Spec.NodeName = "n1"
+	replicas, controller := int32(1), true
+	replicaSet := func(name, cardType string) *appsv1.ReplicaSet {
+		template := makeGPUPod("", "", "task", 1)
+		return &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(name), Labels: map[string]string{util.TaskIDLabel: "task"}},
+			Spec: appsv1.ReplicaSetSpec{Replicas: &replicas, Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{nvidia.GPUInUse: cardType}}, Spec: template.Spec,
+			}},
+		}
+	}
+	bound.OwnerReferences = []metav1.OwnerReference{{UID: "bound", Controller: &controller}}
+	s := newSuperpodTestScheduler()
+	s.podLister = newTestPodLister(t, first, bound)
+	s.replicaSetLister, _, _ = newSuperpodTestListers(t, replicaSet("h100", "H100"), replicaSet("a100", "A100"), replicaSet("bound", "V100"))
+
+	siblings, err := s.waitingSuperpodSiblings(first)
+	assert.NilError(t, err)
+	assert.Equal(t, len(siblings), 1)
+	assert.Equal(t, siblings[0].pod.Annotations[nvidia.GPUInUse], "A100")
+}
+
+// A sibling that asks only for NPUs does not make GPUs count.
+func TestCountFittingPodsIgnoresSiblingsOfOtherVendors(t *testing.T) {
+	initPlacedRequestDevices(t)
+	pod := podRequesting("hami.io/gpu", "", map[string]string{nvidia.GPUInUse: "H100"})
+	pod.UID = "gpu"
+	card := &device.DeviceUsage{
+		ID: "card-0", Type: typeA100, DeviceVendor: nvidia.NvidiaGPUDevice, Mode: nvidia.HamiCoreMode,
+		Count: 1, Totalmem: 65536, Totalcore: 100, Health: true,
+	}
+	node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{card})
+	requests, err := device.Resourcereqs(pod)
+	assert.NilError(t, err)
+	for resourceName, want := range map[string]int64{"huawei.com/Ascend910B": 0, "hami.io/gpu": 1} {
+		sibling := podRequesting(resourceName, "", nil)
+		sibling.Name, sibling.UID = "sibling", "sibling"
+		for _, p := range []*corev1.Pod{pod, sibling} {
+			p.Labels = map[string]string{util.TaskIDLabel: "task"}
+		}
+		s := newSuperpodTestScheduler()
+		s.podLister = newTestPodLister(t, pod, sibling)
+		siblings, err := s.waitingSuperpodSiblings(pod)
+		assert.NilError(t, err)
+		assert.Equal(t, s.countFittingPods(node, pod, requests, math.MaxInt64, siblings...), want, resourceName)
 	}
 }
