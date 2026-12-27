@@ -767,6 +767,7 @@ If the user asks in English, answer in English.
 |---|---|---|
 | `hami_gpu_core_allocated_ratio` / `GPUDeviceCoreAllocated` | Allocated GPU core share on a device | device |
 | `hami_gpu_core_limit_ratio` / `GPUDeviceCoreLimit` | Total GPU core share capacity on a device | device |
+| `hami_gpu_cordoned` | `1` if the device is cordoned with the `hami.io/device-cordon` node annotation, `0` otherwise; only for NVIDIA, AMD and Google TPU devices | device |
 | `hami_gpu_memory_allocated_bytes` / `GPUDeviceMemoryAllocated` | Allocated GPU memory on a device | device |
 | `hami_gpu_memory_limit_bytes` / `GPUDeviceMemoryLimit` | Total GPU memory capacity on a device | device |
 | `hami_gpu_shared_count` / `GPUDeviceSharedNum` | Number of containers sharing the GPU | device |

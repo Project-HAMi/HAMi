@@ -126,14 +126,22 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		klog.V(3).Info("MIG mode enabled: memory scaling and core scaling are not applied")
 	}
 
+	// Only withdraw a card on a known unusable status. Retry an inconclusive
+	// scan before publishing any part of it, including node capacity.
 	for UUID, dev := range devs {
 		ndev, ret := getHandle(UUID)
 		if ret != nvml.SUCCESS {
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device handle for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml DeviceGetHandleByUUID failed: %v", UUID, ret)
 			continue
 		}
 		idx, ret := ndev.GetIndex()
 		if ret != nvml.SUCCESS {
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device index for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml GetIndex failed: %v", UUID, ret)
 			continue
 		}
@@ -156,11 +164,17 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 				continue
 			}
 		default:
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device memory for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml GetMemoryInfo failed: %v", UUID, ret)
 			continue
 		}
 		Model, ret := ndev.GetName()
 		if ret != nvml.SUCCESS {
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device name for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml GetName failed: %v", UUID, ret)
 			continue
 		}
@@ -168,6 +182,8 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		if _, _, ret := ndev.GetMigMode(); nvidia.IsUnusableGPU(ret) {
 			klog.Errorf("skipping device uuid=%s: nvml GetMigMode failed: %v", UUID, ret)
 			continue
+		} else if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
+			return nil, fmt.Errorf("get MIG mode for %s: %v", UUID, ret)
 		}
 
 		registeredmem := int64(memoryTotal / 1024 / 1024)
@@ -192,6 +208,10 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 			deviceSplitCount = *plugin.schedulerConfig.DeviceSplitCount
 		}
 
+		// The device may have failed since the inventory was copied above.
+		if _, failed := plugin.unhealthy.Load(UUID); failed {
+			health = false
+		}
 		info := &device.DeviceInfo{
 			ID:      UUID,
 			Index:   uint(idx),
@@ -219,7 +239,6 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 				klog.InfoS("skip MIG device with no discovered profile capacity", "id", UUID, "model", Model)
 				continue
 			}
-			plugin.rememberMigCard(UUID, registeredmem, info.MIGProfiles)
 			info.Count = 0
 			for _, profile := range info.MIGProfiles {
 				if int64(profile.InstanceCount) > info.Count {
@@ -229,6 +248,12 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		}
 		res = append(res, info)
 		klog.V(3).Infof("Registered device id=%v, memory=%vMB, type=%v, numa=%v, health=%v", idx, registeredmem, Model, numa, health)
+	}
+	// Only a complete scan replaces the profiles Allocate checks against.
+	if isMigMode {
+		for _, info := range res {
+			plugin.rememberMigCard(info.ID, info.Devmem, info.MIGProfiles)
+		}
 	}
 	// devs is a map, so sort the result. RegisterInAnnotation compares the
 	// encoded list with deviceCache to decide whether to patch the node.
@@ -422,7 +447,11 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	}
 
 	var data []byte
-	if topologyEnabled {
+	if topologyEnabled && len(*devices) == 0 {
+		// NVML topology discovery fails when the last GPU is lost. Publish
+		// the empty inventory and clear its scores in the same patch.
+		data = []byte("[]")
+	} else if topologyEnabled {
 		gpuScore, hasAsymmetry, err := plugin.topologyScore(device.GetDevicesUUIDList(*devices))
 		if err != nil {
 			klog.ErrorS(err, "calculate gpu topo score error")

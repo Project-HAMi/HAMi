@@ -187,6 +187,24 @@ func Test_register_UncordonAfterRegistrationReachesFit(t *testing.T) {
 	require.True(t, fit, "the cordon was removed, so the pod must fit; reason %q", reason)
 }
 
+// The metrics collector reads InspectAllNodesUsage, not the node cache, so a
+// cordon change must reach that snapshot on the next register pass too.
+func Test_register_CordonChangeReachesMetricsSnapshot(t *testing.T) {
+	s, indexer := newCordonTestScheduler(t)
+	require.NoError(t, indexer.Add(cordonTestNode("")))
+	s.register(labels.Everything())
+
+	for _, cordon := range []string{"GPU-0", "GPU-0,GPU-1", ""} {
+		require.NoError(t, indexer.Update(cordonTestNode(cordon)))
+		s.register(labels.Everything())
+
+		usage := (*s.InspectAllNodesUsage())[cordonTestNodeName]
+		require.NotNil(t, usage)
+		require.NotNil(t, usage.Node)
+		require.Equal(t, cordon, usage.Node.Annotations[common.DeviceCordonAnnotation])
+	}
+}
+
 // The tests below exercise onUpdateNode, refreshNodeAnnotation and
 // refreshCordonAnnotation directly. The two tests above seed the node
 // lister's indexer without starting the informer, so the informer's own

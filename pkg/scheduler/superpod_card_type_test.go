@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
 	appsv1 "k8s.io/api/apps/v1"
@@ -33,6 +35,7 @@ import (
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
@@ -109,27 +112,47 @@ func TestSuperpodCapacityOfMixedCardTypes(t *testing.T) {
 		pod.Annotations = map[string]string{nvidia.GPUInUse: cardType}
 		return pod
 	}
+	mutex := func(pod *corev1.Pod, containers int) *corev1.Pod {
+		pod.Annotations[util.GPUSchedulerPolicyAnnotationKey] = "mutex"
+		for len(pod.Spec.Containers) < containers {
+			pod.Spec.Containers = append(pod.Spec.Containers, pod.Spec.Containers[0])
+		}
+		return pod
+	}
 	launcher := worker("launcher", "")
 	launcher.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
 	bound := worker("bound", "A100")
 	bound.Spec.NodeName = "n1"
 	first := worker("first", "H100")
 
+	mutexH100 := mutex(worker("first", "H100"), 1)
+	mutexPair := mutex(worker("first", "H100"), 2)
+	threeH100 := []string{typeH100, typeH100, typeH100, typeA100}
+
 	for _, tc := range []struct {
 		name     string
+		first    *corev1.Pod
 		siblings []*corev1.Pod
+		cards    []string
 		want     int64
 	}{
-		{"same card type", []*corev1.Pod{worker("second", "H100")}, 2},
-		{"other card type", []*corev1.Pod{worker("second", "A100")}, 4},
-		{"no devices", []*corev1.Pod{launcher}, 2},
-		{"already bound", []*corev1.Pod{bound}, 2},
+		{"same card type", first, []*corev1.Pod{worker("second", "H100")}, nil, 2},
+		{"other card type", first, []*corev1.Pod{worker("second", "A100")}, nil, 4},
+		{"no devices", first, []*corev1.Pod{launcher}, nil, 2},
+		{"already bound", first, []*corev1.Pod{bound}, nil, 2},
+		{"same card type under mutex", mutexH100, []*corev1.Pod{mutex(worker("second", "H100"), 1)}, nil, 2},
+		{"other card type under mutex", mutexH100, []*corev1.Pod{mutex(worker("second", "A100"), 1)}, nil, 4},
+		{"a pod that does not fit frees its cards", mutexPair, []*corev1.Pod{mutex(worker("second", "H100,A100"), 2)}, threeH100, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSuperpodTestScheduler()
-			s.podLister = newTestPodLister(t, append(tc.siblings, first)...)
-			infos := make([]device.DeviceInfo, 4)
-			for i, cardType := range []string{typeH100, typeH100, typeA100, typeA100} {
+			s.podLister = newTestPodLister(t, append(tc.siblings, tc.first)...)
+			cards := tc.cards
+			if cards == nil {
+				cards = []string{typeH100, typeH100, typeA100, typeA100}
+			}
+			infos := make([]device.DeviceInfo, len(cards))
+			for i, cardType := range cards {
 				infos[i] = makeGPUDeviceInfo(fmt.Sprintf("GPU-%d", i), uint(i), 10)
 				infos[i].Type = cardType
 			}
@@ -137,7 +160,7 @@ func TestSuperpodCapacityOfMixedCardTypes(t *testing.T) {
 				ID: "n1", Node: makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"}),
 				Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: infos},
 			})
-			capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp": {}}, first)
+			capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp": {}}, tc.first)
 			assert.NilError(t, err)
 			assert.Equal(t, capacities["sp"], tc.want)
 		})
@@ -187,8 +210,8 @@ func TestCountFittingPodsFollowsDeviceAnnotations(t *testing.T) {
 	}
 }
 
-// Every pod of an Indexed Job has its own index annotation. Checking the cards
-// against each of them made the estimate slow for large tasks.
+// Pods can have annotations of their own, such as the index of an Indexed Job.
+// Checking the cards against each pod made the estimate slow for large tasks.
 func TestWaitingSuperpodSiblingsKeepsOnePodPerChoice(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	pods := make([]*corev1.Pod, 8)
@@ -197,6 +220,7 @@ func TestWaitingSuperpodSiblingsKeepsOnePodPerChoice(t *testing.T) {
 		pods[i].Labels[util.TaskIDLabel] = "task"
 		pods[i].Annotations = map[string]string{
 			batchv1.JobCompletionIndexAnnotation: strconv.Itoa(i),
+			"example.com/request-id":             strconv.Itoa(i),
 			nvidia.GPUInUse:                      []string{"H100", "A100"}[i%2],
 		}
 	}
@@ -230,14 +254,47 @@ func TestWaitingSuperpodSiblingsReadsReplicaSetTemplates(t *testing.T) {
 		}
 	}
 	bound.OwnerReferences = []metav1.OwnerReference{{UID: "bound", Controller: &controller}}
+	failed := makeGPUPod("failed-0", "default", "task", 1)
+	failed.Labels[util.TaskIDLabel] = "task"
+	failed.Annotations = map[string]string{nvidia.GPUInUse: "T4"}
+	failed.OwnerReferences = []metav1.OwnerReference{{UID: "failed", Controller: &controller}}
+	failed.Status.Phase = corev1.PodFailed
+	leaving := failed.DeepCopy()
+	leaving.Name, leaving.UID, leaving.Status.Phase = "leaving-0", "leaving-0-uid", corev1.PodPending
+	leaving.OwnerReferences[0].UID = "leaving"
+	leaving.DeletionTimestamp, leaving.Finalizers = &metav1.Time{Time: time.Now()}, []string{"test"}
+	// The webhook adds the count to a pod that names only memory.
+	memoryOnly := replicaSet("memory", "L40")
+	delete(memoryOnly.Spec.Template.Spec.Containers[0].Resources.Limits, "hami.io/gpu")
+	noGPU := replicaSet("no-gpu", "K80")
+	noGPU.Spec.Template.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("0")
+
 	s := newSuperpodTestScheduler()
-	s.podLister = newTestPodLister(t, first, bound)
-	s.replicaSetLister, _, _ = newSuperpodTestListers(t, replicaSet("h100", "H100"), replicaSet("a100", "A100"), replicaSet("bound", "V100"))
+	s.podLister = newTestPodLister(t, first, bound, failed, leaving)
+	s.replicaSetLister, _, _ = newSuperpodTestListers(t, replicaSet("h100", "H100"), replicaSet("a100", "A100"), replicaSet("bound", "V100"),
+		replicaSet("failed", "P100"), replicaSet("leaving", "P4"), memoryOnly, noGPU)
 
 	siblings, err := s.waitingSuperpodSiblings(first)
 	assert.NilError(t, err)
-	assert.Equal(t, len(siblings), 1)
-	assert.Equal(t, siblings[0].pod.Annotations[nvidia.GPUInUse], "A100")
+	var choices []string
+	for _, sibling := range siblings {
+		choices = append(choices, sibling.pod.Annotations[nvidia.GPUInUse])
+	}
+	slices.Sort(choices)
+	assert.DeepEqual(t, choices, []string{"A100", "L40", "P100", "P4"})
+	_, counted := memoryOnly.Spec.Template.Spec.Containers[0].Resources.Limits["hami.io/gpu"]
+	assert.Assert(t, !counted, "the ReplicaSet of the lister changed")
+}
+
+// Each backend's card annotations have to count as a choice.
+func TestPicksCards(t *testing.T) {
+	for annotation, want := range map[string]bool{
+		nvidia.GPUInUse: true, nvidia.GPUNoUse: true, nvidia.GPUUseUUID: true, nvidia.GPUNoUseUUID: true, nvidia.AllocateMode: true,
+		"hami.io/no-use-Ascend910B-uuid": true, amd.AMDInUse: true, amd.AMDNoUseUUID: true,
+		batchv1.JobCompletionIndexAnnotation: false, util.GPUSchedulerPolicyAnnotationKey: false,
+	} {
+		assert.Equal(t, picksCards(annotation), want, annotation)
+	}
 }
 
 // A sibling that asks only for NPUs does not make GPUs count.

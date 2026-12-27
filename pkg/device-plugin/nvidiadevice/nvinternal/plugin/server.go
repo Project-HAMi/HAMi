@@ -167,6 +167,8 @@ type NvidiaDevicePlugin struct {
 
 	imexChannels imex.Channels
 
+	unhealthy sync.Map // device IDs reported unhealthy by ListAndWatch
+
 	server *grpc.Server
 	health chan *rm.Device
 	stop   chan any
@@ -188,6 +190,8 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		return "", err
 	}
 	klog.Infof("Device Plugin Configs: %v", fmt.Sprintf("%v", deviceConfigs))
+	var filterDevice *nvidia.FilterDevice
+	preferredAllocation := false
 	for _, val := range selectNodeConfigs(deviceConfigs.Nodeconfig, os.Getenv(util.NodeNameEnvName), nodeLabels) {
 		if val.Name != "" {
 			klog.Infof("Reading config from file %s", val.Name)
@@ -209,14 +213,14 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 			return "", err
 		}
 		if val.FilterDevice != nil && (len(val.FilterDevice.UUID) > 0 || len(val.FilterDevice.Index) > 0) {
-			nvidia.DevicePluginFilterDevice = val.FilterDevice
+			filterDevice = val.FilterDevice
 		}
 		if len(val.OperatingMode) > 0 {
 			mode = val.OperatingMode
 		}
 		// Only an entry that sets the field changes it, so a later selector cannot clear an earlier true.
 		if val.EnableGetPreferredAllocation != nil {
-			enableGetPreferredAllocation = *val.EnableGetPreferredAllocation
+			preferredAllocation = *val.EnableGetPreferredAllocation
 		}
 		klog.Infof("FilterDevice: %v", val.FilterDevice)
 	}
@@ -224,6 +228,8 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		return "", fmt.Errorf("unknown operatingmode %q (want %s, %s, %s, or %s)",
 			mode, nvidia.HamiCoreMode, nvidia.MigMode, nvidia.RemoteMode, nvidia.CgroupMode)
 	}
+	nvidia.DevicePluginFilterDevice = filterDevice
+	enableGetPreferredAllocation = preferredAllocation
 	return mode, nil
 }
 
@@ -480,6 +486,8 @@ func (plugin *NvidiaDevicePlugin) initialize() {
 }
 
 func (plugin *NvidiaDevicePlugin) cleanup() {
+	// stopLocked has drained the RPC handlers and workers for this run.
+	plugin.unhealthy.Clear()
 	plugin.server = nil
 	plugin.health = nil
 	plugin.stop = nil
@@ -489,9 +497,21 @@ func (plugin *NvidiaDevicePlugin) cleanup() {
 	plugin.ackDisableWatchAndRegister = nil
 }
 
-// Devices returns the full set of devices associated with the plugin.
+// Devices overlays health updates without mutating the resource manager's
+// devices, which registration and kubelet can read concurrently.
 func (plugin *NvidiaDevicePlugin) Devices() rm.Devices {
-	return plugin.rm.Devices()
+	inventory := plugin.rm.Devices()
+	devices := make(rm.Devices, len(inventory))
+	for id, d := range inventory {
+		// MIG responses expose the embedded Device directly, and MPS can
+		// override its health. Paths and topology are read-only here.
+		snapshot := *d
+		if _, unhealthy := plugin.unhealthy.Load(id); unhealthy {
+			snapshot.Health = kubeletdevicepluginv1beta1.Unhealthy
+		}
+		devices[id] = &snapshot
+	}
+	return devices
 }
 
 func (plugin *NvidiaDevicePlugin) startHealthChecks() {
@@ -1313,7 +1333,7 @@ func (plugin *NvidiaDevicePlugin) ListAndWatch(e *kubeletdevicepluginv1beta1.Emp
 			}
 		case d := <-plugin.health:
 			// FIXME: there is no way to recover from the Unhealthy state.
-			d.Health = kubeletdevicepluginv1beta1.Unhealthy
+			plugin.unhealthy.Store(d.ID, struct{}{})
 			klog.Infof("'%s' device marked unhealthy: %s", plugin.rm.Resource(), d.ID)
 			if err := send(false); err != nil {
 				klog.Errorf("Failed to send health-update ListAndWatch response: %v", err)

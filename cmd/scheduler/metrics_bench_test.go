@@ -29,6 +29,7 @@ import (
 	klog "k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	schedulerpkg "github.com/Project-HAMi/HAMi/pkg/scheduler"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 )
@@ -53,15 +54,16 @@ func newBenchmarkNodeUsage(nodeCount, gpusPerNode int) map[string]*schedulerpkg.
 		for g := range gpusPerNode {
 			lists = append(lists, &policy.DeviceListsScore{
 				Device: &device.DeviceUsage{
-					ID:        benchmarkDeviceUUID(n, g),
-					Index:     uint(g),
-					Count:     1,
-					Usedmem:   4096,
-					Totalmem:  8192,
-					Totalcore: 100,
-					Usedcores: 50,
-					Type:      "NVIDIA",
-					Mode:      "hami-core",
+					ID:           benchmarkDeviceUUID(n, g),
+					Index:        uint(g),
+					Count:        1,
+					Usedmem:      4096,
+					Totalmem:     8192,
+					Totalcore:    100,
+					Usedcores:    50,
+					Type:         "NVIDIA",
+					DeviceVendor: nvidia.NvidiaGPUDevice,
+					Mode:         "hami-core",
 				},
 			})
 		}
@@ -116,6 +118,10 @@ func newBenchmarkPodManager(podCount, nodeCount, gpusPerNode int) *device.PodMan
 // node-level emission and the linear index build.
 func BenchmarkCollect(b *testing.B) {
 	quietKlog(b)
+	// The cordon metric is reported only for a registered backend.
+	prevDevices := device.DevicesMap
+	b.Cleanup(func() { device.DevicesMap = prevDevices })
+	device.DevicesMap = map[string]device.Devices{nvidia.NvidiaGPUDevice: &nvidia.NvidiaGPUDevices{}}
 
 	sizes := []struct {
 		nodes       int

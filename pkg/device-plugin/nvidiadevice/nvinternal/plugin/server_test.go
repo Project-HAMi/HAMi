@@ -724,6 +724,42 @@ func TestReadFromConfigFileSelectsEntryByNodeLabels(t *testing.T) {
 	}
 }
 
+func TestReadFromConfigFileReloadClearsPreviousNodeOptions(t *testing.T) {
+	t.Setenv(util.NodeNameEnvName, "gpu-node")
+	previousFilter, previousPreferred := nvidia.DevicePluginFilterDevice, enableGetPreferredAllocation
+	t.Cleanup(func() {
+		nvidia.DevicePluginFilterDevice = previousFilter
+		enableGetPreferredAllocation = previousPreferred
+	})
+	path := filepath.Join(t.TempDir(), "config.json")
+	write := func(config string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	}
+	write(`{"nodeconfig":[{"name":"gpu-node","filterdevices":{"index":[0]},"enablegetpreferredallocation":true}]}`)
+	_, err := readFromConfigFile(&nvidia.NvidiaConfig{}, path, nil)
+	require.NoError(t, err)
+	require.True(t, nvidia.FilterDeviceToRegister("", "0"))
+	require.True(t, enableGetPreferredAllocation)
+
+	// A plugin restart reads the updated ConfigMap in the same process.
+	write(`{"nodeconfig":[{"name":"gpu-node"}]}`)
+	_, err = readFromConfigFile(&nvidia.NvidiaConfig{}, path, nil)
+	require.NoError(t, err)
+	if nvidia.FilterDeviceToRegister("", "0") {
+		t.Error("removed GPU filter survived reload")
+	}
+	if enableGetPreferredAllocation {
+		t.Error("omitted preferred allocation option did not return to its default")
+	}
+
+	write(`{"nodeconfig":[{"name":"gpu-node","operatingmode":"invalid","filterdevices":{"index":[1]},"enablegetpreferredallocation":true}]}`)
+	_, err = readFromConfigFile(&nvidia.NvidiaConfig{}, path, nil)
+	require.Error(t, err)
+	require.False(t, nvidia.FilterDeviceToRegister("", "1"), "invalid configuration must not replace the active filter")
+	require.False(t, enableGetPreferredAllocation, "invalid configuration must not replace the active option")
+}
+
 func TestGetPreferredAllocationSkipsEmptyAnnotations(t *testing.T) {
 	previousInRequestDevice := device.InRequestDevices[nvidia.NvidiaGPUDevice]
 	device.InRequestDevices[nvidia.NvidiaGPUDevice] = "hami.io/vgpu-devices-to-allocate"

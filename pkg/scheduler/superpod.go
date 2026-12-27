@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -41,6 +42,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	schedulerpolicy "github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -421,13 +423,18 @@ func (s *Scheduler) countFittingPods(
 	if len(demands) == 0 {
 		return 0
 	}
+	mutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 	fittingPods := int64(math.MaxInt64)
 	for deviceType, demand := range demands {
 		if demand.slots <= 0 {
 			continue
 		}
-		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
-			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
+		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
+		// AMD books compute units and memory per container, so the pod's sum does not tell them.
+		_, resolved := device.GetDevices()[deviceType].(device.ScoringResourceRequests)
+		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
+		if coreMask || resolved || mutex && !remoteDeviceType(deviceType) {
+			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))
 			continue
 		}
 		var cordoned map[string]struct{}
@@ -435,9 +442,14 @@ func (s *Scheduler) countFittingPods(
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
 		selector, _ := device.GetDevices()[deviceType].(device.PodDeviceSelector)
+		// A card taken whole serves one pod, as under the mutex policy, and all
+		// containers of that pod.
+		someWhole, allWhole := wholeRemoteCards(resourceRequests, deviceType)
+		exclusive := mutex || allWhole
 		type capacityPool struct {
 			deviceCapacities []int64
 			availableSlots   int64
+			largestCard      int64
 		}
 		pools := map[string]*capacityPool{}
 		poolFor := func(key string) *capacityPool {
@@ -465,6 +477,10 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			slots := max(usage.Count-usage.Used, 0)
+			if exclusive {
+				// An idle card takes one pod, a used one none.
+				slots = min(slots, max(1-usage.Used, 0))
+			}
 			if slots == 0 {
 				continue
 			}
@@ -518,26 +534,58 @@ func (s *Scheduler) countFittingPods(
 						key += "/" + strconv.FormatInt(coresPerSlot, 10)
 					}
 				}
+				if remoteDeviceType(deviceType) {
+					// A pod gets all its remote cards from one server.
+					key = remotegpu.ServerOf(usage.ID)
+				}
 				pool := poolFor(key)
 				pool.deviceCapacities = append(pool.deviceCapacities, deviceCapacity)
 				pool.availableSlots = saturatingAdd(pool.availableSlots, deviceCapacity)
+				pool.largestCard = max(pool.largestCard, usage.Totalmem)
 			}
 		}
 		var typeFit int64
 		for _, pool := range pools {
+			slotsPerPod := demand.slots
+			if exclusive {
+				// The containers of a RemoteGPU pod share the cards it holds,
+				// as far as their memory allows when no card is taken whole.
+				slotsPerPod = demand.minDevices
+				if !someWhole {
+					slotsPerPod = max(slotsPerPod, ceilDiv(demand.memory, max(pool.largestCard, 1)))
+				}
+			}
 			typeFit = saturatingAdd(typeFit, countPodsWithDistinctDevices(
-				pool.deviceCapacities, pool.availableSlots, demand.slots, demand.minDevices))
+				pool.deviceCapacities, pool.availableSlots, slotsPerPod, demand.minDevices))
 		}
 		fittingPods = min(fittingPods, typeFit)
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
 }
 
-// countMaskDevicePods replays backend placement on private device copies. Core
+// wholeRemoteCards reports whether some and whether all containers get their
+// remote cards whole: they name no memory, or HAMi-core is not there to enforce it.
+func wholeRemoteCards(requests device.PodDeviceRequests, deviceType string) (some, all bool) {
+	if !remoteDeviceType(deviceType) {
+		return false, false
+	}
+	all = true
+	for _, ctr := range requests {
+		if request := ctr[deviceType]; request.Nums > 0 {
+			whole := request.Memreq == 0 || remotegpu.RemoteGPULibImage == ""
+			some, all = some || whole, all && whole
+		}
+	}
+	return some, all
+}
+
+// countPodsByFit replays backend placement on private device copies. Core
 // masks cannot be divided per card: placement can span cards and depends on
-// the identities and topology of the free cores. The first pod that does not
-// fit ends the count, so pods are placed on the copies without a rollback copy.
-func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
+// the identities and topology of the free cores. Under the mutex policy free
+// slots do not count either, since a pod only gets idle cards. When no more
+// copies of the pod fit, copies with the annotations of the siblings follow.
+// Only then does a pod that does not fit need a rollback.
+func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64, siblings ...superpodSibling) int64 {
 	copyNode := &NodeUsage{
 		Node:     node.Node,
 		NodeInfo: node.NodeInfo,
@@ -578,20 +626,42 @@ func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDe
 	types := map[string]struct{}{deviceType: {}}
 	initCount := len(pod.Spec.InitContainers)
 	sidecars := sidecarInitIndexes(pod)
-	var count int64
-	for count < limit {
+	choices := []*corev1.Pod{pod}
+	for _, sibling := range siblings {
+		if sibling.types[deviceType] {
+			choice := pod.DeepCopy()
+			choice.Annotations = sibling.pod.Annotations
+			choices = append(choices, choice)
+		}
+	}
+	place := func(pod *corev1.Pod) bool {
 		peak := snapshotPeakUsage(copyNode.Devices)
 		allocs, fit, _ := allocateInitContainers(copyNode, node.Node.Name, filtered, pod, nodeInfo, types, sidecars, initCount, peak, weights)
 		if !fit {
-			break
+			return false
 		}
 		score := schedulerpolicy.NodeScore{Devices: allocs}
-		_, fit = allocateAppContainers(&score, copyNode, filtered, pod, nodeInfo, types, initCount, node.Node.Name, weights)
-		if !fit {
-			break
+		if _, fit = allocateAppContainers(&score, copyNode, filtered, pod, nodeInfo, types, initCount, node.Node.Name, weights); !fit {
+			return false
 		}
 		applyPeakUsage(copyNode, copyNode, peak)
-		count++
+		return true
+	}
+	var count int64
+	for i, choice := range choices {
+		for count < limit {
+			var before []*schedulerpolicy.DeviceListsScore
+			if i < len(choices)-1 {
+				for _, entry := range copyNode.Devices.DeviceLists {
+					before = append(before, &schedulerpolicy.DeviceListsScore{Device: entry.Device.DeepCopy()})
+				}
+			}
+			if !place(choice) {
+				copyNode.Devices.DeviceLists = before
+				break
+			}
+			count++
+		}
 	}
 	return count
 }
@@ -1226,16 +1296,16 @@ func (s *Scheduler) superpodControllerTotal(key superpodTaskKey, pods map[string
 	return max(total, owned)
 }
 
-// superpodSibling stands for the waiting pods of a task that have the same
-// annotations. types holds the device types they request.
+// superpodSibling stands for the waiting pods of a task that choose the same
+// cards. types holds the device types they request.
 type superpodSibling struct {
 	pod   *corev1.Pod
 	types map[string]bool
 }
 
 // waitingSuperpodSiblings returns the unbound pods of the task that request
-// devices, one for each set of annotations other than task's. The task's total
-// counts them too, and they can pick other cards.
+// devices, one for each card choice other than task's. The task's total counts
+// them too, and they can pick other cards.
 func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) ([]superpodSibling, error) {
 	if s.podLister == nil {
 		return nil, nil
@@ -1252,7 +1322,7 @@ func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) ([]superpodSibling
 		}
 		created := map[types.UID]int32{}
 		for _, p := range pods {
-			if owner := metav1.GetControllerOf(p); owner != nil {
+			if owner := metav1.GetControllerOf(p); owner != nil && !util.IsPodTerminating(p) && !util.IsPodInTerminatedState(p) {
 				created[owner.UID]++
 			}
 		}
@@ -1260,39 +1330,78 @@ func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) ([]superpodSibling
 		// annotations from the template.
 		for _, rs := range replicaSets {
 			if rs.Spec.Replicas != nil && *rs.Spec.Replicas > created[rs.UID] {
-				pods = append(pods, &corev1.Pod{ObjectMeta: rs.Spec.Template.ObjectMeta, Spec: rs.Spec.Template.Spec})
+				pods = append(pods, admittedTemplate(&rs.Spec.Template))
 			}
 		}
 	}
-	own := annotationsWithoutIndex(task)
+	_, own := cardChoice(task)
 	var siblings []superpodSibling
+	known := map[string]int{}
 	for _, p := range pods {
-		if p.UID == task.UID || p.Spec.NodeName != "" || util.IsPodTerminating(p) {
+		if p.UID == task.UID || p.Spec.NodeName != "" || util.IsPodTerminating(p) || util.IsPodInTerminatedState(p) {
 			continue
 		}
-		annotations := annotationsWithoutIndex(p)
-		if maps.Equal(annotations, own) {
+		choice, key := cardChoice(p)
+		if key == own {
 			continue
 		}
 		requested := requestedDeviceTypes(p)
 		if len(requested) == 0 {
 			continue
 		}
-		if i := slices.IndexFunc(siblings, func(o superpodSibling) bool { return maps.Equal(o.pod.Annotations, annotations) }); i >= 0 {
+		if i, ok := known[key]; ok {
 			maps.Copy(siblings[i].types, requested)
 			continue
 		}
+		known[key] = len(siblings)
+		// Keep the rest of task's annotations, such as its GPU policy.
+		annotations := maps.Clone(task.Annotations)
+		maps.DeleteFunc(annotations, func(k, _ string) bool { return picksCards(k) })
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		maps.Copy(annotations, choice)
 		siblings = append(siblings, superpodSibling{pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}, types: requested})
 	}
 	return siblings, nil
 }
 
-// annotationsWithoutIndex drops the index that differs for every pod of an
-// Indexed Job and picks no card.
-func annotationsWithoutIndex(pod *corev1.Pod) map[string]string {
-	annotations := maps.Clone(pod.Annotations)
-	delete(annotations, batchv1.JobCompletionIndexAnnotation)
-	return annotations
+// admittedTemplate returns the template as a pod. A template can name only
+// memory or cores, the webhook adds the device count to its pods.
+func admittedTemplate(template *corev1.PodTemplateSpec) *corev1.Pod {
+	pod := &corev1.Pod{ObjectMeta: *template.ObjectMeta.DeepCopy(), Spec: *template.Spec.DeepCopy()}
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range containers {
+			for _, backend := range device.GetDevices() {
+				if _, err := backend.MutateAdmission(&containers[i], pod); err != nil {
+					klog.V(4).ErrorS(err, "The webhook would refuse the pods of a ReplicaSet template", "container", containers[i].Name)
+				}
+			}
+		}
+	}
+	return pod
+}
+
+// picksCards reports whether an annotation selects cards by type, UUID or mode.
+// The backends name them use-, nouse- or no-use-.
+func picksCards(annotation string) bool {
+	return strings.Contains(annotation, "use-") || annotation == nvidia.AllocateMode
+}
+
+// cardChoice returns the annotations that select the pod's cards, and a key
+// that is the same for pods with the same choice.
+func cardChoice(pod *corev1.Pod) (map[string]string, string) {
+	choice := map[string]string{}
+	for k, v := range pod.Annotations {
+		if picksCards(k) {
+			choice[k] = v
+		}
+	}
+	key, _ := json.Marshal(choice)
+	return choice, string(key)
 }
 
 func requestedDeviceTypes(pod *corev1.Pod) map[string]bool {
