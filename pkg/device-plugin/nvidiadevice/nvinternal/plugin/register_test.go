@@ -1086,7 +1086,9 @@ func TestRegisterInAnnotationReportNodeCapacityAllUnhealthy(t *testing.T) {
 	require.NoError(t, err)
 	updatedNode, err = nodes.Get(context.Background(), nodeName, metav1.GetOptions{})
 	require.NoError(t, err)
-	require.Contains(t, updatedNode.Status.Allocatable, corev1.ResourceName("nvidia.com/gpucores"))
+	allocCores, ok := updatedNode.Status.Allocatable["nvidia.com/gpucores"]
+	require.True(t, ok)
+	require.True(t, allocCores.IsZero())
 }
 
 // TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError covers the
