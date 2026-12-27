@@ -794,19 +794,19 @@ func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
 // hugepages, extended resources and pod slots of each node have room for, next
 // to the assigned pods and to the expected ones.
 func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage, expected ...*device.PodInfo) (map[string]int64, error) {
-	limits := make(map[string]int64, len(nodes))
 	if pod == nil {
-		return limits, nil
+		return map[string]int64{}, nil
 	}
-	requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
-	storageRequest := requests.StorageEphemeral().Value()
-	var cpuRequest, memoryRequest int64
-	if quantity, ok := requests[corev1.ResourceCPU]; ok {
-		cpuRequest = quantity.MilliValue()
+	limits, err := s.hostResourceFitLimitsOf([]*corev1.Pod{pod}, nodes, expected...)
+	if err != nil {
+		return nil, err
 	}
-	if quantity, ok := requests[corev1.ResourceMemory]; ok {
-		memoryRequest = quantity.Value()
-	}
+	return limits[0], nil
+}
+
+// hostResourceFitLimitsOf returns the hostResourceFitLimits of each of pods.
+// None of them counts as assigned. It reads the assigned pods once.
+func (s *Scheduler) hostResourceFitLimitsOf(pods []*corev1.Pod, nodes map[string]*NodeUsage, expected ...*device.PodInfo) ([]map[string]int64, error) {
 	// Hugepages and extended resources limit a node the same way. HAMi's own
 	// resources are left to the device fit. An extended resource that no node
 	// lists is not provided by a device plugin, so nothing is known about it.
@@ -821,11 +821,34 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			}
 		}
 	}
-	maps.DeleteFunc(requests, func(name corev1.ResourceName, quantity resource.Quantity) bool {
-		hugepages := strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix)
-		extended := strings.Contains(string(name), "/") && advertised[name] && !deviceNames[string(name)]
-		return quantity.Value() <= 0 || !hugepages && !extended
-	})
+	type podRequest struct {
+		storage, cpu, memory int64
+		other                corev1.ResourceList
+	}
+	podRequests := make([]podRequest, len(pods))
+	uids, names := make(map[types.UID]bool, len(pods)), make(map[string]bool, len(pods))
+	var anyStorage, anyOther bool
+	for i, pod := range pods {
+		names[pod.Namespace+"/"+pod.Name] = true
+		if pod.UID != "" {
+			uids[pod.UID] = true
+		}
+		requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
+		request := podRequest{storage: requests.StorageEphemeral().Value(), other: requests}
+		if quantity, ok := requests[corev1.ResourceCPU]; ok {
+			request.cpu = quantity.MilliValue()
+		}
+		if quantity, ok := requests[corev1.ResourceMemory]; ok {
+			request.memory = quantity.Value()
+		}
+		maps.DeleteFunc(requests, func(name corev1.ResourceName, quantity resource.Quantity) bool {
+			hugepages := strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix)
+			extended := strings.Contains(string(name), "/") && advertised[name] && !deviceNames[string(name)]
+			return quantity.Value() <= 0 || !hugepages && !extended
+		})
+		anyStorage, anyOther = anyStorage || request.storage > 0, anyOther || len(requests) > 0
+		podRequests[i] = request
+	}
 
 	type podAssignment struct {
 		pod      *corev1.Pod
@@ -836,8 +859,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 		// A bound terminating pod keeps its host resources during graceful
 		// shutdown; an unbound terminating reservation never occupied a node.
 		if existing == nil || nodeName == "" ||
-			existing.UID == pod.UID && pod.UID != "" ||
-			existing.Namespace == pod.Namespace && existing.Name == pod.Name ||
+			uids[existing.UID] || names[existing.Namespace+"/"+existing.Name] ||
 			(util.IsPodTerminating(existing) && existing.Spec.NodeName == "") || util.IsPodInTerminatedState(existing) {
 			return
 		}
@@ -875,7 +897,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	for _, assignment := range podsByKey {
 		usedPodsByNode[assignment.nodeName]++
 		used := existingPodRequests(assignment.pod)
-		if storageRequest > 0 {
+		if anyStorage {
 			usedStorageByNode[assignment.nodeName] = saturatingAdd(
 				usedStorageByNode[assignment.nodeName], used.StorageEphemeral().Value())
 		}
@@ -887,40 +909,44 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			usedMemoryByNode[assignment.nodeName] = saturatingAdd(
 				usedMemoryByNode[assignment.nodeName], quantity.Value())
 		}
-		if len(requests) > 0 {
+		if anyOther {
 			usedOtherByNode[assignment.nodeName] = topologyGangAddRequests(usedOtherByNode[assignment.nodeName], used)
 		}
 	}
 
-	for nodeID, usage := range nodes {
-		limit := int64(math.MaxInt64)
-		if usage == nil || usage.Node == nil {
-			limits[nodeID] = 0
-			continue
-		}
-		allocatable := allocatables[nodeID]
-		if quantity, ok := allocatable[corev1.ResourcePods]; ok {
-			limit = max(quantity.Value()-usedPodsByNode[nodeID], 0)
-		}
-		if storageRequest > 0 {
-			remaining := max(allocatable.StorageEphemeral().Value()-usedStorageByNode[nodeID], 0)
-			limit = min(limit, remaining/storageRequest)
-		}
-		if cpuRequest > 0 {
-			if quantity, ok := allocatable[corev1.ResourceCPU]; ok {
-				limit = min(limit, max(quantity.MilliValue()-usedCPUByNode[nodeID], 0)/cpuRequest)
+	limits := make([]map[string]int64, len(pods))
+	for i, request := range podRequests {
+		limits[i] = make(map[string]int64, len(nodes))
+		for nodeID, usage := range nodes {
+			limit := int64(math.MaxInt64)
+			if usage == nil || usage.Node == nil {
+				limits[i][nodeID] = 0
+				continue
 			}
-		}
-		if memoryRequest > 0 {
-			if quantity, ok := allocatable[corev1.ResourceMemory]; ok {
-				limit = min(limit, max(quantity.Value()-usedMemoryByNode[nodeID], 0)/memoryRequest)
+			allocatable := allocatables[nodeID]
+			if quantity, ok := allocatable[corev1.ResourcePods]; ok {
+				limit = max(quantity.Value()-usedPodsByNode[nodeID], 0)
 			}
+			if request.storage > 0 {
+				remaining := max(allocatable.StorageEphemeral().Value()-usedStorageByNode[nodeID], 0)
+				limit = min(limit, remaining/request.storage)
+			}
+			if request.cpu > 0 {
+				if quantity, ok := allocatable[corev1.ResourceCPU]; ok {
+					limit = min(limit, max(quantity.MilliValue()-usedCPUByNode[nodeID], 0)/request.cpu)
+				}
+			}
+			if request.memory > 0 {
+				if quantity, ok := allocatable[corev1.ResourceMemory]; ok {
+					limit = min(limit, max(quantity.Value()-usedMemoryByNode[nodeID], 0)/request.memory)
+				}
+			}
+			for name, quantity := range request.other {
+				have, used := allocatable[name], usedOtherByNode[nodeID][name]
+				limit = min(limit, max(have.Value()-used.Value(), 0)/quantity.Value())
+			}
+			limits[i][nodeID] = limit
 		}
-		for name, request := range requests {
-			have, used := allocatable[name], usedOtherByNode[nodeID][name]
-			limit = min(limit, max(have.Value()-used.Value(), 0)/request.Value())
-		}
-		limits[nodeID] = limit
 	}
 	return limits, nil
 }
@@ -1205,10 +1231,6 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 		}
 		return sibling
 	})
-	hostFitLimits, err := s.hostResourceFitLimits(currentTask, *overall, owners...)
-	if err != nil {
-		return nil, err
-	}
 	waiting, own, err := s.waitingSuperpodSiblings(currentTask)
 	if err != nil {
 		return nil, err
@@ -1216,14 +1238,17 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	// The pods of each choice need enough cards of their own.
 	choices := append([]superpodSibling{own}, waiting...)
 	choiceCapacities := make(map[string][]int64, len(spids))
-	hostLimits := map[string]map[string]int64{own.demand: hostFitLimits}
-	for _, choice := range waiting {
-		if _, ok := hostLimits[choice.demand]; ok {
-			continue
+	demands := map[string]int{}
+	var demanding []*corev1.Pod
+	for _, choice := range choices {
+		if _, ok := demands[choice.demand]; !ok {
+			demands[choice.demand] = len(demanding)
+			demanding = append(demanding, choice.pod)
 		}
-		if hostLimits[choice.demand], err = s.hostResourceFitLimits(choice.pod, *overall, owners...); err != nil {
-			return nil, err
-		}
+	}
+	hostLimits, err := s.hostResourceFitLimitsOf(demanding, *overall, owners...)
+	if err != nil {
+		return nil, err
 	}
 	for nodeID, usage := range *overall {
 		if usage == nil || usage.Node == nil {
@@ -1243,6 +1268,7 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 			choiceCapacities[spid] = make([]int64, len(choices))
 		}
 		var most int64
+		base := own
 		for i, choice := range choices {
 			accepted, err := nodeAcceptsPod(node, choice.pod)
 			if err != nil {
@@ -1261,7 +1287,7 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 			if len(waiting) == 0 || ownUsable && choiceCapacities[spid][i] >= choice.count {
 				continue
 			}
-			limit := hostLimits[choice.demand][nodeID]
+			limit := hostLimits[demands[choice.demand]][nodeID]
 			fitting := s.countFittingPods(usage, choice.pod, choice.requests, limit)
 			for _, key := range reservedChoices[nodeID] {
 				if key == choice.key {
@@ -1270,11 +1296,16 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 			}
 			fitting = min(fitting, limit)
 			choiceCapacities[spid][i] += fitting
-			most = max(most, fitting)
+			if !ownUsable && fitting > most {
+				base, most = choice, fitting
+			}
 		}
-		if ownUsable {
-			fittingPods := s.countFittingPods(usage, currentTask, resourceRequests, hostFitLimits[nodeID], usable...)
-			most = min(fittingPods+siblings[nodeID], hostFitLimits[nodeID])
+		// Siblings with other choices share the node, also one the current pod
+		// cannot use.
+		if ownUsable || len(usable) > 1 && most > 0 {
+			limit := hostLimits[demands[base.demand]][nodeID]
+			together := s.countFittingPods(usage, base.pod, base.requests, limit, usable...)
+			most = max(most, min(together+siblings[nodeID], limit))
 		}
 		capacities[spid] += most
 	}
@@ -1403,14 +1434,18 @@ func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) (siblings []superp
 		}
 	}
 	created := map[types.UID]int32{}
+	// The lister can miss the current pod, own counts it already.
+	if owner := metav1.GetControllerOf(task); owner != nil {
+		created[owner.UID]++
+	}
 	for _, p := range pods {
-		if util.IsPodTerminating(p) || util.IsPodInTerminatedState(p) {
+		if p.UID == task.UID || util.IsPodTerminating(p) || util.IsPodInTerminatedState(p) {
 			continue
 		}
 		if owner := metav1.GetControllerOf(p); owner != nil {
 			created[owner.UID]++
 		}
-		if p.UID == task.UID || p.Spec.NodeName != "" {
+		if p.Spec.NodeName != "" {
 			continue
 		}
 		if s.podManager != nil {

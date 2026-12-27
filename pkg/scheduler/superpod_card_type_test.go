@@ -31,7 +31,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -212,6 +214,72 @@ func TestSuperpodCapacityOfSiblingsOnOtherNodes(t *testing.T) {
 	}
 }
 
+// The node of the four siblings refuses the current pod, but has cards for both
+// of their choices.
+func TestSuperpodCapacityAddsChoicesOnANodeTheCurrentPodCannotUse(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	s := newSuperpodTestScheduler()
+	for name, cards := range map[string][]string{"x": {typeH100, typeH100, typeA100, typeA100}, "y": {typeH100}} {
+		infos := make([]device.DeviceInfo, len(cards))
+		for i, cardType := range cards {
+			infos[i] = makeGPUDeviceInfo(fmt.Sprintf("GPU-%s-%d", name, i), uint(i), 10)
+			infos[i].Type = cardType
+		}
+		s.addNode(name, &device.NodeInfo{
+			ID: name, Node: makeNodeWithLabels(name, map[string]string{util.SuperPodIDLabel: "sp", "pool": name}),
+			Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: infos},
+		})
+	}
+	worker := func(name, cardType, pool string) *corev1.Pod {
+		pod := makeGPUPod(name, "default", "task", 1)
+		pod.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = resource.MustParse("100")
+		pod.Labels[util.TaskIDLabel] = "task"
+		pod.Annotations = map[string]string{nvidia.GPUInUse: cardType}
+		pod.Spec.NodeSelector = map[string]string{"pool": pool}
+		return pod
+	}
+	current := worker("current", "H100", "y")
+	s.podLister = newTestPodLister(t, current, worker("h100-0", "H100", "x"), worker("h100-1", "H100", "x"),
+		worker("a100-0", "A100", "x"), worker("a100-1", "A100", "x"))
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp": {}}, current)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp"], int64(5))
+}
+
+type countingPodLister struct {
+	corelisters.PodLister
+	lists int
+}
+
+func (l *countingPodLister) List(selector labels.Selector) ([]*corev1.Pod, error) {
+	l.lists++
+	return l.PodLister.List(selector)
+}
+
+// Reading all pods for each request made Filter slow for large tasks.
+func TestSuperpodCapacityReadsThePodsOnce(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	s := newSuperpodTestScheduler()
+	s.addNode("n1", &device.NodeInfo{
+		ID: "n1", Node: makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"}),
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("GPU-0", 0, 10)}},
+	})
+	lists := func(count int) int {
+		pods := make([]*corev1.Pod, count)
+		for i := range pods {
+			pods[i] = makeGPUPod(fmt.Sprintf("worker-%d", i), "default", "task", 1)
+			pods[i].Labels[util.TaskIDLabel] = "task"
+			pods[i].Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: *resource.NewMilliQuantity(int64(i+1), resource.DecimalSI)}
+		}
+		lister := &countingPodLister{PodLister: newTestPodLister(t, pods...)}
+		s.podLister = lister
+		_, err := s.collectSuperpodCapacities(map[string]struct{}{"sp": {}}, pods[0])
+		assert.NilError(t, err)
+		return lister.lists
+	}
+	assert.Equal(t, lists(10), lists(1))
+}
+
 // The estimate has to refuse the cards that Fit refuses by the pod's annotations.
 func TestCountFittingPodsFollowsDeviceAnnotations(t *testing.T) {
 	initPlacedRequestDevices(t)
@@ -330,6 +398,15 @@ func TestWaitingSuperpodSiblingsReadsReplicaSetTemplates(t *testing.T) {
 	}
 	slices.Sort(choices)
 	assert.DeepEqual(t, choices, []string{"A100", "L40", "P100", "P4"})
+
+	// Filter can get a pod that the lister does not have yet.
+	first.OwnerReferences = []metav1.OwnerReference{{UID: "h100", Controller: &controller}}
+	for _, listed := range [][]*corev1.Pod{nil, {first}} {
+		s.podLister = newTestPodLister(t, listed...)
+		_, own, err := s.waitingSuperpodSiblings(first)
+		assert.NilError(t, err)
+		assert.Equal(t, own.count, int64(1))
+	}
 	_, counted := memoryOnly.Spec.Template.Spec.Containers[0].Resources.Limits["hami.io/gpu"]
 	assert.Assert(t, !counted, "the ReplicaSet of the lister changed")
 }
