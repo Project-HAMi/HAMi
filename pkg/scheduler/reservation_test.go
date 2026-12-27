@@ -31,11 +31,13 @@ import (
 	"k8s.io/client-go/dynamic/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 )
 
 const reservedGPU = moveNodeX + "-gpu-0"
@@ -50,6 +52,14 @@ func reserving(name, owner string, mem int64, takesOver ...k8stypes.UID) *gpuRes
 			PodUID: k8stypes.UID(owner), TakesOver: takesOver, TTLSeconds: 60,
 		},
 	}
+}
+
+// enableReservations sets --gpu-reservations for the test.
+func enableReservations(t *testing.T) {
+	t.Helper()
+	previous := config.GPUReservations
+	config.GPUReservations = true
+	t.Cleanup(func() { config.GPUReservations = previous })
 }
 
 // withReservations gives s the reservations, and returns a function that runs
@@ -67,6 +77,7 @@ func withReservations(t *testing.T, s *Scheduler, reservations ...*gpuReservatio
 		assert.NilError(t, indexer.Add(obj))
 		objs = append(objs, obj)
 	}
+	enableReservations(t)
 	s.reservationLister = cache.NewGenericLister(indexer, gpuReservations.GroupResource())
 	s.dynamicClient = fake.NewSimpleDynamicClient(runtime.NewScheme(), objs...)
 	s.synced.Store(true)
@@ -173,6 +184,49 @@ func Test_syncReservations(t *testing.T) {
 		assert.Equal(t, phase, reservationReleased)
 		assert.Equal(t, gpuUsedWith(t, s, asking("other", 0, 1)), int64(5000), "a released one holds nothing")
 	})
+}
+
+// A podUID reservation names a pod that exists, so once that pod is deleted
+// nothing can use the reservation and it is released before its TTL.
+func Test_syncReservations_ReleasesWhenTheOwnerIsDeleted(t *testing.T) {
+	owner, other := asking("owner", 0, 6000), asking("other", 0, 4000)
+	s := nominationScheduler(t, owner, other)
+	sync := withReservations(t, s, reserving("r", "owner", 6000), reserving("kept", "someone", 1000))
+
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "the reservation holds 6000 MiB")
+
+	s.onDelPod(owner)
+	assert.Assert(t, filterOn(t, s, other, moveNodeX), "the GPU is free before the release is written")
+	phase, message = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, message, "pod owner was deleted")
+	phase, message = sync("kept")
+	assert.Equal(t, phase, reservationHeld, "a reservation for another pod stays: %s", message)
+}
+
+// Pod events start before the reservation informer, so a deletion in between
+// still counts.
+func Test_syncReservations_ReleasesWhenTheOwnerIsDeletedBeforeTheInformer(t *testing.T) {
+	owner := asking("owner", 0, 6000)
+	s := nominationScheduler(t, owner)
+	enableReservations(t)
+	s.onDelPod(owner)
+	sync := withReservations(t, s, reserving("r", "owner", 6000))
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, message, "pod owner was deleted")
+}
+
+func Test_deletedOwners_ForgetsAfterTheLongestTTL(t *testing.T) {
+	var d deletedOwners
+	start := time.Now()
+	d.add("old", start)
+	d.prune(start.Add(maxReservationTTL))
+	assert.Assert(t, d.has("old"), "kept for the longest TTL")
+	d.prune(start.Add(maxReservationTTL + time.Second))
+	assert.Assert(t, !d.has("old"))
 }
 
 // Released is final, so nothing is judged before the devices are known.
@@ -487,4 +541,73 @@ func Test_syncReservations_PodSelectorReleasesWhenMatchingPodBindsReservedDevice
 	s := nominationScheduler(t, bound)
 	phase, _ := withReservations(t, s, r)("r")
 	assert.Equal(t, phase, reservationReleased)
+}
+
+func Test_InspectReservedMemory(t *testing.T) {
+	r := reserving("r", "owner", 6000)
+	owner := asking("owner", 0, 6000)
+	owner.CreationTimestamp = r.CreationTimestamp
+
+	s := nominationScheduler(t, owner)
+	sync := withReservations(t, s, r)
+
+	phase, _ := sync("r")
+	assert.Equal(t, phase, reservationHeld)
+
+	// A scrape must not wait for Filter.
+	s.allocLock.Lock()
+	got := make(chan map[string]map[string]int64, 1)
+	go func() { got <- s.InspectReservedMemory() }()
+	select {
+	case reserved := <-got:
+		assert.DeepEqual(t, reserved, map[string]map[string]int64{moveNodeX: {reservedGPU: 6000}})
+	case <-time.After(10 * time.Second):
+		t.Error("InspectReservedMemory waits for allocLock")
+	}
+	s.allocLock.Unlock()
+
+	// Once the owner pod binds, the reservation is released and no longer counted.
+	owner.Spec.NodeName = moveNodeX
+	phase, _ = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, len(s.InspectReservedMemory()), 0)
+}
+
+func Test_syncReservations_EmitsHeldAndReleasedEvents(t *testing.T) {
+	r := reserving("r", "owner", 6000)
+	owner := asking("owner", 0, 6000)
+	owner.CreationTimestamp = r.CreationTimestamp
+
+	s := nominationScheduler(t, owner)
+	rec := record.NewFakeRecorder(10)
+	s.eventRecorder = rec
+	sync := withReservations(t, s, r)
+
+	phase, _ := sync("r")
+	assert.Equal(t, phase, reservationHeld)
+	select {
+	case ev := <-rec.Events:
+		assert.Assert(t, strings.Contains(ev, EventReasonReservationHeld), ev)
+	default:
+		t.Fatal("expected ReservationHeld event")
+	}
+
+	owner.Spec.NodeName = moveNodeX
+	phase, _ = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	select {
+	case ev := <-rec.Events:
+		assert.Assert(t, strings.Contains(ev, EventReasonReservationReleased), ev)
+	default:
+		t.Fatal("expected ReservationReleased event")
+	}
+}
+
+// What a pod in takesOver still uses counts as allocated, so not as reserved.
+func Test_InspectReservedMemory_LeavesOutTakesOver(t *testing.T) {
+	s := nominationScheduler(t)
+	track(t, s, holding(trackedOn(moveNodeX, "leaving", 0), 4000))
+	phase, message := withReservations(t, s, reserving("r", "owner", 6000, "leaving"))("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Equal(t, s.InspectReservedMemory()[moveNodeX][reservedGPU], int64(2000))
 }

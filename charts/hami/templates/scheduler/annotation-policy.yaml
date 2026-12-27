@@ -35,11 +35,15 @@ spec:
       object.spec.?schedulerName.orValue('') != {{ .Values.schedulerName | squote }} ? [] :
       ['enflame.com/gcu-assigned', 'enflame.com/gcu-assigned-time', 'enflame.com/gcu-assigned-index',
       'enflame.com/gcu-assigned-id', 'enflame.com/gcu-assigned-minor', 'enflame.com/gcu-request-size',
-      'assigned-containers', 'CAMBRICON_DSMLU_PROFILE', 'CAMBRICON_DSMLU_ASSIGNED']
+      'assigned-containers', 'CAMBRICON_DSMLU_PROFILE', 'CAMBRICON_DSMLU_ASSIGNED',
+      'metax-tech.com/gpu-devices-allocated', 'metax-tech.com/predicate-time',
+      'mthreads.com/gpu-index', 'mthreads.com/predicate-time', 'mthreads.com/predicate-node',
+      'NEURON_RESOURCE_TYPE', 'AWS_NEURON_IDS', 'NEURON_ALLOC_TIME',
+      'aws.amazon.com/predicate-node']
   - name: changed
     expression: >-
       (variables.new.map(k, k) + variables.old.map(k, k)).filter(k,
-      (k in variables.ownKeys || k in variables.vendorKeys || k.matches('^hami[.]io/.+-(allocated|devices-to-allocate)$')) &&
+      (k in variables.ownKeys || k in variables.vendorKeys || k.matches('^hami[.]io/.+-(allocated|devices-to-allocate)$') || k.startsWith('remote-gpu-visible-devices.hami.io/')) &&
       !(k in variables.new && k in variables.old && variables.new[k] == variables.old[k]))
   validations:
   - expression: "size(variables.changed) == 0 || authorizer.group('').resource('nodes').check('patch').allowed()"

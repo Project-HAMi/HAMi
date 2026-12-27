@@ -646,12 +646,15 @@ func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
 	dev := InitKunlunVDevice(testVConfig())
 
 	for _, tc := range []struct {
-		name   string
-		memory string
+		name    string
+		memory  string
+		wantErr string
 	}{
-		{name: "negative memory", memory: "-100"},
-		{name: "fractional memory", memory: "500m"},
-		{name: "overflowing int64 memory", memory: "1e19"},
+		{name: "negative memory", memory: "-100", wantErr: "is not a non-negative integer"},
+		{name: "fractional memory", memory: "500m", wantErr: "is not a non-negative integer"},
+		{name: "overflowing int64 memory", memory: "1e19", wantErr: "is not a non-negative integer"},
+		{name: "just above a whole card", memory: "98305", wantErr: "larger than a whole XPU"},
+		{name: "byte quantity", memory: "24Gi", wantErr: "larger than a whole XPU"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origQty := resource.MustParse(tc.memory)
@@ -667,7 +670,7 @@ func Test_KunlunVDevices_RejectsInvalidVXPUMemory(t *testing.T) {
 
 			found, err := dev.MutateAdmission(ctr, &corev1.Pod{})
 			assert.Assert(t, found)
-			assert.ErrorContains(t, err, "is not a non-negative integer")
+			assert.ErrorContains(t, err, tc.wantErr)
 			// MutateAdmission must not rewrite an invalid memory limit.
 			gotLimit := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
 			assert.Equal(t, gotLimit.String(), origQty.String())

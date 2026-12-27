@@ -20,7 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -37,10 +40,12 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
+	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/metax"
+	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -390,6 +395,10 @@ func schedulerOwnedAnnotationKeys() []string {
 	return keys
 }
 
+func isSchedulerOwnedAnnotationPrefix(key string) bool {
+	return strings.HasPrefix(key, remotegpu.VisibleDevicesAnnoPrefix)
+}
+
 // schedulerOwnedAnnotation reports an annotation the scheduler writes after a
 // pod is admitted. A pod that already carries one at create did not get it from
 // the scheduler: it was either written by hand or copied from a scheduled pod's
@@ -398,6 +407,11 @@ func schedulerOwnedAnnotationKeys() []string {
 func schedulerOwnedAnnotation(pod *corev1.Pod) (string, bool) {
 	for _, key := range schedulerOwnedAnnotationKeys() {
 		if _, ok := pod.Annotations[key]; ok {
+			return key, true
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(pod.Annotations)) {
+		if isSchedulerOwnedAnnotationPrefix(key) {
 			return key, true
 		}
 	}
@@ -426,6 +440,23 @@ func vendorSchedulerAnnotationKeys() []string {
 		// The plugin writes this one itself and destroys the sMLU it names
 		// when the pod is deleted, so a forged value destroys another pod's.
 		cambricon.DsmluProfileAndInstance,
+		// MetaX's sGPU device plugin allocates devices from the serialized
+		// allocation list and predicate time written by the scheduler.
+		metax.MetaxAllocatedSDevices,
+		metax.MetaxPredicateTime,
+		// Mthreads's device plugin reads the assigned GPU index, node and
+		// predicate time written by the scheduler.
+		mthreads.MthreadsAssignedGPUIndex,
+		mthreads.MthreadsPredicateTime,
+		mthreads.MthreadsAssignedNode,
+		// AWS Neuron's device plugin allocates cores/devices from the IDs,
+		// resource type, node and timestamp written by the scheduler.
+		// NEURON_ALLOCATED is left out: it does not pick a device, and the
+		// plugin may not patch nodes, so guarding it would lock the plugin out.
+		awsneuron.AWSNeuronResourceType,
+		awsneuron.AWSNeuronAssignedIndex,
+		awsneuron.AWSNeuronPredicateTime,
+		awsneuron.AWSNeuronAssignedNode,
 	}
 }
 
@@ -450,6 +481,13 @@ func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) 
 	for _, key := range schedulerOwnedAnnotationKeys() {
 		if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
 			return key, true
+		}
+	}
+	for _, annos := range []map[string]string{oldPod.Annotations, newPod.Annotations} {
+		for _, key := range slices.Sorted(maps.Keys(annos)) {
+			if isSchedulerOwnedAnnotationPrefix(key) && valueChanged(oldPod.Annotations, newPod.Annotations, key) {
+				return key, true
+			}
 		}
 	}
 	if usesThisScheduler(newPod) {

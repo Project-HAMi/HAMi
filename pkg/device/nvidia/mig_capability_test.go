@@ -109,6 +109,52 @@ func TestFitUsesEffectivePercentageMemoryForMigPlacement(t *testing.T) {
 	}
 }
 
+func TestFitIgnoresCoreRequestWhenMigPlacementIsFree(t *testing.T) {
+	// Real cards report 1/7 of the SMs rounded up, so seven 1g slices add up to 105.
+	profiles := a100MigProfiles()
+	profiles[0].Core = 15
+	tests := []struct {
+		name       string
+		slicesUsed int
+		coresreq   int64
+		want       bool
+	}{
+		{name: "no core request", slicesUsed: 3, coresreq: 0, want: true},
+		{name: "more cores than the card has left", slicesUsed: 3, coresreq: 60, want: true},
+		{name: "all cores on a shared card", slicesUsed: 1, coresreq: 100, want: true},
+		{name: "last slice", slicesUsed: 6, coresreq: 15, want: true},
+		{name: "no slice left", slicesUsed: 7, coresreq: 15, want: false},
+		{name: "out of range", slicesUsed: 0, coresreq: 101, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := InitNvidiaDevice(NvidiaConfig{})
+			usage := &device.DeviceUsage{
+				ID: "GPU-a", Type: NvidiaGPUDevice, Mode: MigMode, Health: true,
+				Count: 10, Used: int64(tt.slicesUsed), Totalmem: 40960, Usedmem: int64(tt.slicesUsed) * 5120,
+				Totalcore: 100, Usedcores: int64(tt.slicesUsed) * 15,
+				MigProfiles: profiles,
+			}
+			for i := range tt.slicesUsed {
+				usage.MigAllocationsInUse = append(usage.MigAllocationsInUse, device.MigAllocation{
+					Profile: "1g.5gb", Placement: device.MigPlacement{Start: uint32(i), Size: 1},
+				})
+			}
+			request := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 4000, Coresreq: tt.coresreq}
+			fit, result, reason := dev.Fit([]*device.DeviceUsage{usage}, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+			if fit != tt.want {
+				t.Fatalf("fit=%v, want %v (%s)", fit, tt.want, reason)
+			}
+			if !fit {
+				return
+			}
+			if got := result[NvidiaGPUDevice][0]; got.Usedmem != 5120 || got.Usedcores != 15 {
+				t.Fatalf("charged (%d,%d), want the 1g.5gb profile (5120,15)", got.Usedmem, got.Usedcores)
+			}
+		})
+	}
+}
+
 func TestCustomFilterPlansSlicesOfOneContainerJointly(t *testing.T) {
 	dev := &NvidiaGPUDevices{}
 	usage := &device.DeviceUsage{

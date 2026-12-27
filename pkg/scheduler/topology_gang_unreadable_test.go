@@ -18,7 +18,9 @@ package scheduler
 
 import (
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,6 +74,61 @@ func TestGangClaimSurvivesRestartWithUnreadableMember(t *testing.T) {
 				c.place(pod)
 			}
 		})
+	}
+}
+
+// An ordinary Pod does not get the last card of a half placed gang while the
+// waiting member cannot be read, but it does once the claim expires.
+func TestGangHoldCoversUnreadableMember(t *testing.T) {
+	for name, bad := range map[string][]int{"waiting member": {1}, "every member": {0, 1}} {
+		t.Run(name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+			a := c.gang("a", 2, 1, 100)
+			c.place(a[0])
+			c.place(c.pod("plain-0", "", 0, 0, 100))
+			c.place(c.pod("plain-1", "", 0, 0, 100))
+			for _, i := range bad {
+				pod := a[i].DeepCopy()
+				unreadableRequest(pod)
+				require.NoError(t, c.pods.Update(pod))
+			}
+			plain := c.pod("plain-2", "", 0, 0, 100)
+			assert.Empty(t, c.filter(plain))
+			c.s.topologyDomainLease.now = func() time.Time { return time.Now().Add(2 * defaultTopologyDomainLeaseTTL) }
+			assert.NotEmpty(t, c.filter(plain))
+		})
+	}
+}
+
+// An unreadable worker is counted like the readable worker, not like the placed
+// leader that asks for two cards. A worker without cards does not stand in.
+func TestGangHoldCountsUnreadableWorkerAsWorker(t *testing.T) {
+	for name, tt := range map[string]struct {
+		worker string
+		want   int
+	}{"worker with a card": {"1", 2}, "worker without cards": {"0", 2}} {
+		for bad := 1; bad <= 2; bad++ {
+			t.Run(fmt.Sprint(name, ", unreadable ", bad), func(t *testing.T) {
+				c := newGangCluster(t, cceTopologyNodes()[:2], 3)
+				gpus := func(n string) func(*corev1.Pod) {
+					return func(p *corev1.Pod) { p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse(n) }
+				}
+				leader := c.pod("a-0", "a", 3, 1, 100, gpus("2"))
+				workers := []*corev1.Pod{c.pod("a-1", "a", 3, 1, 100), c.pod("a-2", "a", 3, 1, 100)}
+				c.place(leader)
+				for i, pod := range workers {
+					pod = pod.DeepCopy()
+					if gpus(tt.worker)(pod); i+1 == bad {
+						unreadableRequest(pod)
+						require.False(t, topologyGangRequestReadable(pod))
+					}
+					require.NoError(t, c.pods.Update(pod))
+				}
+				demand, known := c.s.topologyClaimLiveDeviceDemand(topologyGroupKey(leader))
+				assert.True(t, known)
+				assert.Equal(t, tt.want, demand)
+			})
+		}
 	}
 }
 

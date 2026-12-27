@@ -562,7 +562,23 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			resourceName: "aws.amazon.com/neuron",
 			quantity:     "2",
 			wantFit:      false,
-			wantReason:   common.NumaNotFit,
+			wantReason:   common.CardInsufficientCore,
+		},
+		{
+			name:          "reports devices without a free slot",
+			devices:       []deviceUsageState{{}, {used: 4, usedcores: 15}},
+			resourceName:  "aws.amazon.com/neuron",
+			quantity:      "2",
+			wantReason:    common.CardTimeSlicingExhausted,
+			notWantReason: common.NumaNotFit,
+		},
+		{
+			name:          "reports devices without a free core",
+			devices:       []deviceUsageState{{}, {used: 1, usedcores: 15}},
+			resourceName:  "aws.amazon.com/neuroncore",
+			quantity:      "8",
+			wantReason:    common.CardInsufficientCore,
+			notWantReason: common.NumaNotFit,
 		},
 	}
 
