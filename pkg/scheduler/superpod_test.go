@@ -888,6 +888,41 @@ func TestHostResourceFitLimits(t *testing.T) {
 	assert.Equal(t, int64(3), limits["n1"])
 }
 
+// n1 lists the resource and n2 does not. The cached nodes list nothing yet.
+func TestHostResourceFitLimitsOtherResources(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	for _, tc := range []struct {
+		name     string
+		resource corev1.ResourceName
+		capacity string
+		n1, n2   int64
+	}{
+		{"hugepages", "hugepages-2Mi", "3", 2, 0},
+		{"hugepages no node has", "hugepages-1Gi", "", 0, 0},
+		{"extended resource", "rdma/hca", "3", 2, 0},
+		{"extended resource in the domain of a backend", "hami.io/hca", "3", 2, 0},
+		{"extended resource no node lists", "example.com/priority", "", math.MaxInt64, math.MaxInt64},
+		{"backend resource", "hami.io/gpucores", "3", math.MaxInt64, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			one := corev1.ResourceList{tc.resource: resource.MustParse("1")}
+			current, resident := makeGPUPod("new", "default", "task-1", 1), makeGPUPod("resident", "default", "", 1)
+			current.Spec.Containers[0].Resources.Requests, resident.Spec.Containers[0].Resources.Requests = one, one
+			resident.Spec.NodeName = "n1"
+			live := makeNodeWithLabels("n1", nil)
+			if tc.capacity != "" {
+				live.Status.Allocatable = corev1.ResourceList{tc.resource: resource.MustParse(tc.capacity)}
+			}
+			s := &Scheduler{podLister: newTestPodLister(t, resident), nodeLister: newTestNodeLister(t, live)}
+			limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{
+				"n1": {Node: makeNodeWithLabels("n1", nil)}, "n2": {Node: makeNodeWithLabels("n2", nil)},
+			})
+			assert.NilError(t, err)
+			assert.DeepEqual(t, limits, map[string]int64{"n1": tc.n1, "n2": tc.n2})
+		})
+	}
+}
+
 func TestHostResourceFitLimitsPendingDownsize(t *testing.T) {
 	current := makeGPUPod("new", "default", "task-1", 1)
 	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
@@ -1855,16 +1890,34 @@ func TestResolveTaskIDSuperpodTotal(t *testing.T) {
 		assert.Equal(t, int64(2), total)
 	})
 
-	t.Run("invalid template request is returned", func(t *testing.T) {
-		pod := makeGPUPod("template", "default", "", 1)
-		pod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
-		replicas := int32(1)
-		replicaSetLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
+	t.Run("replicas of an unreadable template are counted", func(t *testing.T) {
+		invalidPod := makeGPUPod("invalid-template", "default", "", 1)
+		invalidPod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
+		validPod := makeGPUPod("valid-template", "default", "", 1)
+		one := int32(1)
+		two := int32(2)
+
+		onlyInvalidLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
-			Spec:       appsv1.ReplicaSetSpec{Replicas: &replicas, Template: corev1.PodTemplateSpec{Spec: pod.Spec}},
+			Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
 		})
-		_, err := resolveTaskIDSuperpodTotal(replicaSetLister, "default", "task-1")
-		assert.Assert(t, err != nil)
+		total, err := resolveTaskIDSuperpodTotal(onlyInvalidLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(1), total)
+
+		mixedLister, _, _ := newSuperpodTestListers(t,
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
+			},
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "valid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &two, Template: corev1.PodTemplateSpec{Spec: validPod.Spec}},
+			},
+		)
+		total, err = resolveTaskIDSuperpodTotal(mixedLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(3), total)
 	})
 }
 

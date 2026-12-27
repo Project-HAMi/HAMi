@@ -302,3 +302,37 @@ func TestFitCgroupMPSV3ChargesCores(t *testing.T) {
 	assert.False(t, ok)
 	assert.Contains(t, reason, "CardInsufficientCore")
 }
+
+func TestMinQuotaCores(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		cores       int64
+		want        int64
+	}{
+		{name: "no annotation", cores: 60, want: 60},
+		{name: "hami-core", annotations: map[string]string{AllocateMode: HamiCoreMode}, cores: 60, want: 60},
+		{name: "cgroup", annotations: map[string]string{AllocateMode: CgroupMode}, cores: 60, want: 0},
+		{name: "hami-core or cgroup", annotations: map[string]string{AllocateMode: HamiCoreMode + ", " + CgroupMode}, cores: 60, want: 0},
+		{name: "mig", annotations: map[string]string{AllocateMode: MigMode}, cores: 60, want: 1},
+		{name: "mig without cores", annotations: map[string]string{AllocateMode: MigMode}, cores: 0, want: 0},
+		{name: "static SM count", annotations: map[string]string{MPSV3SMCountAnnotation: "16"}, cores: 60, want: 1},
+		{
+			name:        "MPS compute mode with cgroup",
+			annotations: map[string]string{MPSV3ComputeModeAnnotation: MPSV3NamespaceCap, AllocateMode: CgroupMode},
+			cores:       60,
+			want:        60,
+		},
+		{
+			name:        "invalid MPS compute mode with cgroup",
+			annotations: map[string]string{MPSV3ComputeModeAnnotation: "invalid", AllocateMode: CgroupMode},
+			cores:       60,
+			want:        60,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, MinQuotaCores(tt.annotations, tt.cores))
+		})
+	}
+}

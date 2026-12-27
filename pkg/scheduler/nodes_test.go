@@ -22,8 +22,8 @@ import (
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
-	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -129,7 +129,6 @@ func Test_addNode_ListNodes(t *testing.T) {
 			err: nil,
 		},
 	}
-	config.InitDefaultDevices()
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			m := nodeManager{
@@ -634,4 +633,30 @@ func TestAddNodeStoresDetachedCopy(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, "v2", got.Node.Annotations["k"])
 	assert.Equal(t, int64(2048), got.Devices["NVIDIA"][0].Devmem)
+}
+
+func TestCopyForScoringCopiesOnlyDevices(t *testing.T) {
+	usage := (*newBenchmarkNodes(1, 2))["node-0"]
+	cp := usage.copyForScoring()
+
+	assert.Assert(t, cp.Node == usage.Node)
+	assert.Assert(t, cp.NodeInfo == usage.NodeInfo)
+	cp.Devices.DeviceLists[0].Device.Used++
+	assert.Equal(t, usage.Devices.DeviceLists[0].Device.Used, int64(0))
+}
+
+// scoreNode shares Node and NodeInfo with its scratch copies, so it must
+// never write to them, including across init containers.
+func TestScoreNodeLeavesNodeAndNodeInfoUnchanged(t *testing.T) {
+	for _, initContainers := range []int{0, 2} {
+		usage := (*newBenchmarkNodes(1, 4))["node-0"]
+		node, nodeInfo := usage.Node.DeepCopy(), usage.NodeInfo.Node.DeepCopy()
+
+		result := (&Scheduler{}).scoreNode("node-0", usage, newBenchmarkRequests(initContainers), newBenchmarkPod(initContainers),
+			util.NodeSchedulerPolicyBinpack.String(), nil, util.DefaultDeviceScoringWeights())
+		assert.NilError(t, result.err)
+		assert.Assert(t, result.score != nil, result.reason)
+		assert.DeepEqual(t, usage.Node, node)
+		assert.DeepEqual(t, usage.NodeInfo.Node, nodeInfo)
+	}
 }

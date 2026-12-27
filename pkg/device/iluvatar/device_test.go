@@ -36,6 +36,21 @@ import (
 	"k8s.io/klog/v2"
 )
 
+func TestEnabled(t *testing.T) {
+	previous := enableIluvatar
+	t.Cleanup(func() { enableIluvatar = previous })
+	fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	ParseConfig(fs)
+	for _, value := range []string{"true", "false"} {
+		if err := fs.Set("enable-iluvatar", value); err != nil {
+			t.Fatal(err)
+		}
+		if Enabled() != (value == "true") {
+			t.Fatalf("Enabled() does not match enable-iluvatar=%s", value)
+		}
+	}
+}
+
 func TestCheckHealth(t *testing.T) {
 	// CheckHealth remembers each node's register annotation for the whole
 	// process. Forget these nodes before and after the test, or a second run

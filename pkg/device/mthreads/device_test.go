@@ -623,13 +623,13 @@ func Test_GenerateResourceRequests(t *testing.T) {
 			},
 		},
 		{
-			name: "cores 50 accepted",
+			name: "cores 16 accepted",
 			args: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
 						"mthreads.com/vgpu":        resource.MustParse("1"),
 						"mthreads.com/sgpu-memory": resource.MustParse("1000"),
-						"mthreads.com/sgpu-core":   resource.MustParse("50"),
+						"mthreads.com/sgpu-core":   resource.MustParse("16"),
 					},
 				},
 			},
@@ -638,11 +638,24 @@ func Test_GenerateResourceRequests(t *testing.T) {
 				Type:             MthreadsGPUDevice,
 				Memreq:           int64(512000),
 				MemPercentagereq: int64(0),
-				Coresreq:         int64(50),
+				Coresreq:         int64(16),
 			},
 		},
 		{
-			name: "cores 100 accepted",
+			name: "cores 17 rejected",
+			args: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"mthreads.com/vgpu":        resource.MustParse("1"),
+						"mthreads.com/sgpu-memory": resource.MustParse("1000"),
+						"mthreads.com/sgpu-core":   resource.MustParse("17"),
+					},
+				},
+			},
+			want: device.ContainerDeviceRequest{},
+		},
+		{
+			name: "cores 100 rejected",
 			args: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
@@ -652,13 +665,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 					},
 				},
 			},
-			want: device.ContainerDeviceRequest{
-				Nums:             int64(1),
-				Type:             MthreadsGPUDevice,
-				Memreq:           int64(512000),
-				MemPercentagereq: int64(0),
-				Coresreq:         int64(100),
-			},
+			want: device.ContainerDeviceRequest{},
 		},
 		{
 			name: "cores 0 accepted",
@@ -1701,6 +1708,41 @@ func TestGenerateResourceRequests_MultiCardCoresAreAlwaysATotal(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, result.Nums, int64(2))
 	assert.Equal(t, result.Coresreq, int64(16))
+}
+
+// TestGenerateResourceRequests_CoresAboveACard makes sure a single card request
+// for more cores than a card has is rejected. Fit compares the request against
+// the card's 16 cores, so such a pod would otherwise stay Pending on every node.
+func TestGenerateResourceRequests_CoresAboveACard(t *testing.T) {
+	config := MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	}
+	InitMthreadsDevice(config)
+	dev := MthreadsDevices{}
+
+	for cores, wantErr := range map[int64]bool{8: false, 16: false, 17: true, 50: true, 100: true} {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"mthreads.com/vgpu":        resource.MustParse("1"),
+					"mthreads.com/sgpu-memory": resource.MustParse("8"),
+					"mthreads.com/sgpu-core":   resource.MustParse(fmt.Sprint(cores)),
+				},
+			},
+		}
+		mutated, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Assert(t, mutated)
+		result, err := dev.GenerateResourceRequests(ctr)
+		if wantErr {
+			assert.ErrorContains(t, err, "exceeds the per card limit of 16", "cores %d", cores)
+			continue
+		}
+		assert.NilError(t, err, "cores %d", cores)
+		assert.Equal(t, result.Coresreq, cores)
+	}
 }
 
 func TestBuildLegalMemorySlices(t *testing.T) {

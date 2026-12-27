@@ -4,6 +4,7 @@ templates:
   - scheduler/configmap.yaml
   - scheduler/device-configmap.yaml
   - device-plugin/daemonsetnvidia.yaml
+  - device-plugin/configmap.yaml
   - validate-values.yaml
 capabilities:
   majorVersion: 1

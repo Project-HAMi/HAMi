@@ -390,6 +390,7 @@ templates:
 - scheduler/job-patch/job-createSecret.yaml
 - scheduler/job-patch/job-patchWebhook.yaml
 - device-plugin/daemonsetnvidia.yaml
+- device-plugin/configmap.yaml
 - device-plugin/runtime-class.yaml
 capabilities:
   majorVersion: 1

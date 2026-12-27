@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,15 +39,18 @@ import (
 	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
 // gangCluster drives the real Filter and Bind against fake NVIDIA nodes.
 type gangCluster struct {
-	t         *testing.T
+	t         testing.TB
 	s         *Scheduler
 	api       *fake.Clientset
 	pods      cache.Indexer
@@ -56,7 +60,7 @@ type gangCluster struct {
 	nodeIndexer cache.Indexer
 }
 
-func newGangCluster(t *testing.T, nodes []*corev1.Node, gpus int) *gangCluster {
+func newGangCluster(t testing.TB, nodes []*corev1.Node, gpus int) *gangCluster {
 	t.Helper()
 	resetQuotaManager(t)
 	require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
@@ -190,6 +194,17 @@ func (c *gangCluster) remove(name string) {
 	c.s.onDelPod(old)
 }
 
+// occupy binds a Pod without Filter, so a test can fill a slot the gang hold
+// would otherwise keep for a remaining member.
+func (c *gangCluster) occupy(pod *corev1.Pod, node string) {
+	c.t.Helper()
+	pod.Spec.NodeName = node
+	require.NoError(c.t, c.pods.Update(pod))
+	require.True(c.t, c.s.podManager.AddPod(pod, node, device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: node + "-gpu-0", Type: nvidia.NvidiaGPUDevice, Usedmem: 100, Usedcores: 100, Slots: 1}}},
+	}))
+}
+
 // result returns the chosen node, or "" with the error of the Filter call.
 func (c *gangCluster) result(pod *corev1.Pod) (string, string) {
 	c.t.Helper()
@@ -297,20 +312,78 @@ func TestGangBindRefusesExpiredClaim(t *testing.T) {
 	assert.Contains(t, c.bind(a[0], node), "lease expired")
 }
 
-// Ordinary Pods can take the cards a half placed gang needs. Its claim must not
-// close the rack to other gangs for good.
+func TestGangBindKeepsClaimWhenBindOutlastsTTL(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 3, 1, 100)
+	node := c.filter(a[0])
+	require.NotEmpty(t, node)
+
+	now := time.Now()
+	c.s.topologyDomainLease.now = func() time.Time { return now }
+	b := c.gang("b", 2, 1, 50)
+	c.api.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "binding" {
+			return false, nil, nil
+		}
+		now = now.Add(2 * defaultTopologyDomainLeaseTTL)
+		assert.Empty(t, c.filter(b[0]), "another gang must not enter the domain while Bind is still running")
+		assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
+		return false, nil, nil
+	})
+	require.Empty(t, c.bind(a[0], node))
+	assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])),
+		"the half placed gang must keep its claim after a Bind that outlasted the TTL")
+}
+
+// Ordinary Pods may use surplus cards, but not the last cards a half placed
+// gang still needs. After the claim expires the rack opens again.
 func TestGangClaimOfStuckGangExpires(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
 	a := c.gang("a", 3, 1, 100)
 	c.place(a[0])
 	c.place(c.pod("plain-0", "", 0, 0, 100))
-	c.place(c.pod("plain-1", "", 0, 0, 100))
-	assert.Empty(t, c.filter(a[1]))
+	assert.Empty(t, c.filter(c.pod("plain-1", "", 0, 0, 100)),
+		"a plain Pod must not take a card the half placed gang still needs")
+	assert.NotEmpty(t, c.filter(a[1]))
 
 	b := c.gang("b", 2, 1, 50)
 	assert.Empty(t, c.filter(b[0]))
 	c.s.topologyDomainLease.now = func() time.Time { return time.Now().Add(2 * defaultTopologyDomainLeaseTTL) }
 	assert.NotEmpty(t, c.filter(b[0]))
+}
+
+// A remaining member that needs two exclusive cards must keep both of them,
+// even when the Domain Lease still counts that member as one slot.
+func TestGangHoldKeepsMultiDeviceDemand(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	twoGPU := func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = *resource.NewQuantity(2, resource.DecimalSI)
+	}
+	first := c.pod("a-0", "a", 2, 1, 100)
+	c.pod("a-1", "a", 2, 1, 100, twoGPU)
+	c.place(first, "node0")
+	occupyGPU(c, c.pod("plain-used", "", 0, 0, 100), "node1", 0)
+	assert.Empty(t, c.filter(c.pod("plain-hold", "", 0, 0, 100)),
+		"an ordinary Pod must not take a card the remaining two-GPU member still needs")
+}
+
+func TestGangHoldTreatsKnownZeroDemandAsAuthoritative(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 2, 1, 100)
+	c.place(a[0])
+	c.place(a[1])
+	c.place(c.pod("plain-used", "", 0, 0, 100))
+	group := topologyGroupKey(a[0])
+	live, known := c.s.topologyClaimLiveDeviceDemand(group)
+	require.True(t, known)
+	assert.Zero(t, live)
+	tree := c.s.topologySnapshot().tree
+	domain := tree.Chain(c.nodeNames[0])[1].String()
+	nodes := append([]string(nil), tree.Chain(c.nodeNames[0])[1].Nodes...)
+	require.True(t, c.s.topologyDomainLease.TryClaim(domain, group, 1, nil, nodes),
+		"the test restates a stale remaining count after the gang is complete")
+	assert.NotEmpty(t, c.filter(c.pod("plain-after", "", 0, 0, 100)),
+		"a known zero live demand must not keep the stale member count")
 }
 
 func TestGangClaimSurvivesNodeJoiningTheRack(t *testing.T) {
@@ -380,8 +453,12 @@ func TestGangWaitsForGatedSibling(t *testing.T) {
 func TestGangLastMemberRespectsForeignClaim(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:4], 1)
 	a, b := c.gang("a", 2, 2, 100), c.gang("b", 2, 1, 100)
-	c.place(a[0], "node0", "node1")
-	c.place(c.pod("plain", "", 0, 0, 100), "node0", "node1")
+	node := c.place(a[0], "node0", "node1")
+	other := "node0"
+	if node == "node0" {
+		other = "node1"
+	}
+	c.occupy(c.pod("plain", "", 0, 0, 100), other)
 	c.place(b[0])
 
 	assert.Empty(t, c.filter(a[1]))
@@ -477,7 +554,7 @@ func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
 			c.updateNode("node1", func(n *corev1.Node) { delete(n.Labels, "role") })
 		}},
 		"resource only one node has": {rdma, func(c *gangCluster) {
-			c.updateNode("node0", func(n *corev1.Node) { n.Status.Allocatable["rdma/hca"] = resource.MustParse("1") })
+			c.updateNode("node1", func(n *corev1.Node) { delete(n.Status.Allocatable, "rdma/hca") })
 		}},
 		"anti-affinity with a running Pod": {antiAffinity, occupied(antiAffinity)},
 		"host port of a running Pod":       {hostPort, occupied(hostPort)},
@@ -485,6 +562,9 @@ func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			nodes := rackNodes(2)
 			nodes[1].Labels["role"] = "worker"
+			for _, n := range nodes {
+				n.Status.Allocatable["rdma/hca"] = resource.MustParse("1")
+			}
 			c := newGangCluster(t, nodes, 1)
 			c.pod("a-1", "a", 2, 1, 100, tt.member)
 			first := c.pod("a-0", "a", 2, 1, 100, tt.member)
@@ -595,12 +675,121 @@ func TestGangLastMemberCanPreempt(t *testing.T) {
 	}
 	first, last := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100)), c.pod("a-1", "a", 2, 1, 100, cpu("4", 100))
 	c.place(first, "node0")
-	c.place(c.pod("low", "", 0, 0, 100, cpu("8", 0)), "node1")
+	c.occupy(c.pod("low", "", 0, 0, 100, cpu("8", 0)), "node1")
 	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: last, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
 		"node1": {Pods: []*extenderv1.MetaPod{{UID: "low"}}},
 	}})
 	require.NoError(t, err)
 	assert.Contains(t, res.NodeNameToMetaVictims, "node1")
+}
+
+// The first gang member must be able to preempt too. Gang feasibility used to
+// keep the victim on the node, so the first member never saw the free CPU.
+func TestGangFirstMemberCanPreempt(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	cpu := func(value string, priority int32) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(value)}
+			p.Spec.Priority = &priority
+		}
+	}
+	first, last := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100)), c.pod("a-1", "a", 2, 1, 100, cpu("4", 100))
+	c.place(c.pod("low-0", "", 0, 0, 100, cpu("8", 0)), "node0")
+	c.place(c.pod("low-1", "", 0, 0, 100, cpu("8", 0)), "node1")
+	_ = last
+	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
+		"node0": {Pods: []*extenderv1.MetaPod{{UID: "low-0"}}},
+		"node1": {Pods: []*extenderv1.MetaPod{{UID: "low-1"}}},
+	}})
+	require.NoError(t, err)
+	assert.NotEmpty(t, res.NodeNameToMetaVictims)
+}
+
+// A sibling that cannot preempt its node must keep that occupant visible, or
+// the first member would evict for a gang that still cannot fit.
+func TestGangFirstMemberDoesNotIgnoreSiblingBlocker(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	cpu := func(value string, priority int32) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(value)}
+			p.Spec.Priority = &priority
+		}
+	}
+	first := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100))
+	c.pod("a-1", "a", 2, 1, 100, cpu("4", 10))
+	c.place(c.pod("mid-0", "", 0, 0, 100, cpu("8", 50)), "node0")
+	c.place(c.pod("mid-1", "", 0, 0, 100, cpu("8", 50)), "node1")
+	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
+		"node0": {Pods: []*extenderv1.MetaPod{{UID: "mid-0"}}},
+		"node1": {Pods: []*extenderv1.MetaPod{{UID: "mid-1"}}},
+	}})
+	require.NoError(t, err)
+	assert.Empty(t, res.NodeNameToMetaVictims, "the sibling cannot preempt the occupant on the other node")
+}
+
+// A sibling with PreemptionPolicy Never cannot evict, so its node stays blocked.
+func TestGangSiblingPreemptNeverKeepsOccupantVisible(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	cpu := func(value string, priority int32) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(value)}
+			p.Spec.Priority = &priority
+		}
+	}
+	never := corev1.PreemptNever
+	first := c.pod("a-0", "a", 2, 1, 100, cpu("4", 100))
+	c.pod("a-1", "a", 2, 1, 100, cpu("4", 100), func(p *corev1.Pod) { p.Spec.PreemptionPolicy = &never })
+	c.place(c.pod("low-0", "", 0, 0, 100, cpu("8", 0)), "node0")
+	c.place(c.pod("low-1", "", 0, 0, 100, cpu("8", 0)), "node1")
+	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
+		"node0": {Pods: []*extenderv1.MetaPod{{UID: "low-0"}}},
+		"node1": {Pods: []*extenderv1.MetaPod{{UID: "low-1"}}},
+	}})
+	require.NoError(t, err)
+	assert.Empty(t, res.NodeNameToMetaVictims, "a Never sibling must not hide the occupant on the other node")
+}
+
+// Occupants of the candidate node stay visible unless this plan already
+// selected them. Hiding one the sibling could evict would return a victim set
+// that live Filter later rejects.
+func TestGangPreemptKeepsCandidateNodeOccupantVisible(t *testing.T) {
+	c := newGangCluster(t, rackNodes(2), 1)
+	c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	c.s.pdbSynced = func() bool { return true }
+	cpu := func(value string, priority int32) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(value)}
+			p.Spec.Priority = &priority
+		}
+	}
+	first := c.pod("a-0", "a", 2, 1, 100, cpu("4", 50))
+	c.pod("a-1", "a", 2, 1, 100, cpu("4", 100))
+	c.place(c.pod("mid-0", "", 0, 0, 100, cpu("8", 80)), "node0")
+	c.place(c.pod("low-1", "", 0, 0, 100, cpu("8", 0)), "node1")
+	res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{
+		"node0": {},
+		"node1": {Pods: []*extenderv1.MetaPod{{UID: "low-1"}}},
+	}})
+	require.NoError(t, err)
+	assert.NotContains(t, res.NodeNameToMetaVictims, "node0",
+		"the candidate node occupant must stay visible when this plan did not select it")
+	require.Contains(t, res.NodeNameToMetaVictims, "node1")
+	victims := res.NodeNameToMetaVictims["node1"]
+	require.NotNil(t, victims)
+	found := false
+	for _, victim := range victims.Pods {
+		if victim != nil && victim.UID == "low-1" {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "node1 must keep victim low-1")
 }
 
 // A launcher shares the job label with the workers, but is not in the gang.
@@ -620,6 +809,27 @@ func TestGangIgnoresLauncherWithoutGangSize(t *testing.T) {
 	assert.Contains(t, msg, "have=1 need=2")
 	c.pod("w-1", "", 2, 1, 100, inJob)
 	assert.NotEmpty(t, c.filter(worker))
+}
+
+// A hard group without a gang size still has to ignore a CPU launcher that
+// landed on a node with no topology labels.
+func TestHardGroupIgnoresLauncherWithoutGangSize(t *testing.T) {
+	nodes := append(cceTopologyNodes()[:2], &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "unlabeled"}})
+	c := newGangCluster(t, nodes, 2)
+	inJob := func(p *corev1.Pod) {
+		p.Labels = map[string]string{"job-name": "mpi"}
+		p.Annotations = map[string]string{
+			util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+			util.TopologyHighestTierAnnotationKey: "1",
+		}
+	}
+	c.pod("launcher", "", 0, 0, 0, func(p *corev1.Pod) {
+		p.Labels = map[string]string{"job-name": "mpi"}
+		p.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		p.Spec.NodeName = "unlabeled"
+	})
+	worker := c.pod("w-0", "", 0, 0, 100, inJob)
+	assert.NotEmpty(t, c.filter(worker), "the launcher must not pin the hard group to the unlabeled node")
 }
 
 // Claims live in memory. A new leader must not give the rack of a half placed
@@ -651,6 +861,208 @@ func TestGangExtraPodIgnoresOldAdmission(t *testing.T) {
 	c.place(extra)
 }
 
+// Deleting a waiting member must not give the rack away before a replacement
+// can bind.
+func TestGangKeepsClaimWhenWaitingMemberDeleted(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	a, b := c.gang("a", 2, 1, 100), c.gang("b", 2, 1, 100)
+	c.place(a[0])
+	c.remove(a[1].Name)
+	assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])),
+		"deleting the waiter must keep the claim")
+	assert.Empty(t, c.filter(b[0]), "the half placed gang still owns the rack")
+	replacement := c.pod("a-1-new", "a", 2, 1, 100)
+	c.place(replacement)
+}
+
+// A finished gang that loses one member must keep that place for the replacement.
+func TestGangKeepsPlaceForReplacement(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	a, b := c.gang("a", 2, 1, 100), c.gang("b", 2, 1, 100)
+	c.place(a[0])
+	c.place(a[1])
+	c.remove(a[1].Name)
+	assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])),
+		"the replacement still needs the claimed rack")
+	assert.Empty(t, c.filter(b[0]), "the replacement still needs the claimed rack")
+	c.place(c.pod("a-1-new", "a", 2, 1, 100))
+}
+
+// A sharing Pod that can join a card already in use does not take a free
+// exclusive card the remaining gang member still needs.
+func TestGangHoldLetsSharingPodUseOccupiedCard(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 3, 1, 100)
+	c.place(a[0])
+	info, ok := c.s.podManager.GetPod(a[0])
+	require.True(t, ok)
+	require.NotEmpty(t, info.Devices[nvidia.NvidiaGPUDevice])
+	require.NotEmpty(t, info.Devices[nvidia.NvidiaGPUDevice][0])
+	taken := info.Devices[nvidia.NvidiaGPUDevice][0][0].UUID
+	shareNode, shareGPU := c.nodeNames[0], 0
+	if taken == shareNode+"-gpu-0" {
+		shareGPU = 1
+	}
+	shareUUID := fmt.Sprintf("%s-gpu-%d", shareNode, shareGPU)
+	shareUsed := c.pod("share-used", "", 0, 0, 50)
+	shareUsed.Spec.NodeName = shareNode
+	require.NoError(t, c.pods.Update(shareUsed))
+	require.True(t, c.s.podManager.AddPod(shareUsed, shareNode, device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: shareUUID, Type: nvidia.NvidiaGPUDevice, Usedmem: 100, Usedcores: 50, Slots: 1}}},
+	}))
+	assert.Empty(t, c.filter(c.pod("plain-exclusive", "", 0, 0, 100)),
+		"an exclusive Pod must not take a free card the gang still needs")
+	shareNodeFit := c.filter(c.pod("plain-share-uuid", "", 0, 0, 50, func(p *corev1.Pod) {
+		p.Annotations = map[string]string{nvidia.GPUUseUUID: shareUUID}
+	}))
+	assert.Equal(t, shareNode, shareNodeFit, "a sharing Pod restricted to the occupied card may join it")
+}
+
+// An unrestricted sharing Pod must not be admitted onto a node that still has
+// a free exclusive card the remaining gang member needs. Default spread would
+// otherwise place it on that free card.
+func TestGangHoldRejectsSharingPodThatCanTakeReservedCard(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	a := c.gang("a", 2, 1, 100)
+	c.place(a[0], "node0")
+	assert.Empty(t, c.filter(c.pod("plain-share", "", 0, 0, 50), "node1"),
+		"sharing can still take the last free card on the other node")
+}
+
+// Init and app containers do not run together, so the remaining member needs
+// one card rather than the sum of both requests.
+func TestGangHoldCountsConcurrentInitAndAppDemand(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	initAndApp := func(p *corev1.Pod) {
+		p.Spec.InitContainers = []corev1.Container{{
+			Name: "init",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				"hami.io/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+				"hami.io/gpucores": *resource.NewQuantity(100, resource.DecimalSI),
+				"hami.io/gpumem":   *resource.NewQuantity(100, resource.DecimalSI),
+			}},
+		}}
+	}
+	first := c.pod("a-0", "a", 2, 1, 100)
+	c.pod("a-1", "a", 2, 1, 100, initAndApp)
+	c.place(first, "node0")
+	c.place(c.pod("plain-used", "", 0, 0, 100))
+	live, known := c.s.topologyClaimLiveDeviceDemand(topologyGroupKey(first))
+	require.True(t, known)
+	assert.Equal(t, 1, live)
+	assert.NotEmpty(t, c.filter(c.pod("plain-after", "", 0, 0, 100)),
+		"one leftover card is enough when the remaining member needs one concurrent device")
+}
+
+// Extra pending Pods beyond the remaining quorum must not inflate the hold.
+func TestGangHoldLimitsDemandToRemainingQuorum(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 2, 1, 100)
+	c.place(a[0])
+	c.place(c.pod("plain-used", "", 0, 0, 100))
+	c.pod("a-extra", "a", 2, 1, 100)
+	live, known := c.s.topologyClaimLiveDeviceDemand(topologyGroupKey(a[0]))
+	require.True(t, known)
+	assert.Equal(t, 1, live)
+	assert.NotEmpty(t, c.filter(c.pod("plain-after", "", 0, 0, 100)),
+		"only the remaining quorum slot is protected")
+}
+
+// A succeeded member already filled its slot, so the claim is released.
+func TestGangSucceededMemberReleasesClaim(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+	a := c.gang("a", 2, 1, 100)
+	c.place(a[0])
+	c.place(a[1])
+	c.finish(a[1].Name)
+	assert.False(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
+	assert.NotEmpty(t, c.filter(c.pod("plain-after", "", 0, 0, 100)))
+}
+
+func TestTopologyGangHoldProtectsMatchingDeviceType(t *testing.T) {
+	require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+		ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+	}}))
+	tree := topologyTestScheduler(t, cceTopologyNodes()[:2]).topologySnapshot().tree
+	usage := map[string]*NodeUsage{
+		"node0": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+			{Device: &device.DeviceUsage{ID: "node0-gpu-0", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+			{Device: &device.DeviceUsage{ID: "node0-other-0", Type: "OTHER", DeviceVendor: "OTHER", Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+		}}},
+		"node1": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+			{Device: &device.DeviceUsage{ID: "node1-other-0", Type: "OTHER", DeviceVendor: "OTHER", Health: true, Used: 1, Usedcores: 50, Usedmem: 100, Count: 10, Totalcore: 100, Totalmem: 8192}},
+		}}},
+	}
+	claim := topologyForeignClaim{gangKey: "a", nodes: []string{"node0", "node1"}, remaining: 1}
+	live := map[string]topologyGangHoldDemand{"a": {known: true, byType: map[string]int{nvidia.NvidiaGPUDevice: 1}}}
+	task := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name: "c",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+			"hami.io/gpucores": *resource.NewQuantity(100, resource.DecimalSI),
+			"hami.io/gpumem":   *resource.NewQuantity(100, resource.DecimalSI),
+		}},
+	}}}}
+	s := &Scheduler{}
+	assert.False(t, s.topologyGangHoldAllows(tree, usage, []topologyForeignClaim{claim}, live, task, "node0"),
+		"taking the last NVIDIA card must fail even when another device type is free")
+}
+
+func TestTopologyGangHoldCountsModelNamedNVIDIADevices(t *testing.T) {
+	require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+		ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+	}}))
+	tree := topologyTestScheduler(t, cceTopologyNodes()[:2]).topologySnapshot().tree
+	usage := map[string]*NodeUsage{
+		"node0": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+			{Device: &device.DeviceUsage{ID: "node0-gpu-0", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+			{Device: &device.DeviceUsage{ID: "node0-gpu-1", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Count: 10, Totalcore: 100, Totalmem: 8192}},
+		}}},
+		"node1": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+			{Device: &device.DeviceUsage{ID: "node1-gpu-0", Type: "NVIDIA A100-SXM4-40GB", DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Used: 1, Usedcores: 100, Usedmem: 100, Count: 10, Totalcore: 100, Totalmem: 8192}},
+		}}},
+	}
+	claim := topologyForeignClaim{gangKey: "a", nodes: []string{"node0", "node1"}, remaining: 1}
+	live := map[string]topologyGangHoldDemand{"a": {known: true, byType: map[string]int{nvidia.NvidiaGPUDevice: 1}}}
+	task := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name: "c",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu":      *resource.NewQuantity(1, resource.DecimalSI),
+			"hami.io/gpucores": *resource.NewQuantity(100, resource.DecimalSI),
+			"hami.io/gpumem":   *resource.NewQuantity(100, resource.DecimalSI),
+		}},
+	}}}}
+	s := &Scheduler{}
+	assert.True(t, s.topologyGangHoldAllows(tree, usage, []topologyForeignClaim{claim}, live, task, "node0"),
+		"a surplus model-named NVIDIA card must stay usable by an ordinary Pod")
+}
+
+func TestGangFilterPodLevelRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cpu  string
+		fits bool
+	}{
+		{name: "exceeds node capacity", cpu: "5"},
+		{name: "fits node capacity", cpu: "4", fits: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := cceTopologyNodes()[:1]
+			nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}
+			c := newGangCluster(t, nodes, 2)
+			podResources := func(p *corev1.Pod) {
+				p.Spec.Resources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(tc.cpu)}}
+				p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+			}
+			first := c.pod("first", "pod-level", 2, 1, 50, podResources)
+			c.pod("second", "pod-level", 2, 1, 50, podResources)
+			assert.Equal(t, tc.fits, c.filter(first) != "")
+		})
+	}
+}
+
 func TestGangFilterRejectsMissingHugepages(t *testing.T) {
 	nodes := cceTopologyNodes()[:1]
 	nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
@@ -667,4 +1079,301 @@ func TestGangFilterRejectsMissingHugepages(t *testing.T) {
 	node.Status.Allocatable[corev1.ResourceName("hugepages-2Mi")] = resource.MustParse("2Mi")
 	require.NoError(t, c.nodeIndexer.Update(node))
 	assert.NotEmpty(t, c.filter(first), "gang can fit after the node advertises the requested hugepages")
+}
+
+// An extended resource such as RDMA is no different from hugepages here: a
+// node that does not advertise it cannot run the sibling the gang waits for.
+func TestGangFilterRejectsMissingExtendedResource(t *testing.T) {
+	nodes := cceTopologyNodes()[:1]
+	nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+	c := newGangCluster(t, nodes, 2)
+	first := c.pod("first", "extended-resource", 2, 1, 50)
+	c.pod("second", "extended-resource", 2, 1, 50, func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceName("rdma/hca"): resource.MustParse("1"),
+		}
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceName("rdma/hca")] = resource.MustParse("1")
+	})
+	assert.Empty(t, c.filter(first), "gang must not start when its sibling needs an extended resource the node does not advertise")
+	node := nodes[0].DeepCopy()
+	node.Status.Allocatable[corev1.ResourceName("rdma/hca")] = resource.MustParse("1")
+	require.NoError(t, c.nodeIndexer.Update(node))
+	assert.NotEmpty(t, c.filter(first), "gang can fit after the node advertises the requested extended resource")
+}
+
+// HAMi backend resources that are not advertised in node allocatable must not
+// be mistaken for a missing extended resource. The device fit decides them.
+func TestGangFilterAllowsHAMIBackendResources(t *testing.T) {
+	for name, tc := range map[string]struct {
+		resource corev1.ResourceName
+		value    string
+	}{
+		"nvidia memory percentage": {resource: "hami.io/gpumem-percentage", value: "50"},
+		"nvidia priority":          {resource: "hami.io/priority", value: "5"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes := cceTopologyNodes()[:1]
+			nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+			c := newGangCluster(t, nodes, 2)
+			require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+				ResourceCountName:            "hami.io/gpu",
+				ResourceMemoryName:           "hami.io/gpumem",
+				ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
+				ResourcePriority:             "hami.io/priority",
+				ResourceCoreName:             "hami.io/gpucores",
+				DefaultGPUNum:                1,
+			}}))
+			requestBackendResource := func(p *corev1.Pod) {
+				limits := p.Spec.Containers[0].Resources.Limits
+				if tc.resource == "hami.io/gpumem-percentage" {
+					delete(limits, "hami.io/gpumem")
+				}
+				limits[tc.resource] = resource.MustParse(tc.value)
+				p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{tc.resource: resource.MustParse(tc.value)}
+			}
+			first := c.pod("first", "backend-res", 2, 1, 50, requestBackendResource)
+			c.pod("second", "backend-res", 2, 1, 50, requestBackendResource)
+			assert.NotEmpty(t, c.filter(first), "a node need not advertise HAMi backend resources in its allocatable")
+		})
+	}
+}
+
+func TestDeviceResourceNamesCoverBackendManagedResources(t *testing.T) {
+	require.NoError(t, initTestDevices(t, &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName:            "hami.io/gpu",
+			ResourceMemoryName:           "hami.io/gpumem",
+			ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
+			ResourcePriority:             "hami.io/priority",
+			ResourceCoreName:             "hami.io/gpucores",
+		},
+		AMDGPUConfig: amd.AMDConfig{
+			ResourceCountName:            "amd.com/gpu",
+			ResourceMemoryName:           "amd.com/gpumem",
+			ResourceMemoryPercentageName: "amd.com/gpumem-percentage",
+			ResourceCoreName:             "amd.com/gpucores",
+		},
+	}))
+	names := deviceResourceNames()
+	for _, name := range []corev1.ResourceName{
+		"hami.io/gpu", "hami.io/gpumem", "hami.io/gpucores",
+		"hami.io/gpumem-percentage", "hami.io/priority",
+		"amd.com/gpu", "amd.com/gpumem", "amd.com/gpucores", "amd.com/gpumem-percentage",
+	} {
+		assert.True(t, names[string(name)], "%s should be owned by a HAMi backend", name)
+	}
+	for _, name := range []corev1.ResourceName{"rdma/hca", "example.com/foo"} {
+		assert.False(t, names[string(name)], "%s is not a HAMi backend resource", name)
+	}
+}
+
+// Pod-level hugepages are still a request for a page size the node must
+// advertise; a missing size must not be treated as unconstrained.
+func TestGangFilterRejectsMissingPodLevelHugepages(t *testing.T) {
+	for name, podResources := range map[string]func() *corev1.ResourceRequirements{
+		"request and limit": func() *corev1.ResourceRequirements {
+			return &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				Limits:   corev1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+			}
+		},
+		"request only": func() *corev1.ResourceRequirements {
+			return &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes := cceTopologyNodes()[:1]
+			nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+			c := newGangCluster(t, nodes, 2)
+			first := c.pod("first", "pod-hugepages", 2, 1, 50)
+			c.pod("second", "pod-hugepages", 2, 1, 50, func(p *corev1.Pod) {
+				p.Spec.Resources = podResources()
+			})
+			assert.Empty(t, c.filter(first), "gang must not start when a sibling needs pod-level hugepages the node does not advertise")
+			node := nodes[0].DeepCopy()
+			node.Status.Allocatable[corev1.ResourceName("hugepages-2Mi")] = resource.MustParse("2Mi")
+			require.NoError(t, c.nodeIndexer.Update(node))
+			assert.NotEmpty(t, c.filter(first), "gang can fit after the node advertises the requested hugepages")
+		})
+	}
+}
+
+func TestGangFilterInitBeforeSidecarFits(t *testing.T) {
+	nodes := cceTopologyNodes()[:1]
+	nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+	c := newGangCluster(t, nodes, 2)
+	first := c.pod("first", "init-order", 2, 1, 50)
+	c.pod("second", "init-order", 2, 1, 50, func(p *corev1.Pod) {
+		always := corev1.ContainerRestartPolicyAlways
+		cpu := func(q string) corev1.ResourceRequirements {
+			return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(q)}}
+		}
+		p.Spec.InitContainers = []corev1.Container{{Name: "init", Resources: cpu("4")}, {Name: "sidecar", RestartPolicy: &always, Resources: cpu("4")}}
+		p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	})
+	assert.NotEmpty(t, c.filter(first), "the later sidecar does not overlap the first init container")
+}
+
+// Members that share a card need no free card, only room on a used one.
+func TestGangHoldLeavesRoomForFractionalMembers(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		gpus          int
+		member, plain int64
+		deleteWaiter  bool
+		fits          bool
+	}{
+		{name: "one card with room for both", gpus: 1, member: 30, plain: 10, fits: true},
+		{name: "one card without room for both", gpus: 1, member: 50, plain: 10},
+		{name: "a second card takes the member", gpus: 2, member: 30, plain: 10, fits: true},
+		{name: "the deleted member is still counted", gpus: 1, member: 50, plain: 10, deleteWaiter: true},
+		{name: "the replacement still has room", gpus: 1, member: 30, plain: 10, deleteWaiter: true, fits: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:1], tt.gpus)
+			a := c.gang("a", 2, 1, tt.member)
+			c.place(a[0])
+			if tt.deleteWaiter {
+				c.remove(a[1].Name)
+				a[1] = nil
+			}
+			assert.Equal(t, tt.fits, c.filter(c.pod("plain", "", 0, 0, tt.plain)) != "")
+			if a[1] != nil {
+				c.place(a[1])
+			}
+		})
+	}
+}
+
+// A sidecar keeps its card while a later init container runs.
+func TestTopologyPodDeviceDemandByPhase(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:1], 1)
+	always := corev1.ContainerRestartPolicyAlways
+	container := func(gpus int64, restart *corev1.ContainerRestartPolicy) corev1.Container {
+		return corev1.Container{RestartPolicy: restart, Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu": *resource.NewQuantity(gpus, resource.DecimalSI),
+		}}}
+	}
+	sidecar, init := container(1, &always), container(2, nil)
+	for name, tt := range map[string]struct {
+		inits []corev1.Container
+		want  int
+	}{
+		"app":              {want: 1},
+		"init":             {inits: []corev1.Container{init}, want: 2},
+		"sidecar":          {inits: []corev1.Container{sidecar}, want: 2},
+		"sidecar and init": {inits: []corev1.Container{sidecar, init}, want: 3},
+		"init and sidecar": {inits: []corev1.Container{init, sidecar}, want: 2},
+	} {
+		pod := c.pod(strings.ReplaceAll(name, " ", "-"), "", 0, 0, 100, func(p *corev1.Pod) { p.Spec.InitContainers = tt.inits })
+		assert.Equal(t, tt.want, topologyPodDeviceNums(pod), name)
+	}
+}
+
+// The gang waits for an NVIDIA card. A Pod for another vendor does not take one.
+func TestTopologyGangHoldIgnoresOtherDeviceTypes(t *testing.T) {
+	newGangCluster(t, cceTopologyNodes()[:1], 1)
+	usage := map[string]*NodeUsage{"node0": {Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{
+		{Device: &device.DeviceUsage{ID: "gpu-0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true, Used: 1, Count: 1}},
+		{Device: &device.DeviceUsage{ID: "other-0", Type: "OTHER", DeviceVendor: "OTHER", Health: true, Count: 1}},
+	}}}}
+	claims := []topologyForeignClaim{{gangKey: "a", nodes: []string{"node0"}, remaining: 1}}
+	live := map[string]topologyGangHoldDemand{"a": {known: true, byType: map[string]int{nvidia.NvidiaGPUDevice: 1}}}
+	assert.True(t, (&Scheduler{}).topologyGangHoldAllows(nil, usage, claims, live, &corev1.Pod{}, "node0"))
+}
+
+// The victims give back the quota that the whole gang needs, also on the node
+// of the sibling.
+func TestGangPreemptReclaimsVictimQuota(t *testing.T) {
+	for _, tt := range []struct {
+		quota int64
+		fits  bool
+	}{{quota: 200, fits: true}, {quota: 199}} {
+		t.Run(fmt.Sprint(tt.quota), func(t *testing.T) {
+			c := newGangCluster(t, rackNodes(2), 1)
+			c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+			c.s.pdbSynced = func() bool { return true }
+			priority := func(value int32) func(*corev1.Pod) { return func(p *corev1.Pod) { p.Spec.Priority = &value } }
+			first := c.pod("a-0", "a", 2, 1, 100, priority(100))
+			c.pod("a-1", "a", 2, 1, 100, priority(100))
+			c.place(c.pod("low-0", "", 0, 0, 100, priority(0)), "node0")
+			c.place(c.pod("low-1", "", 0, 0, 100, priority(0)), "node1")
+			c.s.quotaManager.AddQuota(&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"}, Spec: corev1.ResourceQuotaSpec{
+				Hard: corev1.ResourceList{"limits.hami.io/gpucores": *resource.NewQuantity(tt.quota, resource.DecimalSI)},
+			}})
+			res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{"node0": {}, "node1": {}}})
+			require.NoError(t, err)
+			assert.Equal(t, tt.fits, len(res.NodeNameToMetaVictims) > 0)
+			assert.False(t, c.s.quotaManager.FitQuotaForPod(first, 0, 100, nvidia.NvidiaGPUDevice), "live quota must stay charged")
+		})
+	}
+}
+
+// After a restart no waiting member is left to rebuild the claim from, so the
+// bound members have to keep the place of the deleted one.
+func TestGangClaimSurvivesRestartWithoutWaitingMember(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		drop func(*gangCluster, *corev1.Pod)
+		held bool
+	}{
+		{name: "deleted", drop: func(c *gangCluster, p *corev1.Pod) { c.remove(p.Name) }, held: true},
+		{name: "succeeded", drop: func(c *gangCluster, p *corev1.Pod) { c.finish(p.Name) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:2], 1)
+			a := c.gang("a", 2, 1, 100)
+			c.place(a[0])
+			c.place(a[1])
+			tt.drop(c, a[1])
+			topologyView := c.s.topology.Load()
+			c.s.onStoppedLeading()
+			c.s.topologyDomainLease.Clear()
+			c.s.topology.Store(topologyView)
+			c.s.synced.Store(true)
+
+			assert.Equal(t, tt.held, c.filter(c.pod("plain", "", 0, 0, 100)) == "")
+			if tt.held {
+				c.place(c.pod("a-new", "a", 2, 1, 100))
+			}
+		})
+	}
+}
+
+// What cannot be placed for sure keeps the hold.
+func TestTopologyGangFitsBesideRefusesWhatItCannotPlace(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:1], 1)
+	usage := map[string]*NodeUsage{}
+	plain := c.pod("plain", "", 0, 0, 10)
+	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, nil, plain, "node0"), "no known member")
+	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, []*corev1.Pod{plain}, plain, "node0"), "no usage for the node")
+	invalid := c.pod("invalid", "", 0, 0, 10, func(p *corev1.Pod) {
+		p.Annotations = map[string]string{util.DeviceScoringWeightsAnnotationKey: "invalid"}
+	})
+	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, []*corev1.Pod{invalid}, nil, ""), "unreadable weights")
+}
+
+// The claim of a one-node rack moves to that node when the rack joins another
+// one. Neither gang may then block the other until the TTL.
+func TestGangsRecoverAfterRacksMerge(t *testing.T) {
+	nodes := rackNodes(3)
+	nodes[2].Labels["test-tier-1"] = "other"
+	c := newGangCluster(t, nodes, 1)
+	x, y := c.gang("x", 2, 1, 100), c.gang("y", 2, 1, 50)
+	c.place(x[0], "node0")
+	c.place(x[1], "node1")
+	c.place(y[0], "node2")
+	c.place(y[1], "node2")
+	c.remove(x[1].Name)
+	c.remove(y[1].Name)
+
+	merged := rackNodes(3)
+	for _, node := range merged {
+		require.NoError(t, c.nodeIndexer.Update(node))
+	}
+	c.s.rebuildTopology(merged)
+	c.place(c.pod("x-new", "x", 2, 1, 100))
+	c.place(c.pod("y-new", "y", 2, 1, 50))
 }

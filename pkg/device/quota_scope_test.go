@@ -274,6 +274,39 @@ func TestScopedAndNamespaceQuota(t *testing.T) {
 	}
 }
 
+func TestHypotheticalExclusionUsesRecordedQuota(t *testing.T) {
+	initTest()
+	qm := newScopeTestManager()
+	q := scopedMemQuota("team", "1000", nil, priorityIn("high", "medium"))
+	q.Spec.Hard["limits.nvidia.com/gpucore"] = resource.MustParse("50")
+	qm.AddQuota(q)
+	charge := PodDevices{"NVIDIA": {{{Usedmem: 400, Usedcores: 20}}}}
+	victim := scopePod("victim", "medium")
+	other := scopePod("other", "low")
+	qm.AddUsage(victim, charge)
+	qm.AddUsage(other, charge)
+	qm.AddUsage(scopePod("kept", "high"), charge)
+
+	pod := scopePod("incoming", "high")
+	trial := qm.OpenHypothetical(pod)
+	defer trial.Close()
+	trial.Exclude(other)
+	if qm.FitQuotaForPod(pod, 600, 30, "NVIDIA") {
+		t.Fatal("an out-of-scope victim freed scoped quota")
+	}
+	trial.Exclude(victim)
+	trial.Exclude(victim)
+	if !qm.FitQuotaForPod(pod, 600, 30, "NVIDIA") {
+		t.Fatal("the victim's memory and cores should be available")
+	}
+	if qm.FitQuotaForPod(pod, 601, 30, "NVIDIA") || qm.FitQuotaForPod(pod, 600, 31, "NVIDIA") {
+		t.Fatal("the same victim was credited twice")
+	}
+	if qm.FitQuotaForPod(pod.DeepCopy(), 600, 30, "NVIDIA") {
+		t.Fatal("a live quota check saw the simulated eviction")
+	}
+}
+
 func TestScopedQuotaCores(t *testing.T) {
 	initTest()
 	qm := newScopeTestManager()
@@ -288,6 +321,27 @@ func TestScopedQuotaCores(t *testing.T) {
 	}
 	if !qm.FitQuotaForPod(scopePod("new", "high"), 100, 20, "NVIDIA") {
 		t.Error("a core request within the scoped limit does not fit")
+	}
+}
+
+// A scoped core quota whose usage is over its limit must not refuse a pod that
+// asks for no cores.
+func TestScopedQuotaZeroCoreRequest(t *testing.T) {
+	initTest()
+	qm := newScopeTestManager()
+	q := scopedMemQuota("high", "1000", nil, priorityIn("high"))
+	q.Spec.Hard["limits.nvidia.com/gpucore"] = resource.MustParse("50")
+	qm.AddQuota(q)
+	qm.AddUsage(scopePod("a", "high"), PodDevices{"NVIDIA": PodSingleDevice{{{UUID: "GPU-0", Type: "NVIDIA", Usedmem: 100, Usedcores: 80}}}})
+
+	if !qm.FitQuotaForPod(scopePod("new", "high"), 100, 0, "NVIDIA") {
+		t.Error("a pod that asks for no cores is refused by the scoped core limit")
+	}
+	if qm.FitQuotaForPod(scopePod("new", "high"), 100, 1, "NVIDIA") {
+		t.Error("a core request over the scoped limit fits")
+	}
+	if qm.FitQuotaForPod(scopePod("new", "high"), 901, 0, "NVIDIA") {
+		t.Error("a memory request over the scoped limit fits")
 	}
 }
 

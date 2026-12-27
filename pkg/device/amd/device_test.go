@@ -902,27 +902,32 @@ func TestDevices_Fit_ResourceQuota(t *testing.T) {
 		ok, _, reason := dev.Fit(newDevices(), req, other, &device.NodeInfo{}, &device.PodDevices{})
 		assert.Equal(t, true, ok, reason)
 	})
-	t.Run("the core quota is not checked against core percentages", func(t *testing.T) {
+	t.Run("the core quota counts the CUs of the card", func(t *testing.T) {
 		const coreNS = "amd-core-quota-test-ns"
-		coreQuota := &corev1.ResourceQuota{
-			ObjectMeta: metav1.ObjectMeta{Name: "amd-core-quota", Namespace: coreNS},
-			Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
-				"limits.amd.com/gpumem":   resource.MustParse("6000"),
-				"limits.amd.com/gpucores": resource.MustParse("10"),
-			}},
-		}
-		qm.AddQuota(coreQuota)
-		t.Cleanup(func() { qm.DelQuota(coreQuota) })
 		corePod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Namespace: coreNS, Annotations: map[string]string{}},
 			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "earlier"}, {Name: "workload"}}},
 		}
+		// 50% of a card with 64 CUs next to the 32 CUs of the earlier container.
 		allocated := device.PodDevices{AMDDevice: device.PodSingleDevice{
-			{{UUID: "dev-0", Type: AMDDevice, Usedmem: 2000, Usedcores: 50}},
+			{{UUID: "dev-0", Type: AMDDevice, Usedmem: 2000, Usedcores: 32}},
 		}}
 		req := device.ContainerDeviceRequest{Nums: 1, Type: AMDDevice, Memreq: 3000, Coresreq: 50}
-		ok, _, reason := dev.Fit(newDevices(), req, corePod, &device.NodeInfo{}, &allocated)
-		assert.Equal(t, true, ok, reason)
+		for limit, want := range map[string]bool{"64": true, "63": false} {
+			coreQuota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "amd-core-quota", Namespace: coreNS},
+				Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"limits.amd.com/gpucores": resource.MustParse(limit)}},
+			}
+			qm.AddQuota(coreQuota)
+			devices := newDevices()
+			devices[0].Totalcore = 64
+			ok, _, reason := dev.Fit(devices, req, corePod, &device.NodeInfo{}, &allocated)
+			qm.DelQuota(coreQuota)
+			assert.Equal(t, want, ok, reason)
+			if !want {
+				assert.Equal(t, "1/1 ResourceQuotaNotFit", reason)
+			}
+		}
 	})
 }
 
@@ -1685,4 +1690,26 @@ func TestAMDDevices_AddResourceUsage(t *testing.T) {
 	assert.Equal(t, usage.Used, int64(2))
 	assert.Equal(t, usage.Usedcores, int64(75))
 	assert.Equal(t, usage.Usedmem, int64(6144))
+}
+
+func TestAMDDevices_Fit_NumaBindingInsufficientCandidatesExcludesNumaNotFit(t *testing.T) {
+	dev := &AMDDevices{}
+	devices := []*device.DeviceUsage{
+		{ID: "dev-0", Index: 0, Used: 1, Count: 10, Totalmem: 8192, Totalcore: 100, Type: AMDDevice, Health: true, Numa: 0},
+		{ID: "dev-1", Index: 1, Used: 0, Count: 10, Totalmem: 8192, Totalcore: 100, Type: AMDDevice, Health: true, Numa: 1},
+	}
+	req := device.ContainerDeviceRequest{Nums: 2, Memreq: 1000, Coresreq: 25, Type: AMDDevice}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				AMDNumaBind:                          "true",
+				util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String(),
+			},
+		},
+	}
+	fit, _, reason := dev.Fit(devices, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Equal(t, fit, false)
+	assert.Assert(t, !strings.Contains(reason, common.NumaNotFit), "unexpected NumaNotFit in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.ExclusiveDeviceAllocateConflict), "expected ExclusiveDeviceAllocateConflict in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.AllocatedCardsInsufficientRequest), "expected AllocatedCardsInsufficientRequest in reason: %s", reason)
 }

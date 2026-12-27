@@ -39,9 +39,15 @@ import (
 )
 
 func viewStatus(usage NodeUsage) {
-	klog.V(5).Info("devices status")
+	// Check the level first: the arguments are built even when the line is
+	// not written, and this runs for every device of every node in Filter.
+	klogV := klog.V(5)
+	if !klogV.Enabled() {
+		return
+	}
+	klogV.Info("devices status")
 	for _, val := range usage.Devices.DeviceLists {
-		klog.V(5).InfoS("device status", "device id", val.Device.ID, "device detail", val)
+		klogV.InfoS("device status", "device id", val.Device.ID, "device detail", val)
 	}
 }
 
@@ -415,7 +421,7 @@ func allocateInitContainers(appNodeCopy *NodeUsage, nodeID string, resourceReqs 
 			}
 			updatePeakUsage(peakUsage, appNodeCopy)
 		} else {
-			nodeCopy := appNodeCopy.DeepCopy()
+			nodeCopy := appNodeCopy.copyForScoring()
 			fit, reason := fitInDevices(nodeCopy, req, task, nodeInfo, &initAllocs, weights)
 			if !fit {
 				klog.V(4).InfoS("Init container does not fit",
@@ -518,7 +524,7 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 	numInitContainers := len(task.Spec.InitContainers)
 	sidecarIdx := sidecarInitIndexes(task)
 
-	appNodeCopy := node.DeepCopy()
+	appNodeCopy := node.copyForScoring()
 
 	score := policy.NodeScore{
 		NodeID:  nodeID,
@@ -576,6 +582,14 @@ func (s *Scheduler) calcScore(nodes *map[string]*NodeUsage, resourceReqs device.
 }
 
 func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool) (*policy.NodeScoreList, error) {
+	return s.calcScoreFiltered(nodes, resourceReqs, task, failedNodes, recordEvents, detailedFailureReason, false)
+}
+
+func (s *Scheduler) calcScoreFiltered(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool, skipHardTopology bool) (*policy.NodeScoreList, error) {
+	return s.calcScoreFilteredView(nodes, resourceReqs, task, failedNodes, recordEvents, detailedFailureReason, skipHardTopology, nil)
+}
+
+func (s *Scheduler) calcScoreFilteredView(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool, skipHardTopology bool, view *topologyView) (*policy.NodeScoreList, error) {
 	deviceScoringWeights, err := util.GetDeviceScoringWeightsByPod(task)
 	if err != nil {
 		return nil, err
@@ -613,17 +627,24 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 		res.SuperpodTotal = superpodCtx.totalPods
 	}
 
-	// Soft/hard topology rules for this pod. The plan is nil, and both calls
-	// then do nothing, unless the pod opted in and belongs to a group.
-	topoPlan := s.topologyPlanFor(task)
-	s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
-	// claimLease is separate from recordEvents inside the gang filter. Live
-	// Filter is currently the only caller with recordEvents=true; simulation
-	// and preemption keep both false so they never write Domain Lease claims.
-	if err := s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents); err != nil {
-		// Waiting for gang members is retryable. Returning it here keeps the
-		// candidate nodes out of FailedNodes.
-		return nil, err
+	var topoPlan *topologyPlan
+	if !skipHardTopology {
+		// Soft/hard topology rules for this pod. The plan is nil, and both calls
+		// then do nothing, unless the pod opted in and belongs to a group.
+		if view == nil {
+			view = s.topologySnapshot()
+		}
+		topoPlan = s.topologyPlanForView(task, view)
+		s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
+		// claimLease is separate from recordEvents inside the gang filter. Live
+		// Filter is currently the only caller with recordEvents=true; simulation
+		// and preemption keep both false so they never write Domain Lease claims.
+		if err := s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents); err != nil {
+			// Waiting for gang members is retryable. Returning it here keeps the
+			// candidate nodes out of FailedNodes.
+			return nil, err
+		}
+		s.applyTopologyGangHoldView(task, nodes, failedNodes, recordEvents, view)
 	}
 
 	wg := sync.WaitGroup{}
@@ -656,7 +677,9 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 			default:
 				if superpodCtx != nil {
 					currentNode := s.currentNode(nodeID, node.Node)
+					previousScore := result.score.Score
 					result.score.Score = applySuperpodRackBoost(superpodCtx, currentNode, nodeID, result.score.Score, userNodePolicy)
+					result.score.Breakdown.RackBoost += (result.score.Score - previousScore)
 				}
 				fitNodesMutex.Lock()
 				res.NodeList = append(res.NodeList, result.score)
@@ -670,8 +693,24 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	s.applyTaintTolerationScore(&res, task)
 	s.applyTopologyScore(topoPlan, task, &res)
 
-	if recordEvents && len(res.NodeList) == 0 {
-		s.recordFilteringFailures(task, failureReason)
+	if recordEvents {
+		for _, ns := range res.NodeList {
+			klog.V(4).InfoS("node score breakdown",
+				"pod", klog.KObj(task),
+				"node", ns.NodeID,
+				"policy", res.Policy,
+				"score", ns.Score,
+				"usage", ns.Breakdown.Usage,
+				"device", ns.Breakdown.Device,
+				"nodeAffinity", ns.Breakdown.NodeAffinity,
+				"rackBoost", ns.Breakdown.RackBoost,
+				"taintToleration", ns.Breakdown.TaintToleration,
+				"topology", ns.Breakdown.Topology,
+			)
+		}
+		if len(res.NodeList) == 0 {
+			s.recordFilteringFailures(task, failureReason)
+		}
 	}
 
 	var errorsSlice []error

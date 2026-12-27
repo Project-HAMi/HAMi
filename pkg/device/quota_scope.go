@@ -342,7 +342,8 @@ func (q *QuotaManager) delScopedQuotaLocked(quota *corev1.ResourceQuota) {
 
 // fitScopedLocked reports whether the pod, asking for memreq and coresreq of
 // a backend's resources, fits every scoped quota of its namespace that
-// matches it. It requires q.mutex to be held for reading.
+// matches it. As in fitQuotaLocked, a pod that asks for no cores skips the core
+// limit. It requires q.mutex to be held for reading.
 func (q *QuotaManager) fitScopedLocked(pod *corev1.Pod, memName, coreName string, memreq, coresreq int64) bool {
 	quotas := q.scoped[pod.Namespace]
 	if len(quotas) == 0 {
@@ -356,7 +357,7 @@ func (q *QuotaManager) fitScopedLocked(pod *corev1.Pod, memName, coreName string
 		}
 		extraMem := hypo.scoped(pod.Namespace, sq, memName)
 		extraCore := hypo.scoped(pod.Namespace, sq, coreName)
-		if (memName != "" && !sq.fits(memName, extraMem+memreq)) || (coreName != "" && !sq.fits(coreName, extraCore+coresreq)) {
+		if (memName != "" && !sq.fits(memName, extraMem+memreq)) || (coreName != "" && coresreq > 0 && !sq.fits(coreName, extraCore+coresreq)) {
 			klog.V(4).InfoS("scoped quota not fitted", "namespace", pod.Namespace, "quotaName", name,
 				"limits", sq.limits, "used", sq.used, "memreq", memreq, "coresreq", coresreq)
 			return false

@@ -46,7 +46,7 @@ func defaultTestDeviceConfig() *config.Config {
 
 // initTestDevices registers cfg for the test and registers the TestMain
 // devices again when the test ends.
-func initTestDevices(t *testing.T, cfg *config.Config) error {
+func initTestDevices(t testing.TB, cfg *config.Config) error {
 	t.Helper()
 	t.Cleanup(func() {
 		if err := config.InitDevicesWithConfig(defaultTestDeviceConfig()); err != nil {
@@ -58,7 +58,7 @@ func initTestDevices(t *testing.T, cfg *config.Config) error {
 
 // resetQuotaManager gives the test an empty quota manager and empties it
 // again when the test ends. Every Scheduler shares device.NewQuotaManager().
-func resetQuotaManager(t *testing.T) {
+func resetQuotaManager(t testing.TB) {
 	t.Helper()
 	qm := device.NewQuotaManager()
 	qm.Reset()

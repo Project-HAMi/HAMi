@@ -1522,7 +1522,7 @@ func TestRefitNumaAllocationInitContainerRefitRejectedOverQuota(t *testing.T) {
 	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
 
 	assert.Equal(t, response.Succeeded, false)
-	assert.Assert(t, strings.Contains(response.FailureReason, "quota"), "reason: %s", response.FailureReason)
+	assert.Assert(t, strings.Contains(strings.ToLower(response.FailureReason), "quota"), "reason: %s", response.FailureReason)
 	// A failed quota check changes neither the annotations (no patch)...
 	assert.Equal(t, *calls, 0)
 	// ...nor the in-memory reservation...
@@ -1967,4 +1967,133 @@ func TestRefitNumaAllocationLegacyInitLayoutCapacity(t *testing.T) {
 	assert.Assert(t, strings.Contains(response.FailureReason, "no allowed device fits"), response.FailureReason)
 	assert.Equal(t, *calls, 0)
 	assert.DeepEqual(t, nodeUsedmem(t, s), map[string]int64{"GPU-a": 5000, "GPU-b": 5000})
+}
+
+func positionalQuotaRefitFixture(t *testing.T, initContainers, appContainers []corev1.Container, raw device.PodSingleDevice, gpumemLimit int64) (*Scheduler, string) {
+	t.Helper()
+	resetQuotaManager(t)
+	nodes := newNodeManager()
+	nodes.addNode(refitNode, &device.NodeInfo{
+		ID: refitNode, Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: refitNode}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {
+			{ID: "GPU-a", Count: 10, Devmem: 40000, Devcore: 100, Numa: 1, Type: nvidia.NvidiaGPUDevice, Health: true},
+			{ID: "GPU-b", Count: 10, Devmem: 40000, Devcore: 100, Numa: 0, Type: nvidia.NvidiaGPUDevice, Health: true},
+			{ID: "GPU-c", Count: 10, Devmem: 40000, Devcore: 100, Numa: 0, Type: nvidia.NvidiaGPUDevice, Health: true},
+		}},
+	})
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: refitPodUID, Name: refitPodName, Namespace: "default",
+			Annotations: map[string]string{
+				device.InRequestDevices[nvidia.NvidiaGPUDevice]: device.EncodePodSingleDevice(raw),
+				device.SupportDevices[nvidia.NvidiaGPUDevice]:   device.EncodePodSingleDevice(raw),
+			},
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: initContainers,
+			Containers:     appContainers,
+		},
+	}
+	collapsed := device.CollapseInitContainerUsage(pod, device.PodDevices{nvidia.NvidiaGPUDevice: raw})
+	pods := device.NewPodManager()
+	pods.AddPod(pod, refitNode, collapsed)
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
+	resourceNames := device.GetDevices()[nvidia.NvidiaGPUDevice].GetResourceNames()
+	s.quotaManager.AddQuota(&corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-quota", Namespace: pod.Namespace},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			corev1.ResourceName("limits." + resourceNames.ResourceMemoryName): *resource.NewQuantity(gpumemLimit, resource.DecimalSI),
+		}},
+	})
+	s.quotaManager.AddUsage(pod, collapsed)
+	setupRefitAuth(t, s)
+	registerStubServerPod(pod)
+	return s, resourceNames.ResourceMemoryName
+}
+
+// TestRefitNumaAllocationInitContainerRefitNotFalselyRejectedUnderQuota checks
+// that refitting an init container onto a GPU already held by an app container
+// evaluates quota at the init container's real position rather than appending
+// it as an app container.
+func TestRefitNumaAllocationInitContainerRefitNotFalselyRejectedUnderQuota(t *testing.T) {
+	// init-0 (4000 on GPU-a), app-0 (4000 on GPU-a), app-1 (4000 on GPU-b):
+	// effective total is 8000 (GPU-a: 4000, GPU-b: 4000). Moving init-0 onto
+	// GPU-b keeps effective total at 8000 (GPU-a: 4000, GPU-b: max(4000,4000)).
+	raw := device.PodSingleDevice{
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+	}
+	s, memRes := positionalQuotaRefitFixture(t,
+		[]corev1.Container{{Name: "init-0"}},
+		[]corev1.Container{{Name: "app-0"}, {Name: "app-1"}},
+		raw, 8000)
+	captured, calls := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
+	assert.Equal(t, *calls, 1)
+	entries := strings.Split(captured[device.SupportDevices[nvidia.NvidiaGPUDevice]], device.OnePodMultiContainerSplitSymbol)
+	assert.Assert(t, strings.HasPrefix(entries[0], "GPU-b,"), entries[0])
+	dq := s.quotaManager.GetResourceQuota()["default"]
+	assert.Equal(t, (*dq)[memRes].Used, int64(8000))
+}
+
+// TestRefitNumaAllocationSidecarRefitPreservesContainerSlots checks that
+// refitting a native sidecar at index 0 does not shift a regular init container
+// at index 1 into the sidecar slot during Fit's quota check.
+func TestRefitNumaAllocationSidecarRefitPreservesContainerSlots(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	// sidecar (4000 on GPU-a), init-1 (4000 on GPU-b), app-0 (4000 on GPU-b):
+	// effective total is 8000. Moving sidecar to GPU-c keeps total at 8000.
+	raw := device.PodSingleDevice{
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+	}
+	s, memRes := positionalQuotaRefitFixture(t,
+		[]corev1.Container{{Name: "sidecar", RestartPolicy: &always}, {Name: "init-1"}},
+		[]corev1.Container{{Name: "app-0"}},
+		raw, 8000)
+	captured, calls := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-c"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
+	assert.Equal(t, *calls, 1)
+	entries := strings.Split(captured[device.SupportDevices[nvidia.NvidiaGPUDevice]], device.OnePodMultiContainerSplitSymbol)
+	assert.Assert(t, strings.HasPrefix(entries[0], "GPU-c,"), entries[0])
+	dq := s.quotaManager.GetResourceQuota()["default"]
+	assert.Equal(t, (*dq)[memRes].Used, int64(8000))
+}
+
+// TestRefitNumaAllocationSkipsOverQuotaCandidateForInQuotaCard checks that when
+// AllowedDeviceUUIDs contains both an empty GPU that would raise effective
+// quota above the limit and an app-occupied GPU that stays within quota, Fit
+// rejects the over-quota card at the container's real position and picks the
+// in-quota card instead of failing the refit at the post-fit check.
+func TestRefitNumaAllocationSkipsOverQuotaCandidateForInQuotaCard(t *testing.T) {
+	// init-0 (5000 on GPU-a), app-0 + app-1 (5000 each on GPU-a), app-2 (5000 on GPU-b):
+	// effective total is 15000 (GPU-a: 10000, GPU-b: 5000). Under a 15000 quota,
+	// moving init-0 onto empty GPU-c (scored first by Fit's reverse scan) would
+	// total 20000 (over quota), while moving init-0 onto GPU-b stays at 15000
+	// (max(init-0, app-2) on GPU-b).
+	raw := device.PodSingleDevice{
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+	}
+	s, memRes := positionalQuotaRefitFixture(t,
+		[]corev1.Container{{Name: "init-0"}},
+		[]corev1.Container{{Name: "app-0"}, {Name: "app-1"}, {Name: "app-2"}},
+		raw, 15000)
+	captured, calls := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b", "GPU-c"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
+	assert.Equal(t, *calls, 1)
+	entries := strings.Split(captured[device.SupportDevices[nvidia.NvidiaGPUDevice]], device.OnePodMultiContainerSplitSymbol)
+	assert.Assert(t, strings.HasPrefix(entries[0], "GPU-b,"), entries[0])
+	dq := s.quotaManager.GetResourceQuota()["default"]
+	assert.Equal(t, (*dq)[memRes].Used, int64(15000))
 }

@@ -20,8 +20,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,6 +39,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
@@ -50,6 +53,8 @@ const (
 
 	reservationSyncTimeout = 30 * time.Second
 	reservationInterval    = time.Second
+	// maxReservationTTL is the largest ttlSeconds the CRD accepts.
+	maxReservationTTL = time.Hour
 )
 
 var gpuReservations = schema.GroupVersionResource{Group: "hami.io", Version: "v1alpha1", Resource: "gpureservations"}
@@ -100,10 +105,89 @@ func (r *gpuReservation) owns(pod *corev1.Pod) bool {
 		!pod.CreationTimestamp.Before(&r.CreationTimestamp)
 }
 
-// consumed reports whether the owner has devices, which then count instead of
-// the reservation.
+// selectorError returns why the podSelector cannot select any pod, or nil.
+// Such a reservation has no owner, so it holds nothing back.
+func (r *gpuReservation) selectorError() error {
+	if r.Spec.PodUID != "" || r.Spec.PodSelector == nil {
+		return nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(r.Spec.PodSelector)
+	if err == nil && selector.Empty() {
+		return errors.New("it is empty")
+	}
+	return err
+}
+
+// usesReservedDevices reports whether a pod on node with devices uses any of
+// the reservation's devices.
+func (r *gpuReservation) usesReservedDevices(node string, devices device.PodDevices) bool {
+	if r.Spec.NodeName != node {
+		return false
+	}
+	for _, containers := range devices {
+		for _, used := range slices.Concat(containers...) {
+			if slices.ContainsFunc(r.Spec.Devices, func(d reservedDevice) bool { return d.UUID == used.UUID }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// consumedBy reports whether pod running on node with devices has taken this
+// reservation. For podUID reservations, any device allocation for that pod
+// consumes it; for podSelector reservations, it must use a reserved device.
+func (r *gpuReservation) consumedBy(pod *corev1.Pod, node string, devices device.PodDevices) bool {
+	if !r.owns(pod) {
+		return false
+	}
+	if r.Spec.PodUID != "" {
+		return true
+	}
+	return r.usesReservedDevices(node, devices)
+}
+
+// consumed reports whether an owner has taken the reservation, its devices then
+// count instead.
 func (r *gpuReservation) consumed(podsInfo []*device.PodInfo) bool {
-	return slices.ContainsFunc(podsInfo, func(pi *device.PodInfo) bool { return r.owns(pi.Pod) })
+	return slices.ContainsFunc(podsInfo, func(pi *device.PodInfo) bool {
+		return r.consumedBy(pi.Pod, pi.NodeID, pi.Devices)
+	})
+}
+
+// deletedOwners remembers the UIDs of deleted pods for as long as a
+// reservation can live. A podUID reservation names a pod that already exists,
+// so once that pod is deleted nothing can use the reservation any more.
+type deletedOwners struct {
+	mu   sync.Mutex
+	uids map[k8stypes.UID]time.Time
+}
+
+func (d *deletedOwners) add(uid k8stypes.UID, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.uids == nil {
+		d.uids = make(map[k8stypes.UID]time.Time)
+	}
+	d.uids[uid] = now
+}
+
+// prune forgets the deletions older than the longest reservation.
+func (d *deletedOwners) prune(now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for u, at := range d.uids {
+		if now.Sub(at) > maxReservationTTL {
+			delete(d.uids, u)
+		}
+	}
+}
+
+func (d *deletedOwners) has(uid k8stypes.UID) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.uids[uid]
+	return ok
 }
 
 func (r *gpuReservation) expired() bool {
@@ -238,7 +322,7 @@ func (s *Scheduler) reservationsAgainst(task *corev1.Pod, podsInfo []*device.Pod
 		return nil
 	}
 	return slices.DeleteFunc(active, func(r *gpuReservation) bool {
-		return r.expired() || r.owns(task) || r.consumed(podsInfo)
+		return r.expired() || s.ownerDeleted(r) || r.selectorError() != nil || r.owns(task) || r.consumed(podsInfo)
 	})
 }
 
@@ -255,6 +339,33 @@ func (s *Scheduler) reservedFrom(task *corev1.Pod, gone map[k8stypes.UID]struct{
 		claims[i] = r.claim()
 	}
 	return claimEntries(claims, without(podsInfo, gone))
+}
+
+// InspectReservedMemory returns the memory in MiB that Held reservations keep
+// from other pods, by node and GPU UUID. What the pods in takesOver still use is
+// left out, it counts as allocated. It does not take allocLock, so reading the
+// metrics never makes Filter wait.
+func (s *Scheduler) InspectReservedMemory() map[string]map[string]int64 {
+	if s.leaderManager != nil && !s.leaderManager.IsLeader() {
+		return nil
+	}
+	podsInfo := s.podManager.ListPodsInfo()
+	var claims []gpuClaim
+	for _, r := range s.reservationsAgainst(&corev1.Pod{}, podsInfo) {
+		if r.Status.Phase == reservationHeld {
+			claims = append(claims, r.claim())
+		}
+	}
+	reserved := map[string]map[string]int64{}
+	for _, entry := range claimEntries(claims, podsInfo) {
+		if reserved[entry.NodeID] == nil {
+			reserved[entry.NodeID] = map[string]int64{}
+		}
+		for _, d := range slices.Concat(entry.Devices[nvidia.NvidiaGPUDevice]...) {
+			reserved[entry.NodeID][d.UUID] += d.Usedmem
+		}
+	}
+	return reserved
 }
 
 // expectReservationOwners returns pod cache entries for the reservations against
@@ -332,13 +443,15 @@ func (s *Scheduler) expectReservationOwners(task *corev1.Pod, requests device.Po
 			expected[j] = true
 			placed = append(placed, owner)
 			for k, r := range reservations {
-				over[k] = over[k] || r.owns(pods[j]) && (reservedFor[k] < 0 || reservedFor[k] == j)
+				over[k] = over[k] || r.consumedBy(owner.Pod, owner.NodeID, owner.Devices) && (reservedFor[k] < 0 || reservedFor[k] == j)
 			}
 		}
 	}
-	// As in consumed, any owner with devices ends a reservation.
+	// As in consumed, an owner can also end a reservation meant for another pod.
 	for i, r := range reservations {
-		over[i] = over[i] || slices.ContainsFunc(placed, func(owner gpuClaim) bool { return r.owns(owner.Pod) })
+		over[i] = over[i] || slices.ContainsFunc(placed, func(owner gpuClaim) bool {
+			return r.consumedBy(owner.Pod, owner.NodeID, owner.Devices)
+		})
 	}
 
 	// Where the pod does not fit, the reservation still costs task the room of a
@@ -492,6 +605,8 @@ func without(podsInfo []*device.PodInfo, gone map[k8stypes.UID]struct{}) []*devi
 // the leader does, once it has registered the devices of the nodes: without
 // them nothing fits, and Released is final.
 func (s *Scheduler) syncReservations() {
+	// Every replica records deletions, so every replica forgets them.
+	s.deletedOwners.prune(time.Now())
 	if !s.leaderManager.IsLeader() || !s.synced.Load() {
 		return
 	}
@@ -500,7 +615,7 @@ func (s *Scheduler) syncReservations() {
 	var counted []*gpuReservation
 	podsInfo := s.podManager.ListPodsInfo()
 	for _, r := range s.activeReservations() {
-		if reason := s.reservationOver(r); reason != "" {
+		if reason := s.reservationOver(r, podsInfo); reason != "" {
 			changed[r] = gpuReservationStatus{reservationReleased, reason}
 			continue
 		}
@@ -534,20 +649,47 @@ func (s *Scheduler) syncReservations() {
 			continue
 		}
 		klog.InfoS("Updated a GPU reservation", "reservation", klog.KRef(r.Namespace, r.Name), "phase", status.Phase, "message", status.Message)
+		s.recordReservationPhaseEvent(r, status)
 	}
 }
 
+// ownerDeleted reports whether the pod that the reservation names is gone.
+func (s *Scheduler) ownerDeleted(r *gpuReservation) bool {
+	return r.Spec.PodUID != "" && s.deletedOwners.has(r.Spec.PodUID)
+}
+
 // reservationOver returns why the reservation is not needed any more, or "".
-func (s *Scheduler) reservationOver(r *gpuReservation) string {
+func (s *Scheduler) reservationOver(r *gpuReservation, podsInfo []*device.PodInfo) string {
 	if r.expired() {
 		return "the time limit has passed"
+	}
+	if s.ownerDeleted(r) {
+		return fmt.Sprintf("pod %s was deleted", r.Spec.PodUID)
+	}
+	if err := r.selectorError(); err != nil {
+		return fmt.Sprintf("the podSelector selects no pod: %v", err)
 	}
 	pods, err := s.podLister.Pods(r.Namespace).List(labels.Everything())
 	if err != nil {
 		return ""
 	}
 	for _, pod := range pods {
-		if pod.Spec.NodeName != "" && r.owns(pod) {
+		if pod.Spec.NodeName == "" || !r.owns(pod) {
+			continue
+		}
+		if r.Spec.PodUID != "" {
+			return fmt.Sprintf("pod %s runs on node %s", pod.Name, pod.Spec.NodeName)
+		}
+		if pod.Spec.NodeName != r.Spec.NodeName {
+			continue
+		}
+		var devs device.PodDevices
+		if idx := slices.IndexFunc(podsInfo, func(pi *device.PodInfo) bool { return pi.UID == pod.UID }); idx >= 0 {
+			devs = podsInfo[idx].Devices
+		} else if decoded, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations); err == nil {
+			devs = decoded
+		}
+		if r.usesReservedDevices(pod.Spec.NodeName, devs) {
 			return fmt.Sprintf("pod %s runs on node %s", pod.Name, pod.Spec.NodeName)
 		}
 	}
@@ -588,6 +730,10 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 	if !ok {
 		return fmt.Sprintf("node %s: %s", r.Spec.NodeName, failed[r.Spec.NodeName])
 	}
+	var cordoned map[string]struct{}
+	if liveNode := s.currentNode(r.Spec.NodeName, node.Node); liveNode != nil {
+		cordoned = common.CordonedDevices(liveNode.Annotations)
+	}
 	for _, want := range r.Spec.Devices {
 		i := slices.IndexFunc(node.Devices.DeviceLists, func(d *policy.DeviceListsScore) bool {
 			return matchesDevice(d.Device, nvidia.NvidiaGPUDevice, want.UUID)
@@ -596,12 +742,15 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 			return fmt.Sprintf("node %s has no NVIDIA GPU %s", r.Spec.NodeName, want.UUID)
 		}
 		d := node.Devices.DeviceLists[i].Device
+		_, isCordoned := cordoned[want.UUID]
 		switch {
 		case d.Mode == nvidia.MigMode, d.Mode == nvidia.MpsMode:
 			// Both need more than memory and cores to tell who fits.
 			return fmt.Sprintf("GPU %s is in %s mode", want.UUID, d.Mode)
 		case !d.Health:
 			return fmt.Sprintf("GPU %s is not healthy", want.UUID)
+		case isCordoned:
+			return fmt.Sprintf("GPU %s is cordoned", want.UUID)
 		case d.Usedmem > d.Totalmem, d.Used > d.Count, d.Usedcores > d.Totalcore,
 			// As in Fit, all cores means no other pod on the GPU.
 			want.Cores == d.Totalcore && d.Used > 1,

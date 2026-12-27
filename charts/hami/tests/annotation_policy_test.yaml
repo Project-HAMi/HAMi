@@ -1,0 +1,49 @@
+suite: Allocation annotation policy
+templates:
+  - scheduler/annotation-policy.yaml
+tests:
+  - it: installs the policy and its binding on Kubernetes 1.30 and later
+    capabilities:
+      majorVersion: 1
+      minorVersion: 30
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+        documentIndex: 0
+      - equal:
+          path: spec.policyName
+          value: RELEASE-NAME-hami-webhook
+        documentIndex: 1
+
+  - it: guards the vendor keys on pods of the configured scheduler
+    set:
+      schedulerName: my-scheduler
+    capabilities:
+      majorVersion: 1
+      minorVersion: 30
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.variables[3].expression
+          pattern: "!= 'my-scheduler' "
+
+  - it: omits the policy before Kubernetes 1.30
+    capabilities:
+      majorVersion: 1
+      minorVersion: 29
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: omits the policy without the webhook
+    set:
+      scheduler.admissionWebhook.enabled: false
+    capabilities:
+      majorVersion: 1
+      minorVersion: 30
+    asserts:
+      - hasDocuments:
+          count: 0

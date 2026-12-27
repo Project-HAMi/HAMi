@@ -364,6 +364,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		ResourceCoreName:             "nvidia.com/gpucores",
 		DefaultGPUNum:                1,
 	}
+	defaultMemoryConfig := defaultConfig
+	defaultMemoryConfig.DefaultMemory = 2000
 
 	tests := []struct {
 		name             string
@@ -408,6 +410,24 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 			config: defaultConfig,
 			limits: corev1.ResourceList{
 				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore:   true,
+			expectCore: 100,
+		},
+		{
+			name:   "no memory fields with a default memory stays shareable",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore: false,
+		},
+		{
+			name:   "full percentage with a default memory is exclusive",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":               resource.MustParse("1"),
+				"nvidia.com/gpumem-percentage": resource.MustParse("100"),
 			},
 			wantCore:   true,
 			expectCore: 100,
@@ -4485,4 +4505,35 @@ func TestFit_TopologyWithNumaBindingMIGSameCardFallback(t *testing.T) {
 		"the only card on NUMA 0 must supply both instances")
 	assert.Equal(t, result[NvidiaGPUDevice][0].UUID, "dev-0")
 	assert.Equal(t, result[NvidiaGPUDevice][1].UUID, "dev-0")
+}
+
+// TestFit_NumaBindingInsufficientCandidatesExcludesNumaNotFit verifies that
+// non-topology numa-bind does not report NumaNotFit when fewer than originReq
+// usable devices exist across the node.
+func TestFit_NumaBindingInsufficientCandidatesExcludesNumaNotFit(t *testing.T) {
+	config := NvidiaConfig{
+		ResourceCountName:            "nvidia.com/gpu",
+		ResourceMemoryName:           "nvidia.com/gpumem",
+		ResourceCoreName:             "nvidia.com/gpucores",
+		ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+	}
+	nv := InitNvidiaDevice(config)
+	devices := []*device.DeviceUsage{
+		{ID: "dev-0", Index: 0, Used: 1, Count: 10, Totalmem: 8192, Totalcore: 100, Type: NvidiaGPUDevice, Health: true, Numa: 0},
+		{ID: "dev-1", Index: 1, Used: 0, Count: 10, Totalmem: 8192, Totalcore: 100, Type: NvidiaGPUDevice, Health: true, Numa: 1},
+	}
+	req := device.ContainerDeviceRequest{Nums: 2, Memreq: 100, Coresreq: 10, Type: NvidiaGPUDevice}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				NumaBind:                             "true",
+				util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String(),
+			},
+		},
+	}
+	fit, _, reason := nv.Fit(devices, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Equal(t, fit, false)
+	assert.Assert(t, !strings.Contains(reason, common.NumaNotFit), "unexpected NumaNotFit in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.ExclusiveDeviceAllocateConflict), "expected ExclusiveDeviceAllocateConflict in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.AllocatedCardsInsufficientRequest), "expected AllocatedCardsInsufficientRequest in reason: %s", reason)
 }

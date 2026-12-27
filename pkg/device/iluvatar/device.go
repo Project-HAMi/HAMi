@@ -58,6 +58,9 @@ type IluvatarConfig struct {
 	ResourceCoreName   string `yaml:"resourceCoreName"`
 }
 
+// Enabled reports whether Iluvatar device initialization is enabled.
+func Enabled() bool { return enableIluvatar }
+
 func InitIluvatarDevice(config []IluvatarConfig) []*IluvatarDevices {
 	var devs []*IluvatarDevices
 	if !enableIluvatar {

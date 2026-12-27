@@ -19,6 +19,7 @@ package ascend
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"strconv"
@@ -39,6 +40,21 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+func TestEnabled(t *testing.T) {
+	previous := enableAscend
+	t.Cleanup(func() { enableAscend = previous })
+	fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	ParseConfig(fs)
+	for _, value := range []string{"true", "false"} {
+		if err := fs.Set("enable-ascend", value); err != nil {
+			t.Fatal(err)
+		}
+		if Enabled() != (value == "true") {
+			t.Fatalf("Enabled() does not match enable-ascend=%s", value)
+		}
+	}
+}
 
 func Test_InitDevices(t *testing.T) {
 	tests := []struct {
@@ -4759,4 +4775,125 @@ func TestGetNodeDevicesEmptyInventory(t *testing.T) {
 		Annotations: map[string]string{dev.nodeRegisterAnno: "invalid"},
 	}})
 	assert.Assert(t, err != nil)
+}
+
+func Test_GenerateResourceRequests_NonIntegerMemory(t *testing.T) {
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceCoreName:   "huawei.com/Ascend910B3-core",
+		ResourceMemoryName: "huawei.com/Ascend910B3-memory",
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	for _, raw := range []string{"100m", "1.5", "1e19"} {
+		t.Run(raw, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(raw),
+					},
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.ErrorContains(t, err, "is not a plain integer")
+			assert.Equal(t, got, device.ContainerDeviceRequest{})
+		})
+	}
+	for _, tc := range []struct {
+		raw      string
+		wantMem  int64
+		wantMemP int64
+	}{
+		{raw: "0m", wantMem: 0, wantMemP: 100},
+		{raw: "1000m", wantMem: 1, wantMemP: 0},
+		{raw: "1.0", wantMem: 1, wantMemP: 0},
+	} {
+		t.Run("exact-"+tc.raw, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(tc.raw),
+					},
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.NilError(t, err)
+			assert.Equal(t, got.Memreq, tc.wantMem)
+			assert.Equal(t, got.MemPercentagereq, tc.wantMemP)
+		})
+	}
+}
+
+func Test_MutateAdmission_RejectsFractionalMemory(t *testing.T) {
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceCoreName:   "huawei.com/Ascend910B3-core",
+		ResourceMemoryName: "huawei.com/Ascend910B3-memory",
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	for _, raw := range []string{"100m", "1.5"} {
+		t.Run(raw, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}}
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(raw),
+					},
+				},
+			}
+			ok, err := dev.MutateAdmission(ctr, pod)
+			assert.Equal(t, ok, false)
+			assert.ErrorContains(t, err, "is not a plain integer")
+		})
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-ok", Namespace: "default"}}
+	ctr := &corev1.Container{
+		Name: "c",
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				"huawei.com/Ascend910B3":        resource.MustParse("1"),
+				"huawei.com/Ascend910B3-memory": resource.MustParse("1024"),
+			},
+		},
+	}
+	ok, err := dev.MutateAdmission(ctr, pod)
+	assert.NilError(t, err)
+	assert.Equal(t, ok, true)
+}
+
+// Kubernetes sets no limit from a request, so memory given only in requests has
+// to be read there. It used to be replaced with the whole card.
+func Test_MutateAdmission_MemoryOnlyInRequests(t *testing.T) {
+	const memory = corev1.ResourceName("huawei.com/Ascend910B3-memory")
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceMemoryName: string(memory),
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	container := func(raw string) *corev1.Container {
+		return &corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{
+			Limits:   corev1.ResourceList{"huawei.com/Ascend910B3": resource.MustParse("1")},
+			Requests: corev1.ResourceList{memory: resource.MustParse(raw)},
+		}}
+	}
+
+	_, err := dev.MutateAdmission(container("100m"), &corev1.Pod{})
+	assert.ErrorContains(t, err, "is not a plain integer")
+
+	ctr := container("1024")
+	_, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, ctr.Resources.Limits.Name(memory, resource.DecimalSI).Value(), int64(1024))
+	assert.Equal(t, ctr.Resources.Requests.Name(memory, resource.DecimalSI).Value(), int64(1024))
 }

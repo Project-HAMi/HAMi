@@ -195,7 +195,9 @@ scheduler:
   tolerations: []
   admissionWebhook:
     # -- Install the mutating admission webhook. It rejects Pods that preset HAMi allocation annotations, and for Pods that request devices it applies
-    # each device backend's admission changes, sets `schedulerName`, checks ResourceQuota, and rejects privileged containers. When false, Pods that should
+    # each device backend's admission changes, sets `schedulerName`, checks ResourceQuota, and rejects privileged containers. On Kubernetes 1.30 and later,
+    # a ValidatingAdmissionPolicy is installed with it, which lets only users who may patch nodes, such as HAMi's components, write those annotations,
+    # also on Pods and in namespaces that skip the webhook. When false, Pods that should
     # use HAMi must set `schedulerName` and their device settings themselves, and the scheduler serves its HTTP port without TLS.
     enabled: true
     customURL:
@@ -802,7 +804,7 @@ devices:
     defaultMemory: 0
     # -- Percentage of GPU cores, from 0 to 100, assigned to each requested GPU when a container does not set the `resourceCoreName` resource.
     # `0` reserves no cores and sets no core limit.
-    # When the admission webhook is enabled, a container that requests GPUs without a memory amount, or with 100% of the memory, gets 100 instead,
+    # When the admission webhook is enabled, a container that requests GPUs with 100% of the memory, or without a memory amount while `defaultMemory` is `0`, gets 100 instead,
     # which requests each GPU exclusively when `deviceCoreScaling` is 1.
     defaultCores: 0
     # -- Number of GPUs the admission webhook adds to a container that sets a `resourceMemoryName`, `resourceMemoryPercentageName`, or `resourceCoreName` limit but no `resourceCountName` limit.

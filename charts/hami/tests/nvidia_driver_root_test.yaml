@@ -1,0 +1,77 @@
+suite: NVIDIA driver root
+templates:
+  - device-plugin/daemonsetnvidia.yaml
+  - device-plugin/configmap.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+capabilities:
+  majorVersion: 1
+  minorVersion: 31
+tests:
+  - it: mounts and passes the configured driver root
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.nvidiaDriverRoot: /run/nvidia/driver
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: driver-root
+            hostPath:
+              path: /run/nvidia/driver
+              type: Directory
+      - contains: &pluginMount
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].volumeMounts
+          content:
+            name: driver-root
+            mountPath: /driver-root
+            readOnly: true
+      - contains: &monitorMount
+          path: spec.template.spec.containers[?(@.name == "vgpu-monitor")].volumeMounts
+          content:
+            name: driver-root
+            mountPath: /driver-root
+            readOnly: true
+            mountPropagation: HostToContainer
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].env
+          content:
+            name: NVIDIA_DRIVER_ROOT
+            value: /run/nvidia/driver
+
+  - it: treats an empty driver root as unset
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.nvidiaDriverRoot: ""
+    asserts: &unset
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: driver-root
+          any: true
+      - notContains: *pluginMount
+      - notContains: *monitorMount
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].env
+          content:
+            name: NVIDIA_DRIVER_ROOT
+          any: true
+
+  - it: treats a null driver root as unset
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.nvidiaDriverRoot: null
+    asserts: *unset
+
+  - it: does not mount a driver root in auto mode
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.nvidiaDriverRoot: auto
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: driver-root
+          any: true
+      - notContains: *pluginMount
+      - notContains: *monitorMount

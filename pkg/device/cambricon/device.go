@@ -59,6 +59,9 @@ const (
 	DsmluLockTime         = "cambricon.com/dsmlu.lock"
 	DsmluProfile          = "CAMBRICON_DSMLU_PROFILE"
 	DsmluResourceAssigned = "CAMBRICON_DSMLU_ASSIGNED"
+	// DsmluProfileAndInstance is written by the device plugin, which destroys
+	// the sMLU instance it names when the pod is deleted.
+	DsmluProfileAndInstance = "CAMBRICON_DSMLU_PROFILE_INSTANCE"
 	// MemoryFactor converts the vmemory unit used in the pod spec into the MiB
 	// HAMi accounts internally. One cambricon.com/mlu.smlu.vmemory is 256 MiB.
 	MemoryFactor = 256
@@ -293,7 +296,7 @@ func (dev *CambriconDevices) AssertNuma(annos map[string]string) bool {
 }
 
 func (dev *CambriconDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
-	_, ok := ctr.Resources.Limits[corev1.ResourceName(MLUResourceCount)]
+	count, ok := ctr.Resources.Limits[corev1.ResourceName(MLUResourceCount)]
 	if (ok || requestsSmlu(ctr)) && p != nil {
 		// The device plugin creates one dynamic sMLU per pod, from the one
 		// profile PatchAnnotations writes, and refuses a pod in which more
@@ -301,6 +304,21 @@ func (dev *CambriconDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		// instead of letting the pod fail on its node.
 		if n := smluContainers(p); n > 1 {
 			return ok, fmt.Errorf("only one container in a pod can request Cambricon MLU memory or cores, but %d do", n)
+		}
+		for i := range p.Spec.InitContainers {
+			if c := &p.Spec.InitContainers[i]; requestsSmlu(c) {
+				return ok, fmt.Errorf("init container %s cannot request Cambricon MLU memory or cores", c.Name)
+			}
+		}
+		// Memory and cores without a count allocate nothing. Beside a container
+		// that gets an MLU, the plugin would still handle the pod.
+		if count.Value() > 0 {
+			for i := range p.Spec.Containers {
+				c := &p.Spec.Containers[i]
+				if n := c.Resources.Limits[corev1.ResourceName(MLUResourceCount)]; requestsSmlu(c) && n.Value() <= 0 {
+					return ok, fmt.Errorf("container %s requests Cambricon MLU memory or cores without %s", c.Name, MLUResourceCount)
+				}
+			}
 		}
 	}
 	return ok, nil
@@ -439,17 +457,33 @@ func (dev *CambriconDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 	}, nil
 }
 
+// profileDevices returns the devices of the container the pod's one dynamic
+// sMLU is for. A container with whole MLUs can come before it, so the first
+// allocation is only used when no regular container asks for an sMLU. If the
+// one that asks got no device, there is no profile to write.
+func profileDevices(pod *corev1.Pod, devlist device.PodSingleDevice) device.ContainerDevices {
+	for i := range pod.Spec.Containers {
+		// devlist lists the init containers first.
+		idx := len(pod.Spec.InitContainers) + i
+		if requestsSmlu(&pod.Spec.Containers[i]) && idx < len(devlist) {
+			return devlist[idx]
+		}
+	}
+	for _, ctrdevs := range devlist {
+		if len(ctrdevs) > 0 {
+			return ctrdevs
+		}
+	}
+	return nil
+}
+
 func (dev *CambriconDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]string, pd device.PodDevices) map[string]string {
 	devlist, ok := pd[CambriconMLUDevice]
 	if ok && len(devlist) > 0 {
 		(*annoinput)[DsmluResourceAssigned] = "false"
-		for _, ctrdevs := range devlist {
-			// Leading containers that request no MLU are padded with empty entries; use the first one that holds a device.
-			if len(ctrdevs) > 0 {
-				d := ctrdevs[0]
-				(*annoinput)[DsmluProfile] = fmt.Sprintf("%d_%d_%d", d.Idx, d.Usedcores, d.Usedmem/256)
-				break
-			}
+		if ctrdevs := profileDevices(pod, devlist); len(ctrdevs) > 0 {
+			d := ctrdevs[0]
+			(*annoinput)[DsmluProfile] = fmt.Sprintf("%d_%d_%d", d.Idx, d.Usedcores, d.Usedmem/256)
 		}
 		deviceStr := device.EncodePodSingleDevice(devlist)
 		(*annoinput)[device.InRequestDevices[CambriconMLUDevice]] = deviceStr

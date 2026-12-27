@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,11 +29,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 )
 
 const reservedGPU = moveNodeX + "-gpu-0"
@@ -47,6 +52,14 @@ func reserving(name, owner string, mem int64, takesOver ...k8stypes.UID) *gpuRes
 			PodUID: k8stypes.UID(owner), TakesOver: takesOver, TTLSeconds: 60,
 		},
 	}
+}
+
+// enableReservations sets --gpu-reservations for the test.
+func enableReservations(t *testing.T) {
+	t.Helper()
+	previous := config.GPUReservations
+	config.GPUReservations = true
+	t.Cleanup(func() { config.GPUReservations = previous })
 }
 
 // withReservations gives s the reservations, and returns a function that runs
@@ -64,6 +77,7 @@ func withReservations(t *testing.T, s *Scheduler, reservations ...*gpuReservatio
 		assert.NilError(t, indexer.Add(obj))
 		objs = append(objs, obj)
 	}
+	enableReservations(t)
 	s.reservationLister = cache.NewGenericLister(indexer, gpuReservations.GroupResource())
 	s.dynamicClient = fake.NewSimpleDynamicClient(runtime.NewScheme(), objs...)
 	s.synced.Store(true)
@@ -172,6 +186,49 @@ func Test_syncReservations(t *testing.T) {
 	})
 }
 
+// A podUID reservation names a pod that exists, so once that pod is deleted
+// nothing can use the reservation and it is released before its TTL.
+func Test_syncReservations_ReleasesWhenTheOwnerIsDeleted(t *testing.T) {
+	owner, other := asking("owner", 0, 6000), asking("other", 0, 4000)
+	s := nominationScheduler(t, owner, other)
+	sync := withReservations(t, s, reserving("r", "owner", 6000), reserving("kept", "someone", 1000))
+
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "the reservation holds 6000 MiB")
+
+	s.onDelPod(owner)
+	assert.Assert(t, filterOn(t, s, other, moveNodeX), "the GPU is free before the release is written")
+	phase, message = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, message, "pod owner was deleted")
+	phase, message = sync("kept")
+	assert.Equal(t, phase, reservationHeld, "a reservation for another pod stays: %s", message)
+}
+
+// Pod events start before the reservation informer, so a deletion in between
+// still counts.
+func Test_syncReservations_ReleasesWhenTheOwnerIsDeletedBeforeTheInformer(t *testing.T) {
+	owner := asking("owner", 0, 6000)
+	s := nominationScheduler(t, owner)
+	enableReservations(t)
+	s.onDelPod(owner)
+	sync := withReservations(t, s, reserving("r", "owner", 6000))
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, message, "pod owner was deleted")
+}
+
+func Test_deletedOwners_ForgetsAfterTheLongestTTL(t *testing.T) {
+	var d deletedOwners
+	start := time.Now()
+	d.add("old", start)
+	d.prune(start.Add(maxReservationTTL))
+	assert.Assert(t, d.has("old"), "kept for the longest TTL")
+	d.prune(start.Add(maxReservationTTL + time.Second))
+	assert.Assert(t, !d.has("old"))
+}
+
 // Released is final, so nothing is judged before the devices are known.
 func Test_syncReservations_WaitsForTheDevices(t *testing.T) {
 	s := nominationScheduler(t)
@@ -230,6 +287,42 @@ func Test_syncReservations_RefusesMigAndMps(t *testing.T) {
 		assert.Equal(t, phase, reservationReleased)
 		assert.Equal(t, message, "GPU "+reservedGPU+" is in "+mode+" mode")
 	}
+}
+
+func Test_syncReservations_RefusesCordonedGPU(t *testing.T) {
+	t.Run("cordoned on cached node", func(t *testing.T) {
+		s := nominationScheduler(t)
+		info := testNodeInfo(moveNodeX, 1)
+		info.Node.Annotations = map[string]string{common.DeviceCordonAnnotation: reservedGPU}
+		s.addNode(moveNodeX, info)
+		phase, message := withReservations(t, s, reserving("r", "owner", 1000))("r")
+		assert.Equal(t, phase, reservationReleased)
+		assert.Equal(t, message, "GPU "+reservedGPU+" is cordoned")
+	})
+
+	t.Run("cordoned on live node lister", func(t *testing.T) {
+		s := nominationScheduler(t)
+		nodeIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+		assert.NilError(t, nodeIndexer.Add(&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        moveNodeX,
+				Annotations: map[string]string{common.DeviceCordonAnnotation: reservedGPU},
+			},
+		}))
+		s.nodeLister = corelisters.NewNodeLister(nodeIndexer)
+		phase, message := withReservations(t, s, reserving("r", "owner", 1000))("r")
+		assert.Equal(t, phase, reservationReleased)
+		assert.Equal(t, message, "GPU "+reservedGPU+" is cordoned")
+	})
+
+	t.Run("different GPU cordoned still holds reservation", func(t *testing.T) {
+		s := nominationScheduler(t)
+		info := testNodeInfo(moveNodeX, 2)
+		info.Node.Annotations = map[string]string{common.DeviceCordonAnnotation: moveNodeX + "-gpu-1"}
+		s.addNode(moveNodeX, info)
+		phase, message := withReservations(t, s, reserving("r", "owner", 1000))("r")
+		assert.Equal(t, phase, reservationHeld, message)
+	})
 }
 
 // planned gives pod a preemption plan for the GPU of node X.
@@ -366,4 +459,155 @@ func TestTopologyGangSearchNodesIncludesReservations(t *testing.T) {
 	out := s.topologyGangSearchNodes(&topologyPlan{view: s.topologySnapshot()}, task, map[string]*NodeUsage{"gang-a": buildNodeUsage(anchor, task)}, 1)
 
 	assert.Equal(t, out["gang-b"].Devices.DeviceLists[0].Device.Usedmem, int64(6000))
+}
+
+func Test_gpuReservation_podSelectorRequiresReservedDevice(t *testing.T) {
+	r := reserving("r", "", 6000)
+	r.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+	match := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: "p", Labels: map[string]string{"app": "x"}, CreationTimestamp: r.CreationTimestamp}}
+
+	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: "other-node", Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU}}}}}}))
+	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX, Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "other-gpu"}}}}}}))
+	assert.Assert(t, !r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX}}))
+	assert.Assert(t, r.consumed([]*device.PodInfo{{Pod: match, NodeID: moveNodeX, Devices: device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU}}}}}}))
+}
+
+// A podSelector that is empty or cannot be parsed selects no pod, so the reservation would
+// hold the GPU back from every pod, its own included, until the time limit.
+func Test_syncReservations_ReleasesAnInvalidPodSelector(t *testing.T) {
+	for name, selector := range map[string]*metav1.LabelSelector{
+		"operator in lower case": {MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app", Operator: "in", Values: []string{"x"}}}},
+		"In without values":      {MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app", Operator: metav1.LabelSelectorOpIn}}},
+		"label value with space": {MatchLabels: map[string]string{"app": "x y"}},
+		"empty":                  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := reserving("r", "", 6000)
+			r.Spec.PodSelector = selector
+			owner := asking("owner", 0, 6000)
+			owner.Labels = map[string]string{"app": "x"}
+			owner.CreationTimestamp = r.CreationTimestamp
+			s := nominationScheduler(t, owner)
+			sync := withReservations(t, s, r)
+
+			assert.Assert(t, filterOn(t, s, owner, moveNodeX), "the reservation holds nothing back")
+			phase, message := sync("r")
+			assert.Equal(t, phase, reservationReleased)
+			assert.Assert(t, strings.Contains(message, "podSelector"), message)
+		})
+	}
+}
+
+func Test_syncReservations_PodSelectorKeepsReservationWhenOtherMatchingPodsPlaceElsewhere(t *testing.T) {
+	r := reserving("r", "", 6000)
+	r.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+
+	first := asking("first", 0, 6000)
+	first.Labels = map[string]string{"app": "x"}
+	first.CreationTimestamp = r.CreationTimestamp
+
+	noGPU := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-gpu", Namespace: "default", UID: "no-gpu", Labels: map[string]string{"app": "x"}, CreationTimestamp: r.CreationTimestamp},
+		Spec:       corev1.PodSpec{NodeName: moveNodeX},
+	}
+	other := asking("other", 0, 6000)
+	intended := asking("intended", 0, 6000)
+	intended.Labels = map[string]string{"app": "x"}
+	intended.CreationTimestamp = r.CreationTimestamp
+
+	s := nominationScheduler(t, first, noGPU, other, intended)
+	s.addNode("node-y", testNodeInfo("node-y", 1))
+	sync := withReservations(t, s, r)
+
+	assert.Assert(t, filterOn(t, s, first, "node-y"))
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "reservation must still block unrelated pods")
+	assert.Assert(t, filterOn(t, s, intended, moveNodeX), "intended matching pod should still fit on reserved node")
+}
+
+func Test_syncReservations_PodSelectorReleasesWhenMatchingPodBindsReservedDevice(t *testing.T) {
+	r := reserving("r", "", 6000)
+	r.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+
+	bound := asking("bound", 0, 6000)
+	bound.Labels = map[string]string{"app": "x"}
+	bound.CreationTimestamp = r.CreationTimestamp
+	bound.Spec.NodeName = moveNodeX
+	bound.Annotations = device.EncodePodDevices(device.SupportDevices, device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: reservedGPU, Type: nvidia.NvidiaGPUDevice, Usedmem: 6000}}},
+	})
+
+	s := nominationScheduler(t, bound)
+	phase, _ := withReservations(t, s, r)("r")
+	assert.Equal(t, phase, reservationReleased)
+}
+
+func Test_InspectReservedMemory(t *testing.T) {
+	r := reserving("r", "owner", 6000)
+	owner := asking("owner", 0, 6000)
+	owner.CreationTimestamp = r.CreationTimestamp
+
+	s := nominationScheduler(t, owner)
+	sync := withReservations(t, s, r)
+
+	phase, _ := sync("r")
+	assert.Equal(t, phase, reservationHeld)
+
+	// A scrape must not wait for Filter.
+	s.allocLock.Lock()
+	got := make(chan map[string]map[string]int64, 1)
+	go func() { got <- s.InspectReservedMemory() }()
+	select {
+	case reserved := <-got:
+		assert.DeepEqual(t, reserved, map[string]map[string]int64{moveNodeX: {reservedGPU: 6000}})
+	case <-time.After(10 * time.Second):
+		t.Error("InspectReservedMemory waits for allocLock")
+	}
+	s.allocLock.Unlock()
+
+	// Once the owner pod binds, the reservation is released and no longer counted.
+	owner.Spec.NodeName = moveNodeX
+	phase, _ = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, len(s.InspectReservedMemory()), 0)
+}
+
+func Test_syncReservations_EmitsHeldAndReleasedEvents(t *testing.T) {
+	r := reserving("r", "owner", 6000)
+	owner := asking("owner", 0, 6000)
+	owner.CreationTimestamp = r.CreationTimestamp
+
+	s := nominationScheduler(t, owner)
+	rec := record.NewFakeRecorder(10)
+	s.eventRecorder = rec
+	sync := withReservations(t, s, r)
+
+	phase, _ := sync("r")
+	assert.Equal(t, phase, reservationHeld)
+	select {
+	case ev := <-rec.Events:
+		assert.Assert(t, strings.Contains(ev, EventReasonReservationHeld), ev)
+	default:
+		t.Fatal("expected ReservationHeld event")
+	}
+
+	owner.Spec.NodeName = moveNodeX
+	phase, _ = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	select {
+	case ev := <-rec.Events:
+		assert.Assert(t, strings.Contains(ev, EventReasonReservationReleased), ev)
+	default:
+		t.Fatal("expected ReservationReleased event")
+	}
+}
+
+// What a pod in takesOver still uses counts as allocated, so not as reserved.
+func Test_InspectReservedMemory_LeavesOutTakesOver(t *testing.T) {
+	s := nominationScheduler(t)
+	track(t, s, holding(trackedOn(moveNodeX, "leaving", 0), 4000))
+	phase, message := withReservations(t, s, reserving("r", "owner", 6000, "leaving"))("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Equal(t, s.InspectReservedMemory()[moveNodeX][reservedGPU], int64(2000))
 }

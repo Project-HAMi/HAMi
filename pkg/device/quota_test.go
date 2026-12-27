@@ -222,6 +222,53 @@ func TestFitQuotaExplicitZeroBlocks(t *testing.T) {
 	}
 }
 
+// Usage can be above a limit, for example after the limit is lowered. A pod
+// that asks for no cores must not be refused by the core quota then.
+func TestFitQuotaZeroCoreRequest(t *testing.T) {
+	const (
+		dev = "NVIDIA"
+		ns  = "zero-cores"
+	)
+	for _, tt := range []struct {
+		name      string
+		mem       Quota
+		cores     Quota
+		simulated int64
+		memreq    int64
+		coresreq  int64
+		want      bool
+	}{
+		{name: "no cores, usage over the limit", cores: Quota{Used: 80, Limit: 50}, memreq: 100, want: true},
+		{name: "one core, usage over the limit", cores: Quota{Used: 80, Limit: 50}, memreq: 100, coresreq: 1},
+		{name: "one core, quota used up", cores: Quota{Used: 50, Limit: 50}, memreq: 100, coresreq: 1},
+		{name: "one core, limit of 0", memreq: 100, coresreq: 1},
+		{name: "no cores, simulated usage goes over the limit", cores: Quota{Used: 30, Limit: 50}, simulated: 30, memreq: 100, want: true},
+		{name: "one core, simulated usage goes over the limit", cores: Quota{Used: 30, Limit: 50}, simulated: 30, memreq: 100, coresreq: 1},
+		{name: "no cores, memory over the limit", mem: Quota{Used: 950}, cores: Quota{Used: 80, Limit: 50}, memreq: 100},
+		{name: "no memory amount, memory usage over the limit", mem: Quota{Used: 1100}, cores: Quota{Limit: 50}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			initTest()
+			qm := NewQuotaManager()
+			t.Cleanup(qm.Reset)
+			tt.mem.Limit, tt.mem.LimitSet, tt.cores.LimitSet = 1000, true, true
+			qm.Quotas[ns] = &DeviceQuota{
+				"nvidia.com/gpumem":  &tt.mem,
+				"nvidia.com/gpucore": &tt.cores,
+			}
+			pod := nsPod(ns)
+			if tt.simulated > 0 {
+				hypo := qm.OpenHypothetical(pod)
+				defer hypo.Close()
+				hypo.Add(pod, PodDevices{dev: {{{Usedcores: tt.simulated}}}})
+			}
+			if got := qm.FitQuotaForPod(pod, tt.memreq, tt.coresreq, dev); got != tt.want {
+				t.Errorf("FitQuotaForPod() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFitQuotaUsesScaledLimit(t *testing.T) {
 	initScaledTest()
 	qm := NewQuotaManager()
@@ -1027,5 +1074,58 @@ func TestBinaryMemoryQuotaOptIn(t *testing.T) {
 	}}}, false)
 	if limits["example.com/memory"] != 1024 || limits["cambricon.com/mlu.smlu.vmemory"] != 256<<30 {
 		t.Fatalf("unexpected memory limits: %v", limits)
+	}
+}
+
+func TestPodQuotaUsageWithContainerSlot(t *testing.T) {
+	initTest()
+	const dev = "NVIDIA"
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "slot-ns"},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "sidecar", RestartPolicy: &always},
+				{Name: "init-1"},
+			},
+			Containers: []corev1.Container{{Name: "app-0"}},
+		},
+	}
+	// Slot 1 (init-1) is cleared while being refitted onto GPU-b (shared with app-0).
+	allocated := PodDevices{dev: {
+		{{UUID: "GPU-a", Usedmem: 4000, Usedcores: 10}},
+		nil,
+		{{UUID: "GPU-b", Usedmem: 4000, Usedcores: 10}},
+	}}
+	candidate := ContainerDevice{UUID: "GPU-b", Usedmem: 4000, Usedcores: 10}
+
+	release := WithQuotaContainerSlot(pod, 1)
+	defer release()
+
+	// At slot 1 (init-1 on GPU-b), init-1 and app-0 collapse to max(4000, 4000) = 4000
+	// on GPU-b plus sidecar (4000) on GPU-a = 8000.
+	mem, core := PodQuotaUsage(pod, &allocated, dev, nil, candidate)
+	if mem != 8000 || core != 20 {
+		t.Fatalf("PodQuotaUsage with container slot 1 = (%d, %d), want (8000, 20)", mem, core)
+	}
+	if allocated[dev][1] != nil {
+		t.Fatal("PodQuotaUsage mutated allocated slice")
+	}
+
+	// Unrelated pod pointers are unaffected and append candidate as an app slot (4000+4000 on GPU-b -> 12000).
+	otherPod := pod.DeepCopy()
+	otherMem, otherCore := PodQuotaUsage(otherPod, &allocated, dev, nil, candidate)
+	if otherMem != 12000 || otherCore != 30 {
+		t.Fatalf("otherPod unexpectedly saw pod's slot: got (%d, %d), want (12000, 30)", otherMem, otherCore)
+	}
+
+	release()
+	if GetLocalCache().slotN.Load() != 0 {
+		t.Fatalf("slotN = %d after release, want 0", GetLocalCache().slotN.Load())
+	}
+	// Releasing twice is idempotent and must not underflow slotN.
+	release()
+	if GetLocalCache().slotN.Load() != 0 {
+		t.Fatalf("slotN = %d after duplicate release, want 0", GetLocalCache().slotN.Load())
 	}
 }

@@ -42,9 +42,14 @@ func TestFitTopologyQuotaFeasibleCombination(t *testing.T) {
 	t.Cleanup(func() { device.DevicesMap = original })
 	qm := device.NewQuotaManager()
 
+	// 25% of the small GPUs are 10 CUs, of the large ones 25.
+	fewerCores := func(gpus []*device.DeviceUsage, _ *corev1.Pod, _ *device.PodDevices) {
+		gpus[0].Totalcore, gpus[1].Totalcore = 40, 40
+	}
 	tests := []struct {
 		name      string
 		limit     int64
+		cores     int64
 		used      int64
 		nums      int64
 		size      int
@@ -56,6 +61,17 @@ func TestFitTopologyQuotaFeasibleCombination(t *testing.T) {
 		{name: "preferred linked pair still wins", limit: 16000, want: []string{"large-b", "large-a"}},
 		{name: "no feasible pair", limit: 7000},
 		{name: "zero quota rejects every candidate", limit: 0},
+		{name: "core quota rules out the linked pair", limit: 16000, cores: 30, configure: fewerCores, want: []string{"small-b", "small-a"}},
+		{name: "no pair fits the core quota", limit: 16000, cores: 19, configure: fewerCores},
+		{
+			name: "fallback picks the GPUs with fewer CUs", limit: 8000, cores: 30, size: 17, want: []string{"small-b", "small-a"},
+			configure: func(gpus []*device.DeviceUsage, _ *corev1.Pod, _ *device.PodDevices) {
+				for i := 2; i < len(gpus); i++ {
+					*gpus[i] = device.DeviceUsage{ID: fmt.Sprintf("extra-%d", i), Count: 2, Totalmem: 8000, Totalcore: 100, Type: AMDDevice, Health: true}
+				}
+				gpus[0].Totalcore, gpus[1].Totalcore = 40, 40
+			},
+		},
 		{name: "namespace usage reduces remaining quota", limit: 14000, used: 6000, want: []string{"small-b", "small-a"}},
 		{
 			name: "best feasible topology outranks the first feasible pair", limit: 12000,
@@ -162,6 +178,9 @@ func TestFitTopologyQuotaFeasibleCombination(t *testing.T) {
 					"limits.amd.com/gpumem": *resource.NewQuantity(tt.limit, resource.DecimalSI),
 				}},
 			}
+			if tt.cores > 0 {
+				quota.Spec.Hard["limits.amd.com/gpucores"] = *resource.NewQuantity(tt.cores, resource.DecimalSI)
+			}
 			qm.AddQuota(quota)
 			t.Cleanup(func() { qm.DelQuota(quota) })
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace, Annotations: map[string]string{
@@ -210,8 +229,7 @@ func TestFitTopologyQuotaFeasibleCombination(t *testing.T) {
 			}
 			assert.DeepEqual(t, ids, tt.want)
 			last := len(got[AMDDevice]) - 1
-			c := got[AMDDevice][last]
-			assert.Assert(t, fitQuota(pod, &allocated, got[AMDDevice][:last], device.ContainerDevice{UUID: c.UUID, Type: AMDDevice, Usedmem: c.Usedmem}))
+			assert.Assert(t, fitQuota(pod, &allocated, got[AMDDevice][:last], got[AMDDevice][last]))
 		})
 	}
 }
@@ -364,14 +382,14 @@ func BenchmarkBestLinkedCombinationQuota(b *testing.B) {
 		b.Run(tt.name, func(b *testing.B) {
 			var gpus []*device.DeviceUsage
 			var candidates device.ContainerDevices
-			cost := make(map[string]int64)
+			cost := make(map[string]quotaUsage)
 			for i := range tt.size {
 				id := fmt.Sprintf("gpu-%d", i)
 				gpus = append(gpus, &device.DeviceUsage{ID: id, Numa: i % 2})
 				candidates = append(candidates, device.ContainerDevice{UUID: id})
-				cost[id] = int64(tt.size-i) * 1000
+				cost[id] = quotaUsage{mem: int64(tt.size-i) * 1000}
 			}
-			quota := &combinationQuota{cost: cost, fits: func(mem int64) bool { return mem <= tt.limit }}
+			quota := &combinationQuota{cost: cost, fits: func(u quotaUsage) bool { return u.mem <= tt.limit }}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {

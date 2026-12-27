@@ -69,6 +69,15 @@ func (dev *KunlunVDevices) trimMemory(m int64) int64 {
 	return KunlunMaxMemory
 }
 
+// checkVXPUMemory refuses more memory than a whole XPU has, which trimMemory
+// would silently round down.
+func checkVXPUMemory(resourceName string, memnums int64) error {
+	if memnums > KunlunMaxMemory {
+		return fmt.Errorf("%s request %d is larger than a whole XPU (%d); the value is in MB, not bytes", resourceName, memnums, KunlunMaxMemory)
+	}
+	return nil
+}
+
 func (dev *KunlunVDevices) CommonWord() string {
 	return XPUDevice
 }
@@ -86,7 +95,14 @@ func (dev *KunlunVDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	}
 	memory, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
 	if ok {
-		trimMem := dev.trimMemory(memory.Value())
+		memnums, isInt := memory.AsInt64()
+		if !isInt || memnums < 0 {
+			return true, fmt.Errorf("container %q: %s request %s is not a non-negative integer", ctr.Name, KunlunResourceVMemory, memory.String())
+		}
+		if err := checkVXPUMemory(KunlunResourceVMemory, memnums); err != nil {
+			return true, fmt.Errorf("container %q: %w", ctr.Name, err)
+		}
+		trimMem := dev.trimMemory(memnums)
 		ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)] = resource.MustParse(fmt.Sprint(trimMem))
 		if ctr.Resources.Requests == nil {
 			ctr.Resources.Requests = corev1.ResourceList{}
@@ -188,11 +204,17 @@ func (dev *KunlunVDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 				mem, ok = ctr.Resources.Requests[xpuResourceMem]
 			}
 			if ok {
-				memnums, ok := mem.AsInt64()
-				if ok {
-					m := dev.trimMemory(memnums)
-					memnum = int(m)
+				memnums, isInt := mem.AsInt64()
+				if !isInt || memnums < 0 {
+					klog.ErrorS(nil, "kunlun vdevice memory request is not a non-negative integer", "container", ctr.Name, "request", mem.String())
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: fmt.Sprintf("memory request %s is not a non-negative integer", mem.String())}
 				}
+				if err := checkVXPUMemory(KunlunResourceVMemory, memnums); err != nil {
+					klog.ErrorS(err, "kunlun vdevice memory request is too large", "container", ctr.Name)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: err.Error()}
+				}
+				m := dev.trimMemory(memnums)
+				memnum = int(m)
 			}
 			cores := memnum * 100 / KunlunMaxMemory
 			mempnum := 0

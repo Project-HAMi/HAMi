@@ -226,6 +226,9 @@ type pool struct {
 	// pod's server, so Bind starts the server from those and not from
 	// whatever the pod carries by then.
 	placements map[string]placement
+	// leaving holds the keys of the pods a preemption trial counts as gone, by
+	// the trial's own copy of the pod it places. See AssumeGone.
+	leaving map[*corev1.Pod][]string
 }
 
 // heldEndpoint is an endpoint booked for a pod's server.
@@ -293,6 +296,7 @@ func newPool(defaultPort int) *pool {
 		heldEndpoints: map[string]heldEndpoint{},
 		binding:       map[string]bool{},
 		placements:    map[string]placement{},
+		leaving:       map[*corev1.Pod][]string{},
 	}
 }
 
@@ -955,7 +959,7 @@ func (p *pool) revision() uint64 {
 // deviceHealth snapshots the current cards and their health, so callers with
 // older usage can check both server identity and allocation eligibility.
 func (p *pool) deviceHealth() map[string]bool {
-	cards, _ := p.allocationSnapshot("")
+	cards, _ := p.allocationSnapshot()
 	health := make(map[string]bool, len(cards))
 	for id, c := range cards {
 		health[id] = c.Health
@@ -1109,7 +1113,7 @@ func (p *pool) usage(id, exclude string) cardUsage {
 	return p.usageLocked(id, exclude)
 }
 
-func (p *pool) usageLocked(id, exclude string) cardUsage {
+func (p *pool) usageLocked(id string, exclude ...string) cardUsage {
 	holders := map[string]share{}
 	for pod, b := range p.held[id] {
 		holders[pod] = b.share
@@ -1119,7 +1123,7 @@ func (p *pool) usageLocked(id, exclude string) cardUsage {
 	maps.Copy(holders, p.inUse[id])
 	var u cardUsage
 	for pod, s := range holders {
-		if pod == exclude && exclude != "" {
+		if pod != "" && slices.Contains(exclude, pod) {
 			continue
 		}
 		u.users += s.users
@@ -1178,18 +1182,26 @@ func (p *pool) cardMemLocked(id string) int64 {
 	return 1 << 40
 }
 
+// notCounted returns the keys of the pods whose cards are free for pod: its own
+// and, in a preemption trial, those of the victims.
+func (p *pool) notCounted(pod *corev1.Pod) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string{podKey(pod)}, p.leaving[pod]...)
+}
+
 // allocationSnapshot reads the current cards and what pods other than exclude
 // hold of each under one lock. A refresh can clear a busy report while marking
 // its cards unhealthy; mixing reads from either side of it would offer a card
 // whose ownership is still unknown.
-func (p *pool) allocationSnapshot(exclude string) (map[string]device.DeviceInfo, map[string]cardUsage) {
+func (p *pool) allocationSnapshot(exclude ...string) (map[string]device.DeviceInfo, map[string]cardUsage) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	cards := make(map[string]device.DeviceInfo, len(p.devices))
 	usage := make(map[string]cardUsage, len(p.devices))
 	for _, d := range p.devices {
 		cards[d.ID] = *d
-		usage[d.ID] = p.usageLocked(d.ID, exclude)
+		usage[d.ID] = p.usageLocked(d.ID, exclude...)
 	}
 	return cards, usage
 }

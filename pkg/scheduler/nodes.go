@@ -57,6 +57,19 @@ func (n *NodeUsage) DeepCopy() *NodeUsage {
 	}
 }
 
+// copyForScoring copies only the device usage, which scoring writes. Node and
+// NodeInfo are shared with n: fitInDevices and device Fit only read them.
+func (n *NodeUsage) copyForScoring() *NodeUsage {
+	if n == nil {
+		return nil
+	}
+	return &NodeUsage{
+		Node:     n.Node,
+		NodeInfo: n.NodeInfo,
+		Devices:  n.Devices.DeepCopy(),
+	}
+}
+
 type nodeManager struct {
 	nodes map[string]*device.NodeInfo
 	mutex sync.RWMutex

@@ -33,6 +33,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/metrics"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -542,6 +543,29 @@ func victimCandidates(nodePods []*device.PodInfo, nodeName string, preemptor *co
 // the devices it would get. It writes nothing. Callers hold allocLock.
 func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRequests, nodeName string, nodePods []*device.PodInfo, gone map[k8stypes.UID]struct{}) (device.PodDevices, bool) {
 	nodeNames := []string{nodeName}
+	// Fit checks namespace quota as well as device capacity. Give each
+	// reprieve trial its own view, visible only to this copy of the pod.
+	if len(gone) > 0 {
+		pod = pod.DeepCopy()
+		quota := s.quotaManager.OpenHypothetical(pod)
+		defer quota.Close()
+		if _, retry := gone[pod.UID]; retry {
+			quota.Exclude(pod)
+		}
+		for _, pi := range nodePods {
+			if pi.Namespace != pod.Namespace || pi.Spec.NodeName != nodeName {
+				continue
+			}
+			if _, victim := gone[pi.UID]; victim {
+				quota.Exclude(pi.Pod)
+			}
+		}
+		// Remote cards are shared by all nodes, so Fit does not read who holds
+		// them from the node usage alone.
+		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+			defer remote.AssumeGone(pod, gone)()
+		}
+	}
 	// A reservation holds the share it takes over from a victim.
 	nodePods = append(slices.Clone(nodePods), s.reservedFrom(pod, gone)...)
 	usage, _, failedNodes, err := s.nodesUsageFrom(&nodeNames, pod, nodePods, gone)
@@ -549,7 +573,14 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 		klog.ErrorS(err, "Failed to build node usage for preemption", "pod", klog.KObj(pod), "node", nodeName)
 		return nil, false
 	}
-	scores, err := s.calcScoreWithOptions(usage, resourceReqs, pod, failedNodes, false, true)
+	// The gang checks must ignore the victims the same way device usage does.
+	view := s.topologySnapshot()
+	if view != nil {
+		trial := *view
+		trial.ignore = s.gangPreemptIgnoreUIDs(pod, gone, nodeName)
+		view = &trial
+	}
+	scores, err := s.calcScoreFilteredView(usage, resourceReqs, pod, failedNodes, false, true, false, view)
 	if err != nil {
 		klog.ErrorS(err, "Failed to score node for preemption", "pod", klog.KObj(pod), "node", nodeName)
 		return nil, false
@@ -558,4 +589,111 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 		return nil, false
 	}
 	return scores.NodeList[0].Devices, true
+}
+
+// gangPreemptIgnoreUIDs adds Pods on other nodes that a pending sibling can
+// preempt. The first gang member can fit only when those siblings can also
+// free their nodes, and kube-scheduler asks about one node at a time. A
+// blocker stays visible when no sibling is eligible to evict it. Occupants of
+// the candidate node stay visible unless this plan already selected them:
+// hiding a restored occupant would return a victim set that live Filter later
+// rejects.
+func (s *Scheduler) gangPreemptIgnoreUIDs(pod *corev1.Pod, gone map[k8stypes.UID]struct{}, candidateNode string) map[k8stypes.UID]struct{} {
+	out := make(map[k8stypes.UID]struct{}, len(gone))
+	for uid := range gone {
+		out[uid] = struct{}{}
+	}
+	if s == nil || pod == nil || topologyGangSize(pod) <= 1 || s.podManager == nil {
+		return out
+	}
+	siblings := s.topologyGangPendingSiblings(pod)
+	if len(siblings) == 0 {
+		return out
+	}
+	for _, info := range s.podManager.ListPodsInfo() {
+		if info == nil || info.Pod == nil || info.UID == pod.UID {
+			continue
+		}
+		if _, already := out[info.UID]; already {
+			continue
+		}
+		if candidateNode != "" && info.NodeID == candidateNode {
+			continue
+		}
+		if s.topologyGangSiblingCanPreempt(siblings, info) {
+			out[info.UID] = struct{}{}
+		}
+	}
+	return out
+}
+
+// topologyGangPendingSiblings returns unbound members of pod's hard gang,
+// excluding pod itself.
+func (s *Scheduler) topologyGangPendingSiblings(pod *corev1.Pod) []*corev1.Pod {
+	if s == nil || pod == nil {
+		return nil
+	}
+	group := topologyGroupKey(pod)
+	if group == "" {
+		return nil
+	}
+	seen := map[k8stypes.UID]struct{}{pod.UID: {}}
+	var siblings []*corev1.Pod
+	add := func(candidate *corev1.Pod) {
+		if candidate == nil || candidate.DeletionTimestamp != nil || util.IsPodInTerminatedState(candidate) {
+			return
+		}
+		if _, ok := seen[candidate.UID]; ok {
+			return
+		}
+		if !topologyGroupMember(pod, candidate, group) || candidate.Spec.NodeName != "" {
+			return
+		}
+		seen[candidate.UID] = struct{}{}
+		siblings = append(siblings, candidate)
+	}
+	if s.podLister != nil {
+		pods, err := s.podLister.List(labels.Everything())
+		if err != nil {
+			klog.ErrorS(err, "Failed to list pods for gang preemption siblings", "pod", klog.KObj(pod))
+		}
+		for _, candidate := range pods {
+			add(candidate)
+		}
+	}
+	if s.podManager != nil {
+		for _, info := range s.podManager.ListPodsInfo() {
+			if info == nil {
+				continue
+			}
+			add(info.Pod)
+		}
+	}
+	return siblings
+}
+
+// topologyGangSiblingCanPreempt reports whether a pending sibling may run on
+// the occupant's node and has higher priority than that occupant.
+func (s *Scheduler) topologyGangSiblingCanPreempt(siblings []*corev1.Pod, occupant *device.PodInfo) bool {
+	if occupant == nil || occupant.Pod == nil {
+		return false
+	}
+	var node *corev1.Node
+	if occupant.NodeID != "" && s != nil {
+		if info, err := s.GetNode(occupant.NodeID); err == nil && info != nil {
+			node = info.Node
+		}
+	}
+	for _, sibling := range siblings {
+		if sibling == nil || podPriority(occupant.Pod) >= podPriority(sibling) {
+			continue
+		}
+		if sibling.Spec.PreemptionPolicy != nil && *sibling.Spec.PreemptionPolicy == corev1.PreemptNever {
+			continue
+		}
+		if topologyGangMemberMatchesNode(sibling, node) {
+			return true
+		}
+	}
+	return false
 }

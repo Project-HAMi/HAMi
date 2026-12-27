@@ -51,13 +51,19 @@ type QuotaManager struct {
 	// count the pods it matches: namespace -> pod -> usage.
 	podUsages map[string]map[string]*podUsage
 	mutex     sync.RWMutex
-	// hypothetical maps a simulated Pod to the usage its gang has booked so
-	// far. hypoN keeps the lookup off the live scheduling path.
+	// hypothetical maps a simulated Pod to its quota adjustments.
+	// hypoN keeps the lookup off the live scheduling path.
 	hypothetical sync.Map
 	hypoN        atomic.Int32
+	// containerSlots maps a Pod being refitted to the container index its
+	// candidate devices occupy in allocated, so PodQuotaUsage evaluates
+	// CollapseInitContainerUsage at the container's real position rather than
+	// appending it as an app container.
+	containerSlots sync.Map
+	slotN          atomic.Int32
 }
 
-// HypotheticalUsage is the quota one gang simulation has booked. Only the Pods
+// HypotheticalUsage tracks quota changes in one simulation. Only the Pods
 // it was opened for see it, so a concurrent admission keeps reading live usage.
 type HypotheticalUsage struct {
 	quota  *QuotaManager
@@ -107,6 +113,38 @@ func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentati
 	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
 }
 
+// WithQuotaContainerSlot associates pod with containerIndex while Fit evaluates
+// candidate devices for that container inside an existing PodDevices layout.
+// Callers must pass a private *corev1.Pod pointer and invoke the returned
+// cleanup function when the fit finishes.
+func WithQuotaContainerSlot(pod *corev1.Pod, containerIndex int) func() {
+	if pod == nil || containerIndex < 0 {
+		return func() {}
+	}
+	q := GetLocalCache()
+	q.slotN.Add(1)
+	q.containerSlots.Store(pod, containerIndex)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			q.containerSlots.Delete(pod)
+			q.slotN.Add(-1)
+		})
+	}
+}
+
+func (q *QuotaManager) containerSlotFor(pod *corev1.Pod) (int, bool) {
+	if q.slotN.Load() == 0 || pod == nil {
+		return 0, false
+	}
+	value, ok := q.containerSlots.Load(pod)
+	if !ok {
+		return 0, false
+	}
+	idx, ok := value.(int)
+	return idx, ok
+}
+
 // PodQuotaUsage returns the memory and cores of devType that the pod would
 // use if the current container got the tentative devices plus the candidates.
 // It is the usage FitPodQuota checks, for backends that check only part of it.
@@ -120,7 +158,18 @@ func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tenta
 	}
 	cur := append(ContainerDevices{}, tentative...)
 	cur = append(cur, candidates...)
-	hypo[devType] = append(hypo[devType], cur)
+	if slot, ok := GetLocalCache().containerSlotFor(pod); ok {
+		single := hypo[devType]
+		if slot >= len(single) {
+			padded := make(PodSingleDevice, slot+1)
+			copy(padded, single)
+			single = padded
+		}
+		single[slot] = cur
+		hypo[devType] = single
+	} else {
+		hypo[devType] = append(hypo[devType], cur)
+	}
 
 	for _, ctrDevs := range CollapseInitContainerUsage(pod, hypo)[devType] {
 		for _, val := range ctrDevs {
@@ -151,6 +200,11 @@ func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreReso
 	if dq == nil {
 		return true
 	}
+	// Usage can already be over the core limit, for example after the limit is
+	// lowered. A pod that asks for no cores adds nothing to it. Read this before
+	// simulated usage is added below. Memory is always checked, because a request
+	// of 0 can stand for a whole card whose size is not known yet.
+	wantsCores := coresreq > 0
 	hypo := q.hypotheticalFor(pod)
 	memreq += hypo.used(pod.Namespace, memResourceName)
 	coresreq += hypo.used(pod.Namespace, coreResourceName)
@@ -163,7 +217,7 @@ func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreReso
 		}
 	}
 	coreQuota, ok := (*dq)[coreResourceName]
-	if ok && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
+	if ok && wantsCores && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
 		klog.V(4).InfoS("resourceCores quota not fitted", "limit", coreQuota.Limit, "used", coreQuota.Used, "alloc", coresreq)
 		return false
 	}
@@ -200,6 +254,30 @@ func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 	if len(usage) == 0 {
 		return
 	}
+	h.record(pod, scopesOf(pod), usage)
+}
+
+// Exclude removes a victim's recorded charge once from this simulation.
+// Use the scopes and amounts actually charged, not the victim's requests.
+func (h *HypotheticalUsage) Exclude(pod *corev1.Pod) {
+	key := podKey(pod)
+	if h.usages[pod.Namespace][key] != nil {
+		return
+	}
+	h.quota.mutex.RLock()
+	defer h.quota.mutex.RUnlock()
+	entry := h.quota.podUsages[pod.Namespace][key]
+	if entry == nil {
+		return
+	}
+	delta := make(map[string]int64, len(entry.usage))
+	for name, used := range entry.usage {
+		delta[name] = -used
+	}
+	h.record(pod, entry.scopes, delta)
+}
+
+func (h *HypotheticalUsage) record(pod *corev1.Pod, scopes podScopes, usage map[string]int64) {
 	if h.nsUsed[pod.Namespace] == nil {
 		h.nsUsed[pod.Namespace] = make(map[string]int64, len(usage))
 		h.usages[pod.Namespace] = make(map[string]*podUsage)
@@ -207,7 +285,7 @@ func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 	for name, val := range usage {
 		h.nsUsed[pod.Namespace][name] += val
 	}
-	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopesOf(pod), usage: usage}
+	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopes, usage: usage}
 }
 
 func (h *HypotheticalUsage) used(ns, res string) int64 {

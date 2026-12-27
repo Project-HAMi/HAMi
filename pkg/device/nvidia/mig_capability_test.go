@@ -88,6 +88,73 @@ func TestCustomFilterIgnoresQueuedAllocationsForOtherGPUs(t *testing.T) {
 	}
 }
 
+func TestFitMatchesPercentageToMigProfileShare(t *testing.T) {
+	placements := func(size uint32, starts ...uint32) []device.MigPlacement {
+		out := make([]device.MigPlacement, 0, len(starts))
+		for _, start := range starts {
+			out = append(out, device.MigPlacement{Start: start, Size: size})
+		}
+		return out
+	}
+	// Sizes as NVML reports them: each profile is a little below its share of the card.
+	rtx := []device.MigProfile{
+		{Name: "1g.24gb", MemoryMB: 24192, Core: 25, SliceCount: 1, Placements: placements(3, 0, 3, 6, 9)},
+		{Name: "2g.48gb", MemoryMB: 48512, Core: 50, SliceCount: 2, Placements: placements(6, 0, 6)},
+		{Name: "4g.96gb", MemoryMB: 97408, Core: 100, SliceCount: 4, Placements: placements(12, 0)},
+	}
+	a100 := []device.MigProfile{
+		{Name: "1g.5gb", MemoryMB: 4864, Core: 15, SliceCount: 1, Placements: placements(1, 0, 1, 2, 3, 4, 5, 6)},
+		{Name: "2g.10gb", MemoryMB: 9856, Core: 29, SliceCount: 2, Placements: placements(2, 0, 2, 4)},
+		{Name: "3g.20gb", MemoryMB: 19968, Core: 43, SliceCount: 3, Placements: placements(4, 0, 4)},
+		{Name: "7g.40gb", MemoryMB: 40192, Core: 100, SliceCount: 7, Placements: placements(8, 0)},
+	}
+	// Here the 3g profile reports slightly more than half of the card.
+	h200 := []device.MigProfile{
+		{Name: "1g.18gb", MemoryMB: 18432, Core: 15, SliceCount: 1, Placements: placements(1, 0, 1, 2, 3, 4, 5, 6)},
+		{Name: "2g.35gb", MemoryMB: 35840, Core: 29, SliceCount: 2, Placements: placements(2, 0, 2, 4)},
+		{Name: "3g.71gb", MemoryMB: 72704, Core: 43, SliceCount: 3, Placements: placements(4, 0, 4)},
+		{Name: "7g.141gb", MemoryMB: 144384, Core: 100, SliceCount: 7, Placements: placements(8, 0)},
+	}
+	for _, tt := range []struct {
+		name       string
+		totalmem   int64
+		profiles   []device.MigProfile
+		percentage int64
+		wantMem    int64 // 0 means the card must be refused
+	}{
+		{"whole RTX PRO 6000", 97887, rtx, 100, 97408},
+		{"just over half", 97887, rtx, 51, 97408},
+		{"half", 97887, rtx, 50, 48512},
+		{"just over a quarter", 97887, rtx, 26, 48512},
+		{"quarter", 97887, rtx, 25, 24192},
+		{"whole A100", 40960, a100, 100, 40192},
+		{"half of an A100", 40960, a100, 50, 19968},
+		{"quarter of an A100", 40960, a100, 25, 9856},
+		{"more than one of eight slices", 40960, a100, 13, 9856},
+		{"one of eight slices", 40960, a100, 12, 4864},
+		{"half of an H200", 144384, h200, 50, 72704},
+		{"more than half of an H200", 144384, h200, 55, 144384},
+		{"full card profile not allowed", 97887, rtx[:2], 100, 0},
+		{"only the smallest profile allowed", 40960, a100[:1], 14, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := InitNvidiaDevice(NvidiaConfig{})
+			usage := &device.DeviceUsage{
+				ID: "GPU-a", Type: NvidiaGPUDevice, Mode: MigMode, Health: true,
+				Count: 7, Totalmem: tt.totalmem, Totalcore: 100, MigProfiles: tt.profiles,
+			}
+			request := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, MemPercentagereq: tt.percentage}
+			fit, got, reason := dev.Fit([]*device.DeviceUsage{usage}, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+			if fit != (tt.wantMem > 0) {
+				t.Fatalf("fit=%v (%s), want %v", fit, reason, tt.wantMem > 0)
+			}
+			if fit && got[NvidiaGPUDevice][0].Usedmem != tt.wantMem {
+				t.Fatalf("got a %d MB slice, want %d MB", got[NvidiaGPUDevice][0].Usedmem, tt.wantMem)
+			}
+		})
+	}
+}
+
 func TestFitUsesEffectivePercentageMemoryForMigPlacement(t *testing.T) {
 	dev := InitNvidiaDevice(NvidiaConfig{})
 	usage := &device.DeviceUsage{
@@ -106,6 +173,52 @@ func TestFitUsesEffectivePercentageMemoryForMigPlacement(t *testing.T) {
 	fit, _, _ := dev.Fit([]*device.DeviceUsage{usage}, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
 	if fit {
 		t.Fatal("25 percent memory request should not fit when only a 1g placement remains")
+	}
+}
+
+func TestFitIgnoresCoreRequestWhenMigPlacementIsFree(t *testing.T) {
+	// Real cards report 1/7 of the SMs rounded up, so seven 1g slices add up to 105.
+	profiles := a100MigProfiles()
+	profiles[0].Core = 15
+	tests := []struct {
+		name       string
+		slicesUsed int
+		coresreq   int64
+		want       bool
+	}{
+		{name: "no core request", slicesUsed: 3, coresreq: 0, want: true},
+		{name: "more cores than the card has left", slicesUsed: 3, coresreq: 60, want: true},
+		{name: "all cores on a shared card", slicesUsed: 1, coresreq: 100, want: true},
+		{name: "last slice", slicesUsed: 6, coresreq: 15, want: true},
+		{name: "no slice left", slicesUsed: 7, coresreq: 15, want: false},
+		{name: "out of range", slicesUsed: 0, coresreq: 101, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := InitNvidiaDevice(NvidiaConfig{})
+			usage := &device.DeviceUsage{
+				ID: "GPU-a", Type: NvidiaGPUDevice, Mode: MigMode, Health: true,
+				Count: 10, Used: int64(tt.slicesUsed), Totalmem: 40960, Usedmem: int64(tt.slicesUsed) * 5120,
+				Totalcore: 100, Usedcores: int64(tt.slicesUsed) * 15,
+				MigProfiles: profiles,
+			}
+			for i := range tt.slicesUsed {
+				usage.MigAllocationsInUse = append(usage.MigAllocationsInUse, device.MigAllocation{
+					Profile: "1g.5gb", Placement: device.MigPlacement{Start: uint32(i), Size: 1},
+				})
+			}
+			request := device.ContainerDeviceRequest{Nums: 1, Type: NvidiaGPUDevice, Memreq: 4000, Coresreq: tt.coresreq}
+			fit, result, reason := dev.Fit([]*device.DeviceUsage{usage}, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+			if fit != tt.want {
+				t.Fatalf("fit=%v, want %v (%s)", fit, tt.want, reason)
+			}
+			if !fit {
+				return
+			}
+			if got := result[NvidiaGPUDevice][0]; got.Usedmem != 5120 || got.Usedcores != 15 {
+				t.Fatalf("charged (%d,%d), want the 1g.5gb profile (5120,15)", got.Usedmem, got.Usedcores)
+			}
+		})
 	}
 }
 
