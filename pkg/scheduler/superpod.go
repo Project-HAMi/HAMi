@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	resourcehelper "k8s.io/component-helpers/resource"
@@ -692,9 +694,9 @@ func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
 	})
 }
 
-// hostResourceFitLimits returns how many copies of pod the CPU, memory, storage
-// and pod slots of each node have room for, next to the assigned pods and to the
-// expected ones.
+// hostResourceFitLimits returns how many copies of pod the CPU, memory, storage,
+// hugepages, extended resources and pod slots of each node have room for, next
+// to the assigned pods and to the expected ones.
 func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage, expected ...*device.PodInfo) (map[string]int64, error) {
 	limits := make(map[string]int64, len(nodes))
 	if pod == nil {
@@ -709,6 +711,25 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	if quantity, ok := requests[corev1.ResourceMemory]; ok {
 		memoryRequest = quantity.Value()
 	}
+	// Hugepages and extended resources limit a node the same way. HAMi's own
+	// resources are left to the device fit. An extended resource that no node
+	// lists is not provided by a device plugin, so nothing is known about it.
+	deviceNames := deviceResourceNames()
+	allocatables := make(map[string]corev1.ResourceList, len(nodes))
+	advertised := make(map[corev1.ResourceName]bool)
+	for nodeID, usage := range nodes {
+		if usage != nil && usage.Node != nil {
+			allocatables[nodeID] = s.currentNode(nodeID, usage.Node).Status.Allocatable
+			for name := range allocatables[nodeID] {
+				advertised[name] = true
+			}
+		}
+	}
+	maps.DeleteFunc(requests, func(name corev1.ResourceName, quantity resource.Quantity) bool {
+		hugepages := strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix)
+		extended := strings.Contains(string(name), "/") && advertised[name] && !deviceNames[string(name)]
+		return quantity.Value() <= 0 || !hugepages && !extended
+	})
 
 	type podAssignment struct {
 		pod      *corev1.Pod
@@ -754,6 +775,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	usedPodsByNode := make(map[string]int64)
 	usedMemoryByNode := make(map[string]int64)
 	usedStorageByNode := make(map[string]int64)
+	usedOtherByNode := make(map[string]corev1.ResourceList)
 	for _, assignment := range podsByKey {
 		usedPodsByNode[assignment.nodeName]++
 		used := existingPodRequests(assignment.pod)
@@ -769,6 +791,9 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			usedMemoryByNode[assignment.nodeName] = saturatingAdd(
 				usedMemoryByNode[assignment.nodeName], quantity.Value())
 		}
+		if len(requests) > 0 {
+			usedOtherByNode[assignment.nodeName] = topologyGangAddRequests(usedOtherByNode[assignment.nodeName], used)
+		}
 	}
 
 	for nodeID, usage := range nodes {
@@ -777,7 +802,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			limits[nodeID] = 0
 			continue
 		}
-		allocatable := usage.Node.Status.Allocatable
+		allocatable := allocatables[nodeID]
 		if quantity, ok := allocatable[corev1.ResourcePods]; ok {
 			limit = max(quantity.Value()-usedPodsByNode[nodeID], 0)
 		}
@@ -795,9 +820,26 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 				limit = min(limit, max(quantity.Value()-usedMemoryByNode[nodeID], 0)/memoryRequest)
 			}
 		}
+		for name, request := range requests {
+			have, used := allocatable[name], usedOtherByNode[nodeID][name]
+			limit = min(limit, max(have.Value()-used.Value(), 0)/request.Value())
+		}
 		limits[nodeID] = limit
 	}
 	return limits, nil
+}
+
+// deviceResourceNames returns the count, memory and core resource names of the
+// HAMi backends.
+func deviceResourceNames() map[string]bool {
+	names := make(map[string]bool)
+	for _, dev := range device.GetDevices() {
+		if dev != nil {
+			res := dev.GetResourceNames()
+			names[res.ResourceCountName], names[res.ResourceMemoryName], names[res.ResourceCoreName] = true, true, true
+		}
+	}
+	return names
 }
 
 // singleSuperpodPodRequest counts the device shares one pod requests across

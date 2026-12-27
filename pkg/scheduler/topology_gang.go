@@ -1293,9 +1293,22 @@ func (s *Scheduler) topologyClaimLiveDemand(group string) topologyGangHoldDemand
 	if slotsLeft <= 0 {
 		return demand
 	}
-	slices.SortStableFunc(pending, func(a, b *corev1.Pod) int {
-		return devices(b) - devices(a)
-	})
+	// An unreadable member still holds its slot. A pending member stands in for
+	// it before a placed one, which may be a larger leader. With no readable
+	// member the claim's own count applies.
+	bySize := func(a, b *corev1.Pod) int { return cmp.Or(devices(b)-devices(a), cmp.Compare(a.Name, b.Name)) }
+	slices.SortStableFunc(pending, bySize)
+	standIn := typical
+	if len(pending) > 0 && devices(pending[0]) > 0 {
+		standIn = pending[0]
+	}
+	if !topologyGangRequestReadable(standIn) {
+		return topologyGangHoldDemand{}
+	}
+	for i, pod := range pending {
+		pending[i] = topologyGangStandIn(pod, standIn)
+	}
+	slices.SortStableFunc(pending, bySize)
 	demand.members = pending[:min(len(pending), slotsLeft)]
 	if missing := slotsLeft - len(demand.members); missing > 0 {
 		demand.members = append(slices.Repeat([]*corev1.Pod{typical}, missing), demand.members...)
