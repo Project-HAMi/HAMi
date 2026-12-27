@@ -374,7 +374,7 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 		}
 
 		appClass := pod.GetAnnotations()[MetaxSGPUAppClass]
-		if !checkAppClass(appClass, *dev) {
+		if !checkPodAppClass(appClass, *dev, podHoldsDevice(allocated, dev.ID)) {
 			reason[CardAppClassMismatch]++
 			klog.V(5).InfoS(CardAppClassMismatch, "pod", klog.KObj(pod), "device", dev.ID, "appClass request", appClass)
 			continue
@@ -792,6 +792,30 @@ func scoreExclusiveDevices(podDevices device.PodSingleDevice, previous []*device
 }
 
 func checkAppClass(requestClass string, dev device.DeviceUsage) bool {
+	return checkPodAppClass(requestClass, dev, false)
+}
+
+// podHoldsDevice reports whether an earlier container of the pod being placed
+// already holds the device.
+func podHoldsDevice(allocated *device.PodDevices, id string) bool {
+	if allocated == nil {
+		return false
+	}
+	for _, ctrdevs := range (*allocated)[MetaxSGPUDevice] {
+		for _, d := range ctrdevs {
+			if d.UUID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkPodAppClass is checkAppClass for a pod that may already hold the
+// device through an earlier container. The device's PodInfos list only the
+// pods placed before this one, so that container would count as a pod of no
+// app class and turn the rest of its own pod away from the device.
+func checkPodAppClass(requestClass string, dev device.DeviceUsage, podOnDevice bool) bool {
 	if dev.Used == 0 {
 		klog.Infof("device[%s] not use, it can fit to any job", dev.ID)
 		return true
@@ -810,6 +834,14 @@ func checkAppClass(requestClass string, dev device.DeviceUsage) bool {
 
 		klog.V(5).Infof("device[%s], Pod[%d]: name[%s] AppClass[%s]",
 			dev.ID, idx, podinfo.Name, appClass)
+	}
+	if podOnDevice {
+		switch requestClass {
+		case Online:
+			devOnline = true
+		case Offline:
+			devOffline = true
+		}
 	}
 
 	klog.Infof("device[%s]: devClass [online: %v, offline: %v], requestClass [%s]",

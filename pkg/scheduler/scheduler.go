@@ -410,6 +410,41 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		return
 	}
 	oldPod, _ := oldObj.(*corev1.Pod)
+	// A relist can report a delete and same-name recreation as one update.
+	if oldPod != nil && oldPod.UID != newPod.UID {
+		s.clearAllocateTimeout(oldPod)
+		s.clearFilterFailure(oldPod)
+		s.forgetReleasedReservation(oldPod.UID)
+
+		node, assigned := newPod.Annotations[util.AssignedNodeAnnotations]
+		terminal := util.IsPodInTerminatedState(newPod)
+		if terminal {
+			s.forgetReleasedReservation(newPod.UID)
+		}
+		// Ordinary replacements need neither allocation nor gang accounting.
+		if !assigned {
+			_, oldTracked := s.podManager.GetPod(oldPod)
+			_, newTracked := s.podManager.GetPod(newPod)
+			_, _, oldGang := topologyHardGangLease(oldPod)
+			_, _, newGang := topologyHardGangLease(newPod)
+			if !oldTracked && !newTracked && !oldGang && !newGang {
+				return
+			}
+		}
+
+		// Filter and refits must see the replacement as one accounting change.
+		s.allocLock.Lock()
+		defer s.allocLock.Unlock()
+		removed := s.removePodAllocationLocked(oldPod)
+		if terminal {
+			s.reconcileTopologyGangLease(s.removePodAllocationLocked(newPod))
+		} else if assigned {
+			s.updatePodLocked(oldPod, newPod, node)
+		}
+		// The replacement may itself hold a reservation in the same gang.
+		s.reconcileTopologyGangLease(removed)
+		return
+	}
 	if oldPod != nil {
 		s.observeAllocateResult(oldPod, newPod)
 	}
@@ -433,7 +468,10 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 	// from a stale snapshot.
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
+	s.updatePodLocked(oldPod, newPod, assignedNodeName)
+}
 
+func (s *Scheduler) updatePodLocked(oldPod, newPod *corev1.Pod, assignedNodeName string) {
 	if util.IsPodTerminating(newPod) {
 		// A deleting pod still holds its devices and may have changed scope.
 		if _, cached := s.podManager.GetPod(newPod); !cached {
@@ -465,7 +503,12 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 	}
 	s.podManager.UpdatePod(newPod)
 
-	s.syncAllocationLocked(oldObj, newPod)
+	// A recreated pod has no previous informer object of its own, but a
+	// local Filter may already have reserved devices for this UID.
+	if oldPod == nil || oldPod.UID != newPod.UID {
+		oldPod = pi.Pod
+	}
+	s.syncAllocationLocked(oldPod, newPod)
 }
 
 // filterWriteSettle is how long the replica that ran a Filter skips updates
@@ -476,6 +519,7 @@ const filterWriteSettle = time.Minute
 // time and the devices, and when.
 type filterWrite struct {
 	annotations map[string]string
+	scheduled   *corev1.PodCondition
 	at          time.Time
 }
 
@@ -491,7 +535,7 @@ func (w filterWrite) shownBy(pod *corev1.Pod) bool {
 
 // recordFilterWrite remembers what a Filter wrote until the informer shows
 // it. See syncNodeLocked. Callers hold allocLock.
-func (s *Scheduler) recordFilterWrite(uid k8stypes.UID, patch map[string]string) {
+func (s *Scheduler) recordFilterWrite(pod *corev1.Pod, patch map[string]string) {
 	written := map[string]string{
 		util.AssignedNodeAnnotations: patch[util.AssignedNodeAnnotations],
 		util.AssignedTimeAnnotations: patch[util.AssignedTimeAnnotations],
@@ -505,7 +549,11 @@ func (s *Scheduler) recordFilterWrite(uid k8stypes.UID, patch map[string]string)
 	if s.filterWrites == nil {
 		s.filterWrites = make(map[k8stypes.UID]filterWrite)
 	}
-	s.filterWrites[uid] = filterWrite{annotations: written, at: time.Now()}
+	s.filterWrites[pod.UID] = filterWrite{
+		annotations: written,
+		scheduled:   podScheduledCondition(pod).DeepCopy(),
+		at:          time.Now(),
+	}
 }
 
 // syncNodeLocked follows a pod that a Filter moved to another node after a
@@ -777,6 +825,12 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 	}
 	s.allocLock.Lock()
 	defer s.allocLock.Unlock()
+	s.reconcileTopologyGangLease(s.removePodAllocationLocked(pod))
+}
+
+// removePodAllocationLocked returns the pod to use for gang reconciliation
+// once all changes to the allocation snapshot are complete.
+func (s *Scheduler) removePodAllocationLocked(pod *corev1.Pod) *corev1.Pod {
 	if pi, ok := s.podManager.TakeAndDeletePod(pod); ok {
 		s.quotaManager.RmUsage(pod, pi.Devices)
 		delete(s.refitWrites, pod.UID)
@@ -785,12 +839,11 @@ func (s *Scheduler) removePodAllocation(pod *corev1.Pod) {
 		delete(s.topologyGangLeaseAdmitted, pod.UID)
 		// Removal watch objects can omit annotations; use the cached admission
 		// Pod so hard-gang lease cleanup still sees the group metadata.
-		cached := pi.Pod
-		if cached == nil {
-			cached = pod
+		if pi.Pod != nil {
+			return pi.Pod
 		}
-		s.reconcileTopologyGangLease(cached)
 	}
+	return pod
 }
 
 // rollbackTopologyGangAdmission drops the Domain Lease admission recorded for
@@ -2494,7 +2547,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			// A total that this allocation was not checked for proves nothing.
 			deleteAnnotations = append(deleteAnnotations, util.SuperpodAdmittedTotalAnnotation)
 		}
-		err = util.PatchPodAnnotationsAndDelete(pod, annotations, deleteAnnotations...)
+		patched, err := util.PatchPodAnnotationsAndGet(pod, annotations, deleteAnnotations...)
 		if err != nil {
 			s.GetAllocationMetrics().ObserveAllocationFailure("filter", deviceTypeForRequests(resourceReqs), metrics.FailureReasonAnnotationPatch)
 			tracing.SetFailure(span, string(metrics.FailureReasonAnnotationPatch), err.Error())
@@ -2509,7 +2562,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 			s.rollbackTopologyGangAdmission(pod)
 			return nil, err
 		}
-		s.recordFilterWrite(pod.UID, annotations)
+		s.recordFilterWrite(patched, annotations)
 		// The pod got devices, so drop its plan.
 		delete(s.preemptionPlans, pod.UID)
 		s.forgetReleasedReservation(pod.UID)
