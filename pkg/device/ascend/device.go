@@ -894,6 +894,11 @@ func hamiCoreIncomingExclusive(dev *device.DeviceUsage, pod *corev1.Pod, self, c
 	return hamiCoreOthersOnDevice(dev, pod) > 0
 }
 
+// PodAcceptsDevice reports whether the pod's UUID annotations allow the NPU.
+func (npu *Devices) PodAcceptsDevice(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	return device.CheckUUID(pod.GetAnnotations(), dev.ID, npu.useUUIDAnno, npu.noUseUUIDAnno, npu.CommonWord())
+}
+
 func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	k := request
 	originReq := k.Nums

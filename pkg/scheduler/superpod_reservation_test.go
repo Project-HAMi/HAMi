@@ -306,6 +306,7 @@ func TestSuperpodCapacityKeepsTheCPUOfAReservedReplica(t *testing.T) {
 func TestSuperpodCapacityIgnoresAReservationItsPodCannotUse(t *testing.T) {
 	s := newSuperpodTestScheduler()
 	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
+	s.registerSuperpodNode("n2-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
 	a := reservedReplicas("a", 2)
 	s.podLister = newTestPodLister(t, a...)
 	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
@@ -314,7 +315,7 @@ func TestSuperpodCapacityIgnoresAReservationItsPodCannotUse(t *testing.T) {
 	for _, tc := range []struct {
 		excluded string
 		want     int64
-	}{{"another-gpu", 8}, {"n-sp1-gpu0", 7}} {
+	}{{"another-gpu", 16}, {"n-sp1-gpu0", 15}} {
 		a[1].Annotations = map[string]string{nvidia.GPUNoUseUUID: tc.excluded}
 		capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, a[0])
 		assert.NilError(t, err)
@@ -449,6 +450,8 @@ func TestSuperpodCapacityChecksTheNodeOfAReservedReplica(t *testing.T) {
 			s.addNode("n-sp1", &device.NodeInfo{ID: "n-sp1", Node: node, Devices: map[string][]device.DeviceInfo{
 				nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("n-sp1-gpu0", 0, 10)},
 			}})
+			// a1 can run here, 2 pods of 3000 MiB fit.
+			s.registerSuperpodNode("n2-sp1", map[string]string{util.SuperPodIDLabel: "sp-1", "zone": "other"}, 1, 10)
 			s.podLister = newTestPodLister(t, a...)
 			s.podManager.AddPod(victim, "n-sp1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "n-sp1-gpu0", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000}}}})
 			r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 3000)
@@ -457,7 +460,7 @@ func TestSuperpodCapacityChecksTheNodeOfAReservedReplica(t *testing.T) {
 
 			capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, a[0])
 			assert.NilError(t, err)
-			assert.Equal(t, capacities["sp-1"], int64(1))
+			assert.Equal(t, capacities["sp-1"], int64(3))
 		})
 	}
 }

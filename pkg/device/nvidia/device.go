@@ -1115,6 +1115,13 @@ func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[s
 	return common.CordonedDevices(annotations)
 }
 
+// PodAcceptsDevice reports whether the pod's type, mode and UUID annotations
+// allow the GPU, as Fit checks them.
+func (nv *NvidiaGPUDevices) PodAcceptsDevice(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	found, _ := nv.checkType(pod.GetAnnotations(), *dev, device.ContainerDeviceRequest{Type: NvidiaGPUDevice})
+	return found && device.CheckUUID(pod.GetAnnotations(), dev.ID, GPUUseUUID, GPUNoUseUUID, nv.CommonWord())
+}
+
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	fit, result, reason := nv.fit(devices, request, pod, nodeInfo, allocated)
 	// The final MIG plan can give a slice a larger profile than the quota check in fit saw.
