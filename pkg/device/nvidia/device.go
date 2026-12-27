@@ -1202,6 +1202,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				continue
 			}
 			usedmem, usedcores = profile.MemoryMB, profile.Core
+			// The profile is chosen by memory and fixes the cores, so gpucores must not
+			// refuse the pod while a placement is free.
+			coresreq = 0
 		}
 		// topology mode collects more candidates than it allocates, so a candidate is
 		// checked alone here and the chosen combination is checked as a whole below
