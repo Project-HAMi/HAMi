@@ -170,6 +170,10 @@ type NvidiaDevicePlugin struct {
 	server *grpc.Server
 	health chan *rm.Device
 	stop   chan any
+
+	// Only the registration worker owns this set. Remote mode has no
+	// kubelet ListAndWatch stream to consume device health events.
+	remoteUnhealthy map[string]bool
 }
 
 func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels map[string]string) (string, error) {
@@ -490,6 +494,17 @@ func (plugin *NvidiaDevicePlugin) Devices() rm.Devices {
 	return plugin.rm.Devices()
 }
 
+func (plugin *NvidiaDevicePlugin) startHealthChecks() {
+	plugin.workers.Add(1)
+	go func() {
+		defer plugin.workers.Done()
+		err := plugin.rm.CheckHealth(plugin.stop, plugin.health, plugin.disableHealthChecks, plugin.ackDisableHealthChecks)
+		if err != nil {
+			klog.Infof("Failed to start health check: %v; continuing with health checks disabled", err)
+		}
+	}()
+}
+
 // Start starts the gRPC server, registers the device plugin with the Kubelet,and starts the device healthchecks.
 func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) {
 	plugin.lifecycleMu.Lock()
@@ -518,6 +533,8 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		// serving its cards over the network has anything to do with.
 		klog.InfoS("remote mode: publishing GPUs for lupine, not advertising them to kubelet",
 			"node", util.NodeName)
+		plugin.remoteUnhealthy = make(map[string]bool)
+		plugin.startHealthChecks()
 		plugin.workers.Add(1)
 		go func() {
 			defer plugin.workers.Done()
@@ -581,14 +598,7 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 	}
 	klog.Infof("Registered device plugin for '%s' with Kubelet", plugin.rm.Resource())
 
-	plugin.workers.Add(1)
-	go func() {
-		defer plugin.workers.Done()
-		err := plugin.rm.CheckHealth(plugin.stop, plugin.health, plugin.disableHealthChecks, plugin.ackDisableHealthChecks)
-		if err != nil {
-			klog.Infof("Failed to start health check: %v; continuing with health checks disabled", err)
-		}
-	}()
+	plugin.startHealthChecks()
 
 	plugin.workers.Add(1)
 	go func() {

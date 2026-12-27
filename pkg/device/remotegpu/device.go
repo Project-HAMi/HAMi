@@ -299,8 +299,9 @@ func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 }
 
 // WaitForFleet remembers a pod the scheduler could not place, so that the
-// pool requeues it once the lupine fleet changes. Fit is not enough for this:
-// with no lupine server registered, no node offers a card and Fit never runs.
+// pool requeues it once the fleet changes or a foreign client leaves. Fit is
+// not enough for this: with no lupine server registered, no node offers a card
+// and Fit never runs.
 // rev is the FleetRevision the placement attempt ran against; a pod refused on
 // an older fleet is requeued at once instead of waiting for the next change.
 func (dev *RemoteGPUDevices) WaitForFleet(pod *corev1.Pod, rev uint64) {
@@ -330,15 +331,14 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 	// Book the cards straight away. The pool rebuilds its reservation set from
 	// pod annotations at most once per poolTTL, so without this two pods
 	// scheduled inside the same window both see this card as free.
-	var booked device.ContainerDevices
+	dev.pool.bookShares(podKey(pod), podHostname(pod), allocationShares(pod, devList))
+
 	index := map[string]int{}
 	for _, ctrDevs := range devList {
 		for _, d := range ctrDevs {
-			booked = append(booked, d)
 			index[d.UUID] = d.Idx
 		}
 	}
-	dev.pool.book(podKey(pod), podHostname(pod), booked)
 
 	// The pod's server sees only the pod's cards, and numbers them in PCI bus
 	// order, which is the order of the device plugin's NVML indices.
@@ -411,10 +411,63 @@ func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
 }
 
+// ReleaseUnpinnedReservation is ReleaseReservation for a failure seen by the
+// informer. It can be late, so it must not take the booking a Bind works with.
+func (dev *RemoteGPUDevices) ReleaseUnpinnedReservation(pod *corev1.Pod) {
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	if key := podKey(pod); !dev.pool.binding[key] {
+		dev.pool.dropBookingLocked(key)
+	}
+}
+
 // UnpinReservation lets a booking pinned by ValidateReservedServer age out
 // again, from now if the pod bound.
 func (dev *RemoteGPUDevices) UnpinReservation(pod *corev1.Pod, bound bool) {
 	dev.pool.unpin(podKey(pod), bound)
+}
+
+// AssumeGone makes Fit count the cards of the pods in gone as free while it
+// places pod, until the returned function is called. Preempt leaves its victims
+// out of the node usage, but Fit reads who holds a card from the pool. pod is
+// matched by pointer, so callers pass a private copy.
+func (dev *RemoteGPUDevices) AssumeGone(pod *corev1.Pod, gone map[types.UID]struct{}) func() {
+	keys := make([]string, 0, len(gone))
+	for uid := range gone {
+		keys = append(keys, string(uid))
+	}
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	dev.pool.leaving[pod] = keys
+	return func() {
+		dev.pool.mu.Lock()
+		defer dev.pool.mu.Unlock()
+		delete(dev.pool.leaving, pod)
+	}
+}
+
+// HoldFrom makes Fit for pod count the cards planned for nominated as taken,
+// until the returned function is called. The node usage has them only on the
+// node each is nominated to, while every client node offers the same cards.
+func (dev *RemoteGPUDevices) HoldFrom(pod *corev1.Pod, nominated []*device.PodInfo) func() {
+	shares := map[string][]share{}
+	for _, holder := range nominated {
+		for id, s := range allocationShares(holder.Pod, holder.RawDevices[RemoteGPUCommonWord]) {
+			shares[id] = append(shares[id], s)
+		}
+	}
+	if len(shares) == 0 {
+		return func() {}
+	}
+	key := podKey(pod)
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	dev.pool.promised[key] = shares
+	return func() {
+		dev.pool.mu.Lock()
+		defer dev.pool.mu.Unlock()
+		delete(dev.pool.promised, key)
+	}
 }
 
 // podUID is the identity a booking is filed under.
@@ -505,7 +558,7 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		// the first refusal stands rather than becoming a refusal with nothing
 		// to say: the pod cannot be placed either way, and kube-scheduler
 		// still needs a reason for it.
-		cards, _ := dev.pool.allocationSnapshot("")
+		cards, _ := dev.pool.allocationSnapshot()
 		if intact := dev.pool.matchingServers(selector, dev.serversStillWhole(byServer, servers, cards)); len(intact) > 0 {
 			fit, tmpDevs, reason, _ = dev.tryFit(byServer, intact, request, requirements, pod, own, allocated)
 		}
@@ -527,7 +580,7 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 	}
 	server, _ := committedAllocation(&allocated, pod)
 	if server == "" {
-		if selector != nil && PodRequestsRemoteGPU(pod) {
+		if PodRequestsRemoteGPU(pod) {
 			return fmt.Errorf("no Lupine server is reserved for RemoteGPU pod")
 		}
 		return nil
@@ -831,7 +884,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	// Missing or changed cards and failed reservation reads must not be
 	// treated as free just because the caller's cached usage still reports
 	// them healthy. Cards and holders are read under one lock.
-	live, holders := dev.pool.allocationSnapshot(podKey(pod))
+	live, holders := dev.pool.snapshotFor(pod)
 	whole := map[string]bool{}
 	for _, server := range dev.serversStillWhole(byServer, servers, live) {
 		whole[server] = true

@@ -936,6 +936,62 @@ func TestPool_NudgesRefusedPodWhenFleetChanges(t *testing.T) {
 	}
 }
 
+// A refused pod is nudged once no foreign client blocks the card, also when a
+// scrape failed in between, and not before.
+func TestPool_NudgesRefusedPodWhenForeignClientLeaves(t *testing.T) {
+	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+	holder := holderPod("owner", "gpu-a/GPU-1", 1000, 0)
+	holder.Spec.Hostname = "host"
+	busy := map[string][]string{"10.0.0.5:14833": {"GPU-1"}}
+	free := map[string][]string{"10.0.0.5:14833": nil}
+	type state struct {
+		pods   []corev1.Pod
+		report map[string][]string // nil when the scrape fails
+	}
+	for _, tt := range []struct {
+		name  string
+		steps []state
+		want  bool
+	}{
+		{"client stays", []state{{nil, busy}, {nil, busy}}, false},
+		{"client stays, failed scrape", []state{{nil, busy}, {nil, nil}}, false},
+		{"client leaves", []state{{nil, busy}, {nil, free}}, true},
+		{"client leaves after a failed scrape", []state{{nil, busy}, {nil, nil}, {nil, free}}, true},
+		{"its pod ends during a failed scrape", []state{{[]corev1.Pod{holder}, busy}, {nil, nil}, {nil, free}}, true},
+		{"a pod turns out to own the client", []state{{nil, busy}, {[]corev1.Pod{holder}, busy}}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nudged := make(chan []waiter, 1)
+			prev := nudgePods
+			nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+			t.Cleanup(func() { nudgePods = prev })
+			p := newPool(DefaultLupinePort)
+			var rev uint64
+			for i, step := range tt.steps {
+				stubFleet(t, nodes, step.pods, nil)
+				stubServerUsage(t, step.report)
+				p.mu.Lock()
+				p.fetchedAt = time.Time{}
+				p.mu.Unlock()
+				p.snapshot(context.Background())
+				if i == 0 {
+					rev = p.revision()
+					p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "waiting", UID: "waiting"}}, rev)
+				}
+			}
+			assert.Equal(t, p.revision() != rev, tt.want)
+			if tt.want {
+				select {
+				case got := <-nudged:
+					assert.Equal(t, got[0].uid, types.UID("waiting"))
+				case <-time.After(time.Second):
+					t.Fatal("the refused pod was not nudged")
+				}
+			}
+		})
+	}
+}
+
 // A nudge that could not reach the pod must not forget it.
 func TestPool_KeepsPodsTheNudgeFailedFor(t *testing.T) {
 	p := newPool(DefaultLupinePort)
@@ -943,7 +999,7 @@ func TestPool_KeepsPodsTheNudgeFailedFor(t *testing.T) {
 	p.wait(nil, 0)
 	p.wait(&corev1.Pod{}, 0)
 	p.mu.Lock()
-	taken := p.takeWaiting()
+	taken := p.takeWaiting(true)
 	p.mu.Unlock()
 	assert.Equal(t, len(taken), 1)
 	assert.Equal(t, len(p.waiting), 0)
@@ -1404,5 +1460,83 @@ func TestPool_EndpointStaysBookedUntilItsOwnPodIsListed(t *testing.T) {
 			pods = nil
 			refresh()
 		})
+	}
+}
+
+// A failed nudge is sent again on the next refresh, and only that one.
+func TestPool_RetriesFailedNudgeWithoutFleetChange(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	nudged := make(chan []waiter, 2)
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+	t.Cleanup(func() { nudgePods = prev })
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	rev := p.revision()
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "refused", UID: "refused"}}, rev)
+	p.requeue([]waiter{{uid: "failed", name: "failed", at: time.Now()}})
+
+	p.mu.Lock()
+	p.fetchedAt = time.Time{}
+	p.mu.Unlock()
+	p.snapshot(context.Background())
+	assert.Equal(t, p.revision(), rev)
+	select {
+	case got := <-nudged:
+		assert.Equal(t, len(got), 1)
+		assert.Equal(t, got[0].uid, types.UID("failed"))
+	case <-time.After(time.Second):
+		t.Fatal("the failed nudge was not sent again")
+	}
+}
+
+// Cordoning a server stops new allocations only. Its running clients keep their
+// cards, it stays a known server, and uncordoning it requeues the pods that were
+// refused meanwhile.
+func TestPool_CordonedServerKeepsItsClientsAndReturns(t *testing.T) {
+	pods := []corev1.Pod{{
+		ObjectMeta: metav1.ObjectMeta{Name: "live", Annotations: map[string]string{AllocatedAnnos: device.EncodePodSingleDevice(device.PodSingleDevice{
+			{{UUID: "gpu-a/GPU-1", Type: RemoteGPUCommonWord, Usedmem: 40000, Usedcores: 100}},
+		})}},
+		Spec: corev1.PodSpec{NodeName: "cpu-1"},
+	}}
+	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000), gpu("GPU-2", 40000)})}
+	stubFleet(t, nodes, pods, nil)
+	nudged := make(chan []waiter, 1)
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter {
+		nudged <- pods
+		return nil
+	}
+	t.Cleanup(func() { nudgePods = prev })
+
+	p := newPool(DefaultLupinePort)
+	healthy := func() int {
+		p.fetchedAt = p.fetchedAt.Add(-poolTTL)
+		n := 0
+		for _, d := range p.snapshot(context.Background()) {
+			if d.Health {
+				n++
+			}
+		}
+		return n
+	}
+	assert.Equal(t, healthy(), 2)
+
+	nodes[0].Spec.Unschedulable = true
+	assert.Equal(t, healthy(), 0, "a cordoned server must not receive new allocations")
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"), "the running client keeps its card")
+	assert.Equal(t, len(p.inspectServers()), 1, "a cordoned server is still up and stays listed")
+
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "refused", UID: "uid-refused"}}, p.revision())
+	nodes[0].Spec.Unschedulable = false
+	assert.Equal(t, healthy(), 2)
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"), "uncordoning must not free the running client's card")
+	select {
+	case got := <-nudged:
+		assert.Equal(t, len(got), 1)
+		assert.Equal(t, got[0].name, "refused")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refused pod was not requeued")
 	}
 }

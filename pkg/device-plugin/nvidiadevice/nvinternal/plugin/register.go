@@ -177,7 +177,7 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		}
 		// when NVIDIA-Tesla P4, the device info is : ID:GPU-e290caca-2f0c-9582-acab-67a142b61ffa,Health:Healthy,Topology:nil,
 		// it is more reasonable to think of healthy as case-insensitive
-		health := strings.EqualFold(dev.Health, "healthy")
+		health := strings.EqualFold(dev.Health, "healthy") && !plugin.remoteUnhealthy[UUID]
 		ok, numa, err := GetNumaNode(ndev)
 		if !ok {
 			klog.ErrorS(err, "failed to get numa information from sysfs", "idx", idx)
@@ -490,7 +490,7 @@ func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackD
 			case <-ctx.Done():
 				return
 			}
-			if !waitForRegistration(ctx, successSleepInterval) {
+			if !plugin.waitForRegistration(ctx, successSleepInterval) {
 				return
 			}
 			continue
@@ -498,7 +498,7 @@ func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackD
 		changed, err := plugin.RegisterInAnnotation()
 		if err != nil {
 			klog.Errorf("Failed to register annotation: %v. Retrying in %v...", err, errorSleepInterval)
-			if !waitForRegistration(ctx, errorSleepInterval) {
+			if !plugin.waitForRegistration(ctx, errorSleepInterval) {
 				return
 			}
 		} else {
@@ -507,7 +507,7 @@ func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackD
 			} else {
 				klog.V(3).Infof("No device changes detected. Next check in %v...", successSleepInterval)
 			}
-			if !waitForRegistration(ctx, successSleepInterval) {
+			if !plugin.waitForRegistration(ctx, successSleepInterval) {
 				return
 			}
 		}
@@ -529,13 +529,24 @@ func (plugin *NvidiaDevicePlugin) topologyScore(available []string) (nvidia.List
 	return calculateGPUScore(available)
 }
 
-func waitForRegistration(ctx context.Context, interval time.Duration) bool {
+func (plugin *NvidiaDevicePlugin) waitForRegistration(ctx context.Context, interval time.Duration) bool {
+	health := plugin.health
+	if plugin.operatingMode != nvidia.RemoteMode {
+		health = nil // ListAndWatch owns this channel for local devices.
+	}
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case d := <-health:
+			if !plugin.remoteUnhealthy[d.ID] {
+				plugin.remoteUnhealthy[d.ID] = true
+				return true
+			}
+		}
 	}
 }

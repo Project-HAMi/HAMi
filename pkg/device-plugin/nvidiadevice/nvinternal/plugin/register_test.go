@@ -25,6 +25,7 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	nvmlmock "github.com/NVIDIA/go-nvml/pkg/nvml/mock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1198,6 +1199,67 @@ func TestRegisterInAnnotationReportNodeCapacityDefaultsAndPatchError(t *testing.
 	_, err = plugin.RegisterInAnnotation()
 	require.NoError(t, err)
 	requireReportedCapacity(t, fakeClient, nodeName)
+}
+
+func TestRemoteRegistrationPublishesHealthEvents(t *testing.T) {
+	t.Setenv("ENABLE_TOPOLOGY_SCORE", "false")
+	oldInit, oldShutdown, oldHandle := nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID
+	oldClient, oldName := client.KubeClient, util.NodeName
+	t.Cleanup(func() {
+		nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID = oldInit, oldShutdown, oldHandle
+		client.KubeClient, util.NodeName = oldClient, oldName
+	})
+	nvmlInit = func() nvml.Return { return nvml.SUCCESS }
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	nvml.DeviceGetHandleByUUID = fakeT4Handle
+	util.NodeName = "lupine-server"
+	cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: util.NodeName}})
+	client.KubeClient = cs
+
+	devices := rm.Devices{}
+	for _, id := range []string{"GPU-0", "GPU-1"} {
+		devices[id] = &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: id, Health: kubeletdevicepluginv1beta1.Healthy}}
+	}
+	// A critical XID can arrive while inventory queries still succeed.
+	faults := make(chan string, len(devices))
+	manager := &rm.ResourceManagerMock{
+		DevicesFunc: func() rm.Devices { return devices },
+		CheckHealthFunc: func(stop <-chan any, unhealthy chan<- *rm.Device) error {
+			for {
+				select {
+				case <-stop:
+					return nil
+				case id := <-faults:
+					select {
+					case unhealthy <- devices[id]:
+					case <-stop:
+						return nil
+					}
+				}
+			}
+		},
+	}
+	p := &NvidiaDevicePlugin{rm: manager, operatingMode: nvidia.RemoteMode}
+	require.NoError(t, p.Start(""))
+	t.Cleanup(func() { require.NoError(t, p.Stop()) })
+
+	check := func(first, second bool) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			node, err := cs.CoreV1().Nodes().Get(context.Background(), util.NodeName, metav1.GetOptions{})
+			require.NoError(c, err)
+			cards, err := device.UnMarshalNodeDevices(node.Annotations[nvidia.RegisterAnnos])
+			require.NoError(c, err)
+			require.Len(c, cards, 2)
+			require.Equal(c, first, cards[0].Health, "GPU-0 health")
+			require.Equal(c, second, cards[1].Health, "GPU-1 health")
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+	check(true, true)
+	faults <- "GPU-0"
+	check(false, true)
+	faults <- "GPU-1"
+	check(false, false)
 }
 
 // Remote Start deliberately leaves the MIG manager inactive. Registration and

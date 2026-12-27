@@ -33,6 +33,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/metrics"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -125,8 +126,12 @@ func (s *Scheduler) Preempt(args extenderv1.ExtenderPreemptionArgs) (_ *extender
 		podsByNode[pi.NodeID] = append(podsByNode[pi.NodeID], pi)
 	}
 	// Devices held back for other nominated pods count as taken here too.
-	for _, reservation := range s.nominatedReservations(pod) {
+	nominated := s.nominatedReservations(pod)
+	for _, reservation := range nominated {
 		podsByNode[reservation.NodeID] = append(podsByNode[reservation.NodeID], reservation)
+	}
+	if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+		defer remote.HoldFrom(pod, nominated)()
 	}
 	plan := &preemptionPlan{pod: pod, nodes: make(map[string]plannedDevices), at: time.Now()}
 	for nodeName, proposed := range candidates {
@@ -558,6 +563,11 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 			if _, victim := gone[pi.UID]; victim {
 				quota.Exclude(pi.Pod)
 			}
+		}
+		// Remote cards are shared by all nodes, so Fit does not read who holds
+		// them from the node usage alone.
+		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+			defer remote.AssumeGone(pod, gone)()
 		}
 	}
 	// A reservation holds the share it takes over from a victim.

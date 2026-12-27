@@ -89,6 +89,28 @@ func TestRemoteGPU_BindStartsThePodsServer(t *testing.T) {
 	assert.Equal(t, len(servers(failing)), 0, "the failed bind's server is removed")
 }
 
+// With RemoteGPU enabled, a pod that asks for local GPUs only is bound
+// without a Lupine server.
+func TestRemoteGPU_BindLeavesLocalGPUPodsAlone(t *testing.T) {
+	node := gpulessNode("gpu-1")
+	pod := remoteGPUPod("local", 0, 0)
+	setupRemoteGPUScheduler(t, node, pod)
+	t.Setenv("POD_NAMESPACE", "hami")
+	s := remoteGPUBindScheduler(t, []*corev1.Node{node}, pod)
+	devices := device.PodDevices{
+		nvidia.NvidiaGPUDevice:        {{{UUID: "GPU-local", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000}}},
+		remotegpu.RemoteGPUCommonWord: {{}},
+	}
+	s.podManager.AddPodWithRawDevices(pod, node.Name, devices, devices)
+
+	bound, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: node.Name})
+	assert.NilError(t, err)
+	assert.Equal(t, bound.Error, "")
+	servers, err := client.KubeClient.CoreV1().Pods("hami").List(t.Context(), metav1.ListOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, len(servers.Items), 0)
+}
+
 // A pod stored with allocation annotations of its own, say while the webhook
 // was down, still has Filter write its allocation, endpoint and card list over
 // them, so the server Bind starts uses only what the scheduler allocated.
@@ -353,6 +375,10 @@ func setupRemoteGPUScheduler(t *testing.T, objects ...runtime.Object) *remotegpu
 	prevInReq := device.InRequestDevices
 	prevSupport := device.SupportDevices
 	prevHandshake := util.HandshakeAnnos
+	prevCount, prevMemory := remotegpu.RemoteGPUResourceCount, remotegpu.RemoteGPUResourceMemory
+	prevLib, prevClientImage := remotegpu.RemoteGPULibImage, remotegpu.RemoteGPUClientImage
+	prevSession := remotegpu.RemoteGPUSessionImage
+	prevSecrets := remotegpu.RemoteGPUSessionImagePullSecrets
 	t.Cleanup(func() {
 		client.KubeClient = prevClient
 		device.DevicesMap = prevMap
@@ -360,6 +386,10 @@ func setupRemoteGPUScheduler(t *testing.T, objects ...runtime.Object) *remotegpu
 		device.InRequestDevices = prevInReq
 		device.SupportDevices = prevSupport
 		util.HandshakeAnnos = prevHandshake
+		remotegpu.RemoteGPUResourceCount, remotegpu.RemoteGPUResourceMemory = prevCount, prevMemory
+		remotegpu.RemoteGPULibImage, remotegpu.RemoteGPUClientImage = prevLib, prevClientImage
+		remotegpu.RemoteGPUSessionImage = prevSession
+		remotegpu.RemoteGPUSessionImagePullSecrets = prevSecrets
 	})
 
 	client.KubeClient = fake.NewClientset(objects...)
@@ -933,6 +963,48 @@ func TestRemoteGPU_RegisterPopulatesClientNodesOnly(t *testing.T) {
 	assert.Assert(t, err != nil, "the lupine server node must not enter the cache as a client host")
 }
 
+func TestRemoteGPU_PendingBookingUsesInitPeak(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first := remoteGPUPod("first", 1, 5000)
+	first.Spec.InitContainers = []corev1.Container{remoteGPUContainer("warmup", 1, 30000)}
+	large, exact := remoteGPUPod("large", 1, 10001), remoteGPUPod("exact", 1, 10000)
+	setupRemoteGPUScheduler(t, server, a, b, first, large, exact)
+	remotegpu.RemoteGPULibImage = "projecthami/hami:test"
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, large, exact)
+
+	// Before Bind, the other client must see 40000 - max(30000, 5000) MiB free.
+	assert.Assert(t, filterOn(t, s, first, a.Name))
+	assert.Assert(t, !filterOn(t, s, large, b.Name))
+	assert.Assert(t, filterOn(t, s, exact, b.Name))
+}
+
+// A Lupine server pod is created on the server's node directly, so
+// kube-scheduler never checks that node for the client pod and a cordon there
+// has to be applied by the fleet.
+func TestRemoteGPU_CordonedServerGetsNoNewPods(t *testing.T) {
+	cordoned := lupineServerNode("gpu-a", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-a", 40000)})
+	cordoned.Spec.Unschedulable = true
+	open := lupineServerNode("gpu-b", "127.0.0.1", []*device.DeviceInfo{fleetGPU("GPU-b", 40000)})
+	clientNode := gpulessNode("cpu-1")
+	first, second := remoteGPUPod("first", 1, 0), remoteGPUPod("second", 1, 0)
+	setupRemoteGPUScheduler(t, cordoned, open, clientNode, first, second)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{cordoned, open, clientNode}, first, second)
+
+	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: first, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.Assert(t, res.NodeNames != nil, "%v", res.FailedNodes)
+	placed, err := client.KubeClient.CoreV1().Pods(first.Namespace).Get(t.Context(), first.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, strings.Contains(placed.Annotations[remotegpu.AllocatedAnnos], "gpu-b/GPU-b"),
+		"the pod must go to the open server, got %s", placed.Annotations[remotegpu.AllocatedAnnos])
+
+	res, err = s.Filter(extenderv1.ExtenderArgs{Pod: second, NodeNames: &[]string{clientNode.Name}})
+	assert.NilError(t, err)
+	assert.Assert(t, res.NodeNames == nil, "only the cordoned server has a free card")
+}
+
 // A card too small for the request is filtered out even though allocation is
 // whole-card.
 func TestRemoteGPU_MemoryRequestFiltersCards(t *testing.T) {
@@ -998,6 +1070,65 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Equal(t, len(scores.NodeList) == 1, tc.fits, "request %d MiB next to 30000 MiB on a 40000 MiB card", tc.mem)
 	}
+}
+
+func TestRemoteGPU_PermitTimeoutReleasesBooking(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first, next := remoteGPUPod("first", 1, 0), remoteGPUPod("next", 1, 0)
+	setupRemoteGPUScheduler(t, server, a, b, first, next)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, next)
+
+	assert.Assert(t, filterOn(t, s, first, a.Name))
+	patched, err := s.kubeClient.CoreV1().Pods(first.Namespace).Get(t.Context(), first.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(first, patched)
+	assert.Assert(t, !filterOn(t, s, next, b.Name))
+
+	// Permit rejected the first pod before Bind. The other client should
+	// immediately be able to reserve the same card.
+	s.onUpdatePod(patched, withSchedulingFailure(patched, "timed out waiting 10s at plugin Coscheduling"))
+	_, held := s.podManager.GetPod(first)
+	assert.Assert(t, !held)
+	assert.Assert(t, filterOn(t, s, next, b.Name))
+	pi, held := s.podManager.GetPod(next)
+	assert.Assert(t, held)
+	assert.Equal(t, pi.Devices[remotegpu.RemoteGPUCommonWord][0][0].UUID, "gpu-a/GPU-aaa")
+}
+
+func TestRemoteGPU_CoalescedPermitFailureKeepsRetry(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	pod, other := remoteGPUPod("first", 1, 0), remoteGPUPod("other", 1, 0)
+	setupRemoteGPUScheduler(t, server, a, b, pod, other)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, pod, other)
+	pods := s.kubeClient.CoreV1().Pods(pod.Namespace)
+
+	assert.Assert(t, filterOn(t, s, pod, a.Name))
+	first, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(pod, first)
+
+	// Filter sees A's failure before the informer does. A relist then shows
+	// A's failure and B's allocation in a single update.
+	failed, err := pods.UpdateStatus(t.Context(), withSchedulingFailure(first, "Permit timeout A"), metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, filterOn(t, s, failed, a.Name))
+	retry, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Assert(t, first.Annotations[util.AllocationIDAnnotation] != retry.Annotations[util.AllocationIDAnnotation])
+	s.onUpdatePod(first, retry)
+	pi, held := s.podManager.GetPod(pod)
+	assert.Assert(t, held)
+	assert.Equal(t, pi.Annotations[util.AllocationIDAnnotation], retry.Annotations[util.AllocationIDAnnotation])
+	assert.Assert(t, !filterOn(t, s, other, b.Name))
+
+	s.onUpdatePod(retry, withSchedulingFailure(retry, "Permit timeout B"))
+	_, held = s.podManager.GetPod(pod)
+	assert.Assert(t, !held)
+	assert.Assert(t, filterOn(t, s, other, b.Name))
 }
 
 // A replacement client node can reuse its predecessor's name while the remote
@@ -1072,4 +1203,29 @@ func TestRemoteGPU_ClientServerClientWithUnchangedFleet(t *testing.T) {
 	assert.NilError(t, err, "the node must become a remote GPU client host again")
 	assert.Equal(t, len(info.Devices[remotegpu.RemoteGPUDevice]), 1)
 	assert.Equal(t, info.Devices[remotegpu.RemoteGPUDevice][0].ID, "gpu-a/GPU-a")
+}
+
+// A failure of an earlier attempt can arrive while Bind works with a newer
+// booking, which must keep its card.
+func TestRemoteGPU_LateFailureKeepsBookingOfRunningBind(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first, next := remoteGPUPod("first", 1, 0), remoteGPUPod("next", 1, 0)
+	setupRemoteGPUScheduler(t, server, a, b, first, next)
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, next)
+
+	assert.Assert(t, filterOn(t, s, first, a.Name))
+	patched, err := s.kubeClient.CoreV1().Pods(first.Namespace).Get(t.Context(), first.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(first, patched)
+	pi, held := s.podManager.GetPod(first)
+	assert.Assert(t, held)
+	remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
+	assert.Assert(t, ok)
+	assert.NilError(t, remote.ValidateReservedServer(patched, pi.Devices)) // Bind pins the booking
+
+	s.onUpdatePod(patched, withSchedulingFailure(patched, "timed out waiting 10s at plugin Coscheduling"))
+	assert.Assert(t, !filterOn(t, s, next, b.Name), "the card belongs to the running Bind")
+	remote.UnpinReservation(patched, false)
 }

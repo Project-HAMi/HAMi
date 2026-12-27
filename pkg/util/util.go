@@ -259,8 +259,15 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 // removing any keys listed in deleteKeys by encoding them as null. Keys present
 // in annotations take precedence over deleteKeys.
 func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string, deleteKeys ...string) error {
+	_, err := PatchPodAnnotationsAndGet(pod, annotations, deleteKeys...)
+	return err
+}
+
+// PatchPodAnnotationsAndGet applies the same patch as PatchPodAnnotationsAndDelete
+// and returns the pod as it was when the API server applied the patch.
+func PatchPodAnnotationsAndGet(pod *corev1.Pod, annotations map[string]string, deleteKeys ...string) (*corev1.Pod, error) {
 	if pod == nil {
-		return fmt.Errorf("pod is nil")
+		return nil, fmt.Errorf("pod is nil")
 	}
 	type patchMetadata struct {
 		// UID makes the patch conditional on the object's identity. A merge
@@ -303,15 +310,15 @@ func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string
 
 	bytes, err := json.Marshal(p)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	klog.V(5).Infof("patch pod %s/%s annotation content is %s", pod.Namespace, pod.Name, string(bytes))
-	_, err = client.GetClient().CoreV1().Pods(pod.Namespace).
+	updated, err := client.GetClient().CoreV1().Pods(pod.Namespace).
 		Patch(context.Background(), pod.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
 	if err != nil {
 		klog.Infof("patch pod %v failed, %v", pod.Name, err)
 	}
-	return err
+	return updated, err
 }
 
 func PatchPodLabels(namespace, name string, labels map[string]string) error {
