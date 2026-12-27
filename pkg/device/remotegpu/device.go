@@ -159,7 +159,7 @@ func (dev *RemoteGPUDevices) GetResourceNames() device.ResourceNames {
 // the lupine fleet's own liveness is already covered by the pool refresh, so
 // using the shared check here would evict the whole pool.
 //
-// It reports an update only once the fleet has moved since the node last took
+// It reports an update once the pool revision changes since the node last took
 // a copy. A lupine server node forgets its copy, so it registers again when it
 // turns back into a client.
 //
@@ -299,7 +299,7 @@ func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 }
 
 // WaitForFleet remembers a pod the scheduler could not place, so that the
-// pool requeues it once the lupine fleet changes. Fit is not enough for this:
+// pool requeues it once the fleet changes or a foreign client releases a card. Fit is not enough for this:
 // with no lupine server registered, no node offers a card and Fit never runs.
 // rev is the FleetRevision the placement attempt ran against; a pod refused on
 // an older fleet is requeued at once instead of waiting for the next change.

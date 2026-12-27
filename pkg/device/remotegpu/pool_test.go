@@ -936,6 +936,90 @@ func TestPool_NudgesRefusedPodWhenFleetChanges(t *testing.T) {
 	}
 }
 
+func TestPool_NudgesRefusedPodWhenForeignClientLeaves(t *testing.T) {
+	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+	stubFleet(t, nodes, nil, nil)
+	busy := map[string][]string{"10.0.0.5:14833": {"GPU-1"}}
+	stubServerUsage(t, busy)
+	nudged := make(chan []waiter, 1)
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+	t.Cleanup(func() { nudgePods = prev })
+
+	dev := InitRemoteGPUDevice(testConfig())
+	dev.pool.snapshot(context.Background())
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "uid-1"}}
+	rev := dev.FleetRevision()
+	free := card("gpu-a", "GPU-1", 40000)
+	fit, _, _ := dev.Fit([]*device.DeviceUsage{free}, request(1, 0), pod, nil, nil)
+	assert.Assert(t, !fit, "a foreign client occupies the card")
+	dev.WaitForFleet(pod, rev)
+	dev.pool.mu.Lock()
+	dev.pool.fetchedAt = time.Time{}
+	dev.pool.mu.Unlock()
+	dev.pool.snapshot(context.Background())
+	assert.Equal(t, dev.FleetRevision(), rev, "unchanged occupancy must not trigger a retry")
+
+	// The server reports the client has disconnected, with no Node change.
+	busy["10.0.0.5:14833"] = nil
+	dev.pool.mu.Lock()
+	dev.pool.fetchedAt = time.Time{}
+	dev.pool.mu.Unlock()
+	dev.pool.snapshot(context.Background())
+	select {
+	case got := <-nudged:
+		assert.Equal(t, len(got), 1)
+		assert.Equal(t, got[0].uid, pod.UID)
+	case <-time.After(time.Second):
+		t.Fatal("refused pod was not nudged after the foreign client left")
+	}
+	fit, allocated, _ := dev.Fit([]*device.DeviceUsage{free}, request(1, 0), pod, nil, nil)
+	assert.Assert(t, fit, "the released card can now be allocated")
+	assert.Equal(t, allocated[RemoteGPUCommonWord][0].UUID, free.ID)
+
+	// A Filter can register its waiter after the refresh has already completed.
+	late := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "late", UID: "uid-2"}}
+	dev.WaitForFleet(late, rev)
+	select {
+	case got := <-nudged:
+		assert.Equal(t, len(got), 1)
+		assert.Equal(t, got[0].uid, late.UID)
+	case <-time.After(time.Second):
+		t.Fatal("a waiter from the old snapshot was not nudged")
+	}
+}
+
+func TestPool_FailedScrapeDoesNotSignalForeignRelease(t *testing.T) {
+	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+	stubFleet(t, nodes, nil, nil)
+	stubServerUsage(t, map[string][]string{"10.0.0.5:14833": {"GPU-1"}})
+	nudged := make(chan []waiter, 1)
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+	t.Cleanup(func() { nudgePods = prev })
+
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	rev := p.revision()
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "waiting", UID: "waiting"}}, rev)
+
+	// The client is now accounted for by a listed pod, but the server cannot
+	// report whether it disconnected; the old busy report must be retained.
+	holder := holderPod("owner", "gpu-a/GPU-1", 40000, 100)
+	holder.Spec.Hostname = "host"
+	stubFleet(t, nodes, []corev1.Pod{holder}, nil)
+	p.refreshNow(context.Background())
+	if p.revision() != rev {
+		select {
+		case <-nudged:
+		case <-time.After(time.Second):
+			t.Fatal("unexpected revision change without a nudge")
+		}
+		t.Fatal("failed scrape was treated as a foreign client release")
+	}
+	assert.Assert(t, p.reserved("gpu-a/GPU-1"), "the reported client remains protected")
+}
+
 // A nudge that could not reach the pod must not forget it.
 func TestPool_KeepsPodsTheNudgeFailedFor(t *testing.T) {
 	p := newPool(DefaultLupinePort)

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -528,14 +529,13 @@ func (p *pool) refresh(ctx context.Context) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !sameFleet(p.devices, devices) {
-		p.fleetRev++
-		if waiting := p.takeWaiting(); len(waiting) > 0 {
-			go func(rev uint64) {
-				if failed := nudgePods(waiting, rev); len(failed) > 0 {
-					p.requeue(failed)
-				}
-			}(p.fleetRev)
+	changed := !sameFleet(p.devices, devices)
+	foreign := make(map[string]bool)
+	if !changed {
+		for id, clients := range p.busy {
+			if scrapes[serverOf(id)].up && !slices.Equal(clients, busy[id]) && p.usageLocked(id, "").foreign {
+				foreign[id] = true
+			}
 		}
 	}
 	p.endpoints = endpoints
@@ -577,6 +577,24 @@ func (p *pool) refresh(ctx context.Context) {
 			if claims[pod] == h.endpoint || expired {
 				delete(p.heldEndpoints, pod)
 			}
+		}
+	}
+	// External clients do not produce Kubernetes Pod events. Wake waiting pods
+	// when a fresh scrape shows that such a client no longer blocks a card.
+	for id := range foreign {
+		if !p.usageLocked(id, "").foreign {
+			changed = true
+			break
+		}
+	}
+	if changed {
+		p.fleetRev++
+		if waiting := p.takeWaiting(); len(waiting) > 0 {
+			go func(rev uint64) {
+				if failed := nudgePods(waiting, rev); len(failed) > 0 {
+					p.requeue(failed)
+				}
+			}(p.fleetRev)
 		}
 	}
 	klog.V(4).InfoS("remotegpu: pool refreshed",
@@ -909,8 +927,7 @@ func sameFleet(a, b []*device.DeviceInfo) bool {
 	return true
 }
 
-// revision changes whenever a refresh installs a different fleet, which is how
-// a caller tells "nothing moved" from "not looked at yet".
+// revision changes when the fleet changes or a foreign client releases a card.
 func (p *pool) revision() uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
