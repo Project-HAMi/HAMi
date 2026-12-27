@@ -234,6 +234,16 @@ func Test_Preempt_CountsDisruptionBudgets(t *testing.T) {
 			request: victims(0),
 			want:    victims(1, "plain"),
 		},
+		{
+			name:    "a candidate the victims spare does not use up the budget",
+			budgets: []*policyv1.PodDisruptionBudget{budgetFor("db", 1)},
+			tracked: []*device.PodInfo{
+				labeled(holding(trackedOn(moveNodeX, "db-old", 500), 600), "db"),
+				labeled(holding(trackedOn(moveNodeX, "db-new", 10), 7500), "db"),
+			},
+			request: victims(0),
+			want:    victims(0, "db-new"),
+		},
 	}
 
 	for _, tt := range tests {

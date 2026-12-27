@@ -236,11 +236,8 @@ func (s *Scheduler) selectVictims(pod *corev1.Pod, resourceReqs device.PodDevice
 		return false
 	}
 	protected, others := budgets.split(nodePods, proposed.Pods, candidates)
-	var violations int64
 	for _, candidate := range protected {
-		if !spare(candidate) {
-			violations++
-		}
+		spare(candidate)
 	}
 	for _, candidate := range others {
 		spare(candidate)
@@ -250,6 +247,7 @@ func (s *Scheduler) selectVictims(pod *corev1.Pod, resourceReqs device.PodDevice
 			return moreImportantPod(victims[i].Pod, victims[j].Pod)
 		})
 	}
+	violations := budgets.countViolations(nodePods, proposed.Pods, victims)
 	return victims, planned, violations, true
 }
 
@@ -333,14 +331,10 @@ func (s *Scheduler) proposedVictims(candidates map[string]*extenderv1.MetaVictim
 	return found, nil
 }
 
-// split sorts candidates into the pods whose eviction breaks a budget and the
-// others, in their order. A budget allows status.disruptionsAllowed more
-// evictions, and a pod uses one from every budget that covers it. The proposed
-// victims go anyway, so they are counted first.
-func (b *disruptionBudgets) split(nodePods []*device.PodInfo, proposed []*extenderv1.MetaPod, candidates []*device.PodInfo) (protected, others []*device.PodInfo) {
-	if len(b.pdbs) == 0 {
-		return nil, candidates
-	}
+// allowance returns a stateful predicate that charges each pod against every
+// covering budget after accounting for the proposed victims, and reports
+// whether that pod breaks at least one budget.
+func (b *disruptionBudgets) allowance(nodePods []*device.PodInfo, proposed []*extenderv1.MetaPod) func(*corev1.Pod) bool {
 	allowed := make([]int32, len(b.pdbs))
 	for i, pdb := range b.pdbs {
 		allowed[i] = pdb.Status.DisruptionsAllowed
@@ -375,6 +369,18 @@ func (b *disruptionBudgets) split(nodePods []*device.PodInfo, proposed []*extend
 			breaksBudget(pod)
 		}
 	}
+	return breaksBudget
+}
+
+// split sorts candidates into the pods whose eviction breaks a budget and the
+// others, in their order. A budget allows status.disruptionsAllowed more
+// evictions, and a pod uses one from every budget that covers it. The proposed
+// victims go anyway, so they are counted first.
+func (b *disruptionBudgets) split(nodePods []*device.PodInfo, proposed []*extenderv1.MetaPod, candidates []*device.PodInfo) (protected, others []*device.PodInfo) {
+	if len(b.pdbs) == 0 {
+		return nil, candidates
+	}
+	breaksBudget := b.allowance(nodePods, proposed)
 	for _, candidate := range candidates {
 		if breaksBudget(candidate.Pod) {
 			protected = append(protected, candidate)
@@ -383,6 +389,22 @@ func (b *disruptionBudgets) split(nodePods []*device.PodInfo, proposed []*extend
 		}
 	}
 	return protected, others
+}
+
+// countViolations returns how many of the selected victims break a budget once
+// spared candidates are no longer counted against disruptionsAllowed.
+func (b *disruptionBudgets) countViolations(nodePods []*device.PodInfo, proposed []*extenderv1.MetaPod, victims []*device.PodInfo) int64 {
+	if len(b.pdbs) == 0 || len(victims) == 0 {
+		return 0
+	}
+	breaksBudget := b.allowance(nodePods, proposed)
+	var violations int64
+	for _, victim := range victims {
+		if breaksBudget(victim.Pod) {
+			violations++
+		}
+	}
+	return violations
 }
 
 // podWithUID returns the pod with uid among nodePods, or nil.
