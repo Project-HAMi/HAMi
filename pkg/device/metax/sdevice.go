@@ -523,7 +523,7 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 func memoryQuantityMiB(quantity resource.Quantity) (int64, bool) {
 	v, ok := quantity.AsInt64()
 	if !ok {
-		return 0, true
+		return 0, false
 	}
 	canonical := quantity.String()
 	format := quantity.Format

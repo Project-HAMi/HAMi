@@ -223,3 +223,21 @@ func TestMemoryQuantityOverflow(t *testing.T) {
 	}}})
 	assert.Assert(t, err != nil)
 }
+
+func TestMemoryQuantityNonInt64(t *testing.T) {
+	dev := initSGPUQuotaTest(t)
+	for _, raw := range []string{"1.5", "10Ei"} {
+		t.Run(raw, func(t *testing.T) {
+			q := resource.MustParse(raw)
+			_, ok := memoryQuantityMiB(q)
+			assert.Assert(t, !ok)
+			_, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"metax-tech.com/sgpu":    resource.MustParse("1"),
+					"metax-tech.com/vmemory": q,
+				},
+			}})
+			assert.Assert(t, err != nil)
+		})
+	}
+}
