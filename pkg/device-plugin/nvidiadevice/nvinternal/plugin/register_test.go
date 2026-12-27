@@ -1436,3 +1436,24 @@ func TestHealthSnapshotsDoNotAliasInventory(t *testing.T) {
 		})
 	}
 }
+
+// A failure reported after the inventory was copied counts in the same scan.
+func TestGetAPIDevicesSeesFailureDuringScan(t *testing.T) {
+	initFn, shutdown, handle := nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID
+	t.Cleanup(func() {
+		nvmlInit, nvml.Shutdown, nvml.DeviceGetHandleByUUID = initFn, shutdown, handle
+	})
+	p := &NvidiaDevicePlugin{rm: &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices {
+		return rm.Devices{"GPU-0": &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: "GPU-0", Health: "Healthy"}}}
+	}}}
+	nvmlInit = func() nvml.Return {
+		p.unhealthy.Store("GPU-0", struct{}{})
+		return nvml.SUCCESS
+	}
+	nvml.Shutdown = func() nvml.Return { return nvml.SUCCESS }
+	nvml.DeviceGetHandleByUUID = fakeT4Handle
+	cards, err := p.getAPIDevices()
+	require.NoError(t, err)
+	require.Len(t, *cards, 1)
+	require.False(t, (*cards)[0].Health)
+}

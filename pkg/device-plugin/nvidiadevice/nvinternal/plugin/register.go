@@ -193,7 +193,9 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		}
 		// when NVIDIA-Tesla P4, the device info is : ID:GPU-e290caca-2f0c-9582-acab-67a142b61ffa,Health:Healthy,Topology:nil,
 		// it is more reasonable to think of healthy as case-insensitive
-		health := strings.EqualFold(dev.Health, "healthy")
+		// The device may have failed since the inventory was copied above.
+		_, failed := plugin.unhealthy.Load(UUID)
+		health := strings.EqualFold(dev.Health, "healthy") && !failed
 		ok, numa, err := GetNumaNode(ndev)
 		if !ok {
 			klog.ErrorS(err, "failed to get numa information from sysfs", "idx", idx)
