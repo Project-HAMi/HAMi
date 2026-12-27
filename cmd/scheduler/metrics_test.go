@@ -85,13 +85,18 @@ hami_node_tpu_chips{accelerator="tpu-v5-lite-podslice",node="tpu-node",state="re
 }
 
 type fakeMetricsProvider struct {
-	nodeUsage    map[string]*schedulerpkg.NodeUsage
-	quotaManager *device.QuotaManager
-	podManager   *device.PodManager
-	isLeader     *bool
-	isSynced     bool
-	lastSyncTime int64
-	outcome      *versionmetrics.SchedulerOutcomeMetrics
+	nodeUsage      map[string]*schedulerpkg.NodeUsage
+	reservedMemory map[string]map[string]int64
+	quotaManager   *device.QuotaManager
+	podManager     *device.PodManager
+	isLeader       *bool
+	isSynced       bool
+	lastSyncTime   int64
+	outcome        *versionmetrics.SchedulerOutcomeMetrics
+}
+
+func (f *fakeMetricsProvider) InspectReservedMemory() map[string]map[string]int64 {
+	return f.reservedMemory
 }
 
 func (f *fakeMetricsProvider) InspectAllNodesUsage() *map[string]*schedulerpkg.NodeUsage {
@@ -1605,6 +1610,68 @@ hami_vgpu_memory_allocated_bytes{device_uuid="teco-0",namespace="default",node="
 		strings.NewReader(want),
 		"hami_vgpu_core_allocated_ratio",
 		"hami_vgpu_memory_allocated_bytes",
+	); err != nil {
+		t.Fatalf("unexpected collecting result:\n%s", err)
+	}
+}
+
+func TestCollectReservedMemoryMetric(t *testing.T) {
+	provider := &fakeMetricsProvider{
+		nodeUsage: map[string]*schedulerpkg.NodeUsage{
+			"node-1": {
+				Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}},
+				Devices: policy.DeviceUsageList{
+					DeviceLists: []*policy.DeviceListsScore{
+						{
+							Device: &device.DeviceUsage{
+								ID:        "gpu-0",
+								Index:     0,
+								Type:      "NVIDIA",
+								Totalmem:  16384,
+								Count:     10,
+								Totalcore: 100,
+								Health:    true,
+							},
+						},
+						{
+							Device: &device.DeviceUsage{
+								ID:        "gpu-1",
+								Index:     1,
+								Type:      "NVIDIA",
+								Totalmem:  16384,
+								Count:     10,
+								Totalcore: 100,
+								Health:    true,
+							},
+						},
+					},
+				},
+			},
+		},
+		reservedMemory: map[string]map[string]int64{
+			"node-1": {
+				"gpu-0": 4096,
+			},
+		},
+		quotaManager: device.NewQuotaManager(),
+		podManager:   device.NewPodManager(),
+	}
+
+	collector := ClusterManagerCollector{
+		ClusterManager:  &ClusterManager{LegacyMetrics: false},
+		metricsProvider: provider,
+	}
+
+	want := `
+# HELP hami_gpu_memory_reserved_bytes Device memory held by active Held GPUReservations for a certain GPU
+# TYPE hami_gpu_memory_reserved_bytes gauge
+hami_gpu_memory_reserved_bytes{device_index="0",device_type="NVIDIA",device_uuid="gpu-0",node="node-1"} 4.294967296e+09
+`
+
+	if err := promtestutil.CollectAndCompare(
+		collector,
+		strings.NewReader(want),
+		"hami_gpu_memory_reserved_bytes",
 	); err != nil {
 		t.Fatalf("unexpected collecting result:\n%s", err)
 	}
