@@ -581,7 +581,8 @@ func (mth *MthreadsDevices) Fit(devices []*device.DeviceUsage, request device.Co
 			// Cards are not shared for a request of more than one: admission
 			// gives each card all of its cores. Charge the whole card, also
 			// when the pod declares less memory, so it counts against quota.
-			memreq = dev.Totalmem
+			// A pod that declares more than the card has still does not fit.
+			memreq = max(memreq, dev.Totalmem)
 		}
 		if !device.FitPodQuota(pod, allocated, MthreadsGPUDevice, tmpDevs[MthreadsGPUDevice], device.ContainerDevice{
 			UUID: dev.ID, Type: MthreadsGPUDevice, Usedmem: memreq, Usedcores: k.Coresreq,

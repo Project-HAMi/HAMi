@@ -149,3 +149,16 @@ func TestFit_MultiCardRequestChargesWholeCards(t *testing.T) {
 		})
 	}
 }
+
+// Charging the whole card must not hide that the card is too small.
+func TestFit_MultiCardRequestLargerThanTheCard(t *testing.T) {
+	const cardMiB = defaultMemoryPerMthreadsGPU * MemoryFactor
+	cards := []*device.DeviceUsage{
+		{ID: "mt-0", Index: 0, Type: MthreadsGPUDevice, Health: true, Count: 100, Totalmem: cardMiB, Totalcore: coresPerMthreadsGPU},
+		{ID: "mt-1", Index: 1, Type: MthreadsGPUDevice, Health: true, Count: 100, Totalmem: cardMiB, Totalcore: coresPerMthreadsGPU},
+	}
+	request := device.ContainerDeviceRequest{Nums: 2, Type: MthreadsGPUDevice, Memreq: cardMiB + MemoryFactor, Coresreq: coresPerMthreadsGPU}
+	fit, _, reason := (&MthreadsDevices{}).Fit(cards, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Assert(t, !fit)
+	assert.Assert(t, strings.Contains(reason, common.CardInsufficientMemory), "reason: %s", reason)
+}
