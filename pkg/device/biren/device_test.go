@@ -1004,3 +1004,35 @@ func TestGetNodeDevicesEmptyInventory(t *testing.T) {
 	}})
 	assert.Assert(t, err != nil)
 }
+
+func TestFit_CardTypeAnnotations(t *testing.T) {
+	dev := &BirenDevices{}
+	devices := []*device.DeviceUsage{
+		{ID: "br-0", Index: 0, Count: 1, Type: "Biren-BR104", Health: true},
+		{ID: "br-1", Index: 1, Count: 1, Type: "Biren-BR100", Health: true},
+	}
+	req := device.ContainerDeviceRequest{Nums: 1, Type: BirenDevice}
+
+	t.Run("use-biren selects matching card", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Annotations: map[string]string{BirenInUse: "BR104"}}}
+		ok, alloc, reason := dev.Fit(devices, req, pod, nil, nil)
+		assert.Assert(t, ok, reason)
+		assert.Equal(t, len(alloc[BirenDevice]), 1)
+		assert.Equal(t, alloc[BirenDevice][0].UUID, "br-0")
+	})
+
+	t.Run("nouse-biren excludes matching card", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p2", Annotations: map[string]string{BirenNoUse: "BR100"}}}
+		ok, alloc, reason := dev.Fit(devices, req, pod, nil, nil)
+		assert.Assert(t, ok, reason)
+		assert.Equal(t, len(alloc[BirenDevice]), 1)
+		assert.Equal(t, alloc[BirenDevice][0].UUID, "br-0")
+	})
+
+	t.Run("unmatched use-biren rejects node with CardTypeMismatch", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p3", Annotations: map[string]string{BirenInUse: "BR999"}}}
+		ok, _, reason := dev.Fit(devices, req, pod, nil, nil)
+		assert.Assert(t, !ok)
+		assert.Equal(t, reason, "2/2 CardTypeMismatch")
+	})
+}
