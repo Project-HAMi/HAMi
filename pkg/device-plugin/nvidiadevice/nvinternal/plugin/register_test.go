@@ -1457,3 +1457,53 @@ func TestGetAPIDevicesSeesFailureDuringScan(t *testing.T) {
 	require.Len(t, *cards, 1)
 	require.False(t, (*cards)[0].Health)
 }
+
+// Allocate checks a pod against the profiles last offered to the scheduler, so
+// a scan that ends early must not replace them.
+func TestFailedScanKeepsRegisteredMigProfiles(t *testing.T) {
+	var next nvml.Return
+	lib := &nvmlmock.Interface{
+		ExtensionsFunc: func() nvml.ExtendedInterface {
+			return &nvmlmock.ExtendedInterface{LookupSymbolFunc: func(string) error { return fmt.Errorf("undefined symbol") }}
+		},
+		DeviceGetHandleByUUIDFunc: func(id string) (nvml.Device, nvml.Return) {
+			if id == "GPU-1" {
+				return nil, next
+			}
+			handle, ret := fakeT4Handle(id)
+			card := handle.(*nvmlmock.Device)
+			card.GetNameFunc = func() (string, nvml.Return) { return "NVIDIA A100-SXM4-40GB", nvml.SUCCESS }
+			card.GetGpuInstanceProfileInfoFunc = func(int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
+				return nvml.GpuInstanceProfileInfo{MemorySizeMB: 4864, InstanceCount: 7}, nvml.SUCCESS
+			}
+			card.GetGpuInstancePossiblePlacementsFunc = func(*nvml.GpuInstanceProfileInfo) ([]nvml.GpuInstancePlacement, nvml.Return) {
+				return nil, nvml.SUCCESS
+			}
+			return card, ret
+		},
+	}
+	devices := rm.Devices{}
+	for _, id := range []string{"GPU-0", "GPU-1"} {
+		devices[id] = &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: id, Health: "Healthy"}}
+	}
+	p := &NvidiaDevicePlugin{
+		operatingMode:   nvidia.MigMode,
+		migMgr:          &MigInstanceManager{nvmllib: lib, initialized: true},
+		rm:              &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return devices }},
+		schedulerConfig: nvidia.NvidiaConfig{MigProfileAllowlist: []device.AllowedMigProfiles{{Models: []string{"A100-SXM4-40GB"}, Profiles: []string{"1g.5gb"}}}},
+	}
+	p.rememberMigCard("GPU-0", 8192, []device.MigProfile{{Name: "2g.10gb"}})
+
+	next = nvml.ERROR_TIMEOUT
+	for range 20 { // the scan order of the cards is random
+		_, err := p.getAPIDevices()
+		require.Error(t, err)
+		_, found, _ := p.registeredMigProfile("GPU-0", "2g.10gb")
+		require.True(t, found, "a failed scan replaced the offered profiles")
+	}
+	next = nvml.ERROR_GPU_IS_LOST
+	_, err := p.getAPIDevices()
+	require.NoError(t, err)
+	_, found, _ := p.registeredMigProfile("GPU-0", "1g.5gb")
+	require.True(t, found, "a complete scan must replace the offered profiles")
+}

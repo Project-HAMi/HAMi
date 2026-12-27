@@ -239,7 +239,6 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 				klog.InfoS("skip MIG device with no discovered profile capacity", "id", UUID, "model", Model)
 				continue
 			}
-			plugin.rememberMigCard(UUID, registeredmem, info.MIGProfiles)
 			info.Count = 0
 			for _, profile := range info.MIGProfiles {
 				if int64(profile.InstanceCount) > info.Count {
@@ -249,6 +248,12 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		}
 		res = append(res, info)
 		klog.V(3).Infof("Registered device id=%v, memory=%vMB, type=%v, numa=%v, health=%v", idx, registeredmem, Model, numa, health)
+	}
+	// Only a complete scan replaces the profiles Allocate checks against.
+	if isMigMode {
+		for _, info := range res {
+			plugin.rememberMigCard(info.ID, info.Devmem, info.MIGProfiles)
+		}
 	}
 	// devs is a map, so sort the result. RegisterInAnnotation compares the
 	// encoded list with deviceCache to decide whether to patch the node.
