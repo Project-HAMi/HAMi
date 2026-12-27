@@ -37,10 +37,12 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
+	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/metax"
+	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -426,6 +428,23 @@ func vendorSchedulerAnnotationKeys() []string {
 		// The plugin writes this one itself and destroys the sMLU it names
 		// when the pod is deleted, so a forged value destroys another pod's.
 		cambricon.DsmluProfileAndInstance,
+		// MetaX's sGPU device plugin allocates devices from the serialized
+		// allocation list and predicate time written by the scheduler.
+		metax.MetaxAllocatedSDevices,
+		metax.MetaxPredicateTime,
+		// Mthreads's device plugin reads the assigned GPU index, node and
+		// predicate time written by the scheduler.
+		mthreads.MthreadsAssignedGPUIndex,
+		mthreads.MthreadsPredicateTime,
+		mthreads.MthreadsAssignedNode,
+		// AWS Neuron's device plugin allocates cores/devices from the IDs,
+		// resource type, node and timestamp written by the scheduler.
+		// NEURON_ALLOCATED is left out: it does not pick a device, and the
+		// plugin may not patch nodes, so guarding it would lock the plugin out.
+		awsneuron.AWSNeuronResourceType,
+		awsneuron.AWSNeuronAssignedIndex,
+		awsneuron.AWSNeuronPredicateTime,
+		awsneuron.AWSNeuronAssignedNode,
 	}
 }
 
