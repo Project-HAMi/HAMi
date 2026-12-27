@@ -19,6 +19,7 @@ package metax
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -324,6 +325,7 @@ func TestGenerateResourceRequests(t *testing.T) {
 		container *corev1.Container
 
 		expected device.ContainerDeviceRequest
+		wantErr  bool
 	}{
 		{
 			name: "one full sgpu test",
@@ -470,6 +472,64 @@ func TestGenerateResourceRequests(t *testing.T) {
 				},
 			},
 			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
+		},
+		{
+			name: "fractional vmemory is rejected instead of requesting the whole card",
+			container: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"metax-tech.com/sgpu":    resource.MustParse("1"),
+						"metax-tech.com/vmemory": resource.MustParse("1.5"),
+					},
+				},
+			},
+			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
+		},
+		{
+			name: "canonical fractional vmemory is rejected",
+			container: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"metax-tech.com/sgpu":    resource.MustParse("1"),
+						"metax-tech.com/vmemory": resource.MustParse("1500m"),
+					},
+				},
+			},
+			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
+		},
+		{
+			name: "binary vmemory without a canonical unit is rejected",
+			container: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"metax-tech.com/sgpu":    resource.MustParse("1"),
+						"metax-tech.com/vmemory": resource.MustParse("0.5Ki"),
+					},
+				},
+			},
+			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
+		},
+		{
+			name: "fractional zero vmemory is treated as unspecified",
+			container: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"metax-tech.com/sgpu":    resource.MustParse("1"),
+						"metax-tech.com/vmemory": resource.MustParse("0.0Gi"),
+					},
+				},
+			},
+			expected: device.ContainerDeviceRequest{
+				Nums:             1,
+				Type:             MetaxSGPUDevice,
+				Memreq:           0,
+				MemPercentagereq: 100,
+				Coresreq:         100,
+			},
 		},
 		{
 			name: "oversized vcore exceeds int64 range",
@@ -482,6 +542,7 @@ func TestGenerateResourceRequests(t *testing.T) {
 				},
 			},
 			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
 		},
 		{
 			name: "vcore 0 is accepted",
@@ -548,6 +609,7 @@ func TestGenerateResourceRequests(t *testing.T) {
 				},
 			},
 			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
 		},
 		{
 			name: "vcore 150 is rejected",
@@ -560,6 +622,7 @@ func TestGenerateResourceRequests(t *testing.T) {
 				},
 			},
 			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
 		},
 		{
 			name: "vcore 200 is rejected",
@@ -572,6 +635,7 @@ func TestGenerateResourceRequests(t *testing.T) {
 				},
 			},
 			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
 		},
 		{
 			name: "negative vcore -1 is rejected",
@@ -584,13 +648,22 @@ func TestGenerateResourceRequests(t *testing.T) {
 				},
 			},
 			expected: device.ContainerDeviceRequest{},
+			wantErr:  true,
 		},
 	} {
 		t.Run(ts.name, func(t *testing.T) {
 			metaxSDevice := &MetaxSDevices{}
 			resetResourceNames()
 
-			result, _ := metaxSDevice.GenerateResourceRequests(ts.container)
+			result, err := metaxSDevice.GenerateResourceRequests(ts.container)
+
+			if ts.wantErr {
+				if _, ok := errors.AsType[*device.ErrInvalidDeviceRequest](err); !ok {
+					t.Errorf("GenerateResourceRequests failed: error %v, expected ErrInvalidDeviceRequest", err)
+				}
+			} else if err != nil {
+				t.Errorf("GenerateResourceRequests failed: unexpected error %v", err)
+			}
 
 			if !reflect.DeepEqual(ts.expected, result) {
 				t.Errorf("GenerateResourceRequests failed: result %v, expected %v",

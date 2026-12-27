@@ -212,6 +212,46 @@ func TestSGPUMemoryCompatibility(t *testing.T) {
 	}
 }
 
+// A fractional or overflowing vmemory is invalid, not zero memory: zero is
+// what a pod without a memory request gets, and the scheduler turns it into
+// 100% of the card. A non-canonical integer quantity such as 1.5Gi is still
+// valid after normalization.
+func TestMemoryQuantityRejectsFractional(t *testing.T) {
+	for _, raw := range []string{"1.5", "1500m", "0.5", "1e-3", "10000000000Gi"} {
+		q := resource.MustParse(raw)
+		_, ok := memoryQuantityMiB(q)
+		assert.Assert(t, !ok, "quantity %s must be rejected", raw)
+	}
+	got, ok := memoryQuantityMiB(resource.MustParse("1.5Gi"))
+	assert.Assert(t, ok)
+	assert.Equal(t, got, int64(1536))
+}
+
+// A BinarySI quantity whose canonical form has no unit suffix cannot be
+// normalized safely: reparsing its string would read a byte value as GiB.
+func TestMemoryQuantityRejectsLossyBinarySI(t *testing.T) {
+	for _, raw := range []string{"0.5Ki", "1.5Ki", "1024.5Ki"} {
+		got, ok := memoryQuantityMiB(resource.MustParse(raw))
+		assert.Assert(t, !ok, "quantity %s must be rejected instead of misreading its unit", raw)
+		assert.Equal(t, got, int64(0))
+	}
+	for _, tc := range []struct {
+		raw  string
+		want int64
+	}{
+		{"1.5Gi", 1536},
+		{"0.0Gi", 0},
+		{"0.5Mi", 0},
+		{"512Ki", 0},
+		{"1M", 0},
+		{"0.5Gi", 512},
+	} {
+		got, ok := memoryQuantityMiB(resource.MustParse(tc.raw))
+		assert.Assert(t, ok, "quantity %s must stay valid", tc.raw)
+		assert.Equal(t, got, tc.want, "quantity %s", tc.raw)
+	}
+}
+
 func TestMemoryQuantityOverflow(t *testing.T) {
 	q := *resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
 	_, ok := memoryQuantityMiB(q)

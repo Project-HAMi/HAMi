@@ -519,11 +519,40 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	return true, map[string]device.ContainerDevices{request.Type: containerDevices}, ""
 }
 
+func quantityHasUnit(canonical string) bool {
+	return strings.IndexFunc(canonical, func(c rune) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}) >= 0
+}
+
 // memoryQuantityMiB applies the same unit interpretation to pods and quotas.
 func memoryQuantityMiB(quantity resource.Quantity) (int64, bool) {
+	if quantity.IsZero() {
+		return 0, true
+	}
 	v, ok := quantity.AsInt64()
 	if !ok {
-		return 0, true
+		// A quantity decoded from the API server is already in canonical form;
+		// normalize callers that pass another representation. A value without
+		// an integer form in its unit (a fractional request or an overflow) is
+		// invalid rather than zero memory, which would mean the whole card.
+		canonical := quantity.String()
+		// A BinarySI quantity whose canonical form lost its unit suffix (for
+		// example 0.5Ki serializes as bare "512", and an overflow saturates to
+		// a bare int64) cannot be reparsed into its original byte value.
+		// Reject it instead of reading the bare number as GiB.
+		if quantity.Format == resource.BinarySI && !quantityHasUnit(canonical) {
+			return 0, false
+		}
+		normalized, err := resource.ParseQuantity(canonical)
+		if err != nil {
+			return 0, false
+		}
+		quantity = normalized
+		v, ok = quantity.AsInt64()
+		if !ok {
+			return 0, false
+		}
 	}
 	canonical := quantity.String()
 	format := quantity.Format
@@ -531,9 +560,7 @@ func memoryQuantityMiB(quantity resource.Quantity) (int64, bool) {
 		canonical = resource.NewQuantity(v, resource.DecimalSI).String()
 		format = resource.DecimalSI
 	}
-	hasUnit := strings.IndexFunc(canonical, func(c rune) bool {
-		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-	}) >= 0
+	hasUnit := quantityHasUnit(canonical)
 	// Kubernetes canonicalizes bare multiples of 1000 to the k suffix.
 	if hasUnit && (format != resource.DecimalSI || !strings.HasSuffix(canonical, "k")) {
 		v /= 1024 * 1024
