@@ -44,6 +44,8 @@ func TestFilterSuperpodOtherHostResources(t *testing.T) {
 	}{
 		{name: "hugepages", resource: corev1.ResourceName("hugepages-2Mi"), node: "4Gi", resident: "2Gi", worker: "2Gi"},
 		{name: "extended resource", resource: corev1.ResourceName("rdma/hca"), node: "2", resident: "1", worker: "1"},
+		{name: "extended resource the node lacks", resource: corev1.ResourceName("rdma/hca"), worker: "1"},
+		{name: "hugepages the node lacks", resource: corev1.ResourceName("hugepages-1Gi"), worker: "1Gi"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			resetSuperpodTestDevices(t)
@@ -89,4 +91,43 @@ func TestFilterSuperpodOtherHostResources(t *testing.T) {
 			assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 		})
 	}
+}
+
+// HAMi's own device resources are counted by the device fit. A node that lists
+// them, as with capacity reporting, is not capped by those numbers as well:
+// under cgroup time-slicing the listed cores are not reserved at all.
+func TestFilterSuperpodLeavesDeviceResourcesToTheDevices(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	// The API server copies the limits of extended resources to the requests.
+	pod.Spec.Containers[0].Resources.Requests = pod.Spec.Containers[0].Resources.Limits.DeepCopy()
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	// Each number alone has room for one worker of 30 cores and 1000 MiB.
+	node.Status.Allocatable = corev1.ResourceList{
+		"hami.io/gpu":      resource.MustParse("20"),
+		"hami.io/gpucores": resource.MustParse("50"),
+		"hami.io/gpumem":   resource.MustParse("1500"),
+	}
+
+	s := schedulerWithPods(t, pod)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Equal(t, "", result.FailedNodes[node.Name])
+	assert.Assert(t, result.NodeNames != nil && len(*result.NodeNames) == 1)
 }

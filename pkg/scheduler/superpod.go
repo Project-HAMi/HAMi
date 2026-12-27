@@ -710,13 +710,18 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 		memoryRequest = quantity.Value()
 	}
 	// Hugepages and extended resources, such as RDMA devices, limit the
-	// workers a node takes the same way. A resource the node does not list is
-	// skipped, as HAMi's own device resources are not all in allocatable, but
-	// a node without the requested hugepages takes none.
+	// workers a node takes the same way. Resources in the domain of a HAMi
+	// backend are left to the device fit: some are not in allocatable, and
+	// others, such as cores under cgroup time-slicing, are not reserved as
+	// listed.
+	deviceDomains := deviceResourceDomains()
 	otherRequests := make(map[corev1.ResourceName]int64)
 	for name, quantity := range requests {
 		switch name {
 		case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage, corev1.ResourcePods:
+			continue
+		}
+		if domain, _, ok := strings.Cut(string(name), "/"); ok && deviceDomains[domain] {
 			continue
 		}
 		if value := quantity.Value(); value > 0 {
@@ -822,7 +827,9 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 		for name, request := range otherRequests {
 			quantity, ok := allocatable[name]
 			if !ok {
-				if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) {
+				// A node without the hugepages size or extended resource
+				// takes no worker, as kube-scheduler would refuse it.
+				if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) || strings.Contains(string(name), "/") {
 					limit = 0
 				}
 				continue
@@ -832,6 +839,24 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 		limits[nodeID] = limit
 	}
 	return limits, nil
+}
+
+// deviceResourceDomains returns the domains of the resource names the HAMi
+// backends schedule, such as nvidia.com for nvidia.com/gpu.
+func deviceResourceDomains() map[string]bool {
+	domains := make(map[string]bool)
+	for _, dev := range device.GetDevices() {
+		if dev == nil {
+			continue
+		}
+		names := dev.GetResourceNames()
+		for _, name := range []string{names.ResourceCountName, names.ResourceMemoryName, names.ResourceCoreName} {
+			if domain, _, ok := strings.Cut(name, "/"); ok && domain != "" {
+				domains[domain] = true
+			}
+		}
+	}
+	return domains
 }
 
 // singleSuperpodPodRequest counts the device shares one pod requests across
