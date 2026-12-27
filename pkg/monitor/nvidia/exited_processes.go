@@ -71,12 +71,8 @@ type ProcessInventory struct {
 // reports PIDs as the caller's PID namespace sees them, and a slot can only be
 // matched against a process whose procfs entry is visible.
 func NewProcessInventory() (*ProcessInventory, error) {
-	link, err := os.Readlink("/proc/self/ns/pid")
-	if err != nil {
-		return nil, fmt.Errorf("read PID namespace: %w", err)
-	}
-	if link != initPIDNamespace {
-		return nil, errors.New("not in the host PID namespace")
+	if err := requireHostPIDNamespace(); err != nil {
+		return nil, err
 	}
 	lib := nvml.New()
 	if ret := lib.Init(); ret != nvml.SUCCESS {
@@ -90,6 +86,19 @@ func NewProcessInventory() (*ProcessInventory, error) {
 		return gpuProcessIDs(dev)
 	}
 	return &ProcessInventory{devicePIDs: devicePIDs, procRoot: "/proc", shutdown: func() { lib.Shutdown() }}, nil
+}
+
+// requireHostPIDNamespace fails unless the PIDs NVML reports can be looked up
+// in this process's procfs.
+func requireHostPIDNamespace() error {
+	link, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return fmt.Errorf("read PID namespace: %w", err)
+	}
+	if link != initPIDNamespace {
+		return errors.New("not in the host PID namespace")
+	}
+	return nil
 }
 
 // NewProcessInventoryForTest returns an inventory that takes GPU process PIDs
