@@ -248,7 +248,7 @@ func TestAddResourceUsageCommitsRecordedPlan(t *testing.T) {
 		MigAllocationsInUse: []device.MigAllocation{{Profile: "1g.5gb", Placement: device.MigPlacement{Start: 6, Size: 1}}},
 	}
 	tentative := device.ContainerDevices{{UUID: "GPU-a", Usedmem: 5000}, {UUID: "GPU-a", Usedmem: 20000}}
-	recordMigPlans([]*device.DeviceUsage{usage}, tentative, nil)
+	recordMigPlans([]*device.DeviceUsage{usage}, nil, tentative, nil)
 	for i := range tentative {
 		if err := dev.AddResourceUsage(nil, usage, &tentative[i]); err != nil {
 			t.Fatalf("commit slice %d: %v", i, err)
@@ -292,7 +292,7 @@ func TestRecordMigPlansClearsStalePlanWhenInfeasible(t *testing.T) {
 		},
 	}
 	tentative := device.ContainerDevices{{UUID: "GPU-a", Usedmem: 5000, CustomInfo: map[string]any{MigProfileCustomInfo: "1g.5gb"}}}
-	recordMigPlans([]*device.DeviceUsage{usage}, tentative, nil)
+	recordMigPlans([]*device.DeviceUsage{usage}, nil, tentative, nil)
 	if _, ok := tentative[0].CustomInfo[MigProfileCustomInfo]; ok {
 		t.Fatal("stale plan key should have been removed")
 	}

@@ -183,7 +183,7 @@ func TestCustomFilterRuleAndRecordMigPlansHonorPreference(t *testing.T) {
 		t.Fatal("a 20GB request should fit an empty A100")
 	}
 	tentative := device.ContainerDevices{{UUID: "GPU-a", Usedmem: 20000}}
-	recordMigPlans([]*device.DeviceUsage{usage}, tentative, preferred)
+	recordMigPlans([]*device.DeviceUsage{usage}, nil, tentative, preferred)
 	if tentative[0].CustomInfo[MigProfileCustomInfo] != "4g.20gb" || tentative[0].CustomInfo[MigPlacementCustomInfo] != (device.MigPlacement{Start: 0, Size: 4}) {
 		t.Fatalf("recorded plan = %+v, want 4g.20gb at slot 0", tentative[0].CustomInfo)
 	}
