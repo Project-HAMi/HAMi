@@ -34,7 +34,8 @@ import (
 
 // Under binpack the pod should take the cards that complete a group, and leave
 // the larger free group of the other node to a pod that needs it. Under spread
-// it should still go to the empty node.
+// it should still go to the less used node, and keep the free groups at equal
+// usage.
 func TestFilterKunlunKeepsFreeGroups(t *testing.T) {
 	assert.NilError(t, initTestDevices(t, &config.Config{KunlunConfig: kunlun.KunlunConfig{ResourceCountName: "kunlunxin.com/xpu"}}))
 	for _, tc := range []struct {
@@ -45,6 +46,8 @@ func TestFilterKunlunKeepsFreeGroups(t *testing.T) {
 		{"one card", "binpack", 1, []int{0, 1, 2}, []int{0, 1, 4, 5}},
 		{"two cards", "binpack", 2, []int{0, 1}, []int{0, 1, 2}},
 		{"four cards under spread", "spread", 4, nil, []int{0}},
+		{"less used node under spread", "spread", 1, []int{0}, []int{0, 1}},
+		{"equal usage under spread", "spread", 1, []int{0, 1, 4, 5}, []int{0, 1, 2, 3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := makeGPUPod("worker", "default", "", 1)

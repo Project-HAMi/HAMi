@@ -23,6 +23,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -219,7 +220,13 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 		}
 	}
 	klog.V(3).Infoln("Score kunlun device previous=", prev, "current=", current)
-	return calcscore(prev, current)
+	score := calcscore(prev, current)
+	if policy == util.NodeSchedulerPolicySpread.String() {
+		// Spread takes the lowest score. Usage decides, and the fragmentation
+		// only breaks ties, so it stays below the usage of one card.
+		return -score / 1e6
+	}
+	return score
 }
 
 func (dev *KunlunDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
