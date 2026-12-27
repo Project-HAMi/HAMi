@@ -639,52 +639,6 @@ func topologyGangPodRequests(pod *corev1.Pod) corev1.ResourceList {
 	return resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{})
 }
 
-// topologyGangDeclaresLimit reports whether pod names resource in any
-// container's limits, where Kubernetes requires extended resources and
-// hugepages to be declared.
-func topologyGangDeclaresLimit(pod *corev1.Pod, name corev1.ResourceName) bool {
-	if pod == nil {
-		return false
-	}
-	for i := range pod.Spec.InitContainers {
-		if _, ok := pod.Spec.InitContainers[i].Resources.Limits[name]; ok {
-			return true
-		}
-	}
-	for i := range pod.Spec.Containers {
-		if _, ok := pod.Spec.Containers[i].Resources.Limits[name]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// topologyGangDeviceResource reports whether a HAMi device backend owns
-// resource. Those are placed by the scheduler's own device fit, so a node
-// without the name in its allocatable is not rejected here.
-func topologyGangDeviceResource(name corev1.ResourceName) bool {
-	if name == "" {
-		return false
-	}
-	for _, dev := range device.GetDevices() {
-		if dev == nil {
-			continue
-		}
-		names := dev.GetResourceNames()
-		if name == corev1.ResourceName(names.ResourceCountName) ||
-			name == corev1.ResourceName(names.ResourceMemoryName) ||
-			name == corev1.ResourceName(names.ResourceCoreName) {
-			return true
-		}
-		for _, extra := range names.ExtraResourceNames {
-			if name == corev1.ResourceName(extra) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func topologyGangAddRequests(dst, src corev1.ResourceList) corev1.ResourceList {
 	if len(src) == 0 {
 		if dst == nil {
@@ -726,23 +680,10 @@ func topologyGangNativeFits(node *corev1.Node, used corev1.ResourceList, podCoun
 			continue
 		}
 		if !ok {
-			// A requested hugepage size cannot be satisfied by a node that
-			// does not advertise it, whether the Pod declares it on a
-			// container or at pod scope.
-			if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) {
-				return false
-			}
-			// HAMi device resources are checked by the device fit, not by the
-			// node's allocatable here.
-			if topologyGangDeviceResource(name) {
-				continue
-			}
-			// Like kube-scheduler's NodeResourcesFit, a node that does not
-			// advertise a resource declared in the Pod's limits cannot run it.
-			// Extended resources belong in limits; the API server copies them
-			// to requests. A fixture or rejected Pod that lists an extended
-			// resource only in requests is left to kube-scheduler.
-			if topologyGangDeclaresLimit(pod, name) {
+			// useLiveNodes lists a resource as zero when another node has it, so
+			// no node has this one. HAMi's own resources are left to the device fit.
+			if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) ||
+				strings.Contains(string(name), "/") && !deviceResourceNames()[string(name)] {
 				return false
 			}
 			continue

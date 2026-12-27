@@ -554,7 +554,7 @@ func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
 			c.updateNode("node1", func(n *corev1.Node) { delete(n.Labels, "role") })
 		}},
 		"resource only one node has": {rdma, func(c *gangCluster) {
-			c.updateNode("node0", func(n *corev1.Node) { n.Status.Allocatable["rdma/hca"] = resource.MustParse("1") })
+			c.updateNode("node1", func(n *corev1.Node) { delete(n.Status.Allocatable, "rdma/hca") })
 		}},
 		"anti-affinity with a running Pod": {antiAffinity, occupied(antiAffinity)},
 		"host port of a running Pod":       {hostPort, occupied(hostPort)},
@@ -562,6 +562,9 @@ func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			nodes := rackNodes(2)
 			nodes[1].Labels["role"] = "worker"
+			for _, n := range nodes {
+				n.Status.Allocatable["rdma/hca"] = resource.MustParse("1")
+			}
 			c := newGangCluster(t, nodes, 1)
 			c.pod("a-1", "a", 2, 1, 100, tt.member)
 			first := c.pod("a-0", "a", 2, 1, 100, tt.member)
@@ -1135,7 +1138,7 @@ func TestGangFilterAllowsHAMIBackendResources(t *testing.T) {
 	}
 }
 
-func TestTopologyGangDeviceResourceCoversBackendManagedResources(t *testing.T) {
+func TestDeviceResourceNamesCoverBackendManagedResources(t *testing.T) {
 	require.NoError(t, initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
@@ -1151,15 +1154,16 @@ func TestTopologyGangDeviceResourceCoversBackendManagedResources(t *testing.T) {
 			ResourceCoreName:             "amd.com/gpucores",
 		},
 	}))
+	names := deviceResourceNames()
 	for _, name := range []corev1.ResourceName{
 		"hami.io/gpu", "hami.io/gpumem", "hami.io/gpucores",
 		"hami.io/gpumem-percentage", "hami.io/priority",
 		"amd.com/gpu", "amd.com/gpumem", "amd.com/gpucores", "amd.com/gpumem-percentage",
 	} {
-		assert.True(t, topologyGangDeviceResource(name), "%s should be owned by a HAMi backend", name)
+		assert.True(t, names[string(name)], "%s should be owned by a HAMi backend", name)
 	}
-	for _, name := range []corev1.ResourceName{"rdma/hca", "example.com/foo", ""} {
-		assert.False(t, topologyGangDeviceResource(name), "%s is not a HAMi backend resource", name)
+	for _, name := range []corev1.ResourceName{"rdma/hca", "example.com/foo"} {
+		assert.False(t, names[string(name)], "%s is not a HAMi backend resource", name)
 	}
 }
 
