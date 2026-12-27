@@ -116,6 +116,33 @@ func UsesMPSV3Compute(dev *device.DeviceUsage) bool {
 	return compute == CgroupComputeMPSV3
 }
 
+// MinQuotaCores returns the fewest cores Fit can charge a pod that requests
+// cores, given the GPU modes its annotations allow. Admission checks the core
+// quota before a GPU is chosen, so it must not count more than this. Fit
+// checks the real charge.
+func MinQuotaCores(annotations map[string]string, cores int64) int64 {
+	_, sms, _, err := MPSV3Request(annotations)
+	if err != nil {
+		return cores // no GPU accepts the pod
+	}
+	if sms > 0 {
+		// A static SM partition is charged its share of the GPU's SMs.
+		return min(cores, 1)
+	}
+	if _, ok := annotations[MPSV3ComputeModeAnnotation]; ok {
+		return cores // only mps-v3 GPUs accept the pod, and they charge its cores
+	}
+	mode := annotations[AllocateMode]
+	if MatchesOperatingMode(mode, CgroupMode) {
+		return 0 // time-slicing charges no cores
+	}
+	if MatchesOperatingMode(mode, MigMode) {
+		// A slice is charged the cores of its profile.
+		return min(cores, 1)
+	}
+	return cores
+}
+
 // CgroupMemoryControllerReady accepts the misc controller used before kernel
 // 6.14 and the dmem controller used after it.
 func CgroupMemoryControllerReady(controllers string) error {
