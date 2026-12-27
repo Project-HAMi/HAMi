@@ -647,6 +647,7 @@ func TestFilterKeepsMigSlicesOfInitContainers(t *testing.T) {
 		init       []corev1.Container
 		app        []corev1.Container
 		preference string
+		quota      int64
 		// want lists the slices in container order; nil means the node is refused.
 		want []string
 	}{
@@ -661,6 +662,8 @@ func TestFilterKeepsMigSlicesOfInitContainers(t *testing.T) {
 		{name: "one app shares, the other gets a new slice", init: []corev1.Container{container("init", 1, 9000)}, app: []corev1.Container{container("app1", 1, 9000), container("app2", 1, 9000)}, want: []string{"2g.10gb@0", "2g.10gb@0", "2g.10gb@2"}},
 		{name: "several slices per container", init: []corev1.Container{container("init", 2, 9000)}, app: []corev1.Container{container("app", 3, 9000)}, want: []string{"2g.10gb@0", "2g.10gb@2", "2g.10gb@0", "2g.10gb@2", "2g.10gb@4"}},
 		{name: "two slices with a preference", init: []corev1.Container{container("init", 2, 19000)}, app: []corev1.Container{container("app", 2, 19000)}, preference: "4g", want: []string{"4g.20gb@0", "3g.20gb@4", "4g.20gb@0", "3g.20gb@4"}},
+		{name: "quota covers a larger reused slice", init: []corev1.Container{container("init", 1, 9000)}, app: []corev1.Container{container("app", 6, 4000)}, quota: 35000, want: []string{"2g.10gb@0", "2g.10gb@0", "1g.5gb@2", "1g.5gb@3", "1g.5gb@6", "1g.5gb@5", "1g.5gb@4"}},
+		{name: "quota is short for a larger reused slice", init: []corev1.Container{container("init", 1, 9000)}, app: []corev1.Container{container("app", 6, 4000)}, quota: 30000},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -671,6 +674,14 @@ func TestFilterKeepsMigSlicesOfInitContainers(t *testing.T) {
 			}
 			if tt.preference != "" {
 				pod.Annotations[nvidia.MigProfilePreference] = tt.preference
+			}
+			if tt.quota > 0 {
+				quota := &corev1.ResourceQuota{
+					ObjectMeta: metav1.ObjectMeta{Name: "quota", Namespace: "default"},
+					Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"limits.nvidia.com/gpumem": *resource.NewQuantity(tt.quota, resource.DecimalSI)}},
+				}
+				device.GetLocalCache().AddQuota(quota)
+				t.Cleanup(func() { device.GetLocalCache().DelQuota(quota) })
 			}
 			seedPods(t, s, pod)
 

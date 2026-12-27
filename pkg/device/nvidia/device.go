@@ -1047,6 +1047,7 @@ func recordMigPlans(devices []*device.DeviceUsage, allocated *device.PodDevices,
 			}
 			ctr.CustomInfo[MigProfileCustomInfo] = profiles[i].Name
 			ctr.CustomInfo[MigPlacementCustomInfo] = placements[i]
+			ctr.Usedmem, ctr.Usedcores = profiles[i].MemoryMB, profiles[i].Core
 		}
 	}
 }
@@ -1117,6 +1118,11 @@ func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[s
 
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	fit, result, reason := nv.fit(devices, request, pod, nodeInfo, allocated)
+	// The final MIG plan can give a slice a larger profile than the quota check in fit saw.
+	hasMigPlan := func(d device.ContainerDevice) bool { return d.CustomInfo[MigProfileCustomInfo] != nil }
+	if fit && slices.ContainsFunc(result[request.Type], hasMigPlan) && !fitQuotaForDevices(pod, result[request.Type], allocated, request.Type) {
+		return false, result, common.GenReason(map[string]int{common.ResourceQuotaNotFit: 1}, len(devices))
+	}
 	if fit || request.Nums < 2 || util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyTopology) {
 		return fit, result, reason
 	}
