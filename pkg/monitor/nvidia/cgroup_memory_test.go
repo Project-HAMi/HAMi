@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -295,6 +296,20 @@ func TestReadCgroupMemoryOmitsWhatItCannotRead(t *testing.T) {
 			assert.DeepEqual(t, got, want)
 		})
 	}
+}
+
+// Only a container without a process on its GPU needs all of procfs.
+func TestReadCgroupMemoryKeepsReadableContainersWhenProcfsIsNot(t *testing.T) {
+	root := cgroupProc(t, map[uint32]string{200: podCgroup(otherPodUID, otherCID)})
+	assert.NilError(t, os.MkdirAll(filepath.Join(root, "300", "cgroup"), 0o755))
+	idle := cgroupTestContainer(testPodUID, testCID, testGPU, secondGPU)
+	busy := cgroupTestContainer(otherPodUID, otherCID, secondGPU)
+	lookup := cgroupLookup(map[string]cgroupGPU{testGPU: {}, secondGPU: {compute: map[uint32]uint64{200: 1}}})
+
+	got, err := readCgroupMemory(lookup, root, []cgroupContainer{idle, busy})
+	assert.ErrorContains(t, err, "PID 300")
+	assert.Equal(t, strings.Count(err.Error(), "PID 300"), 1, "one failed read is one error")
+	assert.DeepEqual(t, got, []CgroupMemoryUsage{{Pod: busy.pod, Container: "main", UUID: secondGPU, Used: mib, Limit: 4096 * mib}})
 }
 
 func TestReadCgroupMemorySkipsExitedProcess(t *testing.T) {

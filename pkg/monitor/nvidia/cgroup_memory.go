@@ -77,7 +77,7 @@ func (l *ContainerLister) CgroupMemoryUsages(pods []*corev1.Pod, monitored map[s
 	if len(containers) == 0 {
 		return nil, nil
 	}
-	registered, err := l.fetchNodeDevices()
+	registered, err := l.registeredDevices()
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +172,7 @@ func readCgroupMemory(lookup func(string) (nvml.Device, nvml.Return), procRoot s
 	gpus := map[string]gpu{}
 	// visible is only read for a container without a process on a GPU.
 	var visible map[cgroupOwner]struct{}
+	var visibleErr error
 	var usages []CgroupMemoryUsage
 	var errs []error
 	for _, c := range containers {
@@ -200,11 +201,13 @@ func readCgroupMemory(lookup func(string) (nvml.Device, nvml.Return), procRoot s
 				// Zero is only true when procfs shows the container's processes.
 				// Otherwise procfs hides them or their cgroup paths have a layout
 				// the parser does not know.
-				if visible == nil {
-					var err error
-					if visible, err = procfsOwners(procRoot); err != nil {
-						return usages, errors.Join(append(errs, err)...)
+				if visible == nil && visibleErr == nil {
+					if visible, visibleErr = procfsOwners(procRoot); visibleErr != nil {
+						errs = append(errs, visibleErr)
 					}
+				}
+				if visibleErr != nil {
+					continue
 				}
 				if _, ok := visible[c.owner()]; !ok {
 					errs = append(errs, fmt.Errorf("container %s in Pod %s/%s: no process found in procfs", c.name, c.pod.Namespace, c.pod.Name))

@@ -17,7 +17,6 @@ limitations under the License.
 package nvidia
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -28,7 +27,6 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -507,20 +505,30 @@ func (l *ContainerLister) reconcileWholeGPULocked(inputs *wholeGPUInputs) {
 // device plugin, so reconcileWholeGPU can look up each candidate device's
 // Devmem and Mode by UUID.
 func (l *ContainerLister) fetchNodeDevices() (map[string]*device.DeviceInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	node, err := l.clientset.CoreV1().Nodes().Get(ctx, l.nodeName, metav1.GetOptions{})
+	node, err := l.fetchNode()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get node %s: %w", l.nodeName, err)
+		return nil, err
 	}
+	return decodeNodeDevices(node)
+}
+
+// registeredDevices is fetchNodeDevices for scrapes, see cachedNode.
+func (l *ContainerLister) registeredDevices() (map[string]*device.DeviceInfo, error) {
+	node, err := l.cachedNode(time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	return decodeNodeDevices(node)
+}
+
+func decodeNodeDevices(node *corev1.Node) (map[string]*device.DeviceInfo, error) {
 	anno, ok := node.Annotations[nv.RegisterAnnos]
 	if !ok || anno == "" {
 		return map[string]*device.DeviceInfo{}, nil
 	}
 	dlist, err := device.UnMarshalNodeDevices(anno)
 	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal node %s register annotation: %w", l.nodeName, err)
+		return nil, fmt.Errorf("failed to unmarshal node %s register annotation: %w", node.Name, err)
 	}
 	devs := make(map[string]*device.DeviceInfo, len(dlist))
 	for _, d := range dlist {

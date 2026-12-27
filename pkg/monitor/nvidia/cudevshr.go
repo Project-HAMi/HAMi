@@ -109,6 +109,8 @@ type ContainerLister struct {
 	lupineOn     bool
 	lupineAt     time.Time
 	lupineKnown  bool
+
+	node nodeCache
 }
 
 var resyncInterval = 5 * time.Minute
@@ -258,9 +260,7 @@ func (l *ContainerLister) lookupLupineServer(ctx context.Context) (bool, error) 
 	if l.clientset == nil || l.nodeName == "" {
 		return false, fmt.Errorf("node client unavailable")
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	node, err := l.clientset.CoreV1().Nodes().Get(callCtx, l.nodeName, metav1.GetOptions{})
+	node, err := l.cachedNode(0)
 	if err != nil {
 		return false, err
 	}
