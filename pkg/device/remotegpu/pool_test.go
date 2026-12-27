@@ -936,6 +936,62 @@ func TestPool_NudgesRefusedPodWhenFleetChanges(t *testing.T) {
 	}
 }
 
+// A refused pod is nudged once no foreign client blocks the card, also when a
+// scrape failed in between, and not before.
+func TestPool_NudgesRefusedPodWhenForeignClientLeaves(t *testing.T) {
+	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+	holder := holderPod("owner", "gpu-a/GPU-1", 1000, 0)
+	holder.Spec.Hostname = "host"
+	busy := map[string][]string{"10.0.0.5:14833": {"GPU-1"}}
+	free := map[string][]string{"10.0.0.5:14833": nil}
+	type state struct {
+		pods   []corev1.Pod
+		report map[string][]string // nil when the scrape fails
+	}
+	for _, tt := range []struct {
+		name  string
+		steps []state
+		want  bool
+	}{
+		{"client stays", []state{{nil, busy}, {nil, busy}}, false},
+		{"client stays, failed scrape", []state{{nil, busy}, {nil, nil}}, false},
+		{"client leaves", []state{{nil, busy}, {nil, free}}, true},
+		{"client leaves after a failed scrape", []state{{nil, busy}, {nil, nil}, {nil, free}}, true},
+		{"its pod ends during a failed scrape", []state{{[]corev1.Pod{holder}, busy}, {nil, nil}, {nil, free}}, true},
+		{"a pod turns out to own the client", []state{{nil, busy}, {[]corev1.Pod{holder}, busy}}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nudged := make(chan []waiter, 1)
+			prev := nudgePods
+			nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+			t.Cleanup(func() { nudgePods = prev })
+			p := newPool(DefaultLupinePort)
+			var rev uint64
+			for i, step := range tt.steps {
+				stubFleet(t, nodes, step.pods, nil)
+				stubServerUsage(t, step.report)
+				p.mu.Lock()
+				p.fetchedAt = time.Time{}
+				p.mu.Unlock()
+				p.snapshot(context.Background())
+				if i == 0 {
+					rev = p.revision()
+					p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "waiting", UID: "waiting"}}, rev)
+				}
+			}
+			assert.Equal(t, p.revision() != rev, tt.want)
+			if tt.want {
+				select {
+				case got := <-nudged:
+					assert.Equal(t, got[0].uid, types.UID("waiting"))
+				case <-time.After(time.Second):
+					t.Fatal("the refused pod was not nudged")
+				}
+			}
+		})
+	}
+}
+
 // A nudge that could not reach the pod must not forget it.
 func TestPool_KeepsPodsTheNudgeFailedFor(t *testing.T) {
 	p := newPool(DefaultLupinePort)

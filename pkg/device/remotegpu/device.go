@@ -299,8 +299,9 @@ func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 }
 
 // WaitForFleet remembers a pod the scheduler could not place, so that the
-// pool requeues it once the lupine fleet changes. Fit is not enough for this:
-// with no lupine server registered, no node offers a card and Fit never runs.
+// pool requeues it once the fleet changes or a foreign client leaves. Fit is
+// not enough for this: with no lupine server registered, no node offers a card
+// and Fit never runs.
 // rev is the FleetRevision the placement attempt ran against; a pod refused on
 // an older fleet is requeued at once instead of waiting for the next change.
 func (dev *RemoteGPUDevices) WaitForFleet(pod *corev1.Pod, rev uint64) {

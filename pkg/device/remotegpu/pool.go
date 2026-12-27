@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,7 +203,7 @@ type pool struct {
 	forcedAt     time.Time
 	refreshing   bool                  // a refresh is already fetching; do not start a second one
 	refreshed    chan struct{}         // closed when the in-flight refresh installs its result
-	fleetRev     uint64                // bumped whenever a refresh installs a different fleet
+	fleetRev     uint64                // see revision
 	endpoints    map[string]string     // lupine node name -> "host:port"
 	serverLabels map[string]labels.Set // lupine node name -> labels from the same pool snapshot
 	devices      []*device.DeviceInfo
@@ -210,7 +211,7 @@ type pool struct {
 	held         map[string]map[string]booking // device ID -> pod key -> booked since the last refresh
 	busy         map[string][]string           // device ID -> client IDs the server reports on it
 	scrapes      map[string]scrape             // lupine node name -> outcome of reading its /metrics
-	waiting      map[types.UID]waiter          // pods Fit refused since the fleet last changed
+	waiting      map[types.UID]waiter          // pods Fit refused since fleetRev last changed
 	// taken holds the endpoints a placed client pod or a Lupine server pod
 	// holds, and heldEndpoints the ones booked since the last refresh, by pod
 	// key. Together they keep two server pods off one port.
@@ -528,14 +529,11 @@ func (p *pool) refresh(ctx context.Context) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !sameFleet(p.devices, devices) {
-		p.fleetRev++
-		if waiting := p.takeWaiting(); len(waiting) > 0 {
-			go func(rev uint64) {
-				if failed := nudgePods(waiting, rev); len(failed) > 0 {
-					p.requeue(failed)
-				}
-			}(p.fleetRev)
+	changed := !sameFleet(p.devices, devices)
+	var foreign []string
+	for id := range p.busy {
+		if p.usageLocked(id, "").foreign {
+			foreign = append(foreign, id)
 		}
 	}
 	p.endpoints = endpoints
@@ -577,6 +575,19 @@ func (p *pool) refresh(ctx context.Context) {
 			if claims[pod] == h.endpoint || expired {
 				delete(p.heldEndpoints, pod)
 			}
+		}
+	}
+	// A foreign client is no pod, so nothing else tells the refused pods that it
+	// is gone. A failed scrape keeps the last report and frees nothing.
+	freed := slices.ContainsFunc(foreign, func(id string) bool { return !p.usageLocked(id, "").foreign })
+	if changed || freed {
+		p.fleetRev++
+		if waiting := p.takeWaiting(); len(waiting) > 0 {
+			go func(rev uint64) {
+				if failed := nudgePods(waiting, rev); len(failed) > 0 {
+					p.requeue(failed)
+				}
+			}(p.fleetRev)
 		}
 	}
 	klog.V(4).InfoS("remotegpu: pool refreshed",
@@ -921,8 +932,9 @@ func sameFleet(a, b []*device.DeviceInfo) bool {
 	return true
 }
 
-// revision changes whenever a refresh installs a different fleet, which is how
-// a caller tells "nothing moved" from "not looked at yet".
+// revision changes whenever a refresh installs a different fleet or finds a card
+// that a foreign client no longer blocks, which is how a caller tells "nothing
+// moved" from "not looked at yet".
 func (p *pool) revision() uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
