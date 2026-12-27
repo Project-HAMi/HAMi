@@ -110,12 +110,13 @@ func (dev *AMDDevices) CommonWord() string {
 
 func (dev *AMDDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	_, ok := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
-	if ok {
-		core, coreRequested := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCoreName)]
-		if coreRequested {
-			corePercentage, coreIsInteger := core.AsInt64()
-			if !coreIsInteger || corePercentage < 1 || corePercentage > 100 {
-				return false, fmt.Errorf("%s must be an integer percentage between 1 and 100", dev.resourceCoreName)
+	if dev.resourceCoreName != "" {
+		for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+			if core, coreRequested := list[corev1.ResourceName(dev.resourceCoreName)]; coreRequested {
+				corePercentage, coreIsInteger := core.AsInt64()
+				if !coreIsInteger || corePercentage < 1 || corePercentage > 100 {
+					return false, fmt.Errorf("%s must be an integer percentage between 1 and 100", dev.resourceCoreName)
+				}
 			}
 		}
 	}

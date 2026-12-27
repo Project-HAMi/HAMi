@@ -1395,6 +1395,18 @@ func TestMutateAdmissionDefaultsTheGPUCount(t *testing.T) {
 		assert.Equal(t, true, ok)
 		assert.Equal(t, int64(2), countOf(c))
 	})
+
+	t.Run("invalid cores are rejected without count or in requests", func(t *testing.T) {
+		for _, c := range []*corev1.Container{
+			ctr(corev1.ResourceList{"amd.com/gpucores": q(200)}, nil),
+			ctr(nil, corev1.ResourceList{"amd.com/gpucores": q(0)}),
+			ctr(corev1.ResourceList{"amd.com/gpu": q(1)}, corev1.ResourceList{"amd.com/gpucores": q(101)}),
+		} {
+			ok, err := InitAMDGPUDevice(cfg).MutateAdmission(c, &corev1.Pod{})
+			assert.Assert(t, err != nil)
+			assert.Equal(t, false, ok)
+		}
+	})
 }
 
 func TestGenerateResourceRequestsDefaults(t *testing.T) {
