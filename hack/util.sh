@@ -16,52 +16,9 @@ set -o errexit  # Exit immediately if a command exits with a non-zero status
 set -o nounset  # Exit if an unset variable is referenced
 set -o pipefail # Exit if any command in a pipeline fails
 
-MIN_Go_VERSION=1.27.0
-
 # Check if a command exists.
 function util::cmd_exist {
   command -v "${1}" >/dev/null 2>&1
-}
-
-# Verify Go version.
-function util::verify_go_version {
-  local go_version
-  IFS=" " read -ra go_version <<<"$(GOFLAGS='' go version)"
-  if [[ "${go_version[2]}" == "devel" ]]; then
-    return 0
-  fi
-  local rc=0
-  util::vercomp "${go_version[2]#go}" "${MIN_Go_VERSION}" || rc=$?
-  if [[ ${rc} -eq 2 ]]; then
-    echo "Detected go version: ${go_version[*]}."
-    echo "Requires ${MIN_Go_VERSION} or greater."
-    echo "Please install ${MIN_Go_VERSION} or later."
-    exit 1
-  fi
-}
-
-# Version comparison function.
-function util::vercomp {
-  if [[ $1 == $2 ]]; then
-    return 0
-  fi
-  local IFS=.
-  local i ver1=($1) ver2=($2)
-  for ((i=${#ver1[@]}; i<${#ver2[@]}; i++)); do
-    ver1[i]=0
-  done
-  for ((i=0; i<${#ver1[@]}; i++)); do
-    if [[ -z ${ver2[i]:-} ]]; then
-      ver2[i]=0
-    fi
-    if ((10#${ver1[i]} > 10#${ver2[i]})); then
-      return 1
-    fi
-    if ((10#${ver1[i]} < 10#${ver2[i]})); then
-      return 2
-    fi
-  done
-  return 0
 }
 
 # Install Helm.

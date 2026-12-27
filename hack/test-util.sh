@@ -51,33 +51,3 @@ if install 0bad; then
 fi
 check 'caller trap'
 echo "util::install_helm tests passed"
-
-# Checks util::vercomp and util::verify_go_version under set -euo pipefail.
-vercomp_rc() {
-  local rc=0
-  bash -c 'source "$1"; util::vercomp "$2" "$3"' _ "${util}" "$1" "$2" || rc=$?
-  echo "${rc}"
-}
-
-[[ "$(vercomp_rc 1.27.5 1.27.0)" == "1" ]]
-[[ "$(vercomp_rc 1.27.0 1.27.0)" == "0" ]]
-[[ "$(vercomp_rc 1.26.0 1.27.0)" == "2" ]]
-[[ "$(vercomp_rc 1.27.1 1.27)" == "1" ]]
-[[ "$(vercomp_rc 1.27.0 1.27)" == "0" ]]
-[[ "$(vercomp_rc 1.27 1.27.1)" == "2" ]]
-
-verify_go() {
-  FAKE_GO_VERSION="$1" bash -c 'source "$1"; MIN_Go_VERSION=1.27.0; go() { echo "go version ${FAKE_GO_VERSION} linux/amd64"; }; util::verify_go_version' _ "${util}"
-}
-
-verify_go go1.27.5
-verify_go go1.27.0
-verify_go devel
-old_go_out=''
-old_go_rc=0
-old_go_out=$(verify_go go1.26.0 2>&1) || old_go_rc=$?
-if [[ ${old_go_rc} -ne 1 || "${old_go_out}" != *"Requires 1.27.0 or greater."* ]]; then
-  echo "FAIL: expected exit 1 with version error for go1.26.0, got rc=${old_go_rc} output=${old_go_out}" >&2
-  exit 1
-fi
-echo "util::vercomp and util::verify_go_version tests passed"
