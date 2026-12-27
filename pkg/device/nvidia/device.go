@@ -1161,7 +1161,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if dev.Mode == CgroupMode && !UsesMPSV3Compute(dev) {
 			coresreq = 0
 		}
-		klog.V(4).InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
+		if klogV := klog.V(4); klogV.Enabled() {
+			klogV.InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
+		}
 
 		memreq := int64(0)
 		if coresreq > 100 || coresreq < 0 {
@@ -1200,6 +1202,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				continue
 			}
 			usedmem, usedcores = profile.MemoryMB, profile.Core
+			// The profile is chosen by memory and fixes the cores, so gpucores must not
+			// refuse the pod while a placement is free.
+			coresreq = 0
 		}
 		// topology mode collects more candidates than it allocates, so a candidate is
 		// checked alone here and the chosen combination is checked as a whole below
@@ -1258,7 +1263,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 
 		if k.Nums > 0 {
-			klog.V(5).InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			if klogV := klog.V(5); klogV.Enabled() {
+				klogV.InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			}
 			if !needTopology {
 				k.Nums--
 			}

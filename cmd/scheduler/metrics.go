@@ -45,6 +45,7 @@ type ClusterManager struct {
 
 type schedulerMetricsProvider interface {
 	InspectAllNodesUsage() *map[string]*schedulerpkg.NodeUsage
+	InspectReservedMemory() map[string]map[string]int64
 	GetQuotaManager() *device.QuotaManager
 	GetPodManager() *device.PodManager
 	// GetLeaderManager returns the leader election manager so the collector
@@ -154,7 +155,8 @@ func (cc ClusterManagerCollector) Collect(ch chan<- prometheus.Metric) {
 	// allocated device by UUID in constant time instead of rescanning the
 	// cluster per device.
 	deviceMetaByUUID := newDeviceMetaIndex(nu)
-	cc.collectNodeMetrics(ch, nu, legacy)
+	reservedMem := cc.metricsProvider.InspectReservedMemory()
+	cc.collectNodeMetrics(ch, nu, reservedMem, legacy)
 	collectTPUChipMetrics(ch, nu)
 	cc.collectQuotaMetrics(ch, legacy)
 	cc.collectContainerMetrics(ch, deviceMetaByUUID, legacy)
@@ -223,10 +225,16 @@ var remoteGPUServers = func() []remotegpu.PoolServer {
 	return dev.InspectServers()
 }
 
+var nodeGPUMemoryReservedDesc = prometheus.NewDesc(
+	"hami_gpu_memory_reserved_bytes",
+	"Device memory held by active Held GPUReservations for a certain GPU",
+	[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
+)
+
 // collectNodeMetrics emits node-level GPU metrics (memory/core limits and
 // allocations, sharing counts, MIG instances and overview) for every device on
 // every node. AMD and core-mask core values are normalized to a percentage.
-func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric, nu *map[string]*schedulerpkg.NodeUsage, legacy bool) {
+func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric, nu *map[string]*schedulerpkg.NodeUsage, reservedMem map[string]map[string]int64, legacy bool) {
 	nodevGPUMemoryLimitDesc := prometheus.NewDesc(
 		"hami_gpu_memory_limit_bytes",
 		"Device memory limit for a certain GPU",
@@ -379,6 +387,11 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 			}
 			if err := sendMetric(ch, nodevGPUMemoryAllocatedDesc, prometheus.GaugeValue, mibToBytes(devs.Device.Usedmem), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), fmt.Sprint(devs.Device.Totalcore), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUMemoryAllocatedDesc metric: %v", err)
+			}
+			if reservedMiB := reservedMem[nodeID][devs.Device.ID]; reservedMiB > 0 {
+				if err := sendMetric(ch, nodeGPUMemoryReservedDesc, prometheus.GaugeValue, mibToBytes(reservedMiB), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
+					klog.V(4).Infof("Failed to send nodeGPUMemoryReservedDesc metric: %v", err)
+				}
 			}
 			if err := sendMetric(ch, nodevGPUSharedNumDesc, prometheus.GaugeValue, float64(devs.Device.Used), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUSharedNumDesc metric: %v", err)

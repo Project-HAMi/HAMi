@@ -2025,6 +2025,7 @@ func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 		remotegpu.LupineServerAnno,
 		remotegpu.ServerDevicesAnno,
+		remotegpu.VisibleDevicesAnnoPrefix + "main",
 	} {
 		t.Run(key, func(t *testing.T) {
 			resp := admitPod(t, gpuPodWithAnnotations(map[string]string{key: "forged"}))
@@ -2135,6 +2136,7 @@ func TestPatchedAllocationAnnotationsDenied(t *testing.T) {
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
 		remotegpu.LupineServerAnno,
 		remotegpu.ServerDevicesAnno,
+		remotegpu.VisibleDevicesAnnoPrefix + "main",
 	} {
 		t.Run(key, func(t *testing.T) {
 			oldPod := scheduledGPUPod("hami-scheduler", nil)
@@ -2181,6 +2183,43 @@ func TestSchedulerOwnedAnnotationRewriteDenied(t *testing.T) {
 		}
 	})
 
+	t.Run("rewrite remote gpu visible devices", func(t *testing.T) {
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0,1"})
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+			t.Fatal("rewriting remote-gpu visible devices was allowed")
+		}
+	})
+
+	t.Run("drop remote gpu visible devices", func(t *testing.T) {
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		newPod := scheduledGPUPod("hami-scheduler", nil)
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+			t.Fatal("dropping remote-gpu visible devices was allowed")
+		}
+	})
+
+	t.Run("unchanged remote gpu visible devices allows unrelated update", func(t *testing.T) {
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0", "example.com/note": "ok"})
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("unrelated update was denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("scheduler writing remote gpu visible devices is allowed", func(t *testing.T) {
+		allowNodeWriters(t, "system:serviceaccount:hami-system:hami-scheduler")
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", nil)
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		if resp := updatePod(t, oldPod, newPod, "system:serviceaccount:hami-system:hami-scheduler"); !resp.Allowed {
+			t.Fatalf("scheduler writing remote-gpu visible devices was denied: %v", resp.Result)
+		}
+	})
+
 	t.Run("drop", func(t *testing.T) {
 		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "GPU-real,NVIDIA,2000,10:;"})
 		newPod := scheduledGPUPod("hami-scheduler", nil)
@@ -2217,6 +2256,15 @@ var vendorSchedulerAnnotations = []string{
 	cambricon.DsmluProfile,
 	cambricon.DsmluResourceAssigned,
 	cambricon.DsmluProfileAndInstance,
+	metax.MetaxAllocatedSDevices,
+	metax.MetaxPredicateTime,
+	mthreads.MthreadsAssignedGPUIndex,
+	mthreads.MthreadsPredicateTime,
+	mthreads.MthreadsAssignedNode,
+	awsneuron.AWSNeuronResourceType,
+	awsneuron.AWSNeuronAssignedIndex,
+	awsneuron.AWSNeuronPredicateTime,
+	awsneuron.AWSNeuronAssignedNode,
 }
 
 // The Enflame and Cambricon device plugins serve the card in these annotations
@@ -2366,6 +2414,27 @@ func TestCambriconDevicePluginUpdateAllowed(t *testing.T) {
 	})
 	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
 		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+}
+
+// AWS's ClusterRole lets the Neuron device plugin patch pods and nodes/status,
+// but not nodes, so it must not need that to mark the pod allocated.
+func TestNeuronDevicePluginUpdateAllowed(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t)
+
+	oldPod := scheduledGPUPod("hami-scheduler", map[string]string{awsneuron.AWSNeuronAllocated: "false"})
+	newPod := scheduledGPUPod("hami-scheduler", map[string]string{awsneuron.AWSNeuronAllocated: "true"})
+	resp := updatePod(t, oldPod, newPod, "system:serviceaccount:kube-system:neuron-device-plugin")
+	if !resp.Allowed {
+		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+	policy, err := os.ReadFile("../../charts/hami/templates/scheduler/annotation-policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(policy), awsneuron.AWSNeuronAllocated) {
+		t.Errorf("annotation-policy.yaml guards %s", awsneuron.AWSNeuronAllocated)
 	}
 }
 
@@ -3129,6 +3198,9 @@ func TestAnnotationPolicyCoversGuardedKeys(t *testing.T) {
 		if !perDevice.MatchString(key) && !strings.Contains(ownKeys, "'"+key+"'") {
 			t.Errorf("annotation-policy.yaml does not guard %s on every pod", key)
 		}
+	}
+	if !strings.Contains(string(raw), "k.startsWith('"+remotegpu.VisibleDevicesAnnoPrefix+"')") {
+		t.Errorf("annotation-policy.yaml does not guard prefix %s on every pod", remotegpu.VisibleDevicesAnnoPrefix)
 	}
 	for _, key := range vendorSchedulerAnnotationKeys() {
 		// Only the device plugin writes this one, so no scheduler loses it.
