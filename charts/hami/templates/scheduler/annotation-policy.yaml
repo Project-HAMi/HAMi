@@ -38,7 +38,7 @@ spec:
       'assigned-containers', 'CAMBRICON_DSMLU_PROFILE', 'CAMBRICON_DSMLU_ASSIGNED',
       'metax-tech.com/gpu-devices-allocated', 'metax-tech.com/predicate-time',
       'mthreads.com/gpu-index', 'mthreads.com/predicate-time', 'mthreads.com/predicate-node',
-      'NEURON_RESOURCE_TYPE', 'AWS_NEURON_IDS', 'NEURON_ALLOC_TIME', 'NEURON_ALLOCATED',
+      'NEURON_RESOURCE_TYPE', 'AWS_NEURON_IDS', 'NEURON_ALLOC_TIME',
       'aws.amazon.com/predicate-node']
   - name: changed
     expression: >-

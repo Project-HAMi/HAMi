@@ -438,12 +438,12 @@ func vendorSchedulerAnnotationKeys() []string {
 		mthreads.MthreadsPredicateTime,
 		mthreads.MthreadsAssignedNode,
 		// AWS Neuron's device plugin allocates cores/devices from the IDs,
-		// resource type, node, timestamp and allocated flag written by the
-		// scheduler.
+		// resource type, node and timestamp written by the scheduler.
+		// NEURON_ALLOCATED is left out: it does not pick a device, and the
+		// plugin may not patch nodes, so guarding it would lock the plugin out.
 		awsneuron.AWSNeuronResourceType,
 		awsneuron.AWSNeuronAssignedIndex,
 		awsneuron.AWSNeuronPredicateTime,
-		awsneuron.AWSNeuronAllocated,
 		awsneuron.AWSNeuronAssignedNode,
 	}
 }

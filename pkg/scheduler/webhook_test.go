@@ -2225,7 +2225,6 @@ var vendorSchedulerAnnotations = []string{
 	awsneuron.AWSNeuronResourceType,
 	awsneuron.AWSNeuronAssignedIndex,
 	awsneuron.AWSNeuronPredicateTime,
-	awsneuron.AWSNeuronAllocated,
 	awsneuron.AWSNeuronAssignedNode,
 }
 
@@ -2376,6 +2375,27 @@ func TestCambriconDevicePluginUpdateAllowed(t *testing.T) {
 	})
 	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
 		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+}
+
+// AWS's ClusterRole lets the Neuron device plugin patch pods and nodes/status,
+// but not nodes, so it must not need that to mark the pod allocated.
+func TestNeuronDevicePluginUpdateAllowed(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t)
+
+	oldPod := scheduledGPUPod("hami-scheduler", map[string]string{awsneuron.AWSNeuronAllocated: "false"})
+	newPod := scheduledGPUPod("hami-scheduler", map[string]string{awsneuron.AWSNeuronAllocated: "true"})
+	resp := updatePod(t, oldPod, newPod, "system:serviceaccount:kube-system:neuron-device-plugin")
+	if !resp.Allowed {
+		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+	policy, err := os.ReadFile("../../charts/hami/templates/scheduler/annotation-policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(policy), awsneuron.AWSNeuronAllocated) {
+		t.Errorf("annotation-policy.yaml guards %s", awsneuron.AWSNeuronAllocated)
 	}
 }
 
