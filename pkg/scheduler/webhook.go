@@ -556,6 +556,10 @@ func fitResourceQuota(pod *corev1.Pod) error {
 			// the units of the chosen GPUs.
 			coresReq = min(coresReq, 1)
 		}
+		if deviceName == nvidia.NvidiaGPUDevice {
+			// Fit charges cores by GPU mode, and gpucores can be more than that.
+			coresReq = nvidia.MinQuotaCores(pod.Annotations, coresReq)
+		}
 		if deviceName == metax.MetaxSGPUDevice && pod.Annotations[metax.MetaxSGPUAppClass] == metax.Online {
 			// Metax sGPU online pods are charged 0 cores in Fit and
 			// AddResourceUsage, whereas GenerateResourceRequests has no access
