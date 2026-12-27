@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -3060,6 +3061,43 @@ func TestWebhookAdmitsZeroDeviceCounts(t *testing.T) {
 				t.Fatalf("pod asking for zero %s was denied: %v", name, resp.Result)
 			}
 		})
+	}
+}
+
+// The runtime class is set for the whole pod, so a container that asks for zero
+// GPUs beside a GPU container needs NVIDIA_VISIBLE_DEVICES=none to see none.
+func TestWebhookHidesGPUsFromZeroCountContainer(t *testing.T) {
+	const gpu = corev1.ResourceName("nvidia.com/gpu")
+	if err := initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+		ResourceCountName: string(gpu), RuntimeClassName: "nvidia", OverwriteEnv: true, DefaultGPUNum: 1,
+	}}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	container := func(name, count string) corev1.Container {
+		list := corev1.ResourceList{gpu: resource.MustParse(count)}
+		return corev1.Container{Name: name, Resources: corev1.ResourceRequirements{Limits: list, Requests: list.DeepCopy()}}
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mixed", Namespace: "zero-count-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{container("gpu", "1"), container("zero", "0")}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("mixed pod was denied: %v", resp.Result)
+	}
+	spec := admitted(t, pod, resp).Spec
+	if spec.RuntimeClassName == nil || *spec.RuntimeClassName != "nvidia" {
+		t.Errorf("runtime class = %v, want nvidia", spec.RuntimeClassName)
+	}
+	hidden := corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "none"}
+	if slices.Contains(spec.Containers[0].Env, hidden) {
+		t.Error("the GPU container has its GPU hidden")
+	}
+	if !slices.Contains(spec.Containers[1].Env, hidden) {
+		t.Errorf("the zero-GPU container can see GPUs, env: %v", spec.Containers[1].Env)
+	}
+	if q, ok := spec.Containers[1].Resources.Limits[gpu]; !ok || !q.IsZero() {
+		t.Errorf("zero GPU limit became %v", q.String())
 	}
 }
 
