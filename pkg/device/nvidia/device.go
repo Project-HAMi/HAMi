@@ -550,8 +550,10 @@ func (dev *NvidiaGPUDevices) validateCores(ctr *corev1.Container) error {
 }
 
 func (dev *NvidiaGPUDevices) mutateContainerResource(ctr *corev1.Container) bool {
-	_, resourceNameOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]
-	if resourceNameOK {
+	// A present but zero GPU count is an explicit request for no GPU. Treat it
+	// like an omitted resource so MutateAdmission can inject NVIDIA_VISIBLE_DEVICES=none.
+	count, resourceNameOK := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceCountName))
+	if resourceNameOK && !count.IsZero() {
 		return true
 	}
 
@@ -559,8 +561,12 @@ func (dev *NvidiaGPUDevices) mutateContainerResource(ctr *corev1.Container) bool
 	_, resourceMemOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceMemoryName)]
 	_, resourceMemPercentageOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceMemoryPercentageName)]
 
-	if resourceCoresOK || resourceMemOK || resourceMemPercentageOK {
+	// An explicit zero count must not be overwritten by the default GPU count.
+	if !resourceNameOK && (resourceCoresOK || resourceMemOK || resourceMemPercentageOK) {
 		if dev.config.DefaultGPUNum > 0 {
+			if ctr.Resources.Limits == nil {
+				ctr.Resources.Limits = corev1.ResourceList{}
+			}
 			ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)] = *resource.NewQuantity(dev.config.DefaultGPUNum, resource.BinarySI)
 			return true
 		}

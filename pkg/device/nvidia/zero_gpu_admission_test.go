@@ -91,3 +91,54 @@ func TestRuntimeClassOnlyForPositiveGPUCount(t *testing.T) {
 		})
 	}
 }
+
+func TestMutateAdmissionMasksZeroGPUContainer(t *testing.T) {
+	dev := &NvidiaGPUDevices{config: NvidiaConfig{
+		ResourceCountName:            "nvidia.com/gpu",
+		ResourceMemoryName:           "nvidia.com/gpumem",
+		ResourceCoreName:             "nvidia.com/gpucores",
+		ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+		OverwriteEnv:                 true,
+		RuntimeClassName:             "nvidia",
+	}}
+	gpu := &corev1.Container{
+		Name: "app-gpu",
+		Resources: corev1.ResourceRequirements{
+			Limits:   corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			Requests: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+		},
+	}
+	zero := &corev1.Container{
+		Name: "sidecar-zero-gpu",
+		Resources: corev1.ResourceRequirements{
+			Limits:   corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0")},
+			Requests: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0")},
+		},
+	}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{*gpu, *zero}}}
+
+	gpuHas, err := dev.MutateAdmission(gpu, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gpuHas {
+		t.Fatal("gpu:1 container was not treated as a GPU container")
+	}
+	if hasEnvVarWithValue(gpu.Env, "NVIDIA_VISIBLE_DEVICES", "none") {
+		t.Fatal("gpu:1 container received NVIDIA_VISIBLE_DEVICES=none")
+	}
+
+	zeroHas, err := dev.MutateAdmission(zero, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zeroHas {
+		t.Fatal("gpu:0 container was treated as a GPU container")
+	}
+	if !hasEnvVarWithValue(zero.Env, "NVIDIA_VISIBLE_DEVICES", "none") {
+		t.Fatal("gpu:0 container did not receive NVIDIA_VISIBLE_DEVICES=none")
+	}
+	if pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != "nvidia" {
+		t.Fatal("mixed pod did not keep the nvidia runtime class")
+	}
+}
