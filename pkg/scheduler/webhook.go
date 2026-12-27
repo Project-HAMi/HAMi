@@ -20,7 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -390,6 +393,10 @@ func schedulerOwnedAnnotationKeys() []string {
 	return keys
 }
 
+func isSchedulerOwnedAnnotationPrefix(key string) bool {
+	return strings.HasPrefix(key, remotegpu.VisibleDevicesAnnoPrefix)
+}
+
 // schedulerOwnedAnnotation reports an annotation the scheduler writes after a
 // pod is admitted. A pod that already carries one at create did not get it from
 // the scheduler: it was either written by hand or copied from a scheduled pod's
@@ -398,6 +405,11 @@ func schedulerOwnedAnnotationKeys() []string {
 func schedulerOwnedAnnotation(pod *corev1.Pod) (string, bool) {
 	for _, key := range schedulerOwnedAnnotationKeys() {
 		if _, ok := pod.Annotations[key]; ok {
+			return key, true
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(pod.Annotations)) {
+		if isSchedulerOwnedAnnotationPrefix(key) {
 			return key, true
 		}
 	}
@@ -450,6 +462,13 @@ func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) 
 	for _, key := range schedulerOwnedAnnotationKeys() {
 		if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
 			return key, true
+		}
+	}
+	for _, annos := range []map[string]string{oldPod.Annotations, newPod.Annotations} {
+		for _, key := range slices.Sorted(maps.Keys(annos)) {
+			if isSchedulerOwnedAnnotationPrefix(key) && valueChanged(oldPod.Annotations, newPod.Annotations, key) {
+				return key, true
+			}
 		}
 	}
 	if usesThisScheduler(newPod) {
