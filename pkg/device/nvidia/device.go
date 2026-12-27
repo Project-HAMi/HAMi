@@ -1487,17 +1487,11 @@ func (dev *NvidiaGPUDevices) PlacedRequestLabels() []string {
 }
 
 func (dev *NvidiaGPUDevices) GetResourceNames() device.ResourceNames {
-	extra := make([]string, 0, 2)
-	for _, name := range []string{dev.config.ResourceMemoryPercentageName, dev.config.ResourcePriority} {
-		if name != "" {
-			extra = append(extra, name)
-		}
-	}
 	return device.ResourceNames{
 		ResourceCountName:  dev.config.ResourceCountName,
 		ResourceMemoryName: dev.config.ResourceMemoryName,
 		ResourceCoreName:   dev.config.ResourceCoreName,
-		ExtraResourceNames: extra,
+		ExtraResourceNames: [2]string{dev.config.ResourceMemoryPercentageName, dev.config.ResourcePriority},
 		MemoryFactor:       dev.config.MemoryFactor,
 	}
 }

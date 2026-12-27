@@ -214,7 +214,8 @@ type ResourceNames struct {
 	// ExtraResourceNames are backend-managed resources that are not advertised
 	// in node allocatable, such as memory percentages and priorities. The
 	// scheduler must not reject a node for lacking them before device fit runs.
-	ExtraResourceNames []string
+	// An array, as the scoring path calls GetResourceNames for every node.
+	ExtraResourceNames [2]string
 	// MemoryFactor is the scale GenerateResourceRequests applies to the memory
 	// value read off the container spec. Recorded usage is in scaled units, so
 	// the quota manager scales a ResourceQuota memory limit by the same factor
