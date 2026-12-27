@@ -550,9 +550,8 @@ func (dev *NvidiaGPUDevices) validateCores(ctr *corev1.Container) error {
 }
 
 func (dev *NvidiaGPUDevices) mutateContainerResource(ctr *corev1.Container) bool {
-	_, resourceNameOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]
-	if resourceNameOK {
-		return true
+	if count, resourceNameOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]; resourceNameOK {
+		return count.Sign() > 0
 	}
 
 	_, resourceCoresOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCoreName)]
