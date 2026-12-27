@@ -3931,3 +3931,87 @@ func TestAppClassIgnoresZeroSGPUSidecar(t *testing.T) {
 	}
 	assert.Equal(t, total, int64(1))
 }
+
+func TestGenerateResourceRequestsFallbackToRequests(t *testing.T) {
+	oldCount, oldMem, oldCore := MetaxResourceNameVCount, MetaxResourceNameVMemory, MetaxResourceNameVCore
+	t.Cleanup(func() {
+		MetaxResourceNameVCount = oldCount
+		MetaxResourceNameVMemory = oldMem
+		MetaxResourceNameVCore = oldCore
+	})
+	MetaxResourceNameVCount = "metax-tech.com/vcount"
+	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
+	MetaxResourceNameVCore = "metax-tech.com/vcore"
+
+	dev := &MetaxSDevices{}
+	tests := []struct {
+		name           string
+		limits         corev1.ResourceList
+		requests       corev1.ResourceList
+		wantNums       int64
+		wantMem        int64
+		wantMemPercent int64
+		wantCore       int64
+	}{
+		{
+			name: "count, memory, and core in requests only",
+			requests: corev1.ResourceList{
+				"metax-tech.com/vcount":  resource.MustParse("1"),
+				"metax-tech.com/vmemory": resource.MustParse("2Gi"),
+				"metax-tech.com/vcore":   resource.MustParse("40"),
+			},
+			wantNums:       1,
+			wantMem:        2048,
+			wantMemPercent: 0,
+			wantCore:       40,
+		},
+		{
+			name: "count in limits and memory in requests",
+			limits: corev1.ResourceList{
+				"metax-tech.com/vcount": resource.MustParse("1"),
+			},
+			requests: corev1.ResourceList{
+				"metax-tech.com/vmemory": resource.MustParse("4Gi"),
+			},
+			wantNums:       1,
+			wantMem:        4096,
+			wantMemPercent: 0,
+			wantCore:       100,
+		},
+		{
+			name: "limits take precedence over requests",
+			limits: corev1.ResourceList{
+				"metax-tech.com/vcount":  resource.MustParse("2"),
+				"metax-tech.com/vmemory": resource.MustParse("1Gi"),
+				"metax-tech.com/vcore":   resource.MustParse("30"),
+			},
+			requests: corev1.ResourceList{
+				"metax-tech.com/vcount":  resource.MustParse("1"),
+				"metax-tech.com/vmemory": resource.MustParse("8Gi"),
+				"metax-tech.com/vcore":   resource.MustParse("80"),
+			},
+			wantNums:       2,
+			wantMem:        1024,
+			wantMemPercent: 0,
+			wantCore:       30,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "ctr",
+				Resources: corev1.ResourceRequirements{
+					Limits:   tt.limits,
+					Requests: tt.requests,
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.NilError(t, err)
+			assert.Equal(t, got.Nums, tt.wantNums)
+			assert.Equal(t, got.Memreq, tt.wantMem)
+			assert.Equal(t, got.MemPercentagereq, tt.wantMemPercent)
+			assert.Equal(t, got.Coresreq, tt.wantCore)
+		})
+	}
+}

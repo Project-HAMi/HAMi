@@ -215,8 +215,17 @@ func (sdev *MetaxSDevices) CheckHealth(devType string, n *corev1.Node) (bool, bo
 	return device.AllocatableHealth(devType, n.Name, count, int64(len(devices)), n.Annotations[MetaxSDeviceAnno])
 }
 
+func lookupContainerQuantity(ctr *corev1.Container, name string) (resource.Quantity, bool) {
+	resName := corev1.ResourceName(name)
+	if v, ok := ctr.Resources.Limits[resName]; ok {
+		return v, true
+	}
+	v, ok := ctr.Resources.Requests[resName]
+	return v, ok
+}
+
 func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
-	value, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVCount)]
+	value, ok := lookupContainerQuantity(ctr, MetaxResourceNameVCount)
 	if !ok {
 		return device.ContainerDeviceRequest{}, nil
 	}
@@ -238,11 +247,7 @@ func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	}
 
 	core := int64(100)
-	coreQuantity, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVCore)]
-	if !ok {
-		coreQuantity, ok = ctr.Resources.Requests[corev1.ResourceName(MetaxResourceNameVCore)]
-	}
-	if ok {
+	if coreQuantity, ok := lookupContainerQuantity(ctr, MetaxResourceNameVCore); ok {
 		v, valid := coreQuantity.AsInt64()
 		if !valid || v < 0 || v > 100 {
 			klog.ErrorS(nil, "metax sgpu device core request is out of range", "container", ctr.Name, "request", coreQuantity.String())
@@ -252,8 +257,7 @@ func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	}
 
 	mem := int64(0)
-	memQuantity, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVMemory)]
-	if ok {
+	if memQuantity, ok := lookupContainerQuantity(ctr, MetaxResourceNameVMemory); ok {
 		var valid bool
 		mem, valid = memoryQuantityMiB(memQuantity)
 		if !valid {
