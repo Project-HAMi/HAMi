@@ -692,9 +692,9 @@ func existingPodRequests(pod *corev1.Pod) corev1.ResourceList {
 	})
 }
 
-// hostResourceFitLimits returns how many copies of pod the CPU, memory, storage
-// and pod slots of each node have room for, next to the assigned pods and to the
-// expected ones.
+// hostResourceFitLimits returns how many copies of pod the CPU, memory, storage,
+// hugepages, other extended resources and pod slots of each node have room
+// for, next to the assigned pods and to the expected ones.
 func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*NodeUsage, expected ...*device.PodInfo) (map[string]int64, error) {
 	limits := make(map[string]int64, len(nodes))
 	if pod == nil {
@@ -708,6 +708,20 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	}
 	if quantity, ok := requests[corev1.ResourceMemory]; ok {
 		memoryRequest = quantity.Value()
+	}
+	// Hugepages and extended resources, such as RDMA devices, limit the
+	// workers a node takes the same way. A resource the node does not list is
+	// skipped, as HAMi's own device resources are not all in allocatable, but
+	// a node without the requested hugepages takes none.
+	otherRequests := make(map[corev1.ResourceName]int64)
+	for name, quantity := range requests {
+		switch name {
+		case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage, corev1.ResourcePods:
+			continue
+		}
+		if value := quantity.Value(); value > 0 {
+			otherRequests[name] = value
+		}
 	}
 
 	type podAssignment struct {
@@ -754,6 +768,7 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	usedPodsByNode := make(map[string]int64)
 	usedMemoryByNode := make(map[string]int64)
 	usedStorageByNode := make(map[string]int64)
+	usedOtherByNode := make(map[string]map[corev1.ResourceName]int64)
 	for _, assignment := range podsByKey {
 		usedPodsByNode[assignment.nodeName]++
 		used := existingPodRequests(assignment.pod)
@@ -768,6 +783,15 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 		if quantity, ok := used[corev1.ResourceMemory]; ok {
 			usedMemoryByNode[assignment.nodeName] = saturatingAdd(
 				usedMemoryByNode[assignment.nodeName], quantity.Value())
+		}
+		for name := range otherRequests {
+			if quantity, ok := used[name]; ok {
+				if usedOtherByNode[assignment.nodeName] == nil {
+					usedOtherByNode[assignment.nodeName] = make(map[corev1.ResourceName]int64)
+				}
+				usedOtherByNode[assignment.nodeName][name] = saturatingAdd(
+					usedOtherByNode[assignment.nodeName][name], quantity.Value())
+			}
 		}
 	}
 
@@ -794,6 +818,16 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 			if quantity, ok := allocatable[corev1.ResourceMemory]; ok {
 				limit = min(limit, max(quantity.Value()-usedMemoryByNode[nodeID], 0)/memoryRequest)
 			}
+		}
+		for name, request := range otherRequests {
+			quantity, ok := allocatable[name]
+			if !ok {
+				if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) {
+					limit = 0
+				}
+				continue
+			}
+			limit = min(limit, max(quantity.Value()-usedOtherByNode[nodeID][name], 0)/request)
 		}
 		limits[nodeID] = limit
 	}
