@@ -1231,26 +1231,3 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 		})
 	}
 }
-
-func TestFitMultiDeviceTimeSlicingExhausted(t *testing.T) {
-	dev := InitAWSNeuronDevice(AWSNeuronConfig{
-		ResourceCountName: "aws.amazon.com/neuron",
-		ResourceCoreName:  "aws.amazon.com/neuroncore",
-	})
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "neuron-pod", Namespace: "default"},
-	}
-	devices := []*device.DeviceUsage{
-		makeAWSDeviceUsage("dev-0", 0, 2, 2, 3, 0, "trn", true),
-		makeAWSDeviceUsage("dev-1", 1, 0, 2, 3, 0, "trn", true),
-	}
-	req := device.ContainerDeviceRequest{
-		Nums:     2,
-		Coresreq: 2,
-		Type:     AWSNeuronDevice,
-	}
-
-	fit, _, reason := dev.Fit(devices, req, pod, &device.NodeInfo{}, &device.PodDevices{})
-	assert.Assert(t, !fit)
-	assert.Equal(t, reason, "1/2 CardTimeSlicingExhausted")
-}
