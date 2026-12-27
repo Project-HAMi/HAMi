@@ -38,7 +38,11 @@ func TestScrapeDoesNotWaitForASlowAPIServer(t *testing.T) {
 	answers := make(chan *corev1.Node)
 	l := newListerForHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(<-answers)
+		answer := <-answers
+		if answer == nil {
+			w.WriteHeader(http.StatusForbidden)
+		}
+		_ = json.NewEncoder(w).Encode(answer)
 	}))
 	t.Cleanup(func() { close(answers) })
 	node := func(gpu string, labels map[string]string) *corev1.Node {
@@ -66,19 +70,17 @@ func TestScrapeDoesNotWaitForASlowAPIServer(t *testing.T) {
 
 	_, _, err := scrape()
 	assert.ErrorContains(t, err, "takes too long")
-	// eventually answers one read, whose result only a later scrape may see.
+	// eventually answers the reads until a scrape sees the answer.
 	eventually := func(answer *corev1.Node, want func(on bool, devices map[string]*device.DeviceInfo) bool) {
 		t.Helper()
-		answers <- answer
 		for range 100 {
-			if on, devices, err := scrape(); err == nil && want(on, devices) {
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
-			l.lupineAt = time.Time{}
 			select {
 			case answers <- answer:
-			default:
+			case <-time.After(10 * time.Millisecond):
+			}
+			l.lupineAt = time.Time{}
+			if on, devices, err := scrape(); err == nil && want(on, devices) {
+				return
 			}
 		}
 		t.Fatal("the late answer is not used")
@@ -89,8 +91,22 @@ func TestScrapeDoesNotWaitForASlowAPIServer(t *testing.T) {
 
 	expire()
 	on, devices, err := scrape()
-	assert.NilError(t, err)
+	assert.ErrorContains(t, err, "takes too long")
 	assert.Assert(t, on && devices[testGPU] != nil, "the last known node serves while the API server is slow")
+	answers <- nil
+	for range 100 {
+		l.node.mutex.Lock()
+		reading := l.node.reading
+		l.node.mutex.Unlock()
+		if reading == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	go func() { answers <- nil; answers <- nil }()
+	on, devices, err = scrape()
+	assert.ErrorContains(t, err, "failed to get node")
+	assert.Assert(t, on && devices[testGPU] != nil, "the last known node serves while the API server refuses")
 	eventually(node(secondGPU, nil), func(on bool, devices map[string]*device.DeviceInfo) bool {
 		return !on && devices[secondGPU] != nil
 	})

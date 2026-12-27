@@ -512,13 +512,15 @@ func (l *ContainerLister) fetchNodeDevices() (map[string]*device.DeviceInfo, err
 	return decodeNodeDevices(node)
 }
 
-// registeredDevices is fetchNodeDevices for scrapes, see cachedNode.
+// registeredDevices is fetchNodeDevices for scrapes. Like cachedNode it can
+// return the last known devices together with an error.
 func (l *ContainerLister) registeredDevices() (map[string]*device.DeviceInfo, error) {
 	node, err := l.cachedNode(time.Minute)
-	if err != nil {
+	if node == nil {
 		return nil, err
 	}
-	return decodeNodeDevices(node)
+	devices, decodeErr := decodeNodeDevices(node)
+	return devices, errors.Join(err, decodeErr)
 }
 
 func decodeNodeDevices(node *corev1.Node) (map[string]*device.DeviceInfo, error) {

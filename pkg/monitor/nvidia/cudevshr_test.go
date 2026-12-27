@@ -937,6 +937,7 @@ func TestOnLupineServerLookupFailureKeepsPreviousAnswer(t *testing.T) {
 
 	status = http.StatusInternalServerError
 	l.lupineAt = time.Now().Add(-lupineServerLookupTTL - time.Second)
+	l.node.readAt = l.lupineAt
 	if !l.OnLupineServer(context.Background()) {
 		t.Fatal("lookup failure dropped a known lupine server")
 	}
@@ -944,6 +945,7 @@ func TestOnLupineServerLookupFailureKeepsPreviousAnswer(t *testing.T) {
 	labels = nil
 	status = http.StatusOK
 	l.lupineAt = time.Now().Add(-lupineServerLookupTTL - time.Second)
+	l.node.readAt = l.lupineAt
 	if l.OnLupineServer(context.Background()) {
 		t.Fatal("removing the label did not resume collection")
 	}

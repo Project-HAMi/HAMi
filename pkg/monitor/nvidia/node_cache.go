@@ -53,7 +53,8 @@ func (l *ContainerLister) fetchNode() (*corev1.Node, error) {
 }
 
 // cachedNode returns this node, read again when older than maxAge. Callers wait
-// at most nodeWait for one read, then get the last known node.
+// at most nodeWait for one read. Without its answer they get the last known
+// node, if any, and an error.
 func (l *ContainerLister) cachedNode(maxAge time.Duration) (*corev1.Node, error) {
 	c := &l.node
 	c.mutex.Lock()
@@ -81,8 +82,5 @@ func (l *ContainerLister) cachedNode(maxAge time.Duration) (*corev1.Node, error)
 	case <-time.After(wait):
 	}
 	c.mutex.Lock()
-	if c.node != nil {
-		return c.node, nil
-	}
-	return nil, c.err
+	return c.node, c.err
 }

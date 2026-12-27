@@ -260,7 +260,7 @@ func (l *ContainerLister) lookupLupineServer(ctx context.Context) (bool, error) 
 	if l.clientset == nil || l.nodeName == "" {
 		return false, fmt.Errorf("node client unavailable")
 	}
-	node, err := l.cachedNode(0)
+	node, err := l.cachedNode(lupineServerLookupTTL)
 	if err != nil {
 		return false, err
 	}

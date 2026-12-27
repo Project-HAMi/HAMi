@@ -77,23 +77,22 @@ func (l *ContainerLister) CgroupMemoryUsages(pods []*corev1.Pod, monitored map[s
 	if len(containers) == 0 {
 		return nil, nil
 	}
-	registered, err := l.registeredDevices()
-	if err != nil {
-		return nil, err
-	}
+	// The last known registration still tells the mode of the GPUs.
+	registered, registryErr := l.registeredDevices()
 	containers = slices.DeleteFunc(containers, func(c cgroupContainer) bool { return !timeSlicedCgroup(c.devices, registered) })
 	if len(containers) == 0 {
-		return nil, nil
+		return nil, registryErr
 	}
 	if err := requireHostPIDNamespace(); err != nil {
-		return nil, err
+		return nil, errors.Join(registryErr, err)
 	}
 	lib := nvml.New()
 	if ret := lib.Init(); ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("NVML init: %v", ret)
+		return nil, errors.Join(registryErr, fmt.Errorf("NVML init: %v", ret))
 	}
 	defer lib.Shutdown()
-	return readCgroupMemory(lib.DeviceGetHandleByUUID, "/proc", containers)
+	usages, err := readCgroupMemory(lib.DeviceGetHandleByUUID, "/proc", containers)
+	return usages, errors.Join(registryErr, err)
 }
 
 // unmonitoredContainers returns the running containers with NVIDIA GPUs that
