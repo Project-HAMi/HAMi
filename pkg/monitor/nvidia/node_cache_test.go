@@ -103,10 +103,20 @@ func TestScrapeDoesNotWaitForASlowAPIServer(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	go func() { answers <- nil; answers <- nil }()
 	on, devices, err = scrape()
 	assert.ErrorContains(t, err, "failed to get node")
 	assert.Assert(t, on && devices[testGPU] != nil, "the last known node serves while the API server refuses")
+	assert.Assert(t, l.node.reading == nil, "the lookups of a scrape share the failed read")
+	_, err = l.UnknownProcessCounts()
+	assert.ErrorContains(t, err, "failed to get node")
+	assert.ErrorContains(t, err, "pod inventory not synchronized", "the last known devices are still counted")
+
+	l.node.started = time.Time{}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := time.Now()
+	assert.Assert(t, l.OnLupineServer(cancelled))
+	assert.Assert(t, time.Since(start) < nodeWait/2, "a cancelled caller waited %s", time.Since(start))
 	eventually(node(secondGPU, nil), func(on bool, devices map[string]*device.DeviceInfo) bool {
 		return !on && devices[secondGPU] != nil
 	})

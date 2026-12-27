@@ -17,6 +17,7 @@ limitations under the License.
 package nvidia
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -515,7 +516,7 @@ func (l *ContainerLister) fetchNodeDevices() (map[string]*device.DeviceInfo, err
 // registeredDevices is fetchNodeDevices for scrapes. Like cachedNode it can
 // return the last known devices together with an error.
 func (l *ContainerLister) registeredDevices() (map[string]*device.DeviceInfo, error) {
-	node, err := l.cachedNode(time.Minute)
+	node, err := l.cachedNode(context.Background(), time.Minute)
 	if node == nil {
 		return nil, err
 	}

@@ -232,11 +232,9 @@ func countUnknownProcesses(dev nvml.Device, owners map[string]string, read func(
 // UnknownProcessCounts requires host PID namespace/procfs access. Failed device
 // inventories are omitted and returned as errors, never emitted as a false zero.
 func (l *ContainerLister) UnknownProcessCounts() ([]UnknownProcessCount, error) {
-	devices, err := l.registeredDevices()
-	if err != nil {
-		return nil, err
-	}
+	devices, registryErr := l.registeredDevices()
 	devices, scopeErr := unknownProcessDevices(devices)
+	scopeErr = errors.Join(registryErr, scopeErr)
 	if len(devices) == 0 {
 		return nil, scopeErr
 	}

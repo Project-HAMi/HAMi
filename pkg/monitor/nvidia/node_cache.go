@@ -31,6 +31,9 @@ import (
 // /metrics too.
 const nodeWait = 500 * time.Millisecond
 
+// nodeRetry lets the lookups of one scrape share a failed read.
+const nodeRetry = time.Second
+
 // nodeCache holds the last node read by cachedNode.
 type nodeCache struct {
 	mutex  sync.Mutex
@@ -55,12 +58,15 @@ func (l *ContainerLister) fetchNode() (*corev1.Node, error) {
 // cachedNode returns this node, read again when older than maxAge. Callers wait
 // at most nodeWait for one read. Without its answer they get the last known
 // node, if any, and an error.
-func (l *ContainerLister) cachedNode(maxAge time.Duration) (*corev1.Node, error) {
+func (l *ContainerLister) cachedNode(ctx context.Context, maxAge time.Duration) (*corev1.Node, error) {
 	c := &l.node
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.node != nil && time.Since(c.readAt) < maxAge {
 		return c.node, nil
+	}
+	if c.reading == nil && c.err != nil && time.Since(c.started) < nodeRetry {
+		return c.node, c.err
 	}
 	if c.reading == nil {
 		c.reading, c.started, c.err = make(chan struct{}), time.Now(), errors.New("reading the node takes too long")
@@ -80,6 +86,7 @@ func (l *ContainerLister) cachedNode(maxAge time.Duration) (*corev1.Node, error)
 	select {
 	case <-reading:
 	case <-time.After(wait):
+	case <-ctx.Done():
 	}
 	c.mutex.Lock()
 	return c.node, c.err
