@@ -2217,6 +2217,16 @@ var vendorSchedulerAnnotations = []string{
 	cambricon.DsmluProfile,
 	cambricon.DsmluResourceAssigned,
 	cambricon.DsmluProfileAndInstance,
+	metax.MetaxAllocatedSDevices,
+	metax.MetaxPredicateTime,
+	mthreads.MthreadsAssignedGPUIndex,
+	mthreads.MthreadsPredicateTime,
+	mthreads.MthreadsAssignedNode,
+	awsneuron.AWSNeuronResourceType,
+	awsneuron.AWSNeuronAssignedIndex,
+	awsneuron.AWSNeuronPredicateTime,
+	awsneuron.AWSNeuronAllocated,
+	awsneuron.AWSNeuronAssignedNode,
 }
 
 // The Enflame and Cambricon device plugins serve the card in these annotations
