@@ -43,7 +43,7 @@ spec:
   - name: changed
     expression: >-
       (variables.new.map(k, k) + variables.old.map(k, k)).filter(k,
-      (k in variables.ownKeys || k in variables.vendorKeys || k.matches('^hami[.]io/.+-(allocated|devices-to-allocate)$')) &&
+      (k in variables.ownKeys || k in variables.vendorKeys || k.matches('^hami[.]io/.+-(allocated|devices-to-allocate)$') || k.startsWith('remote-gpu-visible-devices.hami.io/')) &&
       !(k in variables.new && k in variables.old && variables.new[k] == variables.old[k]))
   validations:
   - expression: "size(variables.changed) == 0 || authorizer.group('').resource('nodes').check('patch').allowed()"
