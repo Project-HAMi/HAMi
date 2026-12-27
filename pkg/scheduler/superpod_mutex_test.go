@@ -137,12 +137,15 @@ func TestCountFittingPodsMutexSkipsRemoteGPUFit(t *testing.T) {
 	assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), int64(2))
 }
 
-func TestCountFittingPodsMutexRemoteGPU(t *testing.T) {
+func TestCountFittingPodsRemoteGPU(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	device.DevicesMap[remotegpu.RemoteGPUDevice] = noFitDevices{device.DevicesMap[nvidia.NvidiaGPUDevice], t}
 	for _, tc := range []struct {
 		name       string
+		policy     string
+		servers    []string // of the cards, one server when unset
 		gpus       int64
+		memory     int64
 		containers int
 		used       []int64
 		want       int64
@@ -151,18 +154,30 @@ func TestCountFittingPodsMutexRemoteGPU(t *testing.T) {
 		{name: "used card takes no pod", gpus: 1, containers: 1, used: []int64{1, 0}, want: 1},
 		{name: "two cards per pod", gpus: 2, containers: 1, used: []int64{0, 0, 0}, want: 1},
 		{name: "containers share a card", gpus: 1, containers: 2, used: []int64{0, 0}, want: 2},
+		{name: "containers too big to share a card", gpus: 1, memory: 5000, containers: 2, used: []int64{0, 0}, want: 1},
+		{name: "containers small enough to share a card", gpus: 1, memory: 3000, containers: 2, used: []int64{0, 0}, want: 2},
+		{name: "a pod does not span servers", servers: []string{"a", "b"}, gpus: 2, containers: 1, used: []int64{0, 0}, want: 0},
+		{name: "a pod does not span servers under binpack", policy: "binpack", servers: []string{"a", "b"}, gpus: 2, containers: 1, used: []int64{9, 9}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := makeGPUPod("worker", "default", "task", 1)
 			pod.Annotations = map[string]string{util.GPUSchedulerPolicyAnnotationKey: "mutex"}
+			if tc.policy != "" {
+				pod.Annotations[util.GPUSchedulerPolicyAnnotationKey] = tc.policy
+			}
 			node := makeNodeUsageWithPhysicalCount("node", nil, len(tc.used), 10, 0)
 			for i, entry := range node.Devices.DeviceLists {
 				entry.Device.Type, entry.Device.DeviceVendor = remotegpu.RemoteGPUDevice, remotegpu.RemoteGPUDevice
 				entry.Device.Used = tc.used[i]
+				server := "a"
+				if tc.servers != nil {
+					server = tc.servers[i]
+				}
+				entry.Device.ID = server + "/" + entry.Device.ID
 			}
 			var requests device.PodDeviceRequests
 			for range tc.containers {
-				requests = append(requests, device.ContainerDeviceRequests{remotegpu.RemoteGPUDevice: {Nums: tc.gpus, Type: remotegpu.RemoteGPUDevice}})
+				requests = append(requests, device.ContainerDeviceRequests{remotegpu.RemoteGPUDevice: {Nums: tc.gpus, Memreq: tc.memory, Type: remotegpu.RemoteGPUDevice}})
 			}
 			assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), tc.want)
 		})

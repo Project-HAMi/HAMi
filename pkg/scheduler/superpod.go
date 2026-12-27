@@ -39,6 +39,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	schedulerpolicy "github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -438,11 +439,7 @@ func (s *Scheduler) countFittingPods(
 		type capacityPool struct {
 			deviceCapacities []int64
 			availableSlots   int64
-		}
-		slotsPerPod := demand.slots
-		if mutex {
-			// The containers of a RemoteGPU pod can share the cards it holds.
-			slotsPerPod = demand.minDevices
+			largestCard      int64
 		}
 		pools := map[string]*capacityPool{}
 		poolFor := func(key string) *capacityPool {
@@ -521,13 +518,23 @@ func (s *Scheduler) countFittingPods(
 						key += "/" + strconv.FormatInt(coresPerSlot, 10)
 					}
 				}
+				if remoteDeviceType(deviceType) {
+					// A pod gets all its remote cards from one server.
+					key = remotegpu.ServerOf(usage.ID)
+				}
 				pool := poolFor(key)
 				pool.deviceCapacities = append(pool.deviceCapacities, deviceCapacity)
 				pool.availableSlots = saturatingAdd(pool.availableSlots, deviceCapacity)
+				pool.largestCard = max(pool.largestCard, usage.Totalmem)
 			}
 		}
 		var typeFit int64
 		for _, pool := range pools {
+			slotsPerPod := demand.slots
+			if mutex {
+				// The containers of a RemoteGPU pod share cards as far as their memory allows.
+				slotsPerPod = max(demand.minDevices, ceilDiv(demand.memory, max(pool.largestCard, 1)))
+			}
 			typeFit = saturatingAdd(typeFit, countPodsWithDistinctDevices(
 				pool.deviceCapacities, pool.availableSlots, slotsPerPod, demand.minDevices))
 		}

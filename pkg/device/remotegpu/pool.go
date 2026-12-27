@@ -364,6 +364,9 @@ func deviceID(nodeName, uuid string) string {
 	return nodeName + deviceIDSeparator + uuid
 }
 
+// ServerOf returns the lupine node name encoded in a device ID.
+func ServerOf(id string) string { return serverOf(id) }
+
 // serverOf returns the lupine node name encoded in a device ID.
 func serverOf(id string) string {
 	name, _, found := strings.Cut(id, deviceIDSeparator)
