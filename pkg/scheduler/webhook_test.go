@@ -3169,6 +3169,9 @@ func TestAnnotationPolicyCoversGuardedKeys(t *testing.T) {
 			t.Errorf("annotation-policy.yaml does not guard %s on every pod", key)
 		}
 	}
+	if !strings.Contains(string(raw), "k.startsWith('"+remotegpu.VisibleDevicesAnnoPrefix+"')") {
+		t.Errorf("annotation-policy.yaml does not guard prefix %s on every pod", remotegpu.VisibleDevicesAnnoPrefix)
+	}
 	for _, key := range vendorSchedulerAnnotationKeys() {
 		// Only the device plugin writes this one, so no scheduler loses it.
 		everyPod := key == cambricon.DsmluProfileAndInstance
