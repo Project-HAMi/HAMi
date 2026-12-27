@@ -424,7 +424,8 @@ func (s *Scheduler) countFittingPods(
 			continue
 		}
 		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
-		if coreMask || mutex {
+		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
+		if coreMask || mutex && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit))
 			continue
 		}

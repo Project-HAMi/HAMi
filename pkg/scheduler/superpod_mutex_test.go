@@ -28,6 +28,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
@@ -111,4 +112,27 @@ func TestCountFittingPodsMutex(t *testing.T) {
 			assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), tc.want)
 		})
 	}
+}
+
+type noFitDevices struct {
+	device.Devices
+	t *testing.T
+}
+
+func (d noFitDevices) Fit([]*device.DeviceUsage, device.ContainerDeviceRequest, *corev1.Pod, *device.NodeInfo, *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
+	d.t.Error("the capacity count must not call a RemoteGPU Fit, which can refresh the fleet")
+	return false, nil, ""
+}
+
+func TestCountFittingPodsMutexSkipsRemoteGPUFit(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	device.DevicesMap[remotegpu.RemoteGPUDevice] = noFitDevices{device.DevicesMap[nvidia.NvidiaGPUDevice], t}
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Annotations = map[string]string{util.GPUSchedulerPolicyAnnotationKey: "mutex"}
+	node := makeNodeUsageWithPhysicalCount("node", nil, 2, 1, 0)
+	for _, entry := range node.Devices.DeviceLists {
+		entry.Device.Type, entry.Device.DeviceVendor = remotegpu.RemoteGPUDevice, remotegpu.RemoteGPUDevice
+	}
+	requests := device.PodDeviceRequests{{remotegpu.RemoteGPUDevice: {Nums: 1, Type: remotegpu.RemoteGPUDevice}}}
+	assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), int64(2))
 }
