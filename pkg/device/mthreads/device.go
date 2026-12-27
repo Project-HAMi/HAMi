@@ -500,6 +500,53 @@ func (dev *MthreadsDevices) customFilterRule(allocated *device.PodDevices, reque
 	return true
 }
 
+// podHoldsCard reports whether an earlier container of the pod holds a card.
+func podHoldsCard(allocated *device.PodDevices) bool {
+	if allocated == nil {
+		return false
+	}
+	for _, ctrdevs := range (*allocated)[MthreadsGPUDevice] {
+		if len(ctrdevs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// podDemandOn returns the most memory and cores the pod holds at once on its
+// one card dev. Sidecars keep theirs while the later containers run, an
+// ordinary init container gives them back. It reports false when a container
+// asks for more than one card, since such a pod cannot share one card.
+func (mth *MthreadsDevices) podDemandOn(pod *corev1.Pod, dev *device.DeviceUsage) (int64, int64, bool) {
+	if pod == nil {
+		return 0, 0, false
+	}
+	var runMem, runCores, peakMem, peakCores int64
+	for i, ctr := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+		req, err := mth.GenerateResourceRequests(&ctr)
+		if err != nil || req.Nums == 0 {
+			continue
+		}
+		if req.Nums > 1 {
+			return 0, 0, false
+		}
+		mem := req.Memreq
+		if req.MemPercentagereq != 101 && req.Memreq == 0 {
+			mem = dev.Totalmem * req.MemPercentagereq / 100
+		}
+		if runMem > math.MaxInt64-mem || runCores > math.MaxInt64-req.Coresreq {
+			return 0, 0, false
+		}
+		peakMem = max(peakMem, runMem+mem)
+		peakCores = max(peakCores, runCores+req.Coresreq)
+		if i >= len(pod.Spec.InitContainers) || util.IsSidecarContainer(&ctr) {
+			runMem += mem
+			runCores += req.Coresreq
+		}
+	}
+	return peakMem, peakCores, true
+}
+
 func (dev *MthreadsDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
 	return 0
 }
@@ -524,6 +571,10 @@ func (mth *MthreadsDevices) Fit(devices []*device.DeviceUsage, request device.Co
 		return false, tmpDevs, "core limit out of range"
 	}
 	isMutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
+	// Every container of the pod goes on one card (see customFilterRule). A
+	// later container goes on the card an earlier one holds, and the first
+	// one has to pick a card with room for the whole pod.
+	pinned := podHoldsCard(allocated)
 	for i, v := range slices.Backward(devices) {
 		dev := v
 		klog.V(4).InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", k.Coresreq, "Nums", k.Nums, "device index", i)
@@ -565,7 +616,8 @@ func (mth *MthreadsDevices) Fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used)
 			continue
 		}
-		if isMutex && dev.Used > 0 {
+		// The pod's own earlier containers do not make its card used.
+		if isMutex && !pinned && dev.Used > 0 {
 			reason[common.ExclusiveDeviceAllocateConflict]++
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
@@ -593,6 +645,20 @@ func (mth *MthreadsDevices) Fit(devices []*device.DeviceUsage, request device.Co
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", k.Coresreq)
 			continue
+		}
+		if !pinned {
+			if podMem, podCores, ok := mth.podDemandOn(pod, dev); ok {
+				if dev.Totalmem-dev.Usedmem < podMem {
+					reason[common.CardInsufficientMemory]++
+					klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "pod memory", podMem)
+					continue
+				}
+				if dev.Totalcore-dev.Usedcores < podCores {
+					reason[common.CardInsufficientCore]++
+					klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "pod cores", podCores)
+					continue
+				}
+			}
 		}
 		// Requesting all cores on the card requires exclusive access.
 		if dev.Totalcore != 0 && k.Coresreq == dev.Totalcore && dev.Used > 0 {
