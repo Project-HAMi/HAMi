@@ -515,6 +515,9 @@ var (
 	// newProcessInventory is replaced in tests.
 	newProcessInventory        = nvidia.NewProcessInventory
 	inventoryUnavailableLogged atomic.Bool
+
+	// cgroupMemoryUsages is replaced in tests.
+	cgroupMemoryUsages = (*nvidia.ContainerLister).CgroupMemoryUsages
 )
 
 // assignedPods returns the pods the scheduler placed on node. It labels them
@@ -542,6 +545,14 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 		return fmt.Errorf("failed to list pods: %w", err)
 	}
 
+	monitored, err := cc.collectMonitoredContainers(ch, pods)
+	// Without the lister's lock, because this can read the node from the API server.
+	return errors.Join(err, cc.collectCgroupContainers(ch, pods, monitored))
+}
+
+// collectMonitoredContainers reports the containers the lister monitors and
+// returns their "{podUID}_{containerName}" keys.
+func (cc ClusterManagerCollector) collectMonitoredContainers(ch chan<- prometheus.Metric, pods []*corev1.Pod) (map[string]struct{}, error) {
 	// Update() can run concurrently on its own resync timer and munmap a
 	// container's backing memory while removing it from the map. c.Info is
 	// backed by that same mmap'd memory, so holding the lister's lock for
@@ -566,9 +577,11 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 
 	containers := cc.ClusterManager.containerLister.ListContainers()
 	containerMap := make(map[string][]*nvidia.ContainerUsage) // podUID -> containers
+	monitored := make(map[string]struct{}, len(containers))
 	for _, c := range containers {
 		if c.Info != nil && c.PodUID != "" {
 			containerMap[c.PodUID] = append(containerMap[c.PodUID], c)
+			monitored[c.PodUID+"_"+c.ContainerName] = struct{}{}
 		}
 	}
 
@@ -621,8 +634,36 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 
 	klog.V(4).Infof("Finished collecting metrics for %d pods", len(pods))
 	if failed > 0 {
-		return fmt.Errorf("failed to collect metrics for %d containers", failed)
+		return monitored, fmt.Errorf("failed to collect metrics for %d containers", failed)
 	}
+	return monitored, nil
+}
+
+// collectCgroupContainers reports the containers the cgroup backend limits and
+// the lister does not monitor. Only their memory is known: the other container
+// metrics come from HAMi-core, which does not run in them.
+func (cc ClusterManagerCollector) collectCgroupContainers(ch chan<- prometheus.Metric, pods []*corev1.Pod, monitored map[string]struct{}) error {
+	usages, err := cgroupMemoryUsages(cc.ClusterManager.containerLister, pods, monitored)
+	errs := []error{err}
+	for _, u := range usages {
+		errs = append(errs, sendContainerMemory(ch, u.Used, u.Limit, u.Pod.Namespace, u.Pod.Name, u.Container, fmt.Sprint(u.Index), u.UUID))
+	}
+	return errors.Join(errs...)
+}
+
+// sendContainerMemory sends the memory a container uses on one GPU and its limit.
+func sendContainerMemory(ch chan<- prometheus.Metric, used, limit uint64, labels ...string) error {
+	if err := sendMetric(ch, ctrvGPUdesc, prometheus.GaugeValue, float64(used), labels...); err != nil {
+		klog.Errorf("Failed to send memoryTotal metric: %v", err)
+		return err
+	}
+	sendLegacyMetric(ch, legacyCtrvGPUdesc, prometheus.GaugeValue, float64(used), labels...)
+
+	if err := sendMetric(ch, ctrvGPUlimitdesc, prometheus.GaugeValue, float64(limit), labels...); err != nil {
+		klog.Errorf("Failed to send memoryLimit metric: %v", err)
+		return err
+	}
+	sendLegacyMetric(ch, legacyCtrvGPUlimitdesc, prometheus.GaugeValue, float64(limit), labels...)
 	return nil
 }
 
@@ -662,17 +703,9 @@ func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.M
 
 		labels := []string{pod.Namespace, pod.Name, ctr.Name, fmt.Sprint(i), uuid}
 
-		if err := sendMetric(ch, ctrvGPUdesc, prometheus.GaugeValue, float64(memoryTotal), labels...); err != nil {
-			klog.Errorf("Failed to send memoryTotal metric: %v", err)
+		if err := sendContainerMemory(ch, memoryTotal, memoryLimit, labels...); err != nil {
 			return err
 		}
-		sendLegacyMetric(ch, legacyCtrvGPUdesc, prometheus.GaugeValue, float64(memoryTotal), labels...)
-
-		if err := sendMetric(ch, ctrvGPUlimitdesc, prometheus.GaugeValue, float64(memoryLimit), labels...); err != nil {
-			klog.Errorf("Failed to send memoryLimit metric: %v", err)
-			return err
-		}
-		sendLegacyMetric(ch, legacyCtrvGPUlimitdesc, prometheus.GaugeValue, float64(memoryLimit), labels...)
 
 		memoryOffset := memoryTotal - memoryContextSize - memoryModuleSize - memoryBufferSize
 		memoryLabels := append(labels, fmt.Sprint(memoryContextSize), fmt.Sprint(memoryModuleSize), fmt.Sprint(memoryBufferSize), fmt.Sprint(memoryOffset))

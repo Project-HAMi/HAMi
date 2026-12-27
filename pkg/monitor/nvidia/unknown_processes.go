@@ -128,9 +128,23 @@ func allocatedProcessOwners(pods []*corev1.Pod) (map[string]map[string]string, e
 	return owners, nil
 }
 
-// gpuProcessIDs deduplicates compute and graphics PIDs; both inventories must
-// succeed so an incomplete inventory cannot undercount unknown processes.
+// gpuProcessIDs returns the PIDs of gpuProcessMemory.
 func gpuProcessIDs(dev nvml.Device) (map[uint32]struct{}, error) {
+	processes, err := gpuProcessMemory(dev)
+	if err != nil {
+		return nil, err
+	}
+	pids := make(map[uint32]struct{}, len(processes))
+	for pid := range processes {
+		pids[pid] = struct{}{}
+	}
+	return pids, nil
+}
+
+// gpuProcessMemory returns the GPU memory of each compute and graphics PID. A
+// PID in both lists is counted once. Both inventories must succeed so an
+// incomplete inventory cannot undercount processes or their memory.
+func gpuProcessMemory(dev nvml.Device) (map[uint32]uint64, error) {
 	compute, ret := dev.GetComputeRunningProcesses()
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("compute process inventory: %v", ret)
@@ -139,11 +153,11 @@ func gpuProcessIDs(dev nvml.Device) (map[uint32]struct{}, error) {
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("graphics process inventory: %v", ret)
 	}
-	pids := map[uint32]struct{}{}
+	processes := map[uint32]uint64{}
 	for _, p := range append(compute, graphics...) {
-		pids[p.Pid] = struct{}{}
+		processes[p.Pid] = max(processes[p.Pid], p.UsedGpuMemory)
 	}
-	return pids, nil
+	return processes, nil
 }
 
 // matchesAllocatedProcess requires Pod and runtime IDs from the same cgroup

@@ -215,6 +215,8 @@ These come from `cmd/vGPUmonitor/metrics.go` and should be treated separately:
 - `hami_vgpu_memory_buffer_bytes` — memory buffer size
 - `hami_vgpu_memory_limit_refusals_total` — allocations refused by the vGPU memory limit (HAMi-core 1.3 and later)
 
+HAMi-core does not run in cgroup mode. A container that shares a GPU under cgroup time-slicing has only `hami_vgpu_memory_used_bytes` and `hami_vgpu_memory_limit_bytes`. Used memory is the sum of what NVML reports for the container's processes, and the limit comes from the Pod's allocation. If usage cannot be read, both are omitted and `hami_vgpumonitor_collect_success` is 0. A container that shares a GPU under cgroup mps-v3 has none of these metrics.
+
 **MIG runtime identity**
 - `hami_mig_device_info` — MIG runtime identity per container
 
