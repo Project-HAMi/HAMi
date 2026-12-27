@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -100,21 +101,35 @@ func TestGangHoldCoversUnreadableMember(t *testing.T) {
 }
 
 // An unreadable worker is counted like the readable worker, not like the placed
-// leader that asks for two cards.
+// leader that asks for two cards. A worker without cards does not stand in.
 func TestGangHoldCountsUnreadableWorkerAsWorker(t *testing.T) {
-	c := newGangCluster(t, cceTopologyNodes()[:2], 3)
-	leader := c.pod("a-0", "a", 3, 1, 100, func(p *corev1.Pod) {
-		p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("2")
-	})
-	c.pod("a-1", "a", 3, 1, 100)
-	bad := c.pod("a-2", "a", 3, 1, 100)
-	c.place(leader)
-	bad = bad.DeepCopy()
-	unreadableRequest(bad)
-	require.NoError(t, c.pods.Update(bad))
-	demand, known := c.s.topologyClaimLiveDeviceDemand(topologyGroupKey(leader))
-	assert.True(t, known)
-	assert.Equal(t, 2, demand)
+	for name, tt := range map[string]struct {
+		worker string
+		want   int
+	}{"worker with a card": {"1", 2}, "worker without cards": {"0", 2}} {
+		for bad := 1; bad <= 2; bad++ {
+			t.Run(fmt.Sprint(name, ", unreadable ", bad), func(t *testing.T) {
+				c := newGangCluster(t, cceTopologyNodes()[:2], 3)
+				gpus := func(n string) func(*corev1.Pod) {
+					return func(p *corev1.Pod) { p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse(n) }
+				}
+				leader := c.pod("a-0", "a", 3, 1, 100, gpus("2"))
+				workers := []*corev1.Pod{c.pod("a-1", "a", 3, 1, 100), c.pod("a-2", "a", 3, 1, 100)}
+				c.place(leader)
+				for i, pod := range workers {
+					pod = pod.DeepCopy()
+					if gpus(tt.worker)(pod); i+1 == bad {
+						unreadableRequest(pod)
+						require.False(t, topologyGangRequestReadable(pod))
+					}
+					require.NoError(t, c.pods.Update(pod))
+				}
+				demand, known := c.s.topologyClaimLiveDeviceDemand(topologyGroupKey(leader))
+				assert.True(t, known)
+				assert.Equal(t, tt.want, demand)
+			})
+		}
+	}
 }
 
 // The placed leader asks for two devices and each worker for one, so only a

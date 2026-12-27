@@ -1296,10 +1296,10 @@ func (s *Scheduler) topologyClaimLiveDemand(group string) topologyGangHoldDemand
 	// An unreadable member still holds its slot. A pending member stands in for
 	// it before a placed one, which may be a larger leader. With no readable
 	// member the claim's own count applies.
-	bySize := func(a, b *corev1.Pod) int { return devices(b) - devices(a) }
+	bySize := func(a, b *corev1.Pod) int { return cmp.Or(devices(b)-devices(a), cmp.Compare(a.Name, b.Name)) }
 	slices.SortStableFunc(pending, bySize)
 	standIn := typical
-	if len(pending) > 0 && topologyGangRequestReadable(pending[0]) {
+	if len(pending) > 0 && devices(pending[0]) > 0 {
 		standIn = pending[0]
 	}
 	if !topologyGangRequestReadable(standIn) {
