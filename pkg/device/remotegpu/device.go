@@ -527,7 +527,7 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 	}
 	server, _ := committedAllocation(&allocated, pod)
 	if server == "" {
-		if selector != nil && PodRequestsRemoteGPU(pod) {
+		if PodRequestsRemoteGPU(pod) {
 			return fmt.Errorf("no Lupine server is reserved for RemoteGPU pod")
 		}
 		return nil

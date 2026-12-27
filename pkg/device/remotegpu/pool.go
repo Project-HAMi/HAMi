@@ -107,10 +107,12 @@ type waiter struct {
 	uid             types.UID
 	namespace, name string
 	at              time.Time
+	// retry is set when a nudge failed, so the next refresh sends it again.
+	retry bool
 }
 
 // apiNudgePods returns pods whose patch may succeed later, so they are kept
-// for the next fleet change. Missing pods and stale UID patches are terminal.
+// for the next refresh. Missing pods and stale UID patches are terminal.
 func apiNudgePods(pods []waiter, rev uint64) []waiter {
 	c := client.GetClient()
 	if c == nil {
@@ -332,22 +334,26 @@ func (p *pool) pruneWaiting() {
 	}
 }
 
-// takeWaiting hands over the pods worth nudging and forgets them. Callers hold p.mu.
-func (p *pool) takeWaiting() []waiter {
+// takeWaiting hands over the pods worth nudging and forgets them: every pod after
+// a fleet change, else those an earlier nudge failed for. Callers hold p.mu.
+func (p *pool) takeWaiting(fleetChanged bool) []waiter {
 	p.pruneWaiting()
 	out := make([]waiter, 0, len(p.waiting))
-	for _, w := range p.waiting {
-		out = append(out, w)
+	for uid, w := range p.waiting {
+		if fleetChanged || w.retry {
+			out = append(out, w)
+			delete(p.waiting, uid)
+		}
 	}
-	clear(p.waiting)
 	return out
 }
 
-// requeue puts back pods a nudge could not reach, for the next fleet change.
+// requeue puts back pods a nudge could not reach, for the next refresh.
 func (p *pool) requeue(pods []waiter) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, w := range pods {
+		w.retry = true
 		p.waiting[w.uid] = w
 	}
 }
@@ -582,13 +588,13 @@ func (p *pool) refresh(ctx context.Context) {
 	freed := slices.ContainsFunc(foreign, func(id string) bool { return !p.usageLocked(id, "").foreign })
 	if changed || freed {
 		p.fleetRev++
-		if waiting := p.takeWaiting(); len(waiting) > 0 {
-			go func(rev uint64) {
-				if failed := nudgePods(waiting, rev); len(failed) > 0 {
-					p.requeue(failed)
-				}
-			}(p.fleetRev)
-		}
+	}
+	if waiting := p.takeWaiting(changed || freed); len(waiting) > 0 {
+		go func(rev uint64) {
+			if failed := nudgePods(waiting, rev); len(failed) > 0 {
+				p.requeue(failed)
+			}
+		}(p.fleetRev)
 	}
 	klog.V(4).InfoS("remotegpu: pool refreshed",
 		"servers", len(endpoints), "devices", len(devices),

@@ -999,7 +999,7 @@ func TestPool_KeepsPodsTheNudgeFailedFor(t *testing.T) {
 	p.wait(nil, 0)
 	p.wait(&corev1.Pod{}, 0)
 	p.mu.Lock()
-	taken := p.takeWaiting()
+	taken := p.takeWaiting(true)
 	p.mu.Unlock()
 	assert.Equal(t, len(taken), 1)
 	assert.Equal(t, len(p.waiting), 0)
@@ -1460,5 +1460,32 @@ func TestPool_EndpointStaysBookedUntilItsOwnPodIsListed(t *testing.T) {
 			pods = nil
 			refresh()
 		})
+	}
+}
+
+// A failed nudge is sent again on the next refresh, and only that one.
+func TestPool_RetriesFailedNudgeWithoutFleetChange(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	nudged := make(chan []waiter, 2)
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+	t.Cleanup(func() { nudgePods = prev })
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	rev := p.revision()
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "refused", UID: "refused"}}, rev)
+	p.requeue([]waiter{{uid: "failed", name: "failed", at: time.Now()}})
+
+	p.mu.Lock()
+	p.fetchedAt = time.Time{}
+	p.mu.Unlock()
+	p.snapshot(context.Background())
+	assert.Equal(t, p.revision(), rev)
+	select {
+	case got := <-nudged:
+		assert.Equal(t, len(got), 1)
+		assert.Equal(t, got[0].uid, types.UID("failed"))
+	case <-time.After(time.Second):
+		t.Fatal("the failed nudge was not sent again")
 	}
 }
