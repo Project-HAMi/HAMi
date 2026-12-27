@@ -18,6 +18,7 @@ package kunlun
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -198,7 +199,6 @@ func (dev *KunlunDevices) GenerateResourceRequests(ctr *corev1.Container) (devic
 }
 
 func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
-	current := []int{}
 	prev := []int{}
 	for _, dev := range previous {
 		if !strings.Contains(dev.Type, KunlunGPUDevice) {
@@ -208,6 +208,8 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 			prev = addidx(prev, int(dev.Index))
 		}
 	}
+	// current is every card in use once the pod is placed, not only its own.
+	current := slices.Clone(prev)
 	for _, ctr := range podDevices {
 		for _, val := range ctr {
 			if !strings.Contains(val.Type, KunlunGPUDevice) {

@@ -79,17 +79,15 @@ func calcscore(p []int, c []int) float32 {
 	prev := countbubble(p)
 	cur := countbubble(c)
 	klog.V(5).Infoln("Score kunlun num prev=", prev, "cur=", cur)
-	switch cur - prev {
-	case -1:
+	switch delta := cur - prev; {
+	case delta < 0:
 		return 3000
-	case 0:
+	case delta == 0:
 		return 2000
-	case 1:
+	case delta == 1:
 		return 1000
-	case 2:
-		return 0
 	}
-	return 1000
+	return 0
 }
 
 func parseInterconnection() [][]int {
