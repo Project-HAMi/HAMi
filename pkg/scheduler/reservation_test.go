@@ -501,10 +501,17 @@ func Test_InspectReservedMemory(t *testing.T) {
 	phase, _ := sync("r")
 	assert.Equal(t, phase, reservationHeld)
 
-	got := s.InspectReservedMemory()
-	assert.DeepEqual(t, got, map[string]map[string]int64{
-		moveNodeX: {reservedGPU: 6000},
-	})
+	// A scrape must not wait for Filter.
+	s.allocLock.Lock()
+	got := make(chan map[string]map[string]int64, 1)
+	go func() { got <- s.InspectReservedMemory() }()
+	select {
+	case reserved := <-got:
+		assert.DeepEqual(t, reserved, map[string]map[string]int64{moveNodeX: {reservedGPU: 6000}})
+	case <-time.After(10 * time.Second):
+		t.Error("InspectReservedMemory waits for allocLock")
+	}
+	s.allocLock.Unlock()
 
 	// Once the owner pod binds, the reservation is released and no longer counted.
 	owner.Spec.NodeName = moveNodeX
@@ -541,4 +548,13 @@ func Test_syncReservations_EmitsHeldAndReleasedEvents(t *testing.T) {
 	default:
 		t.Fatal("expected ReservationReleased event")
 	}
+}
+
+// What a pod in takesOver still uses counts as allocated, so not as reserved.
+func Test_InspectReservedMemory_LeavesOutTakesOver(t *testing.T) {
+	s := nominationScheduler(t)
+	track(t, s, holding(trackedOn(moveNodeX, "leaving", 0), 4000))
+	phase, message := withReservations(t, s, reserving("r", "owner", 6000, "leaving"))("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Equal(t, s.InspectReservedMemory()[moveNodeX][reservedGPU], int64(2000))
 }

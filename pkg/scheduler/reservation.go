@@ -303,6 +303,33 @@ func (s *Scheduler) reservedFrom(task *corev1.Pod, gone map[k8stypes.UID]struct{
 	return claimEntries(claims, without(podsInfo, gone))
 }
 
+// InspectReservedMemory returns the memory in MiB that Held reservations keep
+// from other pods, by node and GPU UUID. What the pods in takesOver still use is
+// left out, it counts as allocated. It does not take allocLock, so reading the
+// metrics never makes Filter wait.
+func (s *Scheduler) InspectReservedMemory() map[string]map[string]int64 {
+	if s.leaderManager != nil && !s.leaderManager.IsLeader() {
+		return nil
+	}
+	podsInfo := s.podManager.ListPodsInfo()
+	var claims []gpuClaim
+	for _, r := range s.reservationsAgainst(&corev1.Pod{}, podsInfo) {
+		if r.Status.Phase == reservationHeld {
+			claims = append(claims, r.claim())
+		}
+	}
+	reserved := map[string]map[string]int64{}
+	for _, entry := range claimEntries(claims, podsInfo) {
+		if reserved[entry.NodeID] == nil {
+			reserved[entry.NodeID] = map[string]int64{}
+		}
+		for _, d := range slices.Concat(entry.Devices[nvidia.NvidiaGPUDevice]...) {
+			reserved[entry.NodeID][d.UUID] += d.Usedmem
+		}
+	}
+	return reserved
+}
+
 // expectReservationOwners returns pod cache entries for the reservations against
 // task, and those of them that stand for a task pod in place of its reservations:
 // the pods that wait for the devices and fit there, as Filter would place them.
@@ -584,48 +611,6 @@ func (s *Scheduler) syncReservations() {
 		klog.InfoS("Updated a GPU reservation", "reservation", klog.KRef(r.Namespace, r.Name), "phase", status.Phase, "message", status.Message)
 		s.recordReservationPhaseEvent(r, status)
 	}
-}
-
-// InspectReservedMemory returns the memory (in MiB) held by active Held
-// reservations per node and GPU UUID, excluding shares already counted for
-// pods in takesOver or reservations whose owner already holds devices.
-func (s *Scheduler) InspectReservedMemory() map[string]map[string]int64 {
-	if s.leaderManager != nil && !s.leaderManager.IsLeader() {
-		return nil
-	}
-	s.allocLock.Lock()
-	defer s.allocLock.Unlock()
-	if s.reservationLister == nil || s.podManager == nil {
-		return nil
-	}
-	podsInfo := s.podManager.ListPodsInfo()
-	var claims []gpuClaim
-	for _, r := range s.activeReservations() {
-		if r.Status.Phase != reservationHeld || r.expired() || r.selectorError() != nil || r.consumed(podsInfo) {
-			continue
-		}
-		claims = append(claims, r.claim())
-	}
-	if len(claims) == 0 {
-		return nil
-	}
-	reserved := make(map[string]map[string]int64)
-	for _, entry := range claimEntries(claims, podsInfo) {
-		for _, devList := range entry.Devices {
-			for _, containerDevs := range devList {
-				for _, d := range containerDevs {
-					if d.Usedmem <= 0 {
-						continue
-					}
-					if reserved[entry.NodeID] == nil {
-						reserved[entry.NodeID] = make(map[string]int64)
-					}
-					reserved[entry.NodeID][d.UUID] += d.Usedmem
-				}
-			}
-		}
-	}
-	return reserved
 }
 
 // reservationOver returns why the reservation is not needed any more, or "".
