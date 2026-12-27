@@ -18,6 +18,8 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -147,6 +149,29 @@ func TestApplyPeakUsagePreservesMigAllocations(t *testing.T) {
 	}
 	if len(got.MigAllocationsInUse) != 1 || got.MigAllocationsInUse[0] != placement {
 		t.Fatalf("MigAllocationsInUse after applyPeakUsage = %+v, want %+v", got.MigAllocationsInUse, placement)
+	}
+}
+
+func TestApplyPeakUsageKeepsMigSlicesOfInitAndApp(t *testing.T) {
+	initSlice := device.MigAllocation{Profile: "2g.10gb", Placement: device.MigPlacement{Start: 0, Size: 2}}
+	appSlice := device.MigAllocation{Profile: "1g.5gb", Placement: device.MigPlacement{Start: 2, Size: 1}}
+	usageWith := func(allocations ...device.MigAllocation) *NodeUsage {
+		return &NodeUsage{Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{{
+			Device: &device.DeviceUsage{ID: "GPU-a", Count: 7, Used: int64(len(allocations)), Mode: nvidia.MigMode, MigAllocationsInUse: allocations},
+		}}}}
+	}
+
+	node := usageWith()
+	peak := snapshotPeakUsage(node.Devices)
+	updatePeakUsage(peak, usageWith(initSlice))
+	applyPeakUsage(node, usageWith(appSlice), peak)
+
+	got := node.Devices.DeviceLists[0].Device
+	if got.Used != 1 {
+		t.Fatalf("used after applyPeakUsage = %d, want 1", got.Used)
+	}
+	if want := []device.MigAllocation{appSlice, initSlice}; !slices.Equal(got.MigAllocationsInUse, want) {
+		t.Fatalf("MigAllocationsInUse after applyPeakUsage = %+v, want %+v", got.MigAllocationsInUse, want)
 	}
 }
 
@@ -577,5 +602,121 @@ func TestOnUpdatePodSkipsStaleUpdateBeforeSyncNodeLocked(t *testing.T) {
 	}
 	if len(dev.MigAllocationsInUse) != 1 {
 		t.Fatalf("MigAllocationsInUse len = %d, want 1", len(dev.MigAllocationsInUse))
+	}
+}
+
+// The device plugin keeps the slice of an init container until the pod ends, so
+// the slices of one pod must be the same or apart.
+func TestFilterKeepsMigSlicesOfInitContainers(t *testing.T) {
+	starts := func(size uint32, starts ...uint32) []device.MigPlacement {
+		placements := make([]device.MigPlacement, len(starts))
+		for i, start := range starts {
+			placements[i] = device.MigPlacement{Start: start, Size: size}
+		}
+		return placements
+	}
+	card := device.DeviceInfo{
+		ID: "GPU-node1", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Health: true,
+		MIGProfiles: []device.MigProfile{
+			{Name: "1g.5gb", MemoryMB: 4864, Core: 15, SliceCount: 1, Placements: starts(1, 0, 1, 2, 3, 4, 5, 6)},
+			{Name: "2g.10gb", MemoryMB: 9856, Core: 29, SliceCount: 2, Placements: starts(2, 0, 2, 4)},
+			{Name: "3g.20gb", MemoryMB: 19968, Core: 43, SliceCount: 3, Placements: starts(4, 0, 4)},
+			{Name: "4g.20gb", MemoryMB: 19968, Core: 58, SliceCount: 4, Placements: starts(4, 0)},
+			{Name: "7g.40gb", MemoryMB: 40192, Core: 100, SliceCount: 7, Placements: starts(8, 0)},
+		},
+	}
+	always := corev1.ContainerRestartPolicyAlways
+	container := func(name string, gpus, memory int64) corev1.Container {
+		ctr := corev1.Container{Name: name}
+		if gpus > 0 {
+			ctr.Resources.Limits = corev1.ResourceList{
+				"nvidia.com/gpu":    *resource.NewQuantity(gpus, resource.DecimalSI),
+				"nvidia.com/gpumem": *resource.NewQuantity(memory, resource.DecimalSI),
+			}
+		}
+		return ctr
+	}
+	sidecar := func(memory int64) corev1.Container {
+		ctr := container("sidecar", 1, memory)
+		ctr.RestartPolicy = &always
+		return ctr
+	}
+
+	tests := []struct {
+		name       string
+		init       []corev1.Container
+		app        []corev1.Container
+		preference string
+		// want lists the slices in container order; nil means the node is refused.
+		want []string
+	}{
+		{name: "same size shares the slice", init: []corev1.Container{container("init", 1, 9000)}, app: []corev1.Container{container("app", 1, 9000)}, want: []string{"2g.10gb@0", "2g.10gb@0"}},
+		{name: "larger app", init: []corev1.Container{container("init", 1, 4000)}, app: []corev1.Container{container("app", 1, 9000)}, want: []string{"1g.5gb@0", "2g.10gb@2"}},
+		{name: "smaller app", init: []corev1.Container{container("init", 1, 9000)}, app: []corev1.Container{container("app", 1, 4000)}, want: []string{"2g.10gb@0", "1g.5gb@2"}},
+		{name: "app needs the whole card", init: []corev1.Container{container("init", 1, 4000)}, app: []corev1.Container{container("app", 1, 40000)}},
+		{name: "init has the whole card", init: []corev1.Container{container("init", 1, 40000)}, app: []corev1.Container{container("app", 1, 4000)}, want: []string{"7g.40gb@0", "7g.40gb@0"}},
+		{name: "init without a GPU", init: []corev1.Container{container("init", 0, 0)}, app: []corev1.Container{container("app", 1, 40000)}, want: []string{"7g.40gb@0"}},
+		{name: "second init", init: []corev1.Container{container("init1", 1, 4000), container("init2", 1, 9000)}, app: []corev1.Container{container("app", 1, 4000)}, want: []string{"1g.5gb@0", "2g.10gb@2", "1g.5gb@0"}},
+		{name: "sidecar after init", init: []corev1.Container{container("init", 1, 4000), sidecar(9000)}, app: []corev1.Container{container("app", 1, 4000)}, want: []string{"1g.5gb@0", "2g.10gb@2", "1g.5gb@0"}},
+		{name: "one app shares, the other gets a new slice", init: []corev1.Container{container("init", 1, 9000)}, app: []corev1.Container{container("app1", 1, 9000), container("app2", 1, 9000)}, want: []string{"2g.10gb@0", "2g.10gb@0", "2g.10gb@2"}},
+		{name: "several slices per container", init: []corev1.Container{container("init", 2, 9000)}, app: []corev1.Container{container("app", 3, 9000)}, want: []string{"2g.10gb@0", "2g.10gb@2", "2g.10gb@0", "2g.10gb@2", "2g.10gb@4"}},
+		{name: "two slices with a preference", init: []corev1.Container{container("init", 2, 19000)}, app: []corev1.Container{container("app", 2, 19000)}, preference: "4g", want: []string{"4g.20gb@0", "3g.20gb@4", "4g.20gb@0", "3g.20gb@4"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, kubeClient := newTestMigFilterScheduler(t, "node1", card)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{UID: "mig-pod-1", Name: "mig-pod-1", Namespace: "default", Annotations: map[string]string{}},
+				Spec:       corev1.PodSpec{InitContainers: tt.init, Containers: tt.app},
+			}
+			if tt.preference != "" {
+				pod.Annotations[nvidia.MigProfilePreference] = tt.preference
+			}
+			seedPods(t, s, pod)
+
+			nodeNames := []string{"node1"}
+			res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &nodeNames})
+			if err != nil {
+				t.Fatalf("Filter() failed: %v", err)
+			}
+			if tt.want == nil {
+				if res.NodeNames != nil && len(*res.NodeNames) != 0 {
+					t.Fatalf("Filter() NodeNames = %v, want none", *res.NodeNames)
+				}
+				return
+			}
+			if res.NodeNames == nil || len(*res.NodeNames) != 1 {
+				t.Fatalf("Filter() refused the node: %v", res.FailedNodes)
+			}
+			patched, err := kubeClient.CoreV1().Pods("default").Get(context.Background(), pod.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			allocations, err := nvidia.DecodeMigAllocations(patched.Annotations[nvidia.MigAllocationsAnnotation])
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make([]string, len(allocations))
+			held := map[device.MigPlacement]bool{}
+			for i, allocation := range allocations {
+				got[i] = fmt.Sprintf("%s@%d", allocation.Profile, allocation.Placement.Start)
+				held[allocation.Placement] = true
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("slices = %v, want %v", got, tt.want)
+			}
+
+			// Other pods must see every slice of this pod.
+			usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, allocation := range (*usage)["node1"].Devices.DeviceLists[0].Device.MigAllocationsInUse {
+				delete(held, allocation.Placement)
+			}
+			if len(held) != 0 {
+				t.Errorf("slices missing from the node usage: %v", held)
+			}
+		})
 	}
 }

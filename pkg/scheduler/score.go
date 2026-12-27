@@ -298,6 +298,18 @@ func peakCores(dev *device.DeviceUsage, a, b int64) int64 {
 	return max(a, b)
 }
 
+// mergeMigAllocations adds the slices of extra that are not in base yet. Unlike
+// memory and cores, a slice of an init container is not free for later
+// containers, so the phases of a pod add up.
+func mergeMigAllocations(base, extra []device.MigAllocation) []device.MigAllocation {
+	for _, allocation := range extra {
+		if !slices.ContainsFunc(base, func(a device.MigAllocation) bool { return a.Placement == allocation.Placement }) {
+			base = append(base, allocation)
+		}
+	}
+	return base
+}
+
 func updatePeakUsage(peakUsage map[deviceKey]peakUsageSnapshot, nodeCopy *NodeUsage) {
 	for _, dl := range nodeCopy.Devices.DeviceLists {
 		key := keyForDevice(dl.Device)
@@ -311,25 +323,10 @@ func updatePeakUsage(peakUsage map[deviceKey]peakUsageSnapshot, nodeCopy *NodeUs
 			}
 			continue
 		}
-		grew := false
-		if dl.Device.Used > p.used {
-			p.used = dl.Device.Used
-			grew = true
-		}
-		prevCores := p.usedcores
+		p.used = max(p.used, dl.Device.Used)
 		p.usedcores = peakCores(dl.Device, p.usedcores, dl.Device.Usedcores)
-		if p.usedcores != prevCores {
-			grew = true
-		}
-		if dl.Device.Usedmem > p.usedmem {
-			p.usedmem = dl.Device.Usedmem
-			grew = true
-		}
-		// Keep the MIG layout from the snapshot that raised occupancy, and
-		// otherwise prefer denser placement sets from concurrent init peaks.
-		if grew || len(dl.Device.MigAllocationsInUse) > len(p.mig) {
-			p.mig = slices.Clone(dl.Device.MigAllocationsInUse)
-		}
+		p.usedmem = max(p.usedmem, dl.Device.Usedmem)
+		p.mig = mergeMigAllocations(p.mig, dl.Device.MigAllocationsInUse)
 		peakUsage[key] = p
 	}
 }
@@ -362,11 +359,7 @@ func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[devic
 			if p.usedmem > finalMem {
 				finalMem = p.usedmem
 			}
-			// Init-container peaks live only in peakUsage; keep their MIG
-			// occupancy when it is denser than the surviving app copy.
-			if len(p.mig) > len(mig) {
-				mig = slices.Clone(p.mig)
-			}
+			mig = mergeMigAllocations(mig, p.mig)
 		}
 		dl.Device.Used = finalUsed
 		dl.Device.Usedcores = finalCores
