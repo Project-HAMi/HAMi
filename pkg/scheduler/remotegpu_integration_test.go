@@ -963,6 +963,23 @@ func TestRemoteGPU_RegisterPopulatesClientNodesOnly(t *testing.T) {
 	assert.Assert(t, err != nil, "the lupine server node must not enter the cache as a client host")
 }
 
+func TestRemoteGPU_PendingBookingUsesInitPeak(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	first := remoteGPUPod("first", 1, 5000)
+	first.Spec.InitContainers = []corev1.Container{remoteGPUContainer("warmup", 1, 30000)}
+	large, exact := remoteGPUPod("large", 1, 10001), remoteGPUPod("exact", 1, 10000)
+	setupRemoteGPUScheduler(t, server, a, b, first, large, exact)
+	remotegpu.RemoteGPULibImage = "projecthami/hami:test"
+	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, large, exact)
+
+	// Before Bind, the other client must see 40000 - max(30000, 5000) MiB free.
+	assert.Assert(t, filterOn(t, s, first, a.Name))
+	assert.Assert(t, !filterOn(t, s, large, b.Name))
+	assert.Assert(t, filterOn(t, s, exact, b.Name))
+}
+
 // A card too small for the request is filtered out even though allocation is
 // whole-card.
 func TestRemoteGPU_MemoryRequestFiltersCards(t *testing.T) {
@@ -1028,23 +1045,6 @@ func TestRemoteGPU_PodsOnTwoClientNodesShareACard(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Equal(t, len(scores.NodeList) == 1, tc.fits, "request %d MiB next to 30000 MiB on a 40000 MiB card", tc.mem)
 	}
-}
-
-func TestRemoteGPU_PendingBookingUsesInitPeak(t *testing.T) {
-	resetQuotaManager(t)
-	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
-	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
-	first := remoteGPUPod("first", 1, 5000)
-	first.Spec.InitContainers = []corev1.Container{remoteGPUContainer("warmup", 1, 30000)}
-	large, exact := remoteGPUPod("large", 1, 10001), remoteGPUPod("exact", 1, 10000)
-	setupRemoteGPUScheduler(t, server, a, b, first, large, exact)
-	remotegpu.RemoteGPULibImage = "projecthami/hami:test"
-	s := remoteGPUBindScheduler(t, []*corev1.Node{server, a, b}, first, large, exact)
-
-	// Before Bind, the other client must see 40000 - max(30000, 5000) MiB free.
-	assert.Assert(t, filterOn(t, s, first, a.Name))
-	assert.Assert(t, !filterOn(t, s, large, b.Name))
-	assert.Assert(t, filterOn(t, s, exact, b.Name))
 }
 
 // A replacement client node can reuse its predecessor's name while the remote

@@ -1454,6 +1454,16 @@ func TestFit_OrdinaryInitContainerGivesItsCardBack(t *testing.T) {
 	}
 }
 
+func TestValidateReservedServer_RequiresAServer(t *testing.T) {
+	dev := InitRemoteGPUDevice(testConfig())
+	empty := device.PodDevices{RemoteGPUCommonWord: device.PodSingleDevice{{}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", UID: "uid-p"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{}}}}
+	assert.NilError(t, dev.ValidateReservedServer(pod, empty), "a pod without remote GPUs needs no server")
+
+	pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceName(RemoteGPUResourceCount): resource.MustParse("1")}
+	assert.ErrorContains(t, dev.ValidateReservedServer(pod, empty), "no Lupine server is reserved")
+}
+
 // Bind refuses a pod whose booking ran out after Filter: other pods may have
 // been put on its cards since.
 func TestValidateReservedServer_RequiresTheBooking(t *testing.T) {
@@ -1683,14 +1693,4 @@ func TestFit_MutexPodSharesItsOwnCard(t *testing.T) {
 	fit, second, reason := dev.Fit(devices, request(1, 5000), pod, nil, allocated)
 	assert.Equal(t, fit, true, reason)
 	assert.Equal(t, second[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-1")
-}
-
-func TestValidateReservedServer_RequiresAServer(t *testing.T) {
-	dev := InitRemoteGPUDevice(testConfig())
-	empty := device.PodDevices{RemoteGPUCommonWord: device.PodSingleDevice{{}}}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", UID: "uid-p"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{}}}}
-	assert.NilError(t, dev.ValidateReservedServer(pod, empty), "a pod without remote GPUs needs no server")
-
-	pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceName(RemoteGPUResourceCount): resource.MustParse("1")}
-	assert.ErrorContains(t, dev.ValidateReservedServer(pod, empty), "no Lupine server is reserved")
 }
