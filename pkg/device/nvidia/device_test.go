@@ -2768,6 +2768,55 @@ func TestMutateAdmission_OverwriteEnv(t *testing.T) {
 	assert.Assert(t, found, "expected NVIDIA_VISIBLE_DEVICES=none env")
 }
 
+func TestMutateAdmission_OverwriteEnvZeroGPUInMixedPod(t *testing.T) {
+	dev := &NvidiaGPUDevices{
+		config: NvidiaConfig{
+			ResourceCountName:            "nvidia.com/gpu",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+			DefaultGPUNum:                1,
+			RuntimeClassName:             "nvidia",
+			OverwriteEnv:                 true,
+		},
+	}
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "gpu",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"nvidia.com/gpu": *resource.NewQuantity(1, resource.DecimalSI),
+						},
+					},
+				},
+				{
+					Name: "zero-gpu",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"nvidia.com/gpu":    *resource.NewQuantity(0, resource.DecimalSI),
+							"nvidia.com/gpumem": *resource.NewQuantity(0, resource.DecimalSI),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	gotGPU, err := dev.MutateAdmission(&pod.Spec.Containers[0], pod)
+	assert.NilError(t, err)
+	assert.Equal(t, gotGPU, true)
+	assert.Assert(t, pod.Spec.RuntimeClassName != nil && *pod.Spec.RuntimeClassName == "nvidia")
+	assert.Assert(t, !hasEnvVarWithValue(pod.Spec.Containers[0].Env, "NVIDIA_VISIBLE_DEVICES", "none"))
+
+	gotZero, err := dev.MutateAdmission(&pod.Spec.Containers[1], pod)
+	assert.NilError(t, err)
+	assert.Equal(t, gotZero, false)
+	assert.Equal(t, pod.Spec.Containers[1].Resources.Limits["nvidia.com/gpu"], *resource.NewQuantity(0, resource.DecimalSI))
+	assert.Assert(t, hasEnvVarWithValue(pod.Spec.Containers[1].Env, "NVIDIA_VISIBLE_DEVICES", "none"))
+}
+
 func TestMutateAdmissionManagedEnvIsIdempotent(t *testing.T) {
 	tests := []struct {
 		name string
