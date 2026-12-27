@@ -107,6 +107,7 @@ type waiter struct {
 	uid             types.UID
 	namespace, name string
 	at              time.Time
+	retry           bool
 }
 
 // apiNudgePods returns pods whose patch may succeed later, so they are kept
@@ -210,8 +211,10 @@ type pool struct {
 	inUse        map[string]map[string]share   // device ID -> pod key -> what a live pod holds
 	held         map[string]map[string]booking // device ID -> pod key -> booked since the last refresh
 	busy         map[string][]string           // device ID -> client IDs the server reports on it
+	foreign      map[string]bool               // foreign clients at each server's last successful scrape
 	scrapes      map[string]scrape             // lupine node name -> outcome of reading its /metrics
 	waiting      map[types.UID]waiter          // pods Fit refused since the fleet last changed
+	notifying    bool                          // one asynchronous nudge batch at a time
 	// taken holds the endpoints a placed client pod or a Lupine server pod
 	// holds, and heldEndpoints the ones booked since the last refresh, by pod
 	// key. Together they keep two server pods off one port.
@@ -285,6 +288,7 @@ func newPool(defaultPort int) *pool {
 		inUse:         map[string]map[string]share{},
 		held:          map[string]map[string]booking{},
 		busy:          map[string][]string{},
+		foreign:       map[string]bool{},
 		scrapes:       map[string]scrape{},
 		waiting:       map[types.UID]waiter{},
 		taken:         map[string]bool{},
@@ -313,12 +317,13 @@ func (p *pool) wait(pod *corev1.Pod, rev uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if rev != p.fleetRev {
-		go func(rev uint64) {
-			if failed := nudgePods([]waiter{w}, rev); len(failed) > 0 {
-				p.requeue(failed)
-			}
-		}(p.fleetRev)
+		w.retry = true
+		p.waiting[pod.UID] = w
+		p.notifyWaiting(false)
 		return
+	}
+	if old, ok := p.waiting[pod.UID]; ok && old.retry {
+		w.retry = true
 	}
 	p.waiting[pod.UID] = w
 }
@@ -347,9 +352,60 @@ func (p *pool) takeWaiting() []waiter {
 func (p *pool) requeue(pods []waiter) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.requeueLocked(pods)
+}
+
+func (p *pool) requeueLocked(pods []waiter) {
 	for _, w := range pods {
+		if newer, ok := p.waiting[w.uid]; ok && newer.at.After(w.at) {
+			w = newer
+		}
+		if time.Since(w.at) >= waitingTTL {
+			continue
+		}
+		w.retry = true
 		p.waiting[w.uid] = w
 	}
+}
+
+// notifyWaiting starts at most one batch. Failed patches are retried on a
+// later successful refresh; no network call runs while p.mu is held.
+func (p *pool) notifyWaiting(all bool) {
+	p.pruneWaiting()
+	if all {
+		for uid, w := range p.waiting {
+			w.retry = true
+			p.waiting[uid] = w
+		}
+	}
+	if p.notifying {
+		return
+	}
+	var ready []waiter
+	for uid, w := range p.waiting {
+		if w.retry {
+			ready = append(ready, w)
+			delete(p.waiting, uid)
+		}
+	}
+	if len(ready) == 0 {
+		return
+	}
+	p.notifying = true
+	go func(rev uint64) {
+		failed := nudgePods(ready, rev)
+		p.mu.Lock()
+		p.notifying = false
+		pending := false
+		for _, w := range p.waiting {
+			pending = pending || w.retry
+		}
+		p.requeueLocked(failed)
+		if pending {
+			p.notifyWaiting(false)
+		}
+		p.mu.Unlock()
+	}(p.fleetRev)
 }
 
 // booking records what a pod was given of a card, so a scheduling attempt that
@@ -530,14 +586,7 @@ func (p *pool) refresh(ctx context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	changed := !sameFleet(p.devices, devices)
-	foreign := make(map[string]bool)
-	if !changed {
-		for id, clients := range p.busy {
-			if scrapes[serverOf(id)].up && !slices.Equal(clients, busy[id]) && p.usageLocked(id, "").foreign {
-				foreign[id] = true
-			}
-		}
-	}
+	oldBusy := p.busy
 	p.endpoints = endpoints
 	p.serverLabels = serverLabels
 	p.devices = devices
@@ -581,21 +630,33 @@ func (p *pool) refresh(ctx context.Context) {
 	}
 	// External clients do not produce Kubernetes Pod events. Wake waiting pods
 	// when a fresh scrape shows that such a client no longer blocks a card.
-	for id := range foreign {
-		if !p.usageLocked(id, "").foreign {
-			changed = true
-			break
+	for id := range p.foreign {
+		server := serverOf(id)
+		if _, exists := listedServers[server]; !exists {
+			delete(p.foreign, id)
+		} else if scrapes[server].up {
+			if !slices.Equal(oldBusy[id], busy[id]) && !p.usageLocked(id, "").foreign {
+				changed = true
+			}
+			delete(p.foreign, id)
+		}
+	}
+	for id := range busy {
+		if scrapes[serverOf(id)].up && p.usageLocked(id, "").foreign {
+			p.foreign[id] = true
 		}
 	}
 	if changed {
 		p.fleetRev++
-		if waiting := p.takeWaiting(); len(waiting) > 0 {
-			go func(rev uint64) {
-				if failed := nudgePods(waiting, rev); len(failed) > 0 {
-					p.requeue(failed)
-				}
-			}(p.fleetRev)
-		}
+	}
+	// Fleet changes warrant a nudge even if no server can be scraped. Otherwise
+	// retry failed notifications only after at least one successful scrape.
+	canRetry := changed
+	for _, s := range scrapes {
+		canRetry = canRetry || s.up
+	}
+	if canRetry {
+		p.notifyWaiting(changed)
 	}
 	klog.V(4).InfoS("remotegpu: pool refreshed",
 		"servers", len(endpoints), "devices", len(devices),

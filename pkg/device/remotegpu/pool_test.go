@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -1018,6 +1019,205 @@ func TestPool_FailedScrapeDoesNotSignalForeignRelease(t *testing.T) {
 		t.Fatal("failed scrape was treated as a foreign client release")
 	}
 	assert.Assert(t, p.reserved("gpu-a/GPU-1"), "the reported client remains protected")
+}
+
+func TestPool_ForeignReleaseAfterFailedScrape(t *testing.T) {
+	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+	stubFleet(t, nodes, nil, nil)
+	stubServerUsage(t, map[string][]string{"10.0.0.5:14833": {"GPU-1"}})
+	nudged := make(chan []waiter, 1)
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+	t.Cleanup(func() { nudgePods = prev })
+
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	rev := p.revision()
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "waiting", UID: "waiting"}}, rev)
+	holder := holderPod("owner", "gpu-a/GPU-1", 1000, 0)
+	holder.Spec.Hostname = "host"
+	stubFleet(t, nodes, []corev1.Pod{holder}, nil)
+	p.refreshNow(context.Background()) // metrics fail, while the holder is listed
+	assert.Equal(t, p.revision(), rev)
+	stubServerUsage(t, map[string][]string{"10.0.0.5:14833": nil})
+	p.mu.Lock()
+	p.fetchedAt = time.Time{}
+	p.mu.Unlock()
+	p.snapshot(context.Background())
+	select {
+	case got := <-nudged:
+		assert.Equal(t, got[0].uid, types.UID("waiting"))
+	case <-time.After(time.Second):
+		t.Fatal("client release after a failed scrape did not wake the waiter")
+	}
+}
+
+func TestPool_RetriesFailedNudgeWithoutFleetChange(t *testing.T) {
+	nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+	stubFleet(t, nodes, nil, nil)
+	busy := map[string][]string{"10.0.0.5:14833": {"GPU-1"}}
+	stubServerUsage(t, busy)
+	attempts := make(chan []waiter, 3)
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter {
+		attempts <- pods
+		if len(attempts) == 1 {
+			return pods
+		}
+		return nil
+	}
+	t.Cleanup(func() { nudgePods = prev })
+	p := newPool(DefaultLupinePort)
+	p.snapshot(context.Background())
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "waiting", UID: "waiting"}}, p.revision())
+	busy["10.0.0.5:14833"] = nil
+	p.refreshNow(context.Background())
+	deadline := time.Now().Add(time.Second)
+	for {
+		p.mu.Lock()
+		_, queued := p.waiting["waiting"]
+		p.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failed notification was not retained")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p.mu.Lock()
+	p.fetchedAt = time.Time{}
+	p.mu.Unlock()
+	p.snapshot(context.Background())
+	select {
+	case <-attempts: // first failed notification
+	case <-time.After(time.Second):
+		t.Fatal("missing first notification")
+	}
+	select {
+	case <-attempts:
+	case <-time.After(time.Second):
+		t.Fatal("failed notification was not retried")
+	}
+	deadline = time.Now().Add(time.Second)
+	for {
+		p.mu.Lock()
+		active := p.notifying
+		p.mu.Unlock()
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("successful notification did not complete")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p.mu.Lock()
+	p.waiting["stale"] = waiter{uid: "stale", at: time.Now().Add(-2 * waitingTTL), retry: true}
+	p.fetchedAt = time.Time{}
+	p.mu.Unlock()
+	p.snapshot(context.Background())
+	p.mu.Lock()
+	_, stale := p.waiting["stale"]
+	p.mu.Unlock()
+	assert.Assert(t, !stale, "stale retries must be pruned")
+	select {
+	case <-attempts:
+		t.Fatal("successful notification was repeated")
+	default:
+	}
+}
+
+func TestPool_RetryRequiresSuccessfulScrapeOrFleetChange(t *testing.T) {
+	for _, fleetChange := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fleetChange=%t", fleetChange), func(t *testing.T) {
+			nodes := []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}
+			stubFleet(t, nodes, nil, nil) // metrics fail
+			nudged := make(chan []waiter, 1)
+			prev := nudgePods
+			nudgePods = func(pods []waiter, _ uint64) []waiter { nudged <- pods; return nil }
+			t.Cleanup(func() { nudgePods = prev })
+			p := newPool(DefaultLupinePort)
+			p.snapshot(context.Background())
+			p.requeue([]waiter{{uid: "waiting", at: time.Now()}})
+
+			if fleetChange {
+				nodes = append(nodes, lupineNode("gpu-b", "10.0.0.6", "", []*device.DeviceInfo{gpu("GPU-2", 40000)}))
+				stubFleet(t, nodes, nil, nil)
+			}
+			p.refreshNow(context.Background())
+			if !fleetChange {
+				p.mu.Lock()
+				active := p.notifying
+				p.mu.Unlock()
+				if active {
+					<-nudged
+					t.Fatal("failed metrics scrape retried a pending notification")
+				}
+				stubServerUsage(t, map[string][]string{"10.0.0.5:14833": nil})
+				p.mu.Lock()
+				p.fetchedAt = time.Time{}
+				p.mu.Unlock()
+				p.snapshot(context.Background())
+			}
+			select {
+			case got := <-nudged:
+				assert.Equal(t, got[0].uid, types.UID("waiting"))
+			case <-time.After(time.Second):
+				t.Fatal("notification was not sent after successful scrape or fleet change")
+			}
+		})
+	}
+}
+
+func TestPool_QueuesStaleWaiterWhileNudgeInFlight(t *testing.T) {
+	started := make(chan types.UID, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	prev := nudgePods
+	nudgePods = func(pods []waiter, _ uint64) []waiter {
+		started <- pods[0].uid
+		if pods[0].uid == "first" {
+			<-release
+		}
+		return nil
+	}
+	p := newPool(DefaultLupinePort)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		deadline := time.Now().Add(time.Second)
+		for {
+			p.mu.Lock()
+			active := p.notifying
+			p.mu.Unlock()
+			if !active || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		nudgePods = prev
+	})
+	p.fleetRev = 1
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "first"}}, 0)
+	select {
+	case uid := <-started:
+		assert.Equal(t, uid, types.UID("first"))
+	case <-time.After(time.Second):
+		t.Fatal("first notification did not start")
+	}
+	p.wait(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "second"}}, 0)
+	select {
+	case <-started:
+		t.Fatal("notifications overlapped")
+	default:
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case uid := <-started:
+		assert.Equal(t, uid, types.UID("second"))
+	case <-time.After(time.Second):
+		t.Fatal("stale waiter was not notified after the first batch")
+	}
 }
 
 // A nudge that could not reach the pod must not forget it.
