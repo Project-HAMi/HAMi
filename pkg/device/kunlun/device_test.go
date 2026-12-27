@@ -19,6 +19,7 @@ package kunlun
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1122,4 +1123,44 @@ func TestKunlunScoreIgnoresUnrelatedInventory(t *testing.T) {
 	assert.Assert(t, want > 0)
 	previous = append(previous, &device.DeviceUsage{Type: "NVIDIA-A100", DeviceVendor: "NVIDIA", Health: true})
 	assert.Equal(t, dev.ScoreNode(node, allocated, previous, "binpack"), want)
+}
+
+// The score is the change in fragmentation once the pod is placed, so the cards
+// already in use count on both sides.
+func TestScoreNodeComparesUsageBeforeAndAfterPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		used      []uint
+		allocated []int
+		want      float32
+	}{
+		{"one card on an empty node", nil, []int{0}, 0},
+		{"one card fills a wing", []uint{0, 1, 2}, []int{3}, 3000},
+		{"one card pairs up with a used one", []uint{0}, []int{1}, 3000},
+		{"one card breaks a free pair", []uint{0, 1, 4, 5}, []int{2}, 2000},
+		{"one card breaks a free wing", []uint{0, 1, 2, 3}, []int{4}, 1000},
+		{"two cards fill a wing", []uint{0, 1}, []int{2, 3}, 3000},
+		{"two cards break a free wing", []uint{0, 1, 2}, []int{4, 5}, 2000},
+		{"four cards fill the node", []uint{0, 1, 2, 3}, []int{4, 5, 6, 7}, 3000},
+		{"two cards fill both wings", []uint{0, 1, 2, 4, 5, 6}, []int{3, 7}, 3000},
+		{"two cards break both free wings", nil, []int{0, 4}, 0},
+		{"eight cards on an empty node", nil, []int{0, 1, 2, 3, 4, 5, 6, 7}, 3000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var previous []*device.DeviceUsage
+			for i := range uint(8) {
+				card := &device.DeviceUsage{Index: i, Type: KunlunGPUDevice}
+				if slices.Contains(tc.used, i) {
+					card.Used = 1
+				}
+				previous = append(previous, card)
+			}
+			var container device.ContainerDevices
+			for _, idx := range tc.allocated {
+				container = append(container, device.ContainerDevice{Idx: idx, Type: KunlunGPUDevice})
+			}
+			got := (&KunlunDevices{}).ScoreNode(&corev1.Node{}, device.PodSingleDevice{container}, previous, "binpack")
+			assert.Equal(t, got, tc.want)
+		})
+	}
 }

@@ -18,10 +18,12 @@ package kunlun
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -198,7 +200,6 @@ func (dev *KunlunDevices) GenerateResourceRequests(ctr *corev1.Container) (devic
 }
 
 func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
-	current := []int{}
 	prev := []int{}
 	for _, dev := range previous {
 		if !strings.Contains(dev.Type, KunlunGPUDevice) {
@@ -208,6 +209,8 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 			prev = addidx(prev, int(dev.Index))
 		}
 	}
+	// current is every card in use once the pod is placed, not only its own.
+	current := slices.Clone(prev)
 	for _, ctr := range podDevices {
 		for _, val := range ctr {
 			if !strings.Contains(val.Type, KunlunGPUDevice) {
@@ -217,7 +220,13 @@ func (dev *KunlunDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 		}
 	}
 	klog.V(3).Infoln("Score kunlun device previous=", prev, "current=", current)
-	return calcscore(prev, current)
+	score := calcscore(prev, current)
+	if policy == util.NodeSchedulerPolicySpread.String() {
+		// Spread takes the lowest score. Usage decides, and the fragmentation
+		// only breaks ties, so it stays below the usage of one card.
+		return -score / 1e6
+	}
+	return score
 }
 
 func (dev *KunlunDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
