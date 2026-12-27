@@ -680,7 +680,10 @@ func topologyGangNativeFits(node *corev1.Node, used corev1.ResourceList, podCoun
 			continue
 		}
 		if !ok {
-			if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) {
+			// useLiveNodes lists a resource as zero when another node has it, so
+			// no node has this one. HAMi's own resources are left to the device fit.
+			if strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) ||
+				strings.Contains(string(name), "/") && !deviceResourceNames()[string(name)] {
 				return false
 			}
 			continue

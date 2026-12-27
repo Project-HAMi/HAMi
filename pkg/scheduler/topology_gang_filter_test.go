@@ -40,6 +40,7 @@ import (
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
@@ -553,7 +554,7 @@ func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
 			c.updateNode("node1", func(n *corev1.Node) { delete(n.Labels, "role") })
 		}},
 		"resource only one node has": {rdma, func(c *gangCluster) {
-			c.updateNode("node0", func(n *corev1.Node) { n.Status.Allocatable["rdma/hca"] = resource.MustParse("1") })
+			c.updateNode("node1", func(n *corev1.Node) { delete(n.Status.Allocatable, "rdma/hca") })
 		}},
 		"anti-affinity with a running Pod": {antiAffinity, occupied(antiAffinity)},
 		"host port of a running Pod":       {hostPort, occupied(hostPort)},
@@ -561,6 +562,9 @@ func TestGangFilterSeesWhatKubeSchedulerSees(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			nodes := rackNodes(2)
 			nodes[1].Labels["role"] = "worker"
+			for _, n := range nodes {
+				n.Status.Allocatable["rdma/hca"] = resource.MustParse("1")
+			}
 			c := newGangCluster(t, nodes, 1)
 			c.pod("a-1", "a", 2, 1, 100, tt.member)
 			first := c.pod("a-0", "a", 2, 1, 100, tt.member)
@@ -1075,6 +1079,125 @@ func TestGangFilterRejectsMissingHugepages(t *testing.T) {
 	node.Status.Allocatable[corev1.ResourceName("hugepages-2Mi")] = resource.MustParse("2Mi")
 	require.NoError(t, c.nodeIndexer.Update(node))
 	assert.NotEmpty(t, c.filter(first), "gang can fit after the node advertises the requested hugepages")
+}
+
+// An extended resource such as RDMA is no different from hugepages here: a
+// node that does not advertise it cannot run the sibling the gang waits for.
+func TestGangFilterRejectsMissingExtendedResource(t *testing.T) {
+	nodes := cceTopologyNodes()[:1]
+	nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+	c := newGangCluster(t, nodes, 2)
+	first := c.pod("first", "extended-resource", 2, 1, 50)
+	c.pod("second", "extended-resource", 2, 1, 50, func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceName("rdma/hca"): resource.MustParse("1"),
+		}
+		p.Spec.Containers[0].Resources.Limits[corev1.ResourceName("rdma/hca")] = resource.MustParse("1")
+	})
+	assert.Empty(t, c.filter(first), "gang must not start when its sibling needs an extended resource the node does not advertise")
+	node := nodes[0].DeepCopy()
+	node.Status.Allocatable[corev1.ResourceName("rdma/hca")] = resource.MustParse("1")
+	require.NoError(t, c.nodeIndexer.Update(node))
+	assert.NotEmpty(t, c.filter(first), "gang can fit after the node advertises the requested extended resource")
+}
+
+// HAMi backend resources that are not advertised in node allocatable must not
+// be mistaken for a missing extended resource. The device fit decides them.
+func TestGangFilterAllowsHAMIBackendResources(t *testing.T) {
+	for name, tc := range map[string]struct {
+		resource corev1.ResourceName
+		value    string
+	}{
+		"nvidia memory percentage": {resource: "hami.io/gpumem-percentage", value: "50"},
+		"nvidia priority":          {resource: "hami.io/priority", value: "5"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes := cceTopologyNodes()[:1]
+			nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+			c := newGangCluster(t, nodes, 2)
+			require.NoError(t, initTestDevices(t, &config.Config{NvidiaConfig: nvidia.NvidiaConfig{
+				ResourceCountName:            "hami.io/gpu",
+				ResourceMemoryName:           "hami.io/gpumem",
+				ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
+				ResourcePriority:             "hami.io/priority",
+				ResourceCoreName:             "hami.io/gpucores",
+				DefaultGPUNum:                1,
+			}}))
+			requestBackendResource := func(p *corev1.Pod) {
+				limits := p.Spec.Containers[0].Resources.Limits
+				if tc.resource == "hami.io/gpumem-percentage" {
+					delete(limits, "hami.io/gpumem")
+				}
+				limits[tc.resource] = resource.MustParse(tc.value)
+				p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{tc.resource: resource.MustParse(tc.value)}
+			}
+			first := c.pod("first", "backend-res", 2, 1, 50, requestBackendResource)
+			c.pod("second", "backend-res", 2, 1, 50, requestBackendResource)
+			assert.NotEmpty(t, c.filter(first), "a node need not advertise HAMi backend resources in its allocatable")
+		})
+	}
+}
+
+func TestDeviceResourceNamesCoverBackendManagedResources(t *testing.T) {
+	require.NoError(t, initTestDevices(t, &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName:            "hami.io/gpu",
+			ResourceMemoryName:           "hami.io/gpumem",
+			ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
+			ResourcePriority:             "hami.io/priority",
+			ResourceCoreName:             "hami.io/gpucores",
+		},
+		AMDGPUConfig: amd.AMDConfig{
+			ResourceCountName:            "amd.com/gpu",
+			ResourceMemoryName:           "amd.com/gpumem",
+			ResourceMemoryPercentageName: "amd.com/gpumem-percentage",
+			ResourceCoreName:             "amd.com/gpucores",
+		},
+	}))
+	names := deviceResourceNames()
+	for _, name := range []corev1.ResourceName{
+		"hami.io/gpu", "hami.io/gpumem", "hami.io/gpucores",
+		"hami.io/gpumem-percentage", "hami.io/priority",
+		"amd.com/gpu", "amd.com/gpumem", "amd.com/gpucores", "amd.com/gpumem-percentage",
+	} {
+		assert.True(t, names[string(name)], "%s should be owned by a HAMi backend", name)
+	}
+	for _, name := range []corev1.ResourceName{"rdma/hca", "example.com/foo"} {
+		assert.False(t, names[string(name)], "%s is not a HAMi backend resource", name)
+	}
+}
+
+// Pod-level hugepages are still a request for a page size the node must
+// advertise; a missing size must not be treated as unconstrained.
+func TestGangFilterRejectsMissingPodLevelHugepages(t *testing.T) {
+	for name, podResources := range map[string]func() *corev1.ResourceRequirements{
+		"request and limit": func() *corev1.ResourceRequirements {
+			return &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+				Limits:   corev1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+			}
+		},
+		"request only": func() *corev1.ResourceRequirements {
+			return &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("2Mi")},
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nodes := cceTopologyNodes()[:1]
+			nodes[0].Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+			c := newGangCluster(t, nodes, 2)
+			first := c.pod("first", "pod-hugepages", 2, 1, 50)
+			c.pod("second", "pod-hugepages", 2, 1, 50, func(p *corev1.Pod) {
+				p.Spec.Resources = podResources()
+			})
+			assert.Empty(t, c.filter(first), "gang must not start when a sibling needs pod-level hugepages the node does not advertise")
+			node := nodes[0].DeepCopy()
+			node.Status.Allocatable[corev1.ResourceName("hugepages-2Mi")] = resource.MustParse("2Mi")
+			require.NoError(t, c.nodeIndexer.Update(node))
+			assert.NotEmpty(t, c.filter(first), "gang can fit after the node advertises the requested hugepages")
+		})
+	}
 }
 
 func TestGangFilterInitBeforeSidecarFits(t *testing.T) {

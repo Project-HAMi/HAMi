@@ -846,14 +846,16 @@ func (s *Scheduler) hostResourceFitLimits(pod *corev1.Pod, nodes map[string]*Nod
 	return limits, nil
 }
 
-// deviceResourceNames returns the count, memory and core resource names of the
-// HAMi backends.
+// deviceResourceNames returns the resource names of the HAMi backends.
 func deviceResourceNames() map[string]bool {
 	names := make(map[string]bool)
 	for _, dev := range device.GetDevices() {
 		if dev != nil {
 			res := dev.GetResourceNames()
 			names[res.ResourceCountName], names[res.ResourceMemoryName], names[res.ResourceCoreName] = true, true, true
+			for _, name := range res.ExtraResourceNames {
+				names[name] = true
+			}
 		}
 	}
 	return names

@@ -334,6 +334,7 @@ func (dev *AMDDevices) GetResourceNames() device.ResourceNames {
 		ResourceCountName:  dev.resourceCountName,
 		ResourceMemoryName: dev.resourceMemoryName,
 		ResourceCoreName:   dev.resourceCoreName,
+		ExtraResourceNames: [2]string{dev.resourceMemoryPercentageName},
 	}
 }
 
