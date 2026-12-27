@@ -39,6 +39,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	schedulerpolicy "github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -417,22 +418,32 @@ func (s *Scheduler) countFittingPods(
 	if len(demands) == 0 {
 		return 0
 	}
+	mutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 	fittingPods := int64(math.MaxInt64)
 	for deviceType, demand := range demands {
 		if demand.slots <= 0 {
 			continue
 		}
-		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
-			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
+		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
+		// AMD books compute units and memory per container, so the pod's sum does not tell them.
+		_, resolved := device.GetDevices()[deviceType].(device.ScoringResourceRequests)
+		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
+		if coreMask || resolved || mutex && !remoteDeviceType(deviceType) {
+			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit))
 			continue
 		}
 		var cordoned map[string]struct{}
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
+		// A card taken whole serves one pod, as under the mutex policy, and all
+		// containers of that pod.
+		someWhole, allWhole := wholeRemoteCards(resourceRequests, deviceType)
+		exclusive := mutex || allWhole
 		type capacityPool struct {
 			deviceCapacities []int64
 			availableSlots   int64
+			largestCard      int64
 		}
 		pools := map[string]*capacityPool{}
 		poolFor := func(key string) *capacityPool {
@@ -454,6 +465,10 @@ func (s *Scheduler) countFittingPods(
 				continue
 			}
 			slots := max(usage.Count-usage.Used, 0)
+			if exclusive {
+				// An idle card takes one pod, a used one none.
+				slots = min(slots, max(1-usage.Used, 0))
+			}
 			if slots == 0 {
 				continue
 			}
@@ -507,26 +522,58 @@ func (s *Scheduler) countFittingPods(
 						key += "/" + strconv.FormatInt(coresPerSlot, 10)
 					}
 				}
+				if remoteDeviceType(deviceType) {
+					// A pod gets all its remote cards from one server.
+					key = remotegpu.ServerOf(usage.ID)
+				}
 				pool := poolFor(key)
 				pool.deviceCapacities = append(pool.deviceCapacities, deviceCapacity)
 				pool.availableSlots = saturatingAdd(pool.availableSlots, deviceCapacity)
+				pool.largestCard = max(pool.largestCard, usage.Totalmem)
 			}
 		}
 		var typeFit int64
 		for _, pool := range pools {
+			slotsPerPod := demand.slots
+			if exclusive {
+				// The containers of a RemoteGPU pod share the cards it holds,
+				// as far as their memory allows when no card is taken whole.
+				slotsPerPod = demand.minDevices
+				if !someWhole {
+					slotsPerPod = max(slotsPerPod, ceilDiv(demand.memory, max(pool.largestCard, 1)))
+				}
+			}
 			typeFit = saturatingAdd(typeFit, countPodsWithDistinctDevices(
-				pool.deviceCapacities, pool.availableSlots, demand.slots, demand.minDevices))
+				pool.deviceCapacities, pool.availableSlots, slotsPerPod, demand.minDevices))
 		}
 		fittingPods = min(fittingPods, typeFit)
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
 }
 
-// countMaskDevicePods replays backend placement on private device copies. Core
+// wholeRemoteCards reports whether some and whether all containers get their
+// remote cards whole: they name no memory, or HAMi-core is not there to enforce it.
+func wholeRemoteCards(requests device.PodDeviceRequests, deviceType string) (some, all bool) {
+	if !remoteDeviceType(deviceType) {
+		return false, false
+	}
+	all = true
+	for _, ctr := range requests {
+		if request := ctr[deviceType]; request.Nums > 0 {
+			whole := request.Memreq == 0 || remotegpu.RemoteGPULibImage == ""
+			some, all = some || whole, all && whole
+		}
+	}
+	return some, all
+}
+
+// countPodsByFit replays backend placement on private device copies. Core
 // masks cannot be divided per card: placement can span cards and depends on
-// the identities and topology of the free cores. The first pod that does not
-// fit ends the count, so pods are placed on the copies without a rollback copy.
-func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
+// the identities and topology of the free cores. Under the mutex policy free
+// slots do not count either, since a pod only gets idle cards. The first pod
+// that does not fit ends the count, so pods are placed on the copies without a
+// rollback copy.
+func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
 	copyNode := &NodeUsage{
 		Node:     node.Node,
 		NodeInfo: node.NodeInfo,

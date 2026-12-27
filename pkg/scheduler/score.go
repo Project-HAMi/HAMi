@@ -65,6 +65,10 @@ func deviceTypeMatches(availableType, requestedType string) bool {
 func getNodeResources(list NodeUsage, t string) []*device.DeviceUsage {
 	l := []*device.DeviceUsage{}
 	for _, val := range list.Devices.DeviceLists {
+		// One model name can contain another, like MR-V100 and MR-V100A.
+		if val.Device.DeviceVendor != "" && val.Device.DeviceVendor != t {
+			continue
+		}
 		if deviceTypeMatches(val.Device.Type, t) {
 			l = append(l, val.Device)
 		}
