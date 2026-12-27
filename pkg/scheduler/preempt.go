@@ -33,6 +33,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/metrics"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
@@ -558,6 +559,11 @@ func (s *Scheduler) fitsWithout(pod *corev1.Pod, resourceReqs device.PodDeviceRe
 			if _, victim := gone[pi.UID]; victim {
 				quota.Exclude(pi.Pod)
 			}
+		}
+		// Remote cards are shared by all nodes, so Fit does not read who holds
+		// them from the node usage alone.
+		if remote, ok := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices); ok {
+			defer remote.AssumeGone(pod, gone)()
 		}
 	}
 	// A reservation holds the share it takes over from a victim.

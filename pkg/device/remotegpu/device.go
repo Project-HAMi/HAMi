@@ -417,6 +417,25 @@ func (dev *RemoteGPUDevices) UnpinReservation(pod *corev1.Pod, bound bool) {
 	dev.pool.unpin(podKey(pod), bound)
 }
 
+// AssumeGone makes Fit count the cards of the pods in gone as free while it
+// places pod, until the returned function is called. Preempt leaves its victims
+// out of the node usage, but Fit reads who holds a card from the pool. pod is
+// matched by pointer, so callers pass a private copy.
+func (dev *RemoteGPUDevices) AssumeGone(pod *corev1.Pod, gone map[types.UID]struct{}) func() {
+	keys := make([]string, 0, len(gone))
+	for uid := range gone {
+		keys = append(keys, string(uid))
+	}
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	dev.pool.leaving[pod] = keys
+	return func() {
+		dev.pool.mu.Lock()
+		defer dev.pool.mu.Unlock()
+		delete(dev.pool.leaving, pod)
+	}
+}
+
 // podUID is the identity a booking is filed under.
 func podUID(pod *corev1.Pod) types.UID {
 	if pod == nil {
@@ -505,7 +524,7 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		// the first refusal stands rather than becoming a refusal with nothing
 		// to say: the pod cannot be placed either way, and kube-scheduler
 		// still needs a reason for it.
-		cards, _ := dev.pool.allocationSnapshot("")
+		cards, _ := dev.pool.allocationSnapshot()
 		if intact := dev.pool.matchingServers(selector, dev.serversStillWhole(byServer, servers, cards)); len(intact) > 0 {
 			fit, tmpDevs, reason, _ = dev.tryFit(byServer, intact, request, requirements, pod, own, allocated)
 		}
@@ -831,7 +850,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	// Missing or changed cards and failed reservation reads must not be
 	// treated as free just because the caller's cached usage still reports
 	// them healthy. Cards and holders are read under one lock.
-	live, holders := dev.pool.allocationSnapshot(podKey(pod))
+	live, holders := dev.pool.allocationSnapshot(dev.pool.notCounted(pod)...)
 	whole := map[string]bool{}
 	for _, server := range dev.serversStillWhole(byServer, servers, live) {
 		whole[server] = true
