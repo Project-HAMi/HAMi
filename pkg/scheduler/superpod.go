@@ -417,13 +417,15 @@ func (s *Scheduler) countFittingPods(
 	if len(demands) == 0 {
 		return 0
 	}
+	mutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 	fittingPods := int64(math.MaxInt64)
 	for deviceType, demand := range demands {
 		if demand.slots <= 0 {
 			continue
 		}
-		if _, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
-			fittingPods = min(fittingPods, countMaskDevicePods(node, pod, resourceRequests, deviceType, hostFitLimit))
+		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
+		if coreMask || mutex {
+			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit))
 			continue
 		}
 		var cordoned map[string]struct{}
@@ -527,11 +529,13 @@ func (s *Scheduler) countFittingPods(
 	return min(fittingPods, max(hostFitLimit, 0))
 }
 
-// countMaskDevicePods replays backend placement on private device copies. Core
+// countPodsByFit replays backend placement on private device copies. Core
 // masks cannot be divided per card: placement can span cards and depends on
-// the identities and topology of the free cores. The first pod that does not
-// fit ends the count, so pods are placed on the copies without a rollback copy.
-func countMaskDevicePods(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
+// the identities and topology of the free cores. Under the mutex policy free
+// slots do not count either, since a pod only gets idle cards. The first pod
+// that does not fit ends the count, so pods are placed on the copies without a
+// rollback copy.
+func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64) int64 {
 	copyNode := &NodeUsage{
 		Node:     node.Node,
 		NodeInfo: node.NodeInfo,
