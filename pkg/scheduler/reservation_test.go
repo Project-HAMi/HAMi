@@ -197,10 +197,10 @@ func Test_syncReservations_ReleasesWhenTheOwnerIsDeleted(t *testing.T) {
 	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "the reservation holds 6000 MiB")
 
 	s.onDelPod(owner)
+	assert.Assert(t, filterOn(t, s, other, moveNodeX), "the GPU is free before the release is written")
 	phase, message = sync("r")
 	assert.Equal(t, phase, reservationReleased)
 	assert.Equal(t, message, "pod owner was deleted")
-	assert.Assert(t, filterOn(t, s, other, moveNodeX), "the GPU is free again")
 	phase, message = sync("kept")
 	assert.Equal(t, phase, reservationHeld, "a reservation for another pod stays: %s", message)
 }
@@ -219,15 +219,6 @@ func Test_syncReservations_ReleasesWhenTheOwnerIsDeletedBeforeTheInformer(t *tes
 }
 
 func Test_deletedOwners_ForgetsAfterTheLongestTTL(t *testing.T) {
-	var d deletedOwners
-	start := time.Now()
-	d.add("old", start)
-	d.add("new", start.Add(maxReservationTTL+time.Second))
-	assert.Assert(t, !d.has("old"))
-	assert.Assert(t, d.has("new"))
-}
-
-func Test_deletedOwners_ForgetsWithoutAnotherDeletion(t *testing.T) {
 	var d deletedOwners
 	start := time.Now()
 	d.add("old", start)

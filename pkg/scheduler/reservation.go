@@ -169,19 +169,13 @@ func (d *deletedOwners) add(uid k8stypes.UID, now time.Time) {
 	if d.uids == nil {
 		d.uids = make(map[k8stypes.UID]time.Time)
 	}
-	d.pruneLocked(now)
 	d.uids[uid] = now
 }
 
-// prune forgets the deletions older than the longest reservation, also when
-// no pod is deleted any more.
+// prune forgets the deletions older than the longest reservation.
 func (d *deletedOwners) prune(now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.pruneLocked(now)
-}
-
-func (d *deletedOwners) pruneLocked(now time.Time) {
 	for u, at := range d.uids {
 		if now.Sub(at) > maxReservationTTL {
 			delete(d.uids, u)
@@ -328,7 +322,7 @@ func (s *Scheduler) reservationsAgainst(task *corev1.Pod, podsInfo []*device.Pod
 		return nil
 	}
 	return slices.DeleteFunc(active, func(r *gpuReservation) bool {
-		return r.expired() || r.selectorError() != nil || r.owns(task) || r.consumed(podsInfo)
+		return r.expired() || s.ownerDeleted(r) || r.selectorError() != nil || r.owns(task) || r.consumed(podsInfo)
 	})
 }
 
@@ -631,12 +625,17 @@ func (s *Scheduler) syncReservations() {
 	}
 }
 
+// ownerDeleted reports whether the pod that the reservation names is gone.
+func (s *Scheduler) ownerDeleted(r *gpuReservation) bool {
+	return r.Spec.PodUID != "" && s.deletedOwners.has(r.Spec.PodUID)
+}
+
 // reservationOver returns why the reservation is not needed any more, or "".
 func (s *Scheduler) reservationOver(r *gpuReservation, podsInfo []*device.PodInfo) string {
 	if r.expired() {
 		return "the time limit has passed"
 	}
-	if r.Spec.PodUID != "" && s.deletedOwners.has(r.Spec.PodUID) {
+	if s.ownerDeleted(r) {
 		return fmt.Sprintf("pod %s was deleted", r.Spec.PodUID)
 	}
 	if err := r.selectorError(); err != nil {
