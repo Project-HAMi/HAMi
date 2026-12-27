@@ -266,6 +266,12 @@ type CordonAware interface {
 	CordonedDevices(annotations map[string]string) map[string]struct{}
 }
 
+// PodDeviceSelector is implemented by backends whose pods can pick devices with
+// annotations, such as the card type or UUID.
+type PodDeviceSelector interface {
+	PodAcceptsDevice(pod *corev1.Pod, dev *DeviceUsage) bool
+}
+
 // CoreMaskAccounting is implemented by backends whose Usedcores values are
 // bit masks rather than additive core counts.
 type CoreMaskAccounting interface {

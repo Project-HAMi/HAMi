@@ -403,12 +403,14 @@ type devicePodDemand struct {
 // countFittingPods estimates capacity arithmetically from device slots,
 // per-device memory/core headroom, and the node's remaining host resources.
 // Multi-GPU cgroup pods are counted only among cards that would receive the
-// same hard memory limit, matching NVIDIA Fit.
+// same hard memory limit, matching NVIDIA Fit. A device counts when the pod or
+// one of the siblings accepts it.
 func (s *Scheduler) countFittingPods(
 	node *NodeUsage,
 	pod *corev1.Pod,
 	resourceRequests device.PodDeviceRequests,
 	hostFitLimit int64,
+	siblings ...*corev1.Pod,
 ) int64 {
 	if node == nil || node.Node == nil || pod == nil {
 		return 0
@@ -430,6 +432,7 @@ func (s *Scheduler) countFittingPods(
 		if backend, ok := device.GetDevices()[deviceType].(device.CordonAware); ok {
 			cordoned = backend.CordonedDevices(node.Node.Annotations)
 		}
+		selector, _ := device.GetDevices()[deviceType].(device.PodDeviceSelector)
 		type capacityPool struct {
 			deviceCapacities []int64
 			availableSlots   int64
@@ -451,6 +454,10 @@ func (s *Scheduler) countFittingPods(
 			}
 			usage := ds.Device
 			if _, blocked := cordoned[usage.ID]; blocked {
+				continue
+			}
+			if selector != nil && !selector.PodAcceptsDevice(pod, usage) &&
+				!slices.ContainsFunc(siblings, func(p *corev1.Pod) bool { return selector.PodAcceptsDevice(p, usage) }) {
 				continue
 			}
 			slots := max(usage.Count-usage.Used, 0)
@@ -1127,6 +1134,10 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	if err != nil {
 		return nil, err
 	}
+	waiting, err := s.waitingSuperpodSiblings(currentTask)
+	if err != nil {
+		return nil, err
+	}
 	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(currentTask)
 	for nodeID, usage := range *overall {
 		if usage == nil || usage.Node == nil {
@@ -1159,7 +1170,7 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 		if _, wanted := spids[spid]; !wanted {
 			continue
 		}
-		fittingPods := s.countFittingPods(usage, currentTask, resourceRequests, hostFitLimits[nodeID])
+		fittingPods := s.countFittingPods(usage, currentTask, resourceRequests, hostFitLimits[nodeID], waiting...)
 		capacities[spid] += min(fittingPods+siblings[nodeID], hostFitLimits[nodeID])
 	}
 	reservations, err := s.collectAnchoredTaskReservations(spids, *overall, currentTask)
@@ -1209,6 +1220,27 @@ func (s *Scheduler) superpodControllerTotal(key superpodTaskKey, pods map[string
 		owned = saturatingAdd(owned, replicas)
 	}
 	return max(total, owned)
+}
+
+// waitingSuperpodSiblings returns the unbound pods of the task that request
+// devices and have other annotations than task. The task's total counts them
+// too, and they can pick other cards.
+func (s *Scheduler) waitingSuperpodSiblings(task *corev1.Pod) ([]*corev1.Pod, error) {
+	if s.podLister == nil {
+		return nil, nil
+	}
+	selector := labels.SelectorFromSet(labels.Set{util.TaskIDLabel: task.Labels[util.TaskIDLabel]})
+	pods, err := s.podLister.Pods(task.Namespace).List(selector)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list the pods of the task: %w", err)
+	}
+	return slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
+		if p.UID == task.UID || p.Spec.NodeName != "" || util.IsPodTerminating(p) || maps.Equal(p.Annotations, task.Annotations) {
+			return true
+		}
+		request, err := singleSuperpodPodRequest(p)
+		return err != nil || request <= 0
+	}), nil
 }
 
 func sameSuperpodTask(a, b *corev1.Pod) bool {
