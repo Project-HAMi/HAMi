@@ -270,6 +270,35 @@ func (u *wholeGPUUsage) deviceMemory(idx int) (nvml.Memory, bool) {
 	return mem, true
 }
 
+// NewWholeGPUUsageForTest returns the usage of a container that holds the whole
+// GPUs in uuids, read through nvmllib.
+func NewWholeGPUUsageForTest(nvmllib nvml.Interface, uuids ...string) UsageInfo {
+	return &wholeGPUUsage{nvmllib: nvmllib, uuids: uuids}
+}
+
+// stoppedWholeGPUUsage is the usage of a whole-GPU container that is not running.
+type stoppedWholeGPUUsage struct{ *wholeGPUUsage }
+
+func (stoppedWholeGPUUsage) DeviceMemoryTotal(int) uint64 { return 0 }
+func (stoppedWholeGPUUsage) DeviceSmUtil(int) uint64      { return 0 }
+
+// ForPod returns the usage of c given the status of its pod. An init container
+// and an app container can get the same card. NVML reports usage per card, so
+// it only counts for the one that is running.
+func (c *ContainerUsage) ForPod(pod *corev1.Pod) *ContainerUsage {
+	whole, ok := c.Info.(*wholeGPUUsage)
+	if !ok {
+		return c
+	}
+	status := containerStatus(pod, c.ContainerName)
+	if status == nil || status.State.Running != nil {
+		return c
+	}
+	stopped := *c
+	stopped.Info = stoppedWholeGPUUsage{whole}
+	return &stopped
+}
+
 // wholeGPUInputs carries one reconcile cycle's inputs across the l.mutex
 // boundary: prefetchWholeGPUInputs gathers them with the registry GET (network
 // IO) outside the lock; reconcileWholeGPULocked consumes them under it.
