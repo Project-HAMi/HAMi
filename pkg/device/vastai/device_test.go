@@ -1248,3 +1248,35 @@ func TestGetNodeDevicesEmptyInventory(t *testing.T) {
 	}})
 	assert.Assert(t, err != nil)
 }
+
+func TestFit_CardTypeAnnotations(t *testing.T) {
+	dev := &VastaiDevices{}
+	devices := []*device.DeviceUsage{
+		{ID: "va-0", Index: 0, Count: 1, Type: "Vastai-VA10", Health: true},
+		{ID: "va-1", Index: 1, Count: 1, Type: "Vastai-VA20", Health: true},
+	}
+	req := device.ContainerDeviceRequest{Nums: 1, Type: VastaiDevice}
+
+	t.Run("use-va selects matching card", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Annotations: map[string]string{VastaiInUse: "VA10"}}}
+		ok, alloc, reason := dev.Fit(devices, req, pod, nil, nil)
+		assert.Assert(t, ok, reason)
+		assert.Equal(t, len(alloc[VastaiDevice]), 1)
+		assert.Equal(t, alloc[VastaiDevice][0].UUID, "va-0")
+	})
+
+	t.Run("nouse-va excludes matching card", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p2", Annotations: map[string]string{VastaiNoUse: "VA20,"}}}
+		ok, alloc, reason := dev.Fit(devices, req, pod, nil, nil)
+		assert.Assert(t, ok, reason)
+		assert.Equal(t, len(alloc[VastaiDevice]), 1)
+		assert.Equal(t, alloc[VastaiDevice][0].UUID, "va-0")
+	})
+
+	t.Run("unmatched use-va rejects node with CardTypeMismatch", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p3", Annotations: map[string]string{VastaiInUse: "VA99"}}}
+		ok, _, reason := dev.Fit(devices, req, pod, nil, nil)
+		assert.Assert(t, !ok)
+		assert.Equal(t, reason, "2/2 CardTypeMismatch")
+	})
+}

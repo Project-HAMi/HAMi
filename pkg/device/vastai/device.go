@@ -117,7 +117,7 @@ func (dev *VastaiDevices) NodeCleanUp(nn string) error {
 
 func (dev *VastaiDevices) checkType(annos map[string]string, d device.DeviceUsage, n device.ContainerDeviceRequest) (bool, bool, bool) {
 	if strings.Compare(n.Type, VastaiDevice) == 0 {
-		return true, true, false
+		return true, device.CheckType(annos, d.Type, VastaiInUse, VastaiNoUse), false
 	}
 	return false, false, false
 }
