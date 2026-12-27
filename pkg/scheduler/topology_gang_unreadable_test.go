@@ -19,6 +19,7 @@ package scheduler
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,6 +72,29 @@ func TestGangClaimSurvivesRestartWithUnreadableMember(t *testing.T) {
 			for _, pod := range a[1:] {
 				c.place(pod)
 			}
+		})
+	}
+}
+
+// An ordinary Pod does not get the last card of a half placed gang while the
+// waiting member cannot be read, but it does once the claim expires.
+func TestGangHoldCoversUnreadableMember(t *testing.T) {
+	for name, bad := range map[string][]int{"waiting member": {1}, "every member": {0, 1}} {
+		t.Run(name, func(t *testing.T) {
+			c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+			a := c.gang("a", 2, 1, 100)
+			c.place(a[0])
+			c.place(c.pod("plain-0", "", 0, 0, 100))
+			c.place(c.pod("plain-1", "", 0, 0, 100))
+			for _, i := range bad {
+				pod := a[i].DeepCopy()
+				unreadableRequest(pod)
+				require.NoError(t, c.pods.Update(pod))
+			}
+			plain := c.pod("plain-2", "", 0, 0, 100)
+			assert.Empty(t, c.filter(plain))
+			c.s.topologyDomainLease.now = func() time.Time { return time.Now().Add(2 * defaultTopologyDomainLeaseTTL) }
+			assert.NotEmpty(t, c.filter(plain))
 		})
 	}
 }
