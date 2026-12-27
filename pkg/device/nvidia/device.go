@@ -833,6 +833,33 @@ func migProfileForMemory(profiles []device.MigProfile, memory int64, preferred [
 	return device.MigProfile{}, false
 }
 
+// MigMemoryForPercentage returns the memory in MB a MIG profile needs to serve
+// percentage of a card. NVML reports a little less memory for a profile than its
+// share of the card, so a profile that holds enough of the card's memory slices
+// is accepted even when it is short of the plain share in MB.
+func MigMemoryForPercentage(profiles []device.MigProfile, totalmem, percentage int64) int64 {
+	memory := totalmem * percentage / 100
+	var placedSlices int64
+	for _, profile := range profiles {
+		for _, placement := range profile.Placements {
+			placedSlices = max(placedSlices, int64(placement.Start)+int64(placement.Size))
+		}
+	}
+	for _, profile := range migProfilesByMemory(profiles) {
+		if len(profile.Placements) == 0 || profile.MemoryMB <= 0 {
+			continue
+		}
+		size := int64(profile.Placements[0].Size)
+		// The missing memory is less than one slice, so rounding down gives the card's slice count.
+		// It comes out too low if a profile reports more than its share, but never below the placements.
+		cardSlices := max(totalmem*size/profile.MemoryMB, placedSlices)
+		if cardSlices > 0 && size*100 >= percentage*cardSlices {
+			return min(memory, profile.MemoryMB)
+		}
+	}
+	return memory
+}
+
 // selectMigCandidate picks the smallest covering profile that still has a free placement, and its best placement.
 func selectMigCandidate(profiles []device.MigProfile, occupied []device.MigPlacement, memory int64, preferred []string) (device.MigProfile, device.MigPlacement, bool) {
 	for _, profile := range migProfileCandidates(profiles, preferred) {
@@ -1177,6 +1204,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if k.MemPercentagereq != 101 && k.Memreq == 0 {
 			//This incurs an issue
 			memreq = dev.Totalmem * k.MemPercentagereq / 100
+			if dev.Mode == MigMode {
+				memreq = MigMemoryForPercentage(dev.MigProfiles, dev.Totalmem, k.MemPercentagereq)
+			}
 		}
 		// A MIG slice is booked and charged its profile's capacity, not the raw request, so resolve
 		// the profile before the quota check and keep it on the tentative slice.

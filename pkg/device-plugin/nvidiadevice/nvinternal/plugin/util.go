@@ -154,6 +154,19 @@ func (plugin *NvidiaDevicePlugin) registeredMigMemoryMB(uuid string) (int64, boo
 	return card.memoryMB, ok
 }
 
+// requestedMigMemoryMB returns the memory a request needs from a slice of the
+// card, sized the way the scheduler sizes it.
+func (plugin *NvidiaDevicePlugin) requestedMigMemoryMB(req device.ContainerDeviceRequest, uuid string) (int64, bool) {
+	limit, bounded := device.RequestedMemoryMB(req, uuid, plugin.registeredMigMemoryMB)
+	if !bounded || req.Memreq > 0 {
+		return limit, bounded
+	}
+	plugin.registeredMigMu.RLock()
+	defer plugin.registeredMigMu.RUnlock()
+	card := plugin.registeredMig[uuid]
+	return nvidia.MigMemoryForPercentage(card.profiles, card.memoryMB, req.MemPercentagereq), true
+}
+
 // validateMigAllocation rejects a MIG slice the node would not have offered
 // (issue #3077). The slice is charged its profile's capacity, so it cannot be
 // compared with the request directly. Two inputs a pod cannot change stand in
@@ -187,7 +200,7 @@ func (plugin *NvidiaDevicePlugin) validateMigAllocation(pod *corev1.Pod, ctr *co
 			return fmt.Errorf("container %s is allocated MIG profile %s on device %s, which this node does not offer",
 				ctr.Name, allocation.Profile, allocation.GPUUUID)
 		}
-		if limit, bounded := device.RequestedMemoryMB(req, allocation.GPUUUID, plugin.registeredMigMemoryMB); bounded && profile.MemoryMB < limit {
+		if limit, bounded := plugin.requestedMigMemoryMB(req, allocation.GPUUUID); bounded && profile.MemoryMB < limit {
 			return fmt.Errorf("container %s is allocated MIG profile %s with %d MB on device %s but requests %d MB",
 				ctr.Name, allocation.Profile, profile.MemoryMB, allocation.GPUUUID, limit)
 		}
