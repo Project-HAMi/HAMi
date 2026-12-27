@@ -235,7 +235,11 @@ func (ds *DeviceListsScore) ComputeScore(requests device.ContainerDeviceRequests
 		}
 		mem += container.Memreq
 	}
-	klog.V(2).Infof("device %s user %d, userCore %d, userMem %d,", ds.Device.ID, ds.Device.Used, ds.Device.Usedcores, ds.Device.Usedmem)
+	// Check the level first: the arguments are built even when the line is
+	// not written, and this runs for every device of every node in Filter.
+	if klogV := klog.V(2); klogV.Enabled() {
+		klogV.Infof("device %s user %d, userCore %d, userMem %d,", ds.Device.ID, ds.Device.Used, ds.Device.Usedcores, ds.Device.Usedmem)
+	}
 
 	usedScore := float32(request+ds.Device.Used) / float32(ds.Device.Count)
 	usedCores := device.CoreCount(ds.Device.DeviceVendor, ds.Device.Usedcores)
@@ -248,5 +252,7 @@ func (ds *DeviceListsScore) ComputeScore(requests device.ContainerDeviceRequests
 		memScore = float32(mem+ds.Device.Usedmem) / float32(ds.Device.Totalmem)
 	}
 	ds.Score = float32(util.Weight) * (float32(weights.Slot)*usedScore + float32(weights.Core)*coreScore + float32(weights.Memory)*memScore)
-	klog.V(2).Infof("device %s computer score is %f", ds.Device.ID, ds.Score)
+	if klogV := klog.V(2); klogV.Enabled() {
+		klogV.Infof("device %s computer score is %f", ds.Device.ID, ds.Score)
+	}
 }

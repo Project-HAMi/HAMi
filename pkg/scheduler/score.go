@@ -39,9 +39,15 @@ import (
 )
 
 func viewStatus(usage NodeUsage) {
-	klog.V(5).Info("devices status")
+	// Check the level first: the arguments are built even when the line is
+	// not written, and this runs for every device of every node in Filter.
+	klogV := klog.V(5)
+	if !klogV.Enabled() {
+		return
+	}
+	klogV.Info("devices status")
 	for _, val := range usage.Devices.DeviceLists {
-		klog.V(5).InfoS("device status", "device id", val.Device.ID, "device detail", val)
+		klogV.InfoS("device status", "device id", val.Device.ID, "device detail", val)
 	}
 }
 
