@@ -19,10 +19,12 @@ package mthreads
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -1578,6 +1580,73 @@ func TestFit_CoresValidation(t *testing.T) {
 		assert.Equal(t, ok, false)
 		assert.Equal(t, reason, "core limit out of range")
 	})
+}
+
+// The first container picks a card for the whole pod, the later ones join it.
+func TestFit_WholePodOnOneCard(t *testing.T) {
+	dev := InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	ctr := func(cards, mem, cores string) corev1.Container {
+		return corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"mthreads.com/vgpu":        resource.MustParse(cards),
+			"mthreads.com/sgpu-memory": resource.MustParse(mem),
+			"mthreads.com/sgpu-core":   resource.MustParse(cores),
+		}}}
+	}
+	always := corev1.ContainerRestartPolicyAlways
+	sidecar := ctr("1", "8", "8")
+	sidecar.RestartPolicy = &always
+	noGPU := corev1.Container{Name: "no-gpu"}
+
+	tests := []struct {
+		name       string
+		init, ctrs []corev1.Container
+		used       device.DeviceUsage // of card 1, card 0 is idle
+		mutex      bool
+		held       bool // an earlier container holds card 1
+		want       string
+	}{
+		{name: "both containers fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), noGPU, ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-1"},
+		{name: "cores of the pod do not fit card 1", ctrs: []corev1.Container{ctr("1", "8", "8"), ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-0"},
+		{name: "memory of the pod does not fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 1, Usedcores: 4, Usedmem: 10240}, want: "card-0"},
+		{name: "init container gives its cores back", init: []corev1.Container{ctr("1", "8", "8")}, ctrs: []corev1.Container{ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-1"},
+		{name: "sidecar keeps its cores", init: []corev1.Container{sidecar}, ctrs: []corev1.Container{ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-0"},
+		{name: "slots of the pod do not fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 9}, want: "card-0"},
+		{name: "slots of the pod just fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 8}, want: "card-1"},
+		{name: "init container gives its slot back", init: []corev1.Container{ctr("1", "8", "4")}, ctrs: []corev1.Container{ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 9}, want: "card-1"},
+		{name: "a later container needs card 1 alone", ctrs: []corev1.Container{ctr("1", "8", "0"), ctr("1", "8", "16")}, used: device.DeviceUsage{Used: 1}, want: "card-0"},
+		{name: "a two card container is not summed up", ctrs: []corev1.Container{ctr("1", "8", "8"), ctr("2", "16", "16")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-1"},
+		{name: "mutex joins the card of the pod", ctrs: []corev1.Container{ctr("1", "8", "8"), ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, mutex: true, held: true, want: "card-1"},
+		{name: "mutex avoids the card of another pod", ctrs: []corev1.Container{ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, mutex: true, want: "card-0"},
+		{name: "no cores joins the pod's full card", ctrs: []corev1.Container{ctr("1", "8", "0")}, used: device.DeviceUsage{Used: 1, Usedcores: 16, Usedmem: 4096}, held: true, want: "card-1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: tt.init, Containers: tt.ctrs}}
+			if tt.mutex {
+				pod.Annotations = map[string]string{util.GPUSchedulerPolicyAnnotationKey: "mutex"}
+			}
+			idle, used := device.DeviceUsage{}, tt.used
+			cards := []*device.DeviceUsage{&idle, &used}
+			for i, card := range cards {
+				card.ID, card.Index, card.Count, card.Health = fmt.Sprintf("card-%d", i), uint(i), 10, true
+				card.Totalmem, card.Totalcore, card.Type = 16384, 16, MthreadsGPUDevice
+			}
+			allocated := &device.PodDevices{}
+			if tt.held {
+				(*allocated)[MthreadsGPUDevice] = device.PodSingleDevice{{{UUID: "card-1", Type: MthreadsGPUDevice}}}
+			}
+			first := slices.Concat(tt.init, tt.ctrs)[0]
+			req, err := dev.GenerateResourceRequests(&first)
+			assert.NilError(t, err)
+			ok, got, reason := dev.Fit(cards, req, pod, &device.NodeInfo{}, allocated)
+			assert.Assert(t, ok, reason)
+			assert.Equal(t, got[MthreadsGPUDevice][0].UUID, tt.want)
+		})
+	}
 }
 
 // TestGenerateResourceRequests_MultiCardCoresDivision covers the case from
