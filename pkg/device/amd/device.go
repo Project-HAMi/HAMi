@@ -330,10 +330,15 @@ func (dev *AMDDevices) CheckHealth(devType string, n *corev1.Node) (bool, bool) 
 }
 
 func (dev *AMDDevices) GetResourceNames() device.ResourceNames {
+	var extra []string
+	if dev.resourceMemoryPercentageName != "" {
+		extra = []string{dev.resourceMemoryPercentageName}
+	}
 	return device.ResourceNames{
 		ResourceCountName:  dev.resourceCountName,
 		ResourceMemoryName: dev.resourceMemoryName,
 		ResourceCoreName:   dev.resourceCoreName,
+		ExtraResourceNames: extra,
 	}
 }
 
