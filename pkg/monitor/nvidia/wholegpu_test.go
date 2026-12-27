@@ -38,6 +38,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	nv "github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	v1 "github.com/Project-HAMi/HAMi/pkg/monitor/nvidia/v1"
 )
 
 // wholeGPUAnnotation encodes ctrDevs the same way the device plugin does,
@@ -437,6 +438,60 @@ func Test_wholeGPUUsage_deviceMethods(t *testing.T) {
 			GetUtilizationRatesFunc: func() (nvml.Utilization, nvml.Return) { return nvml.Utilization{Gpu: 42}, nvml.SUCCESS },
 		}
 		assert.Equal(t, migUsage(handle, migCollector()).DeviceSmUtil(0), uint64(42))
+	})
+}
+
+func TestContainerUsageForPod(t *testing.T) {
+	const used, limit = 6000, 8000
+	card := &mock.Device{
+		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
+			return nvml.Memory{Used: used, Total: limit}, nvml.SUCCESS
+		},
+		IsMigDeviceHandleFunc:   func() (bool, nvml.Return) { return false, nvml.SUCCESS },
+		GetUtilizationRatesFunc: func() (nvml.Utilization, nvml.Return) { return nvml.Utilization{Gpu: 90}, nvml.SUCCESS },
+	}
+	lib := &mock.Interface{DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return card, nvml.SUCCESS }}
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
+	terminated := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
+
+	tests := []struct {
+		name              string
+		status            corev1.PodStatus
+		initUses, appUses bool
+	}{
+		{"init container runs", corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", State: running}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", State: waiting}},
+		}, true, false},
+		{"app runs after the init container", corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", State: terminated}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", State: running}},
+		}, false, true},
+		{"no status yet", corev1.PodStatus{}, true, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{Status: tc.status}
+			for name, counts := range map[string]bool{"init": tc.initUses, "app": tc.appUses} {
+				c := &ContainerUsage{ContainerName: name, Info: NewWholeGPUUsageForTest(lib, "GPU-1")}
+				got := c.ForPod(pod).Info
+				wantUsed, wantUtil := uint64(0), uint64(0)
+				if counts {
+					wantUsed, wantUtil = used, 90
+				}
+				assert.Equal(t, got.DeviceMemoryTotal(0), wantUsed, name)
+				assert.Equal(t, got.DeviceSmUtil(0), wantUtil, name)
+				assert.Equal(t, got.DeviceMemoryLimit(0), uint64(limit), name)
+				assert.Equal(t, c.Info.DeviceMemoryTotal(0), uint64(used), "the listed usage must not change")
+			}
+		})
+	}
+
+	t.Run("a container with a HAMi-core cache is left as it is", func(t *testing.T) {
+		c := &ContainerUsage{ContainerName: "init", Info: v1.CastSpec(make([]byte, v1.MinSize()))}
+		pod := &corev1.Pod{Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", State: terminated}}}}
+		assert.Equal(t, c.ForPod(pod), c)
 	})
 }
 

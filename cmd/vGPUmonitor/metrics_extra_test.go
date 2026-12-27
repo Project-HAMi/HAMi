@@ -268,3 +268,59 @@ func TestCollectPodAndContainerInfoSkipsTerminatedPods(t *testing.T) {
 		})
 	}
 }
+
+// An init container and the app can hold the same whole GPU, one after the other.
+func TestCollectPodAndContainerInfoCountsWholeGPUOnce(t *testing.T) {
+	const uuid, used = "GPU-11111111-2222-3333-4444-555555555555", 6000
+	t.Setenv(util.NodeNameEnvName, "test-node")
+	card := &nvmlmock.Device{
+		GetMemoryInfoFunc: func() (nvml.Memory, nvml.Return) {
+			return nvml.Memory{Used: used, Total: 8000}, nvml.SUCCESS
+		},
+		IsMigDeviceHandleFunc:   func() (bool, nvml.Return) { return false, nvml.SUCCESS },
+		GetUtilizationRatesFunc: func() (nvml.Utilization, nvml.Return) { return nvml.Utilization{Gpu: 90}, nvml.SUCCESS },
+	}
+	lib := &nvmlmock.Interface{DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return card, nvml.SUCCESS }}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "p", Namespace: "ns", UID: "test-uid",
+			Labels: map[string]string{util.AssignedNodeAnnotations: "test-node"},
+		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init"}}, Containers: []corev1.Container{{Name: "app"}}},
+		Status: corev1.PodStatus{
+			Phase:                 corev1.PodRunning,
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+		},
+	}
+	pods := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Pods()
+	if err := pods.Informer().GetIndexer().Add(pod); err != nil {
+		t.Fatal(err)
+	}
+	lister := &nvidia.ContainerLister{}
+	lister.SetContainersForTest(map[string]*nvidia.ContainerUsage{
+		"init": {PodUID: "test-uid", ContainerName: "init", Info: nvidia.NewWholeGPUUsageForTest(lib, uuid)},
+		"app":  {PodUID: "test-uid", ContainerName: "app", Info: nvidia.NewWholeGPUUsageForTest(lib, uuid)},
+	})
+	cc := ClusterManagerCollector{ClusterManager: &ClusterManager{PodLister: pods.Lister(), containerLister: lister}}
+
+	ch := make(chan prometheus.Metric, 100)
+	if err := cc.collectPodAndContainerInfo(ch); err != nil {
+		t.Fatal(err)
+	}
+	close(ch)
+	sum := 0.0
+	for m := range ch {
+		if m.Desc() != ctrvGPUdesc {
+			continue
+		}
+		pb := &dto.Metric{}
+		if err := m.Write(pb); err != nil {
+			t.Fatal(err)
+		}
+		sum += pb.GetGauge().GetValue()
+	}
+	if sum != used {
+		t.Errorf("memory used by the pod = %v, want %v", sum, used)
+	}
+}

@@ -599,6 +599,7 @@ func (cc ClusterManagerCollector) collectPodAndContainerInfo(ch chan<- prometheu
 			for _, c := range podContainers {
 				if c.ContainerName == ctr.Name {
 					klog.V(5).Infof("Processing Container %s in Pod %s/%s", ctr.Name, pod.Namespace, pod.Name)
+					c = c.ForPod(pod)
 					if inventory != nil {
 						if live, err := inventory.LiveUsage(c, pod); err != nil {
 							klog.Warningf("Not checking HAMi-core slots of container %s in Pod %s/%s for exited processes: %v", ctr.Name, pod.Namespace, pod.Name, err)
