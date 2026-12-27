@@ -515,27 +515,29 @@ func podHoldsCard(allocated *device.PodDevices) bool {
 
 // podDemandOn returns the most memory and cores the pod holds at once on its
 // one card dev. Sidecars keep theirs while the later containers run, an
-// ordinary init container gives them back. It reports false when a container
-// asks for more than one card, since such a pod cannot share one card.
-func (mth *MthreadsDevices) podDemandOn(pod *corev1.Pod, dev *device.DeviceUsage) (int64, int64, bool) {
+// ordinary init container gives them back. alone is set when a container asks
+// for all cores. ok is false when a container asks for more than one card,
+// since such a pod cannot share one card.
+func (mth *MthreadsDevices) podDemandOn(pod *corev1.Pod, dev *device.DeviceUsage) (peakMem, peakCores int64, alone, ok bool) {
 	if pod == nil {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	var runMem, runCores, peakMem, peakCores int64
+	var runMem, runCores int64
 	for i, ctr := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
 		req, err := mth.GenerateResourceRequests(&ctr)
 		if err != nil || req.Nums == 0 {
 			continue
 		}
 		if req.Nums > 1 {
-			return 0, 0, false
+			return 0, 0, false, false
 		}
+		alone = alone || req.Coresreq == dev.Totalcore
 		mem := req.Memreq
 		if req.MemPercentagereq != 101 && req.Memreq == 0 {
 			mem = dev.Totalmem * req.MemPercentagereq / 100
 		}
 		if runMem > math.MaxInt64-mem || runCores > math.MaxInt64-req.Coresreq {
-			return 0, 0, false
+			return 0, 0, false, false
 		}
 		peakMem = max(peakMem, runMem+mem)
 		peakCores = max(peakCores, runCores+req.Coresreq)
@@ -544,7 +546,7 @@ func (mth *MthreadsDevices) podDemandOn(pod *corev1.Pod, dev *device.DeviceUsage
 			runCores += req.Coresreq
 		}
 	}
-	return peakMem, peakCores, true
+	return peakMem, peakCores, alone, true
 }
 
 func (dev *MthreadsDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
@@ -646,8 +648,10 @@ func (mth *MthreadsDevices) Fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", k.Coresreq)
 			continue
 		}
+		alone := k.Coresreq == dev.Totalcore
 		if !pinned {
-			if podMem, podCores, ok := mth.podDemandOn(pod, dev); ok {
+			if podMem, podCores, podAlone, ok := mth.podDemandOn(pod, dev); ok {
+				alone = alone || podAlone
 				if dev.Totalmem-dev.Usedmem < podMem {
 					reason[common.CardInsufficientMemory]++
 					klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "pod memory", podMem)
@@ -660,14 +664,15 @@ func (mth *MthreadsDevices) Fit(devices []*device.DeviceUsage, request device.Co
 				}
 			}
 		}
-		// Requesting all cores on the card requires exclusive access.
-		if dev.Totalcore != 0 && k.Coresreq == dev.Totalcore && dev.Used > 0 {
+		// Requesting all cores on the card requires exclusive access. The pod's
+		// first container has checked this for its later ones.
+		if dev.Totalcore != 0 && alone && !pinned && dev.Used > 0 {
 			reason[common.ExclusiveDeviceAllocateConflict]++
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
 		}
 		// You can't allocate core=0 job to an already full GPU
-		if dev.Totalcore != 0 && dev.Usedcores == dev.Totalcore && k.Coresreq == 0 {
+		if dev.Totalcore != 0 && !pinned && dev.Usedcores == dev.Totalcore && k.Coresreq == 0 {
 			reason[common.CardComputeUnitsExhausted]++
 			klog.V(5).InfoS(common.CardComputeUnitsExhausted, "pod", klog.KObj(pod), "device", dev.ID, "device index", i)
 			continue

@@ -44,11 +44,13 @@ func TestCalcScoreKeepsAMthreadsPodOnACardWithRoom(t *testing.T) {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
+	// usedCores below 0 means a pod without cores is on the card.
 	card := func(index int, usedCores int64) *device.DeviceUsage {
 		used := int64(0)
-		if usedCores > 0 {
+		if usedCores != 0 {
 			used = 1
 		}
+		usedCores = max(usedCores, 0)
 		return &device.DeviceUsage{
 			ID: fmt.Sprintf("node1-mthreads-%d", index), Index: uint(index),
 			Count: 100, Used: used, Usedcores: usedCores, Totalcore: 16,
@@ -56,33 +58,41 @@ func TestCalcScoreKeepsAMthreadsPodOnACardWithRoom(t *testing.T) {
 			Type: mthreads.MthreadsGPUDevice, Health: true,
 		}
 	}
-	ctr := func(name string) corev1.Container {
-		return corev1.Container{Name: name, Resources: corev1.ResourceRequirements{
-			Limits: corev1.ResourceList{
-				"mthreads.com/vgpu":        resource.MustParse("1"),
-				"mthreads.com/sgpu-core":   resource.MustParse("8"),
-				"mthreads.com/sgpu-memory": resource.MustParse("16"),
-			},
-		}}
+	ctr := func(name, cores string) corev1.Container {
+		limits := corev1.ResourceList{
+			"mthreads.com/vgpu":        resource.MustParse("1"),
+			"mthreads.com/sgpu-memory": resource.MustParse("16"),
+		}
+		if cores != "" {
+			limits["mthreads.com/sgpu-core"] = resource.MustParse(cores)
+		}
+		return corev1.Container{Name: name, Resources: corev1.ResourceRequirements{Limits: limits}}
 	}
 
 	tests := []struct {
 		name   string
 		policy util.SchedulerPolicyName
 		used   [2]int64
+		cores  [2]string // of the two containers, 8 each when unset
 		want   string
 	}{
 		{name: "binpack, only card 0 has room for the pod", policy: util.GPUSchedulerPolicyBinpack, used: [2]int64{0, 8}, want: "node1-mthreads-0"},
 		{name: "spread, only card 0 has room for the pod", policy: util.GPUSchedulerPolicySpread, used: [2]int64{0, 8}, want: "node1-mthreads-0"},
 		{name: "mutex, two idle cards", policy: util.GPUSchedulerPolicyMutex},
+		{name: "all cores after a container without cores", policy: util.GPUSchedulerPolicySpread, cores: [2]string{"", "16"}},
+		{name: "no cores after a container with all cores", policy: util.GPUSchedulerPolicySpread, cores: [2]string{"16", ""}},
+		{name: "all cores needs a card no other pod uses", policy: util.GPUSchedulerPolicyBinpack, used: [2]int64{0, -1}, cores: [2]string{"", "16"}, want: "node1-mthreads-0"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.cores == [2]string{} {
+				tt.cores = [2]string{"8", "8"}
+			}
 			task := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "mt", Namespace: "default", Annotations: map[string]string{
 					util.GPUSchedulerPolicyAnnotationKey: tt.policy.String(),
 				}},
-				Spec: corev1.PodSpec{Containers: []corev1.Container{ctr("a"), ctr("b")}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{ctr("a", tt.cores[0]), ctr("b", tt.cores[1])}},
 			}
 			reqs, err := device.Resourcereqs(task)
 			assert.NilError(t, err)
