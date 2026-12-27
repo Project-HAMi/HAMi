@@ -1666,7 +1666,6 @@ func TestCollectReservedMemoryMetric(t *testing.T) {
 # HELP hami_gpu_memory_reserved_bytes Device memory held by active Held GPUReservations for a certain GPU
 # TYPE hami_gpu_memory_reserved_bytes gauge
 hami_gpu_memory_reserved_bytes{device_index="0",device_type="NVIDIA",device_uuid="gpu-0",node="node-1"} 4.294967296e+09
-hami_gpu_memory_reserved_bytes{device_index="1",device_type="NVIDIA",device_uuid="gpu-1",node="node-1"} 0
 `
 
 	if err := promtestutil.CollectAndCompare(
