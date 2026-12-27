@@ -466,11 +466,16 @@ func (s *Scheduler) countFittingPods(
 				memoryPerSlot = saturatingAdd(memoryPerSlot,
 					max(saturatingMultiply(usage.Totalmem, percentPerSlot)/100, 1))
 			}
+			coresPerSlot := ceilDiv(demand.cores, demand.slots)
+			// AMD books compute units for a core percentage, and all memory when none is requested.
+			if resolver, ok := device.GetDevices()[deviceType].(device.ScoringResourceRequests); ok && usage.Totalcore > 0 {
+				memoryPerSlot, coresPerSlot = resolver.ScoringResources(usage,
+					device.ContainerDeviceRequest{Memreq: memoryPerSlot, Coresreq: coresPerSlot})
+			}
 			if memoryPerSlot > 0 {
 				deviceCapacity = min(deviceCapacity,
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
-			coresPerSlot := ceilDiv(demand.cores, demand.slots)
 			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
 			// MPS v3 still charges cores, so keep the core constraint there.
 			timeSlicing := usage.Mode == nvidia.CgroupMode && !nvidia.UsesMPSV3Compute(usage)
