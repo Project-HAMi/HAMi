@@ -169,12 +169,24 @@ func (d *deletedOwners) add(uid k8stypes.UID, now time.Time) {
 	if d.uids == nil {
 		d.uids = make(map[k8stypes.UID]time.Time)
 	}
+	d.pruneLocked(now)
+	d.uids[uid] = now
+}
+
+// prune forgets the deletions older than the longest reservation, also when
+// no pod is deleted any more.
+func (d *deletedOwners) prune(now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneLocked(now)
+}
+
+func (d *deletedOwners) pruneLocked(now time.Time) {
 	for u, at := range d.uids {
 		if now.Sub(at) > maxReservationTTL {
 			delete(d.uids, u)
 		}
 	}
-	d.uids[uid] = now
 }
 
 func (d *deletedOwners) has(uid k8stypes.UID) bool {
@@ -572,6 +584,8 @@ func without(podsInfo []*device.PodInfo, gone map[k8stypes.UID]struct{}) []*devi
 // the leader does, once it has registered the devices of the nodes: without
 // them nothing fits, and Released is final.
 func (s *Scheduler) syncReservations() {
+	// Every replica records deletions, so every replica forgets them.
+	s.deletedOwners.prune(time.Now())
 	if !s.leaderManager.IsLeader() || !s.synced.Load() {
 		return
 	}

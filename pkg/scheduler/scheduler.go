@@ -752,7 +752,9 @@ func (s *Scheduler) onDelPod(obj any) {
 	// allocation, keyed by the immutable UID, is the cleanup source of truth.
 	s.clearAllocateTimeout(pod)
 	s.clearFilterFailure(pod)
-	if s.reservationLister != nil {
+	// The flag, not the lister: pod events start before the reservation
+	// informer, and a deletion in between must not be lost.
+	if config.GPUReservations {
 		s.deletedOwners.add(pod.UID, time.Now())
 	}
 	// A pending gang sibling may never have entered podManager. Reconcile
