@@ -119,6 +119,18 @@ func TestSuperpodCapacityOfMixedCardTypes(t *testing.T) {
 		}
 		return pod
 	}
+	elsewhere := func(pod *corev1.Pod) *corev1.Pod {
+		pod.Spec.NodeSelector = map[string]string{"gpu": "a100"}
+		return pod
+	}
+	smaller := func(pod *corev1.Pod) *corev1.Pod {
+		pod.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = *resource.NewQuantity(50, resource.DecimalSI)
+		return pod
+	}
+	bigger := func(pod *corev1.Pod) *corev1.Pod {
+		pod.Spec.Containers[0].Resources.Limits["hami.io/gpumem"] = resource.MustParse("1000000")
+		return pod
+	}
 	launcher := worker("launcher", "")
 	launcher.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
 	bound := worker("bound", "A100")
@@ -141,6 +153,12 @@ func TestSuperpodCapacityOfMixedCardTypes(t *testing.T) {
 		{"no devices", first, []*corev1.Pod{launcher}, nil, 2},
 		{"already bound", first, []*corev1.Pod{bound}, nil, 2},
 		{"same card type under mutex", mutexH100, []*corev1.Pod{mutex(worker("second", "H100"), 1)}, nil, 2},
+		{"too few cards for the current pod's choice", worker("first", "H100"), []*corev1.Pod{worker("second", "H100"), worker("third", "H100"), worker("fourth", "A100")}, nil, 2},
+		{"too few cards for a sibling's choice", first, []*corev1.Pod{worker("second", "A100"), worker("third", "A100")}, threeH100, 1},
+		{"enough cards for each choice", first, []*corev1.Pod{worker("second", "H100"), worker("third", "H100"), worker("fourth", "A100")}, threeH100, 4},
+		{"a sibling that needs other nodes", first, []*corev1.Pod{elsewhere(worker("second", "A100")), elsewhere(worker("third", "A100"))}, threeH100, 0},
+		{"a bigger sibling under mutex", mutexH100, []*corev1.Pod{mutex(bigger(worker("second", "A100")), 1)}, nil, 0},
+		{"smaller siblings", first, []*corev1.Pod{smaller(worker("second", "A100")), smaller(worker("third", "A100"))}, threeH100, 4},
 		{"other card type under mutex", mutexH100, []*corev1.Pod{mutex(worker("second", "A100"), 1)}, nil, 4},
 		{"a pod that does not fit frees its cards", mutexPair, []*corev1.Pod{mutex(worker("second", "H100,A100"), 2)}, threeH100, 2},
 	} {
@@ -164,6 +182,33 @@ func TestSuperpodCapacityOfMixedCardTypes(t *testing.T) {
 			assert.NilError(t, err)
 			assert.Equal(t, capacities["sp"], tc.want)
 		})
+	}
+}
+
+// Neither pod can use the node of the other, but the task fits.
+func TestSuperpodCapacityOfSiblingsOnOtherNodes(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	s := newSuperpodTestScheduler()
+	pods := map[string]*corev1.Pod{}
+	for name, cardType := range map[string]string{"h100": typeH100, "a100": typeA100} {
+		info := makeGPUDeviceInfo("GPU-"+name, 0, 10)
+		info.Type = cardType
+		s.addNode(name, &device.NodeInfo{
+			ID: name, Node: makeNodeWithLabels(name, map[string]string{util.SuperPodIDLabel: "sp", "gpu": name}),
+			Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {info}},
+		})
+		pod := makeGPUPod(name, "default", "task", 1)
+		pod.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = resource.MustParse("100")
+		pod.Labels[util.TaskIDLabel] = "task"
+		pod.Annotations = map[string]string{nvidia.GPUInUse: name}
+		pod.Spec.NodeSelector = map[string]string{"gpu": name}
+		pods[name] = pod
+	}
+	s.podLister = newTestPodLister(t, pods["h100"], pods["a100"])
+	for name, pod := range pods {
+		capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp": {}}, pod)
+		assert.NilError(t, err)
+		assert.Equal(t, capacities["sp"], int64(2), name)
 	}
 }
 
@@ -227,7 +272,7 @@ func TestWaitingSuperpodSiblingsKeepsOnePodPerChoice(t *testing.T) {
 	s := newSuperpodTestScheduler()
 	s.podLister = newTestPodLister(t, pods...)
 
-	siblings, err := s.waitingSuperpodSiblings(pods[0])
+	siblings, _, err := s.waitingSuperpodSiblings(pods[0])
 	assert.NilError(t, err)
 	assert.Equal(t, len(siblings), 1)
 	assert.Equal(t, siblings[0].pod.Annotations[nvidia.GPUInUse], "A100")
@@ -269,12 +314,15 @@ func TestWaitingSuperpodSiblingsReadsReplicaSetTemplates(t *testing.T) {
 	noGPU := replicaSet("no-gpu", "K80")
 	noGPU.Spec.Template.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("0")
 
+	refused := replicaSet("refused", "M60")
+	refused.Spec.Template.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = resource.MustParse("101")
+
 	s := newSuperpodTestScheduler()
 	s.podLister = newTestPodLister(t, first, bound, failed, leaving)
 	s.replicaSetLister, _, _ = newSuperpodTestListers(t, replicaSet("h100", "H100"), replicaSet("a100", "A100"), replicaSet("bound", "V100"),
-		replicaSet("failed", "P100"), replicaSet("leaving", "P4"), memoryOnly, noGPU)
+		replicaSet("failed", "P100"), replicaSet("leaving", "P4"), memoryOnly, noGPU, refused)
 
-	siblings, err := s.waitingSuperpodSiblings(first)
+	siblings, _, err := s.waitingSuperpodSiblings(first)
 	assert.NilError(t, err)
 	var choices []string
 	for _, sibling := range siblings {
@@ -291,7 +339,7 @@ func TestPicksCards(t *testing.T) {
 	for annotation, want := range map[string]bool{
 		nvidia.GPUInUse: true, nvidia.GPUNoUse: true, nvidia.GPUUseUUID: true, nvidia.GPUNoUseUUID: true, nvidia.AllocateMode: true,
 		"hami.io/no-use-Ascend910B-uuid": true, amd.AMDInUse: true, amd.AMDNoUseUUID: true,
-		batchv1.JobCompletionIndexAnnotation: false, util.GPUSchedulerPolicyAnnotationKey: false,
+		batchv1.JobCompletionIndexAnnotation: false, util.GPUSchedulerPolicyAnnotationKey: false, "example.com/reuse-id": false,
 	} {
 		assert.Equal(t, picksCards(annotation), want, annotation)
 	}
@@ -317,7 +365,7 @@ func TestCountFittingPodsIgnoresSiblingsOfOtherVendors(t *testing.T) {
 		}
 		s := newSuperpodTestScheduler()
 		s.podLister = newTestPodLister(t, pod, sibling)
-		siblings, err := s.waitingSuperpodSiblings(pod)
+		siblings, _, err := s.waitingSuperpodSiblings(pod)
 		assert.NilError(t, err)
 		assert.Equal(t, s.countFittingPods(node, pod, requests, math.MaxInt64, siblings...), want, resourceName)
 	}
