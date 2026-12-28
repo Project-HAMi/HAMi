@@ -1618,6 +1618,30 @@ func TestFit_SkipsServerOverMemoryQuota(t *testing.T) {
 	assert.Equal(t, len(got), 1)
 	assert.Equal(t, got[0].UUID, devices[1].ID)
 	assert.Equal(t, got[0].Usedmem, int64(40000))
+
+	t.Run("init chooses a server within the app quota", func(t *testing.T) {
+		oldLib := RemoteGPULibImage
+		RemoteGPULibImage = "projecthami/hami:test"
+		t.Cleanup(func() { RemoteGPULibImage = oldLib })
+		multi := pod.DeepCopy()
+		multi.Spec.InitContainers = []corev1.Container{requestingContainer("setup", 1, 2000)}
+		initReq, err := dev.GenerateResourceRequests(&multi.Spec.InitContainers[0])
+		assert.NilError(t, err)
+		ok, initGrants, why := dev.Fit(devices, initReq, multi, nil, nil)
+		assert.Assert(t, ok, why)
+		prior := device.PodDevices{RemoteGPUCommonWord: {initGrants[RemoteGPUCommonWord]}}
+		ok, appGrants, why := dev.Fit(devices, req, multi, nil, &prior)
+		assert.Assert(t, ok, "init pinned %v, app rejected: %s", prior, why)
+		assert.Equal(t, appGrants[RemoteGPUCommonWord][0].UUID, devices[1].ID)
+
+		// With a non-GPU init and two concurrent apps the same grants
+		// total 42000 MiB even on the smaller server.
+		multi.Spec.Containers = append(multi.Spec.InitContainers, multi.Spec.Containers...)
+		multi.Spec.InitContainers = []corev1.Container{{Name: "prepare"}}
+		ok, _, why = dev.Fit(devices, initReq, multi, nil, nil)
+		assert.Assert(t, !ok && strings.Contains(why, common.ResourceQuotaNotFit), "reason: %s", why)
+	})
+
 	// A completed init container frees its share but pins the endpoint.
 	pinned := pod.DeepCopy()
 	pinned.Spec.InitContainers = []corev1.Container{requestingContainer("setup", 1, 2000)}
