@@ -3265,6 +3265,80 @@ func TestRemoteGPULabelsOfARemoteGPUPod(t *testing.T) {
 	}
 }
 
+// The Ascend device plugin builds the vNPU from the template, memory and cores
+// in huawei.com/<chip>. On a pod HAMi places, a pod owner who sets or rewrites
+// it before the plugin allocates gets a bigger slice than the scheduler gave.
+func TestAscendRuntimeInfoAnnotationDeniedOnHAMiPods(t *testing.T) {
+	config.SchedulerName = "hami-scheduler"
+	fs := flag.NewFlagSet("ascend-webhook-test", flag.ContinueOnError)
+	ascend.ParseConfig(fs)
+	if err := fs.Parse([]string{"--enable-ascend=true"}); err != nil {
+		t.Fatalf("failed to enable the ascend backend: %v", err)
+	}
+	t.Cleanup(func() {
+		restore := flag.NewFlagSet("ascend-webhook-restore", flag.ContinueOnError)
+		ascend.ParseConfig(restore)
+		_ = restore.Parse([]string{"--enable-ascend=false"})
+	})
+	if err := initTestDevices(t, &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName:  "hami.io/gpu",
+			ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName:   "hami.io/gpucores",
+			DefaultGPUNum:      1,
+		},
+		VNPUs: ascend.VNPUs{Configs: []ascend.VNPUConfig{{
+			CommonWord:         "Ascend910B",
+			ResourceName:       "huawei.com/Ascend910B",
+			ResourceMemoryName: "huawei.com/Ascend910B-memory",
+			MemoryAllocatable:  65536,
+			MemoryCapacity:     65536,
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := device.GetDevices()["Ascend910B"]; !ok {
+		t.Fatal("the ascend backend was not registered, the test would pass vacuously")
+	}
+	allowNodeWriters(t, "system:serviceaccount:kube-system:ascend-device-plugin")
+
+	const key = "huawei.com/Ascend910B"
+	small := `[{"UUID":"npu-0","temp":"vir02","memory":16384,"core":0}]`
+	large := `[{"UUID":"npu-0","temp":"vir16","memory":65536,"core":0}]`
+
+	resp := admitPod(t, scheduledGPUPod("hami-scheduler", map[string]string{key: large}))
+	if resp.Allowed {
+		t.Errorf("pod presetting %s was admitted", key)
+	}
+	resp = updatePod(t, scheduledGPUPod("hami-scheduler", map[string]string{key: small}),
+		scheduledGPUPod("hami-scheduler", map[string]string{key: large}), "kubernetes-admin")
+	if resp.Allowed {
+		t.Errorf("rewriting %s was allowed", key)
+	} else if !strings.Contains(resp.Result.Message, key) {
+		t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
+	}
+	// The device plugin may still write it, and so may anyone on pods that
+	// another scheduler places.
+	resp = updatePod(t, scheduledGPUPod("hami-scheduler", map[string]string{key: small}),
+		scheduledGPUPod("hami-scheduler", map[string]string{key: large}), "system:serviceaccount:kube-system:ascend-device-plugin")
+	if !resp.Allowed {
+		t.Errorf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+	resp = updatePod(t, scheduledGPUPod("volcano", map[string]string{key: small}),
+		scheduledGPUPod("volcano", map[string]string{key: large}), "kubernetes-admin")
+	if !resp.Allowed {
+		t.Errorf("a pod of another scheduler was denied: %v", resp.Result)
+	}
+
+	policy, err := os.ReadFile("../../charts/hami/templates/scheduler/annotation-policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(policy), "'huawei.com/{{ .commonWord }}'") {
+		t.Error("annotation-policy.yaml does not guard huawei.com/<commonWord>")
+	}
+}
+
 // The chart's ValidatingAdmissionPolicy guards the same annotations on pods that
 // skip the webhook, so a key added here has to be added there, in the list that
 // matches its scope.

@@ -40,6 +40,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
+	"github.com/Project-HAMi/HAMi/pkg/device/ascend"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
@@ -424,7 +425,7 @@ func schedulerOwnedAnnotation(pod *corev1.Pod) (string, bool) {
 // scheduler writes the same keys on the pods it places, so they are guarded
 // only on pods this scheduler places.
 func vendorSchedulerAnnotationKeys() []string {
-	return []string{
+	keys := []string{
 		// Enflame's gcushare device plugin picks the card, the DRS profile
 		// and the pod to serve first from these.
 		enflame.PodHasAssignedGCU,
@@ -462,6 +463,15 @@ func vendorSchedulerAnnotationKeys() []string {
 		// by the scheduler.
 		kunlun.KunlunDeviceSelection,
 	}
+	// Ascend's device plugin builds the vNPU from the template, memory and
+	// cores in one annotation per configured chip.
+	devices := device.GetDevices()
+	for _, name := range slices.Sorted(maps.Keys(devices)) {
+		if dev, ok := devices[name].(*ascend.Devices); ok {
+			keys = append(keys, dev.RuntimeInfoAnnotation())
+		}
+	}
+	return keys
 }
 
 // vendorSchedulerAnnotation reports a vendor annotation carried by a pod this

@@ -338,6 +338,12 @@ func (dev *Devices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) 
 	return nodeDevices, nil
 }
 
+// RuntimeInfoAnnotation is the pod annotation the Ascend device plugin builds
+// the vNPU from: the template, memory and cores the scheduler chose per card.
+func (dev *Devices) RuntimeInfoAnnotation() string {
+	return fmt.Sprintf("huawei.com/%s", dev.CommonWord())
+}
+
 func (dev *Devices) PatchAnnotations(pod *corev1.Pod, annoInput *map[string]string, pd device.PodDevices) map[string]string {
 	commonWord := dev.CommonWord()
 	devList, ok := pd[commonWord]
@@ -353,7 +359,7 @@ func (dev *Devices) PatchAnnotations(pod *corev1.Pod, annoInput *map[string]stri
 		}
 		klog.V(4).Infof("Patching pod %s with vnpu mode: %s", pod.Name, vnpuMode)
 
-		allocateStr := fmt.Sprintf("huawei.com/%s", dev.CommonWord())
+		allocateStr := dev.RuntimeInfoAnnotation()
 		var rtInfo []RuntimeInfo
 		for _, dp := range devList {
 			for _, val := range dp {
