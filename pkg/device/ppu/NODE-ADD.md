@@ -416,10 +416,10 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
     candidates=3`）✓；
   - 已切 MIG 卡从整卡候选剔除（810E 整卡 candidates=12 =
     16 − 2 MIG 卡 − 80B − sched-a）✓；
-  - ScoreNode 碎片感知：单实例/跨卡 spread 恒 0（override
-    =default，设计语义——spread 卡策略下聚合分无区分度，
-    节点选择由使用率 default score 驱动；binpack 卡策略下
-    同卡聚合 +10000 主导）；
+  - ScoreNode 碎片感知：单实例/跨卡 spread 恒 0；不实现
+    PolicyNeutralScore，聚合分按 `fragmentationScoreScale`（1e-4）
+    缩放，仅作节点占用分相同时的 tie-break，不覆盖节点
+    binpack/spread 占用分；
   - **版本对齐注**：集群 hami-scheduler 镜像为 ppu-test
     （P2.5 build，调度逻辑与 v2.11.0-ppu.1 一致，记账修复
     d54f40f3 不影响调度决策）；升级正式镜像后建议重跑本矩阵；

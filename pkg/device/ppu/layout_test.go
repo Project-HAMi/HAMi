@@ -387,9 +387,9 @@ func Test_ScoreNode(t *testing.T) {
 		return device.ContainerDevices{{CustomInfo: map[string]any{CustomInfoCard: card}}}
 	}
 
-	t.Run("same-card instances score one", func(t *testing.T) {
+	t.Run("same-card instances get full tie-break score", func(t *testing.T) {
 		pd := device.PodSingleDevice{cd(0), cd(0)}
-		assert.Equal(t, dev.ScoreNode(node, pd, nil, ""), float32(1))
+		assert.Equal(t, dev.ScoreNode(node, pd, nil, ""), fragmentationScoreScale)
 	})
 
 	t.Run("one instance per card scores zero", func(t *testing.T) {
@@ -397,9 +397,9 @@ func Test_ScoreNode(t *testing.T) {
 		assert.Equal(t, dev.ScoreNode(node, pd, nil, ""), float32(0))
 	})
 
-	t.Run("three instances on two cards score a half", func(t *testing.T) {
+	t.Run("three instances on two cards score half the tie-break scale", func(t *testing.T) {
 		pd := device.PodSingleDevice{cd(0), cd(0), cd(1)}
-		assert.Equal(t, dev.ScoreNode(node, pd, nil, ""), float32(0.5))
+		assert.Equal(t, dev.ScoreNode(node, pd, nil, ""), fragmentationScoreScale/2)
 	})
 
 	t.Run("missing card metadata scores zero", func(t *testing.T) {
@@ -411,6 +411,11 @@ func Test_ScoreNode(t *testing.T) {
 		pd := device.PodSingleDevice{cd(3)}
 		assert.Equal(t, dev.ScoreNode(node, pd, nil, ""), float32(0))
 	})
+}
+
+func Test_ScoreNodeIsNotPolicyNeutral(t *testing.T) {
+	_, ok := any(&PPUDevices{}).(interface{ PolicyNeutralScore() })
+	assert.Equal(t, ok, false)
 }
 
 func Test_GetNodeDevicesLayout(t *testing.T) {

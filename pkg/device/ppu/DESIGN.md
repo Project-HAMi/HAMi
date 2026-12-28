@@ -866,9 +866,9 @@ node 注解 alibabacloud.com/ppu-mig-layout ──────┘
     tie 高卡号胜出（`pickBinpack`）；
   - 无卡归属（无注解/漂移）：保持 v2.1 倒序 FirstFit；
 - **ScoreNode 碎片感知**：聚合度分 `(N-K)/(N-1)`（N=同 spec 实例
-  数，K=占用卡数）——同卡聚合打高分、碎片化打低分；
-  `PolicyNeutralScore()` 实现使其在 binpack/spread 两极性下均由
-  `OverrideScore` ±10000 正确排序；
+  数，K=占用卡数）——同卡聚合打高分、碎片化打低分；该分按
+  `fragmentationScoreScale`（1e-4）缩放且不实现 `PolicyNeutralScore()`，
+  仅作为节点占用分相同时的轻量 tie-break，避免覆盖节点 `binpack/spread`；
 - **诊断日志**（InfoS 级，保留）：`Fit dispatch` 输出
   branch/candidates/hasCardInfo/gpuPolicy/cards——本次排障实锤
   走哪个分支的依据。

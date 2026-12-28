@@ -69,6 +69,10 @@ const (
 
 	// PPUMemoryLabel carries the whole-card memory on the node, e.g. "98304MiB".
 	PPUMemoryLabel = "aliyun.accelerator/ppu_mem"
+
+	// fragmentationScoreScale keeps card-packing preference as a tie-break below
+	// the scheduler's node occupancy score, so node binpack/spread stays primary.
+	fragmentationScoreScale float32 = 0.0001
 )
 
 // migSpecRegex parses the MIG spec identifier carried inside resource names
@@ -525,17 +529,17 @@ func (dev *PPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]s
 	return *annoinput
 }
 
-// ScoreNode returns a fragmentation score for this node's placement of the
-// pod (higher is better). It counts how many instances the pod was given
-// (N) and how many cards they span (K): packing more instances onto fewer
-// cards scores (N-K)/(N-1), reaching 1 when the request lands entirely on
-// one card. Any instance without card metadata (missing layout annotation)
-// or a single-instance request scores 0.
+// ScoreNode returns a small card-packing tie-break score for this node's
+// placement of the pod (higher is better). It counts how many instances the
+// pod was given (N) and how many cards they span (K): packing more instances
+// onto fewer cards raises the raw ratio (N-K)/(N-1) toward 1 when the request
+// lands entirely on one card. Any instance without card metadata (missing
+// layout annotation) or a single-instance request scores 0.
 //
-// Implementing PolicyNeutralScore declares the score policy-independent;
-// policy.OverrideScore weights it +10000 under Binpack (packed nodes win)
-// and -10000 under Spread (scattered nodes win), mirroring the other
-// policy-neutral backends.
+// The score is scaled by fragmentationScoreScale and intentionally does not
+// implement PolicyNeutralScore: policy.OverrideScore must not weight it above
+// the scheduler's node occupancy score, otherwise node binpack/spread would
+// be overridden by card packing.
 func (dev *PPUDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
 	total := 0
 	cards := make(map[int]bool)
@@ -552,12 +556,8 @@ func (dev *PPUDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleD
 	if total <= 1 {
 		return 0
 	}
-	return float32(total-len(cards)) / float32(total-1)
+	return fragmentationScoreScale * float32(total-len(cards)) / float32(total-1)
 }
-
-// PolicyNeutralScore marks ScoreNode as returning a policy-independent
-// "higher is better" score, so OverrideScore adapts it to the active policy.
-func (dev *PPUDevices) PolicyNeutralScore() {}
 
 func (dev *PPUDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
