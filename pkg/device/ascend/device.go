@@ -143,20 +143,6 @@ func (dev *Devices) CommonWord() string {
 
 func (dev *Devices) containerRequestsAnyAscendResource(ctr *corev1.Container) bool {
 	for _, name := range dev.allAscendResourceNames {
-		if _, ok := ctr.Resources.Limits[name]; ok {
-			return true
-		}
-		if _, ok := ctr.Resources.Requests[name]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// containerAsksForAscendNPU reports whether the container asks for at least
-// one NPU of any configured Ascend chip.
-func (dev *Devices) containerAsksForAscendNPU(ctr *corev1.Container) bool {
-	for _, name := range dev.allAscendResourceNames {
 		if q, ok := ctr.Resources.Limits[name]; ok && !q.IsZero() {
 			return true
 		}
@@ -179,31 +165,6 @@ func lastEnvValueEquals(env []corev1.EnvVar, name, value string) bool {
 	return false
 }
 
-// hideNPUs clears an ASCEND_VISIBLE_DEVICES the image or spec sets, when
-// overwrite env is on for the container, so a container given no NPU sees none.
-func (dev *Devices) hideNPUs(ctr *corev1.Container, p *corev1.Pod) {
-	// The container-level JSON is decoded once and cached.
-	podMode, _ := util.ParsePodOverwriteEnv(p.Annotations[util.OverwriteEnvAnnotationKey])
-	if ctrMode, listed := cachedContainerOverwriteEnv(p.Annotations[util.OverwriteEnvContainersAnnotationKey], ctr.Name); listed {
-		podMode = ctrMode
-	}
-	inject := false
-	switch podMode {
-	case util.OverwriteEnvOn:
-		inject = true
-	case util.OverwriteEnvOff:
-		inject = false
-	default:
-		inject = dev.overwriteEnv
-	}
-	if inject && !lastEnvValueEquals(ctr.Env, "ASCEND_VISIBLE_DEVICES", "") {
-		ctr.Env = append(ctr.Env, corev1.EnvVar{
-			Name:  "ASCEND_VISIBLE_DEVICES",
-			Value: "",
-		})
-	}
-}
-
 func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	vnpuMode := p.Annotations[VNPUModeAnnotation]
 	isENPU := isENPUMode(vnpuMode)
@@ -211,26 +172,35 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 	if !ok && isENPU {
 		count, ok = ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceName)]
 	}
-	if !ok {
-		if dev.containerRequestsAnyAscendResource(ctr) {
-			return false, nil
-		}
-		dev.hideNPUs(ctr, p)
-		return false, nil
-	}
-
 	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
 	// it too. Leave the container and pod as they are: no runtime class, memory,
 	// vNPU mode or template check, since the pod may land on a node without the
 	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
-	if count.IsZero() && !isENPU {
-		// It asks for no NPU, so it must not see one either, as a container
-		// without the resource does not. An NPU of another chip it asks for
-		// is served through the same variable, so it is left alone then.
-		if !dev.containerAsksForAscendNPU(ctr) {
-			dev.hideNPUs(ctr, p)
+	if !ok || count.IsZero() && !isENPU {
+		if dev.containerRequestsAnyAscendResource(ctr) {
+			return ok, nil
 		}
-		return true, nil
+		// The container-level JSON is decoded once and cached.
+		podMode, _ := util.ParsePodOverwriteEnv(p.Annotations[util.OverwriteEnvAnnotationKey])
+		if ctrMode, listed := cachedContainerOverwriteEnv(p.Annotations[util.OverwriteEnvContainersAnnotationKey], ctr.Name); listed {
+			podMode = ctrMode
+		}
+		inject := false
+		switch podMode {
+		case util.OverwriteEnvOn:
+			inject = true
+		case util.OverwriteEnvOff:
+			inject = false
+		default:
+			inject = dev.overwriteEnv
+		}
+		if inject && !lastEnvValueEquals(ctr.Env, "ASCEND_VISIBLE_DEVICES", "") {
+			ctr.Env = append(ctr.Env, corev1.EnvVar{
+				Name:  "ASCEND_VISIBLE_DEVICES",
+				Value: "",
+			})
+		}
+		return ok, nil
 	}
 
 	reqNum := count.Value()
