@@ -9,7 +9,7 @@ tests:
     asserts:
       - contains:
           path: spec.template.spec.containers[1].command
-          content: --topology-tier-labels=""
+          content: --topology-tier-labels=
         template: scheduler/deployment.yaml
       - contains:
           path: spec.template.spec.containers[1].command
@@ -28,7 +28,7 @@ tests:
     asserts:
       - contains:
           path: spec.template.spec.containers[1].command
-          content: --topology-tier-labels="hami.io/rackid,hami.io/superpodid"
+          content: --topology-tier-labels=hami.io/rackid,hami.io/superpodid
         template: scheduler/deployment.yaml
       - contains:
           path: spec.template.spec.containers[1].command
