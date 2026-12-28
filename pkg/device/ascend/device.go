@@ -143,10 +143,10 @@ func (dev *Devices) CommonWord() string {
 
 func (dev *Devices) containerRequestsAnyAscendResource(ctr *corev1.Container) bool {
 	for _, name := range dev.allAscendResourceNames {
-		if _, ok := ctr.Resources.Limits[name]; ok {
+		if q, ok := ctr.Resources.Limits[name]; ok && !q.IsZero() {
 			return true
 		}
-		if _, ok := ctr.Resources.Requests[name]; ok {
+		if q, ok := ctr.Resources.Requests[name]; ok && !q.IsZero() {
 			return true
 		}
 	}
@@ -172,9 +172,13 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 	if !ok && isENPU {
 		count, ok = ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceName)]
 	}
-	if !ok {
+	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
+	// it too. Leave the container and pod as they are: no runtime class, memory,
+	// vNPU mode or template check, since the pod may land on a node without the
+	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
+	if !ok || count.IsZero() && !isENPU {
 		if dev.containerRequestsAnyAscendResource(ctr) {
-			return false, nil
+			return ok, nil
 		}
 		// The container-level JSON is decoded once and cached.
 		podMode, _ := util.ParsePodOverwriteEnv(p.Annotations[util.OverwriteEnvAnnotationKey])
@@ -196,15 +200,7 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 				Value: "",
 			})
 		}
-		return false, nil
-	}
-
-	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
-	// it too. Leave the container and pod as they are: no runtime class, memory,
-	// vNPU mode or template check, since the pod may land on a node without the
-	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
-	if count.IsZero() && !isENPU {
-		return true, nil
+		return ok, nil
 	}
 
 	reqNum := count.Value()

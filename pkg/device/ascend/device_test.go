@@ -1164,6 +1164,95 @@ func Test_MutateAdmission_OverwriteEnvInjectsEmptyForNonAscendContainer(t *testi
 	assert.Equal(t, emptyCount, 1, "expected exactly one empty ASCEND_VISIBLE_DEVICES")
 }
 
+// A container that asks for 0 NPUs runs beside one that asks for some, under the
+// pod's Ascend runtime class, so it has to be hidden from the NPUs as well.
+func Test_MutateAdmission_OverwriteEnvHidesNPUsFromZeroCountContainer(t *testing.T) {
+	allResNames := []corev1.ResourceName{
+		"huawei.com/Ascend910A",
+		"huawei.com/Ascend910B4",
+	}
+	mkDev := func(resourceName string) *Devices {
+		return &Devices{
+			config: VNPUConfig{
+				ResourceName:       resourceName,
+				ResourceMemoryName: resourceName + "-memory",
+				MemoryAllocatable:  int64(32768),
+				MemoryCapacity:     int64(32768),
+				Templates:          []Template{{Name: "vir08", Memory: int64(8738), AICore: int64(8)}},
+			},
+			overwriteEnv:           true,
+			allAscendResourceNames: allResNames,
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		annos     map[string]string
+		wantEmpty int
+	}{
+		{name: "overwrite env on", wantEmpty: 1},
+		{name: "turned off for the pod", annos: map[string]string{util.OverwriteEnvAnnotationKey: "false"}, wantEmpty: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctr := corev1.Container{
+				Name: "zero",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					"huawei.com/Ascend910A": resource.MustParse("0"),
+				}},
+				Env: []corev1.EnvVar{
+					{Name: "ASCEND_VISIBLE_DEVICES", Value: "2"}, // image-baked leak
+				},
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: tc.annos}}
+			for _, name := range allResNames {
+				_, err := mkDev(string(name)).MutateAdmission(&ctr, pod)
+				assert.NilError(t, err)
+			}
+			emptyCount := 0
+			for _, e := range ctr.Env {
+				if e.Name == "ASCEND_VISIBLE_DEVICES" && e.Value == "" {
+					emptyCount++
+				}
+			}
+			assert.Equal(t, emptyCount, tc.wantEmpty, "empty ASCEND_VISIBLE_DEVICES entries")
+			assert.Equal(t, lastEnvValueEquals(ctr.Env, "ASCEND_VISIBLE_DEVICES", ""), tc.wantEmpty == 1)
+		})
+	}
+}
+
+// A container may ask for 0 NPUs of one chip and some of another. The
+// device plugin of the other chip serves its NPUs through the same
+// ASCEND_VISIBLE_DEVICES, so the chip asked for 0 must not empty it.
+func Test_MutateAdmission_ZeroCountKeepsNPUsOfAnotherChip(t *testing.T) {
+	allResNames := []corev1.ResourceName{
+		"huawei.com/Ascend910A",
+		"huawei.com/Ascend910B4",
+	}
+	dev := &Devices{
+		config: VNPUConfig{
+			ResourceName:       "huawei.com/Ascend910A",
+			ResourceMemoryName: "huawei.com/Ascend910A-memory",
+			MemoryAllocatable:  int64(32768),
+			MemoryCapacity:     int64(32768),
+			Templates:          []Template{{Name: "vir08", Memory: int64(8738), AICore: int64(8)}},
+		},
+		overwriteEnv:           true,
+		allAscendResourceNames: allResNames,
+	}
+	ctr := corev1.Container{
+		Name: "mixed",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"huawei.com/Ascend910A":  resource.MustParse("0"),
+			"huawei.com/Ascend910B4": resource.MustParse("1"),
+		}},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}}
+	_, err := dev.MutateAdmission(&ctr, pod)
+	assert.NilError(t, err)
+	for _, e := range ctr.Env {
+		assert.Assert(t, e.Name != "ASCEND_VISIBLE_DEVICES", "the 910B4 NPU must stay visible, got %+v", ctr.Env)
+	}
+}
+
 func Test_MutateAdmission_OverwriteEnvLastWinsInjectsAfterRealValue(t *testing.T) {
 	// Regression: kubelet dedupes same-name env vars last-wins, so an empty
 	// ASCEND_VISIBLE_DEVICES earlier in the list does NOT hide a real value that
