@@ -303,6 +303,37 @@ func TestSuperpodCapacityKeepsTheCPUOfAReservedReplica(t *testing.T) {
 	assert.Equal(t, capacities["sp-1"], int64(0))
 }
 
+// A GPUReservation names a pod, not a task pod. Its owner still needs host
+// resources even without a hami.io/taskid label, so the superpod capacity must
+// keep the room for it.
+func TestSuperpodCapacityCountsAReservationOwnerWithoutTaskID(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	node := makeNodeWithLabels("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+	s.addNode("n-sp1", &device.NodeInfo{ID: "n-sp1", Node: node, Devices: map[string][]device.DeviceInfo{
+		nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("n-sp1-gpu0", 0, 10)},
+	}})
+	running := makeGPUPod("running", "default", "", 1)
+	delete(running.Spec.Containers[0].Resources.Limits, "hami.io/gpu")
+	delete(running.Spec.Containers[0].Resources.Limits, "hami.io/gpumem")
+	delete(running.Spec.Containers[0].Resources.Limits, "hami.io/gpucores")
+	running.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	owner := makeGPUPod("owner", "default", "", 1)
+	owner.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	incoming := gpuPodOf1000MiB()
+	incoming.Labels[util.TaskIDLabel] = "task-1"
+	incoming.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	s.podLister = newTestPodLister(t, owner)
+	s.podManager.AddPod(running, "n-sp1", device.PodDevices{})
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
+	r.Spec.PodUID = owner.UID
+	withReservations(t, s, r)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(0), "running uses 1 CPU, the owner needs 1, and the incoming pod needs 1")
+}
+
 func TestSuperpodCapacityIgnoresAReservationItsPodCannotUse(t *testing.T) {
 	s := newSuperpodTestScheduler()
 	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)

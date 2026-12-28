@@ -376,7 +376,7 @@ func (s *Scheduler) expectReservationOwners(task *corev1.Pod, requests device.Po
 	if len(reservations) == 0 {
 		return nil, nil
 	}
-	pods := s.waitingTaskPods()
+	pods := s.waitingPods()
 	holds := make([]gpuClaim, len(reservations))
 	over := make([]bool, len(reservations))
 	reservedFor := slices.Repeat([]int{-1}, len(reservations))
@@ -527,8 +527,8 @@ func (s *Scheduler) placeOwner(pod *corev1.Pod, nodeID string, reserved []reserv
 	return nil
 }
 
-// waitingTaskPods returns the live task pods without devices in a fixed order.
-func (s *Scheduler) waitingTaskPods() []*corev1.Pod {
+// waitingPods returns the live pods without devices in a fixed order.
+func (s *Scheduler) waitingPods() []*corev1.Pod {
 	if s.podLister == nil {
 		return nil
 	}
@@ -539,7 +539,7 @@ func (s *Scheduler) waitingTaskPods() []*corev1.Pod {
 	}
 	pods = slices.DeleteFunc(slices.Clone(pods), func(pod *corev1.Pod) bool {
 		_, allocated := s.podManager.GetPod(pod)
-		return allocated || pod.Labels[util.TaskIDLabel] == "" || util.IsPodInTerminatedState(pod) || util.IsPodTerminating(pod)
+		return allocated || util.IsPodInTerminatedState(pod) || util.IsPodTerminating(pod)
 	})
 	slices.SortFunc(pods, func(a, b *corev1.Pod) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
