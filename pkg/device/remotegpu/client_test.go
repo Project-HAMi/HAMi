@@ -563,11 +563,22 @@ func TestRemoteGPUOverridesDuplicateClientEnv(t *testing.T) {
 	}
 	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{ctr}}}
 	c := &pod.Spec.Containers[0]
-	for range 2 {
+	wantOrder := []string{
+		lupineServerEnv, visibleDevicesEnv, "NVIDIA_VISIBLE_DEVICES", "JOB",
+		"LUPINE_LIB", "LUPINE_LIBCUDA", remotePodUIDEnv, lupineWorkloadIDEnv,
+	}
+	for pass := range 2 {
 		if _, err := dev.MutateAdmission(c, pod); err != nil {
 			t.Fatal(err)
 		}
 		FinalizeAdmission(pod)
+		var gotOrder []string
+		for _, env := range c.Env {
+			gotOrder = append(gotOrder, env.Name)
+		}
+		if !reflect.DeepEqual(gotOrder, wantOrder) {
+			t.Errorf("admission pass %d: env order = %v, want %v", pass+1, gotOrder, wantOrder)
+		}
 	}
 	// Kubelet processes env in order, so the last occurrence wins.
 	effective := map[string]corev1.EnvVar{}
