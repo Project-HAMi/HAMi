@@ -48,7 +48,7 @@ func Test_syncReservations_RefusesMPSV3(t *testing.T) {
 	assert.Equal(t, message, "GPU "+reservedGPU+" is in "+nvidia.CgroupComputeMPSV3+" mode")
 }
 
-// A held reservation of 1000 MiB must not keep a server-timeslice pod off the
+// A refused reservation of 1000 MiB must not keep a server-timeslice pod off the
 // other 7192 MiB of the GPU.
 func Test_Filter_MPSV3PodNextToReservation(t *testing.T) {
 	other := asking("other", 0, 1000)
