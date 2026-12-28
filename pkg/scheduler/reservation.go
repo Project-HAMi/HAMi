@@ -753,6 +753,10 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 		case d.Mode == nvidia.MigMode, d.Mode == nvidia.MpsMode:
 			// Both need more than memory and cores to tell who fits.
 			return fmt.Sprintf("GPU %s is in %s mode", want.UUID, d.Mode)
+		case nvidia.UsesMPSV3Compute(d):
+			// So does mps-v3: the pods next to the reservation are also matched
+			// by compute strategy and SM partition, and it has neither.
+			return fmt.Sprintf("GPU %s is in %s mode", want.UUID, nvidia.CgroupComputeMPSV3)
 		case !d.Health:
 			return fmt.Sprintf("GPU %s is not healthy", want.UUID)
 		case isCordoned:
