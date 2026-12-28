@@ -48,6 +48,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
+	"github.com/Project-HAMi/HAMi/pkg/device/kunlun"
 	"github.com/Project-HAMi/HAMi/pkg/device/metax"
 	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
@@ -2266,6 +2267,7 @@ var vendorSchedulerAnnotations = []string{
 	awsneuron.AWSNeuronAssignedIndex,
 	awsneuron.AWSNeuronPredicateTime,
 	awsneuron.AWSNeuronAssignedNode,
+	kunlun.KunlunDeviceSelection,
 }
 
 // The Enflame and Cambricon device plugins serve the card in these annotations
