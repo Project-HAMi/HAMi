@@ -171,6 +171,7 @@ func TestUnknownProcessCgroupMatching(t *testing.T) {
 		{"relative Docker child cgroup", "0::/../pod" + uid + "/docker-" + id + ".scope/worker", true},
 		{"systemd path under a cgroup root", "9:pids:/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod" + strings.ReplaceAll(uid, "-", "_") + ".slice/cri-containerd-" + id + ".scope", true},
 		{"relative systemd path under a cgroup root", "0::/../../kubelet-kubepods-besteffort-pod" + strings.ReplaceAll(uid, "-", "_") + ".slice/cri-containerd-" + id + ".scope", true},
+		{"root with a Pod-like name", "0::/kubelet-kubepods.slice/notpod00000000-0000-0000-0000-000000000000/kubepods/pod" + uid + "/" + id, true},
 		{"different Pod", "0::/../../pod00000000-0000-0000-0000-000000000000/" + id, false},
 		{"different container", "0::/../../pod" + uid + "/" + strings.Repeat("b", 64), false},
 		{"container ID alone", "0::/system.slice/docker-" + id + ".scope", false},
