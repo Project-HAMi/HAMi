@@ -136,3 +136,38 @@ func TestFitKeepsQosPolicyIsolationForOccupiedCard(t *testing.T) {
 		assert.Equal(t, reason, "1/1 "+CardQosPolicyMismatch)
 	})
 }
+
+// A pod that joins a card in use follows the policy of the pods there when the
+// card has it too, and the policy in jqCache otherwise.
+func TestFitIgnoresStaleQosCacheOnOccupiedCard(t *testing.T) {
+	req := device.ContainerDeviceRequest{Nums: 1, Type: MetaxSGPUDevice, Memreq: 4096, Coresreq: 20}
+	pod := func(appClass, qos string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", Annotations: map[string]string{
+			MetaxSGPUAppClass: appClass, MetaxSGPUQosPolicy: qos,
+		}}}
+	}
+	for _, tc := range []struct {
+		name       string
+		customInfo map[string]any
+		placed     []*corev1.Pod
+		want       bool
+	}{
+		{"pods have the policy of the card", map[string]any{"QosPolicy": BestEffort}, []*corev1.Pod{pod("", BestEffort), pod("", BestEffort)}, true},
+		{"one pod has another policy", map[string]any{"QosPolicy": BestEffort}, []*corev1.Pod{pod("", BestEffort), pod("", FixedShare)}, false},
+		{"online pods set no policy", map[string]any{"QosPolicy": BestEffort}, []*corev1.Pod{pod(Online, BestEffort)}, false},
+		{"card reports no policy", nil, []*corev1.Pod{pod("", BestEffort)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jqCache := NewJitteryQosCache()
+			jqCache.Add("card-0", FixedShare)
+			dev := &MetaxSDevices{jqCache: jqCache}
+			card := sgpuCard("card-0")
+			card.CustomInfo = tc.customInfo
+			for _, p := range tc.placed {
+				card.Used++
+				card.PodInfos = append(card.PodInfos, &device.PodInfo{Pod: p})
+			}
+			assert.Equal(t, dev.checkDeviceQos(BestEffort, *card, req), tc.want)
+		})
+	}
+}

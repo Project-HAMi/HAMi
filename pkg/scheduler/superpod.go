@@ -405,8 +405,9 @@ type devicePodDemand struct {
 	cores            int64
 }
 
-// countFittingPods estimates capacity arithmetically from device slots,
-// per-device memory/core headroom, and the node's remaining host resources.
+// countFittingPods returns how many copies of pod fit the node, within its
+// remaining host resources. NVIDIA and RemoteGPU capacity is estimated from
+// device slots and per-device memory/core headroom, the others replay Fit.
 // Multi-GPU cgroup pods are counted only among cards that would receive the
 // same hard memory limit, matching NVIDIA Fit. A device counts when the pod or
 // a sibling that requests its type accepts it.
@@ -430,11 +431,12 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
-		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
-		// AMD books compute units and memory per container, so the pod's sum does not tell them.
-		_, resolved := device.GetDevices()[deviceType].(device.ScoringResourceRequests)
+		// Every backend has its own card, core and memory rules, so Fit counts
+		// the pods. NVIDIA keeps the arithmetic below.
+		_, registered := device.GetDevices()[deviceType]
+		byFit := mutex || registered && deviceType != nvidia.NvidiaGPUDevice
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
-		if coreMask || resolved || mutex && !remoteDeviceType(deviceType) {
+		if byFit && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))
 			continue
 		}
@@ -637,6 +639,20 @@ func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceR
 			return false
 		}
 		applyPeakUsage(copyNode, copyNode, peak)
+		// Fit reads the pods on a card, e.g. their MetaX app class. Without a
+		// UID the copy is another pod to the next one.
+		replica := *pod
+		replica.UID = ""
+		placed := &device.PodInfo{Pod: &replica, NodeID: node.Node.Name, Devices: device.CollapseInitContainerUsage(pod, score.Devices)}
+		for _, ctrDevices := range placed.Devices[deviceType] {
+			for _, d := range ctrDevices {
+				for _, entry := range copyNode.Devices.DeviceLists {
+					if entry.Device.ID == d.UUID {
+						entry.Device.PodInfos = append(entry.Device.PodInfos, placed)
+					}
+				}
+			}
+		}
 		return true
 	}
 	var count int64
