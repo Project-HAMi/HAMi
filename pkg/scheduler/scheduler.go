@@ -1424,7 +1424,8 @@ func (s *Scheduler) onUpdateQuota(oldObj, newObj any) {
 	}
 	s.quotaManager.UpdateQuota(oldQuota, newQuota)
 	// Status updates and resyncs leave spec.hard as it is, do not warn again.
-	if !equality.Semantic.DeepEqual(oldQuota.Spec.Hard, newQuota.Spec.Hard) {
+	// A relist can deliver a recreated quota as an update with a new UID.
+	if oldQuota.UID != newQuota.UID || !equality.Semantic.DeepEqual(oldQuota.Spec.Hard, newQuota.Spec.Hard) {
 		s.recordUnenforcedQuotaEvents(newQuota)
 	}
 }

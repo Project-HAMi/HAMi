@@ -263,6 +263,12 @@ func TestQuotaKeyNotEnforcedEvents(t *testing.T) {
 	s.onUpdateQuota(quota, status)
 	assert.Empty(t, events())
 
+	// A relist can deliver a recreated quota as an update.
+	recreated := status.DeepCopy()
+	recreated.UID = "recreated"
+	s.onUpdateQuota(status, recreated)
+	assert.Equal(t, []string{countWarning, typoWarning}, events())
+
 	fixed := status.DeepCopy()
 	delete(fixed.Spec.Hard, "limits.nvidia.com/gpumemory")
 	s.onUpdateQuota(status, fixed)
