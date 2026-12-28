@@ -1229,3 +1229,27 @@ func TestRemoteGPU_LateFailureKeepsBookingOfRunningBind(t *testing.T) {
 	assert.Assert(t, !filterOn(t, s, next, b.Name), "the card belongs to the running Bind")
 	remote.UnpinReservation(patched, false)
 }
+
+func TestTopologyGangRemoteInitPeak(t *testing.T) {
+	resetQuotaManager(t)
+	server := lupineServerNode("gpu-a", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-aaa", 40000)})
+	a, b := gpulessNode("cpu-1"), gpulessNode("cpu-2")
+	dev := setupRemoteGPUScheduler(t, server, a, b)
+	remotegpu.RemoteGPULibImage = "projecthami/hami:test"
+	first := remoteGPUPod("first", 1, 5000)
+	first.Spec.InitContainers = []corev1.Container{remoteGPUContainer("warmup", 1, 30000)}
+	s := NewScheduler()
+	usages := map[string]*NodeUsage{a.Name: nodeUsageFor(t, dev, a, first), b.Name: nodeUsageFor(t, dev, b, first)}
+	reqs, err := device.Resourcereqs(first)
+	assert.NilError(t, err)
+	for _, tc := range []struct {
+		mem  int64
+		fits bool
+	}{{10001, false}, {10000, true}} {
+		second := remoteGPUPod("second", 1, tc.mem)
+		members, err := s.topologyGangMembers(first, reqs, []*corev1.Pod{second}, 2)
+		assert.NilError(t, err)
+		got := s.topologyGangJointFits(usages, members, map[string][]int{a.Name: {0}, b.Name: {1}}, nil)
+		assert.Equal(t, got, tc.fits, "second client requests %d MiB beside a 30000 MiB peak", tc.mem)
+	}
+}

@@ -712,7 +712,7 @@ func TestApplyRemoteFleetCarriesUsageOntoMatchingCard(t *testing.T) {
 		{Device: &device.DeviceUsage{ID: "local-0", Type: "NVIDIA"}},
 	}}}
 	fleet := map[string]remoteFleetUse{}
-	recordRemoteFleet(fleet, device.PodDevices{
+	recordRemoteFleet(fleet, &corev1.Pod{}, device.PodDevices{
 		"RemoteGPU": {[]device.ContainerDevice{{UUID: "gpu-a/GPU-a", Type: "RemoteGPU", Usedmem: 40000, Usedcores: 50}}},
 	})
 	applyRemoteFleet(usage, fleet)
