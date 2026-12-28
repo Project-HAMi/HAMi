@@ -106,7 +106,7 @@ func isMIGRequest(request device.ContainerDeviceRequest, devices []*device.Devic
 		return false
 	}
 	if pod != nil {
-		if mode, ok := pod.GetAnnotations()[nvidia.AllocateMode]; ok && !nvidia.MatchesOperatingMode(mode, nvidia.MigMode) {
+		if !nvidia.AllowsOperatingMode(pod.GetAnnotations(), nvidia.MigMode) {
 			return false
 		}
 	}

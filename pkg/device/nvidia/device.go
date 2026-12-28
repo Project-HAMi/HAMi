@@ -649,10 +649,18 @@ func assertNuma(annos map[string]string) bool {
 	return false
 }
 
+// AllowsOperatingMode reports whether a pod's nvidia.com/vgpu-mode annotation
+// lets it use a GPU in mode. Without the annotation, or with an empty value as
+// a template renders an unset one, every mode is allowed, as an empty
+// use-gputype or use-gpuuuid annotation sets no constraint either.
+func AllowsOperatingMode(annotations map[string]string, mode string) bool {
+	requested := strings.TrimSpace(annotations[AllocateMode])
+	return requested == "" || MatchesOperatingMode(requested, mode)
+}
+
 func (dev *NvidiaGPUDevices) checkType(annos map[string]string, d device.DeviceUsage, n device.ContainerDeviceRequest) (bool, bool) {
 	typeCheck := checkGPUtype(annos, d.Type)
-	mode, ok := annos[AllocateMode]
-	if ok && !MatchesOperatingMode(mode, d.Mode) {
+	if !AllowsOperatingMode(annos, d.Mode) {
 		typeCheck = false
 	}
 	if strings.Compare(n.Type, NvidiaGPUDevice) == 0 {
