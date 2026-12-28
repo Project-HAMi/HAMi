@@ -45,7 +45,9 @@ v2（2026-12-21）：指标族扩展至官方 ack-ppu-exporter 覆盖面并超�
   ppu-smi-exporter.py [--port 9402] [--ttl 15] [--slow-ttl 60]
                       [--ppu-smi ...] [--kubeconfig ...] [--node-name ...]
   curl localhost:9402/metrics
-部署：systemd ppu-smi-exporter.service（见同目录 unit 模板）。
+部署：默认由 kube-system/ppu-smi-exporter-ds DaemonSet 以 nsenter 宿主
+python3 运行（v2.11.0-ppu.2，见 examples/ppu/ppu-smi-exporter-ds.yaml）；
+旧版 systemd ppu-smi-exporter.service 仅存量迁移参考。
 """
 import argparse
 import csv

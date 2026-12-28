@@ -29,8 +29,8 @@ reconcile 状态机（每个 interval）:
 
 安全约束:
   - 变更期间整节点 cordon（drain 语义），执行链同步，无重入
-  - manager 崩溃 → systemd 重启 → 清理 applying 残留 → 按现状重算
-    变更集继续（reconcile 幂等自愈）
+  - manager 崩溃 → K8s DaemonSet（或旧版 systemd）自动拉起 → 清理
+    applying 残留 → 按现状重算变更集继续（reconcile 幂等自愈）
   - 需求有缺口时继续执行最优可达布局，state 标注 shortage=N
 """
 
@@ -211,6 +211,23 @@ def evict_pods(node, cards):
     return len(hits)
 
 
+def restart_legacy_device_plugin():
+    """仅存量 systemd 形态需要重启 plugin（Pod/DS 形态由枚举周期自动
+    收敛，且 verify 已等齐 allocatable）。返回是否执行了 systemctl。"""
+    try:
+        active = subprocess.run(
+            ['systemctl', 'is-active', 'ppu-mig-device-plugin'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=30)
+    except Exception:
+        return False
+    if active.returncode != 0:
+        return False
+    subprocess.run(['systemctl', 'restart', 'ppu-mig-device-plugin'],
+                   check=True, timeout=120)
+    return True
+
+
 def apply_changes(node, add4, add8, del4, del8):
     cards = change_cards(add4, add8, del4, del8)
     # 先 cordon 挡新 Pod，再驱逐占用目标卡的业务 Pod，最后 drain
@@ -228,12 +245,14 @@ def apply_changes(node, add4, add8, del4, del8):
         for c in add8:
             run_ctl('enable', c, '8g96gb')
         run_ctl('verify', '--timeout', 360)
-        # 切分后必须重启 plugin 才注册新 MIG 资源：plugin 的
-        # ListAndWatch 不会动态增发设备（DEPLOY §C.10③/NODE-ADD G 节
-        # 实测坑）。已运行 Pod 不受 restart 影响（env 已注入）；
-        # restart 失败视为 apply 失败（资源未生效）→ state=error。
-        subprocess.run(['systemctl', 'restart', 'ppu-mig-device-plugin'],
-                       check=True, timeout=120)
+        # verify 已确认 annotation/allocatable 与 ppu-smi 三方收敛（Pod/DS
+        # 形态下新 plugin 枚举周期自动增发 MIG 资源，2026-12-25 实测）。
+        # 旧版 systemd 形态（单元 active）继续保持 restart 兜底；Pod 模式
+        # 不再调用 systemctl（unit 已退役，调用会必然失败）。
+        if restart_legacy_device_plugin():
+            log('legacy systemd plugin restarted')
+        else:
+            log('pod/ds device plugin: rely on enumerate loop (verify converged)')
     finally:
         run_ctl('restore')
 

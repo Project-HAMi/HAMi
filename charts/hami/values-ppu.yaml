@@ -1,10 +1,10 @@
-# HAMi 离线包推荐值（PPU 异构集群，v2.11.0-ppu.1）
+# HAMi 离线包推荐值（PPU 异构集群，v2.11.0-ppu.2）
 # 用法：helm install hami hami-2.11.0.tgz -n kube-system -f values-ppu.yaml
 #
-# 镜像 hami_v2.11.0-ppu.1.image.tgz 已按 chart upstream 默认完整名导出
-# （docker.io/projecthami/hami:v2.11.0-ppu.1），ctr import 后无需 retag。
+# 镜像 hami_v2.11.0-ppu.2.image.tgz 已按 chart upstream 默认完整名导出
+# （docker.io/projecthami/hami:v2.11.0-ppu.2），ctr import 后无需 retag。
 
-imageTag: "v2.11.0-ppu.1"
+imageTag: "v2.11.0-ppu.2"
 
 devicePlugin:
   # -- 本离线镜像不含 libvgpu.so（nvidia HAMi-Core，需 cuda-devel 构建
@@ -13,6 +13,8 @@ devicePlugin:
   enabled: false
 
 # PPU 说明：PPU 的设备上报由自研 hami-ppu-device-plugin 承担
-# （systemd 或 DaemonSet 部署，见 pkg/device/ppu/DEPLOY.md §2.4），
+# （v2.11.0-ppu.2 起为 DaemonSet 部署，见 pkg/device/ppu/NODE-ADD.md §C.14），
 # 不在本 chart 范围；本 chart 部署的 scheduler extender / admission
 # webhook 已内置 PPU 后端（份额记账 + 官方可观测性指标族）。
+# 监控（kube-prometheus-stack + ServiceMonitor）见 DEPLOY.md §A.9 与
+# examples/ppu/ppu-monitoring-servicemonitor.yaml。

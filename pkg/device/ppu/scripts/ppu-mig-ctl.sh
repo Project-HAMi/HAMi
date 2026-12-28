@@ -180,7 +180,7 @@ except Exception:
   done
 
   [ "$waited" -lt "$timeout" ] \
-    || fail "annotation/allocatable did not converge in ${timeout}s (smi=${smi_migs} anno=${anno_migs:-?} alloc=${alloc_migs:-?}). Check: 1) ppu-mig-device-plugin 服务日志 (journalctl -u ppu-mig-device-plugin) 2) annotator 周期（--topo-annotate-interval，默认 5 分钟）3) kubectl describe node 事件"
+    || fail "annotation/allocatable did not converge in ${timeout}s (smi=${smi_migs} anno=${anno_migs:-?} alloc=${alloc_migs:-?}). Check: 1) plugin DS Pod 日志 (kubectl -n kube-system logs -l app.kubernetes.io/component=hami-ppu-device-plugin --tail=50；存量 systemd 节点用 journalctl -u ppu-mig-device-plugin) 2) annotator 周期（--topo-annotate-interval，默认 5 分钟）3) kubectl describe node 事件；Pod 模式可 kubectl -n kube-system rollout restart ds/ppu-mig-device-plugin-ds 强制刷新"
 
   log "== node allocatable（PPU 相关）=="
   kctl get node "$(node_name)" -o json \

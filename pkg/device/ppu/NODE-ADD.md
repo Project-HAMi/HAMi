@@ -218,27 +218,41 @@ EOF
 install -m 600 ppu-node.conf /etc/kubernetes/ppu-node.conf
 ```
 
+**部署步骤（Pod/DS 模式，主路径）**：对接
+`ppu-node-components-v2.11.0-ppu.2.tgz` 一键安装（解包后跑包内
+`install.sh`），或手工执行以下四步：
+
 ```bash
-# 1) ppu-mig-device-plugin：资源上报 + cgroup 设备放行（内置
-#    --cgroup-allow，默认开）+ annotator（layout 布局注解）
-#    v2.11.0-ppu.1 起 unit 已带 --kubeconfig
-#    /etc/kubernetes/ppu-node.conf（C.0 产物）
-install -m 755 ppu-mig-device-plugin /usr/local/bin/
-install -m 644 systemd/ppu-mig-device-plugin.service /etc/systemd/system/
+# 1) 导入新组件镜像（包内 images/ 或 810E dist/ 的 tar）
+ctr -n k8s.io images import hami-ppu-device-plugin-v2.11.0-ppu.2.tar
+ctr -n k8s.io images ls | grep 'hami-ppu-device-plugin:v2.11.0-ppu.2'
+# 本地导出 tar sha256: dfc623dd…a186b4（334,817,792 字节）
 
-# 2) 方式一（官方插件）节点才需要：ppu-cgroup-allow 独立守护
-# install -m 755 scripts/ppu-cgroup-allow.sh /usr/local/bin/
-# install -m 644 scripts/ppu-cgroup-allow.service /etc/systemd/system/
+# 2) 放宿主脚本（plugin 在镜像内；exporter/manager 由 DS nsenter
+#    宿主 python3 运行，脚本不在镜像里，新节点必须落盘）
+install -d /root/ppu-test
+install -m 755 scripts/ppu-smi-exporter.py scripts/ppu-mig-manager.py \
+               scripts/ppu-mig-planner.py scripts/ppu-mig-ctl.sh \
+               /root/ppu-test/
+ln -sf /root/ppu-test/ppu-mig-ctl.sh /usr/local/bin/ppu-mig-ctl.sh
+#    前置：C.0 的 /etc/kubernetes/ppu-node.conf 已就位；manager DS
+#    另需本地镜像 docker.io/library/hami:v2.11.0-ppu.2（或 ppu-test）
 
-# 3) ppu-smi-exporter（可选，监控 :9402，v2.1 多机隔离）
-#    unit 同样读 /etc/kubernetes/ppu-node.conf；kubectl 在 PATH
-install -d /usr/local/lib/ppu-mig
-install -m 755 scripts/ppu-smi-exporter.py /usr/local/lib/ppu-mig/
-install -m 644 systemd/ppu-smi-exporter.service /etc/systemd/system/
+# 3) apply plugin / exporter DS（含 SA / RBAC / ConfigMap，见 manifests/）
+kubectl apply -f manifests/ppu-mig-device-plugin-ds.yaml
+kubectl apply -f manifests/ppu-smi-exporter-ds.yaml
+#    manager DS 由 scripts/ppu-mig-ds-deploy.sh（DEPLOY §A.4）部署
 
-systemctl daemon-reload
-systemctl enable --now ppu-mig-device-plugin ppu-smi-exporter
+# 4) 等待滚动完成
+kubectl -n kube-system rollout status ds/ppu-mig-device-plugin-ds --timeout=120s
+kubectl -n kube-system rollout status ds/ppu-smi-exporter-ds --timeout=120s
 ```
+
+> 旧版 systemd 二进制安装（`install -m 755 ppu-mig-device-plugin` +
+> unit enable）自 v2.11.0-ppu.2 起废弃，仅存量节点迁移参考
+> （`charts/hami/OFFLINE-INSTALL.md` 迁移节）。存量节点先
+> `systemctl disable --now ppu-mig-device-plugin ppu-smi-exporter`，
+> 禁止与新 Pod 形态双跑。
 
 **manager 防双跑**（DS 化后由 DS 覆盖；本机若有 systemd 版先禁用）：
 
@@ -255,14 +269,17 @@ kubectl label node <node2> alibabacloud.com/ppu-mig-config-profile=baseline
 ```bash
 # PPU-ZW810E（96GB HBM）：
 kubectl label node <node2> aliyun.accelerator/ppu_mem=98304MiB --overwrite
-# 忘打后补的生效方式见 DEPLOY.md §A.7 坑 2（须重启 plugin 触发重注册，
+# 忘打后补的生效方式见 DEPLOY.md §A.7 坑 2（须触发 plugin 重注册：
+# kubectl -n kube-system rollout restart ds/ppu-mig-device-plugin-ds；
 # 且补打前已调度的整卡 pod 需重新调度才携带显存份额）
 ```
 
 **验证**：
 
 ```bash
-journalctl -u ppu-mig-device-plugin -n 5 | grep serving   # 上报日志
+kubectl -n kube-system get ds,pods -o wide | grep -E 'ppu-mig-device-plugin|ppu-smi-exporter'
+kubectl -n kube-system logs -l app.kubernetes.io/component=hami-ppu-device-plugin --tail=20 \
+  | grep serving                                  # 上报日志
 kubectl describe node <node2> | grep -A4 Allocatable
 # 期望含：alibabacloud.com/ppu 与 ppu-28u.4g48gb（与节点 MIG 布局一致）
 curl -s http://<node2-ip>:9402/metrics | grep ppu_up      # exporter（可选）
@@ -280,7 +297,11 @@ DS 化：plugin/exporter/manager 均为 `kube-system` 下 DS，升级=
 保留设备注入，tp2pp2 双 pod 107 分钟运行实测无中断）。
 
 **镜像**：`hami-ppu-device-plugin:v2.11.0-ppu.2`（源码 `cmd/hami-ppu-device-plugin`
-构建+`ppu-smi` 打包；base=hami 镜像 ubuntu 层。注意 kube-scheduler 等
+构建+`ppu-smi` 打包；base=hami 镜像 ubuntu 层；buildkit Dockerfile 正规构建，
+镜像 sha256 `728ced80…394a7b`；本地导出 tar
+`dist/hami-ppu-device-plugin-v2.11.0-ppu.2.tar`，334,817,792 字节，sha256
+`dfc623dd…a186b4`；旧名 `ppu-mig-device-plugin` 仅保留 DS 名
+`ppu-mig-device-plugin-ds` 与历史 systemd unit 文件。注意 kube-scheduler 等
 distroless base 无 glibc，动态二进制报 `exec: no such file or directory`）。
 
 **切换 SOP**（约 1 分钟窗口，期间新 pod 不可调度该节点，已跑 pod 不受影响）：
@@ -309,6 +330,13 @@ distroless base 无 glibc，动态二进制报 `exec: no such file or directory`
   安装路径，零镜像体积成本）。asllm 镜像自带 `/usr/local/PPU_SDK`（lib 3.0G）
   无需挂，vllm/sglang pod 无 lib hostPath。
 
+**manager Pod 模式兼容（2026-12-28）**：`verify` 已等齐 annotation /
+allocatable / ppu-smi 三方收敛后，`apply_changes` 仅在旧 systemd 单元
+仍 active 时 `systemctl restart ppu-mig-device-plugin` 兜底；Pod/DS 模式
+直接依赖新 plugin 枚举周期自动注册 MIG 资源，不再调用已退役的
+systemctl（否则每次切分都会误记 `state=error`）。升级宿主脚本后需
+`kubectl -n kube-system rollout restart ds/ppu-mig-manager` 使新逻辑生效。
+
 **exporter DS 要点**：nsenter 式（hostPID+privileged，nsenter -t 1 宿主
 python3 跑 /root/ppu-test/ppu-smi-exporter.py）——脚本不在镜像里，**新节点
 须先放脚本**（node2 缺脚本 CrashLoop 实测，rsync 补上自愈）。manager 同理
@@ -318,6 +346,17 @@ python3 跑 /root/ppu-test/ppu-smi-exporter.py）——脚本不在镜像里，*
 **升级链路 demo**（2026-12-23 实测）：`kubectl rollout restart ds
 ppu-mig-device-plugin-ds` → 双 pod ~10s 滚动完成 → 调度冒烟
 （ppu:1 pause pod bind+Running）✓ → tp2pp2 服务 0 中断 ✓。
+
+**线上 MIG 端到端实测（2026-12-25）**：临时把卡 0 切为
+`4g48gb,4g48gb`（2×`MIG 28u.4g48gb`）→ 部署后的 DS 约 30s 注册
+`alibabacloud.com/ppu-28u.4g48gb`（2 devices），allocatable 变为
+`ppu:15 + ppu-28u.4g48gb:2`，插件日志
+`serving alibabacloud.com/ppu-28u.4g48gb ... (2 devices)`，annotator
+刷新为 17 devices/120 pairs（`ppu0-gi0-ci0`/`ppu0-gi4-ci0`），无
+`Not Found` 回退；清理 CI/GI 并禁用 MIG 后约 20s 回落 `ppu:16`、注解刷新回
+整卡。切/禁 MIG 前须 `systemctl stop gpu_exporter`（`gpu_exporter.service`
+持有全部卡 fd），完成后 `systemctl start gpu_exporter`。监控接入见
+`DEPLOY.md §A.9`。
 
 ## D. 资产拉取（跑大模型才需要）
 
@@ -455,7 +494,9 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
     （annotation `...-ppu-28u.4g48gb-7,...,49152,100`）；
   - **过程中发现并修复 4 个多机问题**（详见 G 节）：跨节点
     evict 误删（pods_on_cards 补 nodeName 过滤）、切分后 plugin
-    不注册（apply_changes 补 systemctl restart）、CRLF 污染
+    不注册（当年 apply_changes 补 systemctl restart；现 Pod 模式
+    由新 plugin 枚举周期自动注册，manager 仅对存量 systemd 单元
+    保留 restart 兜底）、CRLF 污染
     （build 链 sed 规范化）、清 state 与旧 manager 竞态（修复
     版先 restart DS 再清 state）；80B 被旧版 manager 误删两次
     后恢复（gen 冒烟"收到" ✓）；
@@ -562,8 +603,8 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 
 - [ ] A 节预检表 11 项全绿（cgroup 版本/containerd/kubelet 与基线一致）
 - [ ] `kubectl get nodes` 新节点 Ready
-- [ ] device plugin serving 日志 + 节点 allocatable 出现 ppu 资源
-- [ ] cgroup v1 节点：插件日志出现 `cgroup allow: scanning ...`（内置版）；方式一节点 `ppu-cgroup-allow` active
+- [ ] plugin DS Ready + serving 日志 + 节点 allocatable 出现 ppu 资源
+- [ ] cgroup v1 节点：插件日志出现 `cgroup allow: scanning ...`（内置版）；方式一节点 `ppu-cgroup-allow` active（旧版）
 - [ ] （可选）exporter `:9402/metrics` 有 ppu_up
 - [ ] 测试 Pod 在新节点正常 open 设备（无 "driver is not loaded"）
 - [ ] E.1/E.2 调度分布符合预期，无 Pending
@@ -576,8 +617,8 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | Pod 内 `driver is not loaded` / open EPERM | cgroup v1 设备白名单 | 方式二已内置（`--cgroup-allow`）；方式一起 ppu-cgroup-allow（DEPLOY.md §A.6） |
 | NCCL/pccl init 挂死（无日志无超时） | 多网卡 bootstrap 探测 | `NCCL_SOCKET_IFNAME`（单机 lo/跨机 bond0） |
 | privileged Pod 被拒 | HAMi webhook 硬编码拦截 | 不用 privileged（改走 cgroup-allow） |
-| Pod Pending `Insufficient ppu` | device plugin 未起/未上报 | C 节验证三连；看 kubelet 日志 |
-| 新节点 MIG 资源消失 | 官方插件枚举失败 | 换自研 ppu-mig-device-plugin（DEPLOY.md 方式二 §2.4） |
+| Pod Pending `Insufficient ppu` | plugin DS 未就绪/未上报 | `kubectl -n kube-system get pods \| grep ppu`、plugin Pod 日志、C 节验证三连；看 kubelet 日志 |
+| 新节点 MIG 资源消失 | 官方插件枚举失败（或 Pod 内缺 PPU SDK lib） | 换自研 hami-ppu-device-plugin（DEPLOY.md 方式二 §2.4）；核对 DS 已挂宿主 SDK lib（§C.14） |
 | manager 双跑/抖动 | systemd 版与 DS 并存（历史成因） | 已根治（2026-12-24）：双节点退役 systemd unit 已删，plugin/manager/exporter 全 Pod 部署 |
 | 重启后 MIG 资源消失 / PPU Pod 卡 `UnexpectedAdmissionError` | `alixpu-mig-manager`（enabled，开机 `gpu-agent apply`）按 config.yaml custom-config（全 16 卡 mig-enabled: false）**主动清 MIG**——非纯驱动易失（DEPLOY.md §C.10 根因，2026-12-24 修正）；Pod 准入失败是终态 | DEPLOY.md §C.10 重启 SOP：停 exporter → 重建 MIG → recreate pods；持久 MIG 改 config.yaml（跨机 TP/PP 节点**勿改**——重启回整卡是 A.6.1 堵点三保护） |
 | 切分报 `No MIG-enabled devices found` 但 `-mig 1` 报 in use | pg-exporter 持有 fd 挡启用（用户态报错误导） | 先 `systemctl stop gpu_exporter`（§C.10 ①） |
@@ -585,24 +626,24 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | 卡 `ppu-smi -r` 报 active processes 但 Processes=None | 驱动 context 内部计数残留（§C.9/§C.11），reset 被挡死循环 | 实例级重建（A.3 recreate-mig）或整机重启 |
 | 混部多组：干净卡上的组也 init 退出（`HW under unreliable state`）或 warmup 长时间无日志 | 同节点存在 SIGKILL 残留卡——**PCCL ring build 扫全节点卡，脏卡是节点级毒药，`nouse-ppu-uuid` 避让无效**（E.6 实锤，C.9/C.11 扩展） | 软 reset 死路（Modify device error）→ 整机 reboot；**预防：禁 kill -9/`--force` delete，hang 进程普通 delete；假 util 消退 ≠ 卡可用** |
 | nerdctl 手工容器清理误杀 k8s 业务 Pod（exit 137） | `nerdctl ps` 列出全部容器含 k8s，按镜像 grep 未排除（§C.12） | 清理命令必须 `grep -v 'k8s://'`；受害 Never Pod 需 delete + re-apply |
-| 重启后 MIG Pod 调度成功但容器报 `No accelerator` / `Failed to infer device type` | plugin systemd 自启**早于 MIG 重建**，只注册整卡资源，MIG 资源不会动态注册（§C.10 ③） | MIG 重建后**必须 `systemctl restart ppu-mig-device-plugin`**；核对 serving 日志含 `ppu-28u.4g48gb (4 devices)` |
+| 重启后 MIG Pod 调度成功但容器报 `No accelerator` / `Failed to infer device type` | plugin 启动早于 MIG 重建，只注册整卡资源（旧版不会动态增发 MIG 资源，§C.10 ③） | 新镜像 DS 约 1 个枚举周期（~30s）自动增发；未收敛则 `kubectl -n kube-system rollout restart ds/ppu-mig-device-plugin-ds`，核对 serving 含 `ppu-28u.4g48gb (4 devices)` |
 | 疑似"注入失败"：pod spec 里无 CUDA_VISIBLE_DEVICES/设备挂载 | kubelet 的 device plugin 注入在 **CRI 层**，pod spec 永远是裸的（§C.10 排障铁律） | `kubectl exec <pod> -- env \| grep VISIBLE` 验证；或读 kubelet checkpoint 的 `AllocResp` |
 | 官方 ack-ppu-exporter 报 `libdcgm.so.4 not found` | dcgm-shim 文件名 .so.4 但 SONAME=libdcgm.so.3，ldconfig 不收录 | sed 等长 patch 副本 + cp 进 `/usr/lib/x86_64-linux-gnu` + ldconfig（§C.13 三坑）；或直接用自研 exporter |
 | 定向测试 Pod 被 webhook 拒：`pod has node assigned` | HAMi webhook 拒带 `nodeName` 的 PPU Pod（绕过 extender） | 改 `nodeSelector: kubernetes.io/hostname: <node>`（E 节铁律） |
-| worker 节点 plugin 无 layout 注解 / exporter 无分配层 | 无 `admin.conf`（kubeadm 只在 control-plane 生成），unit 默认 kubeconfig 不存在 → annotator=nil 静默降级 | C.0 受限 SA kubeconfig（`ppu-node-rbac.yaml`）→ unit 带 `--kubeconfig /etc/kubernetes/ppu-node.conf` |
+| worker 节点 plugin 无 layout 注解 / exporter 无分配层 | 无 `admin.conf`（kubeadm 只在 control-plane 生成），旧 unit 默认 kubeconfig 不存在 → annotator=nil 静默降级 | C.0 受限 SA kubeconfig（`ppu-node-rbac.yaml`）；Pod 模式由 DS 挂 `/etc/kubernetes/ppu-node.conf`（检查节点文件在位） |
 | exporter 报他节点 pod（Prometheus 双计） | v2 分配层拉全集群 pod 无节点过滤 | 升 v2.1（`--field-selector spec.nodeName`，`--node-name` 默认 hostname） |
 | 受限 SA exporter 仍无 layout/applied 族 | ClusterRole 漏 `nodes list` → `get nodes -o name`（node_name 自动检测）403 静默失败 | RBAC 补 `list` verb（v2.1 起 `--node-name` 默认 hostname 不再依赖该调用） |
 | 批量并发创建 N 副本就绪慢（~30s/个），`BindingFailed: node lock contention` 刷屏 | HAMi 节点锁设计：bind 后节点锁 30s 防并发双占，同节点绑定串行化 | **非故障**：等 N×30s；急用分批创建或临时 `hami.io/node-scheduler-policy: spread`；勿重启 scheduler（会丢锁重赛） |
 | node2 manager 误删 810E 的整卡 Pod（跨节点驱逐） | manager `pods_on_cards` 拉全集群 pod 无 nodeName 过滤，两节点卡号重叠（都有卡 0/1）时误判"占用目标卡" | 已修（manager.py 补 `spec.nodeName != node` 跳过）；多机上线前必用修复版 |
 | 跨机 TP/PP 首个集合 kernel hang（RAS `kernel begins at 0 may hang in polling`）或 worker all_reduce 崩 `NCCL error` | **节点任一卡处于 MIG mode 即破坏 PCCL 全局 ring graph**（无进程、不在通信组也断链；DEPLOY.md §A.6.1 堵点三，双节点 TP4 决定性实验实锤） | 跨机 TP/PP 节点禁开 MIG mode：先 `systemctl stop gpu_exporter` 再 `ppu-smi -i N -mig 0`；MIG 节点只跑单机推理 |
-| manager 切分成功但新 MIG 不注册（allocatable 无新资源，Pod Pending） | plugin ListAndWatch 不动态增发设备（§C.10③），apply_changes 原缺 restart | 已修（verify 后 `systemctl restart ppu-mig-device-plugin`，失败记 state=error） |
+| manager 切分成功但新 MIG 未注册（allocatable 无新资源，Pod Pending） | 旧版 plugin 不会动态增发 MIG 资源（§C.10③） | Pod/DS 模式新 plugin 约 30s 自动注册（verify 已放行）；未收敛 `rollout restart ds/ppu-mig-device-plugin-ds`；manager 仅对存量 systemd 单元保留 restart |
 | 远端跑 .sh 报 `$'\r': command not found` 逐行炸 | repo 在 Windows 工作区（git autocrlf）→ put 上去的脚本带 CRLF | build 链已加 `sed -i 's/\r$//'` 规范化（打包前统一 LF）；手工 put 的 .sh 到远端先 sed 一遍 |
 | 修 manager 后清 error state 反而业务 Pod 被删（二次事故） | 竞态：旧版 manager 还在 30s 循环，state 被清后立刻走 apply（带着旧 bug） | **顺序铁律：先 restart DS（换修复版）→ 再清 state**；清 state 用 `kubectl annotate node <n> <key>-`（带 node 前缀，漏前缀静默失败） |
 | 跨机 pp vllm 报 `World size (2) is larger than the number of available GPUs (1)` | vllm 0.27 默认 mp 后端（单节点），ray 集群两卡不可见 | serve 必加 `--distributed-executor-backend ray` |
 | vllm EngineCore 报 `Insufficient space in /dev/shm: 160 MiB required, 64 MiB free` | k8s pod 默认 /dev/shm 64MB | 双 pod 加 `emptyDir{medium: Memory, sizeLimit: 2Gi}` 挂 `/dev/shm` |
 | head 等 worker join 恒超时（750s 后单节点 serve 报错退出） | `ray status --verbose` 只显示 node_id hash **不显示节点 IP**，`grep <IP>` 恒 miss | wait 判据改节点计数：`ray status --verbose \| grep -c '^Node:'` ≥ 2 |
 | worker pod 秒 Completed（join 后容器退出，raylet 被杀） | worker.sh `exec ray status --verbose`：exec 替换 shell，跑完即退，`; tail -f` 在 exec 后永不执行 | 去 exec；脚本尾部 `tail -f /dev/null 2>/dev/null \|\| sleep infinity` 保活 |
-| kubelet 重启后 PPU Pod Pending `Insufficient ppu` + plugin 日志循环 `re-register ... DeadlineExceeded` | kubelet 重启清空 device plugin registry，plugin 持旧 kubelet.sock 重注册超时，allocatable 丢失 | `systemctl restart ppu-mig-device-plugin`（重连新 sock，serving 日志恢复 14+4）；**SOP：重启 kubelet 后必查 plugin serving** |
+| kubelet 重启后 PPU Pod Pending `Insufficient ppu` + plugin 日志循环 `re-register ... DeadlineExceeded` | kubelet 重启清空 device plugin registry，plugin 持旧 kubelet.sock 重注册超时，allocatable 丢失 | `kubectl -n kube-system rollout restart ds/ppu-mig-device-plugin-ds`（重连新 sock，serving 日志恢复 14+4）；**SOP：重启 kubelet 后必查 plugin serving** |
 | node2 反复 `node.kubernetes.io/disk-pressure` taint + 刚 import 的大镜像被删（盘仅 48%） | kubelet eviction manager 误报 ephemeral-storage 压力 → eviction 触发 imageGC 删"未使用"镜像（刚 import 无 pod 引用必中招）；多轮 import→删→import 死循环 | kubelet config 调宽 `evictionHard: {nodefs.available: 5Gi, ...}` + `imageGCHighThresholdPercent: 95`；import 完立即起 pod（in-use 保护）；taint 手动 `kubectl taint node <n> node.kubernetes.io/disk-pressure-` |
 
 ---

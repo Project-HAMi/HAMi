@@ -25,7 +25,9 @@ monitor / 全部非 nvidia 硬件插件（含 PPU）不受影响；nvidia 卡场
 2. 离线环境预存镜像（拉取策略 IfNotPresent，本地命中不访问网络）：
    - `registry.aliyuncs.com/google_containers/kube-scheduler:<集群版本>`
    - `registry.aliyuncs.com/google_containers/kube-webhook-certgen:v1.6.9`
-3. PPU 节点驱动正常（`ppu-smi -L` 可列出全部卡）。
+3. PPU 节点驱动正常（`ppu-smi -L` 可列出全部卡）；需用 MIG 时
+   宿主需存在驱动标准 SDK lib 目录 `/opt/pg1/targets/x86_64-linux/lib`
+   （DS 挂入容器 `/opt/ppu-sdk/lib`，否则 MIG profile 输出 `Not Found`）。
 
 ## 集群侧安装（控制平面一次）
 
@@ -133,6 +135,8 @@ kubectl get pod ppu-smoke -o jsonpath='{.metadata.annotations.hami\.io/ppu-devic
 ctr -n k8s.io images import images/<新版本镜像>.tar   # 新节点镜像
 kubectl rollout restart ds/ppu-mig-device-plugin-ds -n kube-system
 kubectl rollout restart ds/ppu-smi-exporter-ds    -n kube-system
+# 宿主脚本同步更新后还需重启 manager DS（nsenter 读宿主 /root/ppu-test）：
+# kubectl rollout restart ds/ppu-mig-manager -n kube-system
 
 # 回滚（镜像 tag 未变时重新拉起）
 kubectl rollout undo ds/ppu-mig-device-plugin-ds -n kube-system
@@ -144,6 +148,8 @@ kubectl rollout undo ds/ppu-mig-device-plugin-ds -n kube-system
 # 1) 停并禁用 systemd（双跑会争 kubelet socket 与 annotation 写入）
 systemctl stop ppu-mig-device-plugin ppu-smi-exporter
 systemctl disable ppu-mig-device-plugin ppu-smi-exporter
+systemctl stop ppu-mig-manager 2>/dev/null || true
+systemctl disable ppu-mig-manager 2>/dev/null || true
 # 2) 按上节安装 Pod 形态（镜像 import + 脚本 + DS apply）
 # 3) 验收后可清理旧文件（可选）：
 #    rm /etc/systemd/system/ppu-mig-device-plugin.service \
@@ -159,7 +165,15 @@ systemctl disable ppu-mig-device-plugin ppu-smi-exporter
   `hami_vgpu_memory_allocated_bytes` / `hami_gpu_shared_count` /
   `hami_gpu_core_allocated_ratio` 等已含 PPU 份额；
 - **使用视图**（设备级）：`ppu-smi-exporter`（:9402，33 族）；
-- Prometheus 示例（离线集群内）：
+- **Prometheus Operator（推荐，810E 2026-12-25 实测）**：集群安装
+  kube-prometheus-stack（58.1.0 / operator v0.73.0，Grafana 可关闭）后，
+  apply 仓库 `examples/ppu/ppu-monitoring-servicemonitor.yaml`：在
+  `kube-system` 创建 `hami-scheduler-metrics` ServiceMonitor 以及
+  `ppu-smi-exporter` Service + ServiceMonitor（无需手工修改 Prometheus
+  配置；`serviceMonitorSelector` 为空 `{}` 时全集群匹配）。安装参数、离线
+  镜像（kube-state-metrics 走 `m.daocloud.io` 镜像源、certgen）与 20/20
+  Targets 实测见 `pkg/device/ppu/DEPLOY.md §A.9`。
+- 未装 Prometheus Operator 时可退回静态抓取（仅演示）：
 
 ```yaml
 scrape_configs:
@@ -184,4 +198,9 @@ scrape_configs:
    exporter 覆盖（独占模式容器↔设备 1:1）；
 4. **无 registry 环境**：新节点接入前必须先 `ctr import` plugin
    镜像并放好脚本，否则 DS Pod `ImagePullBackOff`/`CrashLoop`
-   （自愈：补齐后 kubelet 自动重试）。
+   （自愈：补齐后 kubelet 自动重试）；
+5. **MIG 识别依赖 PPU SDK lib**：DS 默认 hostPath 挂载宿主
+   `/opt/pg1/targets/x86_64-linux/lib` → 容器 `/opt/ppu-sdk/lib` 并设
+   `LD_LIBRARY_PATH=/opt/ppu-sdk/lib`（810E 驱动标准路径）；驱动装在其
+   他目录时需同步改 `ppu-device-plugin-ds.yaml`，否则容器内 `ppu-smi`
+   对 MIG profile 输出 `Not Found`。

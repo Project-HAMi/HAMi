@@ -733,8 +733,12 @@ GI/CI 层 API）完整可用。逆向分析插件二进制确认失败 API 为
 - **Allocate**：返回整卡设备节点挂载（`/dev/alixpu_ppu<N>` +
   `/dev/alixpu` + `/dev/alixpu_ctl`）+ env
   `PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>`；
-- **部署**：810E 现机以 systemd 守护（`ppu-mig-device-plugin.service`，
-  enabled）；与 ack-ppu-device-plugin 并存（分管 MIG 与整卡资源）。
+- **部署**：v2.11.0-ppu.2 起为 DS Pod 模式（`hami-ppu-device-plugin`
+  镜像 + `examples/ppu/ppu-device-plugin-ds.yaml`，见 DEPLOY.md §2.4 /
+  NODE-ADD.md §C.3/C.14）；早期 810E 以 systemd 守护
+  （`ppu-mig-device-plugin.service`，仅历史参考）。旧版曾与
+  ack-ppu-device-plugin 并存（分管 MIG 与整卡）；v2.11.0-ppu.2 为
+  接管模式，已替代官方插件。
 
 **实测**（810E，卡 0 MIG enabled，2×`28u.4g48gb`）：
 

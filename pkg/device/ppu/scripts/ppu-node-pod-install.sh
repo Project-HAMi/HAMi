@@ -19,7 +19,8 @@ install -d "$SCRIPT_DIR"
 install -m 755 scripts/ppu-smi-exporter.py "$SCRIPT_DIR/"
 install -m 755 scripts/ppu-mig-manager.py    "$SCRIPT_DIR/"
 install -m 755 scripts/ppu-mig-planner.py    "$SCRIPT_DIR/"
-install -m 755 scripts/ppu-mig-ctl.sh        /usr/local/bin/
+install -m 755 scripts/ppu-mig-ctl.sh        "$SCRIPT_DIR/"
+ln -sf "$SCRIPT_DIR/ppu-mig-ctl.sh" /usr/local/bin/ppu-mig-ctl.sh
 
 echo "== 3/4 kubeconfig 检查 =="
 if [ ! -f /etc/kubernetes/ppu-node.conf ]; then

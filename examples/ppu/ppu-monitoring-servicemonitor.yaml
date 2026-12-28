@@ -1,0 +1,59 @@
+# PPU 集群监控接入（依赖集群已安装 Prometheus Operator / kube-prometheus-stack）
+# 1) HAMi scheduler：复用现有 Service hami-scheduler（端口名 monitor -> 9395）
+# 2) ppu-smi-exporter：hostNetwork DS（pod label app=ppu-smi-exporter，端口 9402），补 Service + ServiceMonitor
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: hami-scheduler-metrics
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: hami-scheduler-metrics
+spec:
+  endpoints:
+    - port: monitor
+      path: /metrics
+      interval: 30s
+  namespaceSelector:
+    matchNames:
+      - kube-system
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: hami-scheduler
+      app.kubernetes.io/name: hami
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ppu-smi-exporter
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: ppu-smi-exporter
+    app: ppu-smi-exporter
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: 9402
+      targetPort: 9402
+      protocol: TCP
+  selector:
+    app: ppu-smi-exporter
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ppu-smi-exporter
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: ppu-smi-exporter
+spec:
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+  namespaceSelector:
+    matchNames:
+      - kube-system
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ppu-smi-exporter
