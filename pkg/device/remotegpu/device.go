@@ -679,6 +679,7 @@ func PodRequestsRemoteGPU(pod *corev1.Pod) bool {
 // done before the next container starts. Sidecars and app containers run
 // together.
 type phasedRequest struct {
+	slot         int
 	request      device.ContainerDeviceRequest
 	ordinaryInit bool
 }
@@ -700,23 +701,23 @@ func (dev *RemoteGPUDevices) podRequests(pod *corev1.Pod) ([]phasedRequest, erro
 		return nil, nil
 	}
 	requests := make([]phasedRequest, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))
-	add := func(ctr *corev1.Container, ordinary bool) error {
+	add := func(ctr *corev1.Container, slot int) error {
 		request, err := dev.GenerateResourceRequests(ctr)
 		if err != nil {
 			return err
 		}
 		if request.Nums > 0 {
-			requests = append(requests, phasedRequest{request: request, ordinaryInit: ordinary})
+			requests = append(requests, phasedRequest{request: request, slot: slot, ordinaryInit: ordinaryInit(pod, slot)})
 		}
 		return nil
 	}
 	for i := range pod.Spec.InitContainers {
-		if err := add(&pod.Spec.InitContainers[i], ordinaryInit(pod, i)); err != nil {
+		if err := add(&pod.Spec.InitContainers[i], i); err != nil {
 			return nil, err
 		}
 	}
 	for i := range pod.Spec.Containers {
-		if err := add(&pod.Spec.Containers[i], false); err != nil {
+		if err := add(&pod.Spec.Containers[i], len(pod.Spec.InitContainers)+i); err != nil {
 			return nil, err
 		}
 	}
@@ -899,8 +900,9 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	type candidate struct {
 		server string
 		cards  []cardState
-		picked []int // the cards this container gets
-		usable int   // cards that could serve it
+		plan   device.PodSingleDevice // all grants when choosing a shared endpoint
+		picked []int                  // the cards this container gets
+		usable int                    // cards that could serve it
 	}
 	isMutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 	candidates := make([]candidate, 0, len(servers))
@@ -930,12 +932,13 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 		}
 		picked, usable, busy := pick(c.cards, request, reason)
 		contended = contended || busy
-		fits, busy := podFits(c.cards, requirements)
+		plan, fits, busy := podFits(c.cards, requirements)
 		contended = contended || busy
 		if picked == nil || !fits {
 			reason[common.NodeInsufficientDevice]++
 			continue
 		}
+		c.plan = plan
 		c.picked, c.usable = picked, usable
 		candidates = append(candidates, c)
 	}
@@ -953,7 +956,15 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 		for _, i := range c.picked {
 			grants = append(grants, grant(c.cards[i], request))
 		}
-		if !device.FitPodQuota(pod, allocated, RemoteGPUDevice, grants) {
+		// The first grant pins the endpoint. Check quota as it will look
+		// at the last request, including any later whole-card grants.
+		prior, current := allocated, grants
+		if c.plan != nil {
+			last := len(c.plan) - 1
+			prior = &device.PodDevices{RemoteGPUDevice: c.plan[:last]}
+			current = c.plan[last]
+		}
+		if !device.FitPodQuota(pod, prior, RemoteGPUDevice, current) {
 			reason[common.ResourceQuotaNotFit] += len(c.picked)
 			continue
 		}
@@ -976,21 +987,31 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 //
 // It also reports whether another pod stood in the way of a request, which a
 // fresh read of the pool may show has gone.
-func podFits(cards []cardState, requests []phasedRequest) (fits, contended bool) {
+//
+// For a multi-container choice, return the grants in their original pod
+// slots so quota accounting can distinguish ordinary init from concurrent use.
+func podFits(cards []cardState, requests []phasedRequest) (device.PodSingleDevice, bool, bool) {
+	var plan device.PodSingleDevice
+	if len(requests) > 1 {
+		plan = make(device.PodSingleDevice, requests[len(requests)-1].slot+1)
+	}
 	cards = slices.Clone(cards)
 	for _, r := range requests {
 		picked, _, busy := pick(cards, r.request, nil)
 		if picked == nil {
-			return false, busy
-		}
-		if r.ordinaryInit {
-			continue
+			return nil, false, busy
 		}
 		for _, i := range picked {
-			cards[i].own = cards[i].own.add(grantShare(grant(cards[i], r.request)))
+			g := grant(cards[i], r.request)
+			if plan != nil {
+				plan[r.slot] = append(plan[r.slot], g)
+			}
+			if !r.ordinaryInit {
+				cards[i].own = cards[i].own.add(grantShare(g))
+			}
 		}
 	}
-	return true, false
+	return plan, true, false
 }
 
 // resourceQuantity reads a resource from limits, falling back to requests.
