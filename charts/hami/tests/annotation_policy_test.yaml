@@ -31,8 +31,6 @@ tests:
           pattern: "!= 'my-scheduler' "
 
   - it: guards the Ascend vNPU of each configured chip
-    set:
-      devices.ascend.enabled: true
     capabilities:
       majorVersion: 1
       minorVersion: 30
@@ -44,6 +42,34 @@ tests:
       - matchRegex:
           path: spec.variables[3].expression
           pattern: "'huawei.com/Ascend310P'"
+
+  - it: guards the Ascend chips of a replaced device config
+    set:
+      device-config.content: |
+        vnpus:
+          configs:
+          - commonWord: Ascend950
+    capabilities:
+      majorVersion: 1
+      minorVersion: 30
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.variables[3].expression
+          pattern: "'BAIDU_COM_DEVICE_IDX', 'huawei.com/Ascend950'\\]"
+
+  - it: accepts a replaced device config without Ascend chips
+    set:
+      device-config.content: |
+        nvidia: {}
+    capabilities:
+      majorVersion: 1
+      minorVersion: 30
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.variables[3].expression
+          pattern: "'BAIDU_COM_DEVICE_IDX'\\]"
 
   - it: omits the policy before Kubernetes 1.30
     capabilities:

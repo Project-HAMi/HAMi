@@ -5,6 +5,11 @@
        in pkg/scheduler/webhook.go: they may patch nodes. Go tests in
        pkg/scheduler check that the keys here cover the ones guarded there. */}}
 {{- if and .Values.scheduler.admissionWebhook.enabled (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) -}}
+{{- /* The chips come from the same device config the scheduler reads. */}}
+{{- $ascendConfigs := .Values.devices.ascend.configs -}}
+{{- with (default dict (index .Values "device-config")).content | default (.Files.Get "files/device-config.yaml") -}}
+{{- $ascendConfigs = (default dict (fromYaml .).vnpus).configs -}}
+{{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -40,9 +45,7 @@ spec:
       'mthreads.com/gpu-index', 'mthreads.com/predicate-time', 'mthreads.com/predicate-node',
       'NEURON_RESOURCE_TYPE', 'AWS_NEURON_IDS', 'NEURON_ALLOC_TIME',
       'aws.amazon.com/predicate-node', 'BAIDU_COM_DEVICE_IDX'
-      {{- if .Values.devices.ascend.enabled }}
-      {{- range .Values.devices.ascend.configs }}, 'huawei.com/{{ .commonWord }}'{{ end }}
-      {{- end }}]
+      {{- range $ascendConfigs }}, 'huawei.com/{{ .commonWord }}'{{ end }}]
   - name: changed
     expression: >-
       (variables.new.map(k, k) + variables.old.map(k, k)).filter(k,
