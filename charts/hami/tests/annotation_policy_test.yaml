@@ -30,6 +30,21 @@ tests:
           path: spec.variables[3].expression
           pattern: "!= 'my-scheduler' "
 
+  - it: guards the Ascend vNPU of each configured chip
+    set:
+      devices.ascend.enabled: true
+    capabilities:
+      majorVersion: 1
+      minorVersion: 30
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: spec.variables[3].expression
+          pattern: "'huawei.com/Ascend910B3'"
+      - matchRegex:
+          path: spec.variables[3].expression
+          pattern: "'huawei.com/Ascend310P'"
+
   - it: omits the policy before Kubernetes 1.30
     capabilities:
       majorVersion: 1
