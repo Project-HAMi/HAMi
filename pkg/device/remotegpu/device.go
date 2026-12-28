@@ -1071,6 +1071,10 @@ func setEnv(ctr *corev1.Container, env corev1.EnvVar) {
 	for i := range ctr.Env {
 		if ctr.Env[i].Name == env.Name {
 			ctr.Env[i] = env
+			// Kubelet uses the last value. Keep the first position for
+			// expansion by later variables, but remove any shadowing entries.
+			tail := slices.DeleteFunc(ctr.Env[i+1:], func(e corev1.EnvVar) bool { return e.Name == env.Name })
+			ctr.Env = ctr.Env[:i+1+len(tail)]
 			return
 		}
 	}
