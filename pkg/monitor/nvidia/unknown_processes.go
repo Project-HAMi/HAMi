@@ -44,7 +44,7 @@ type UnknownProcessCount struct {
 }
 
 // Private cgroup namespaces can expose sibling Pod paths without kubepods.
-var podCgroupUID = regexp.MustCompile(`(?:^|/)(?:kubepods[^\n]*?)?pod([0-9a-fA-F]{8}[-_][0-9a-fA-F]{4}[-_][0-9a-fA-F]{4}[-_][0-9a-fA-F]{4}[-_][0-9a-fA-F]{12})(?:[/.]|$)`)
+var podCgroupUID = regexp.MustCompile(`(?:^|/)(?:[^/\n]*kubepods[^/\n]*-)?pod([0-9a-fA-F]{8}[-_][0-9a-fA-F]{4}[-_][0-9a-fA-F]{4}[-_][0-9a-fA-F]{4}[-_][0-9a-fA-F]{12})(?:[/.]|$)`)
 var runtimeContainerID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var containerCgroupID = regexp.MustCompile(`(?:^|/)(?:(?:cri-containerd|crio|docker)-)?([0-9a-f]{64})(?:\.scope)?(?:/|\n|$)`)
 
