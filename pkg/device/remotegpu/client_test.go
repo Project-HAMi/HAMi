@@ -60,6 +60,42 @@ func envValue(ctr *corev1.Container, name string) string {
 	return ""
 }
 
+func TestZeroRemoteGPUDoesNotInjectClient(t *testing.T) {
+	oldCount, oldImage := RemoteGPUResourceCount, RemoteGPUClientImage
+	t.Cleanup(func() { RemoteGPUResourceCount, RemoteGPUClientImage = oldCount, oldImage })
+	RemoteGPUResourceCount, RemoteGPUClientImage = "nvidia.com/remote-gpu", "lupine-client:test"
+	dev := &RemoteGPUDevices{}
+	for _, mixed := range []bool{false, true} {
+		cpu := remoteClientContainer("preprocess")
+		cpu.Resources.Limits[corev1.ResourceName(RemoteGPUResourceCount)] = resource.MustParse("0")
+		cpu.Env = []corev1.EnvVar{{Name: "CUDA_VISIBLE_DEVICES", Value: "-1"}}
+		pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: []corev1.Container{*cpu.DeepCopy()}}}
+		if mixed {
+			pod.Spec.Containers = []corev1.Container{remoteClientContainer("train")}
+		} else {
+			pod.Spec.Containers = []corev1.Container{{Name: "train"}}
+		}
+		found, err := dev.MutateAdmission(&pod.Spec.InitContainers[0], pod)
+		if err != nil || !found {
+			t.Fatalf("explicit zero must still be recognized: found=%v err=%v", found, err)
+		}
+		if _, err := dev.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+			t.Fatal(err)
+		}
+		FinalizeAdmission(pod)
+		if !reflect.DeepEqual(pod.Spec.InitContainers[len(pod.Spec.InitContainers)-1], cpu) {
+			t.Errorf("mixed=%v: zero-count init container was changed", mixed)
+		}
+		if mixed {
+			if len(pod.Spec.InitContainers) != 2 || pod.Spec.InitContainers[0].Name != clientVolumeName || envOf(&pod.Spec.Containers[0], lupineServerEnv) == nil {
+				t.Fatal("missing delivery for the GPU workload")
+			}
+		} else if len(pod.Spec.Volumes) != 0 || len(pod.Spec.InitContainers) != 1 || pod.Labels[RemoteGPUPodLabel] != "" {
+			t.Error("zero-only pod received RemoteGPU delivery or labeling")
+		}
+	}
+}
+
 func TestClientDeliverySharedAndIdempotent(t *testing.T) {
 	d := clientTestDevice(t)
 	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{remoteClientContainer("a"), remoteClientContainer("b"), {Name: "sidecar"}}}}
