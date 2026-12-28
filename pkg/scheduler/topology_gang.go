@@ -591,7 +591,10 @@ func (s *Scheduler) topologyGangNodePods(task *corev1.Pod, placed []*corev1.Pod,
 func topologyGangSumRequests(pods []*corev1.Pod) corev1.ResourceList {
 	used := corev1.ResourceList{}
 	for _, pod := range pods {
-		used = topologyGangAddRequests(used, topologyGangPodRequests(pod))
+		// A resident can still hold its previous allocation during a resize.
+		if pod != nil {
+			used = topologyGangAddRequests(used, existingPodRequests(pod))
+		}
 	}
 	return used
 }
@@ -710,10 +713,15 @@ func remoteDeviceType(typ string) bool {
 	return typ == remotegpu.RemoteGPUDevice || typ == remotegpu.RemoteGPUCommonWord
 }
 
-func recordRemoteFleet(fleet map[string]remoteFleetUse, devices device.PodDevices) {
+func recordRemoteFleet(fleet map[string]remoteFleetUse, pod *corev1.Pod, devices device.PodDevices) {
 	for typ, rows := range devices {
 		if !remoteDeviceType(typ) {
 			continue
+		}
+		// Carry the same per-card peak as a live booking to other client
+		// nodes. Ordinary init containers release their shares before apps run.
+		if len(pod.Spec.InitContainers) > 0 {
+			rows = device.CollapseInitContainerUsage(pod, device.PodDevices{typ: rows})[typ]
 		}
 		for _, row := range rows {
 			for _, dev := range row {
@@ -721,7 +729,7 @@ func recordRemoteFleet(fleet map[string]remoteFleetUse, devices device.PodDevice
 					continue
 				}
 				use := fleet[dev.UUID]
-				use.count++
+				use.count += max(dev.Slots, 1)
 				use.mem += dev.Usedmem
 				use.cores += dev.Usedcores
 				fleet[dev.UUID] = use
@@ -808,7 +816,7 @@ func (s *Scheduler) topologyGangJointFits(usages map[string]*NodeUsage, members 
 			if quota != nil {
 				quota.Add(pods[index], result.score.Devices)
 			}
-			recordRemoteFleet(fleet, result.score.Devices)
+			recordRemoteFleet(fleet, pods[index], result.score.Devices)
 		}
 	}
 	return true

@@ -712,7 +712,7 @@ func TestApplyRemoteFleetCarriesUsageOntoMatchingCard(t *testing.T) {
 		{Device: &device.DeviceUsage{ID: "local-0", Type: "NVIDIA"}},
 	}}}
 	fleet := map[string]remoteFleetUse{}
-	recordRemoteFleet(fleet, device.PodDevices{
+	recordRemoteFleet(fleet, &corev1.Pod{}, device.PodDevices{
 		"RemoteGPU": {[]device.ContainerDevice{{UUID: "gpu-a/GPU-a", Type: "RemoteGPU", Usedmem: 40000, Usedcores: 50}}},
 	})
 	applyRemoteFleet(usage, fleet)
@@ -795,4 +795,30 @@ func TestTopologyGangNativeFitsInitBeforeSidecar(t *testing.T) {
 	pod.Spec.InitContainers[0], pod.Spec.InitContainers[1] = pod.Spec.InitContainers[1], pod.Spec.InitContainers[0]
 	fit = (&Scheduler{}).topologyGangNodeAssignment("node", &NodeUsage{Node: node}, []topologyGangMember{{pod: pod}}, nil)
 	require.Equal(t, 0, fit.capacity, "the sidecar stays running during a later init")
+}
+
+func TestTopologyGangPendingDownsize(t *testing.T) {
+	cpu := func(value string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(value)}
+	}
+	node := makeNodeWithLabels("n1", nil)
+	node.Status.Allocatable = cpu("4")
+	usage := &NodeUsage{Node: node}
+	resident := &corev1.Pod{
+		Spec:   corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{Name: "worker", Resources: corev1.ResourceRequirements{Requests: cpu("1")}}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "worker", AllocatedResources: cpu("3")}}},
+	}
+	sibling := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: cpu("2")}}}}}
+	members := []topologyGangMember{{pod: sibling}}
+	placed := []*corev1.Pod{resident}
+	s := NewScheduler()
+	for _, tc := range []struct {
+		allocated string
+		fits      bool
+	}{{"3", false}, {"1", true}} {
+		resident.Status.ContainerStatuses[0].AllocatedResources = cpu(tc.allocated)
+		fit := s.topologyGangNodeAssignment(node.Name, usage, members, placed)
+		assert.Equal(t, tc.fits, len(fit.admits) == 1, "allocated CPU %s", tc.allocated)
+		assert.Equal(t, tc.fits, s.topologyGangNodeSetFits(node.Name, usage, members, []int{0}, placed), "allocated CPU %s", tc.allocated)
+	}
 }
