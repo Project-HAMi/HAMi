@@ -29,6 +29,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/util"
@@ -301,6 +302,86 @@ func TestSuperpodCapacityKeepsTheCPUOfAReservedReplica(t *testing.T) {
 	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
 	assert.NilError(t, err)
 	assert.Equal(t, capacities["sp-1"], int64(0))
+}
+
+// A GPUReservation names a pod, not a task pod. Its owner still needs host
+// resources even without a hami.io/taskid label, so the superpod capacity must
+// keep the room for it.
+func TestSuperpodCapacityCountsAReservationOwnerWithoutTaskID(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	node := makeNodeWithLabels("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+	s.addNode("n-sp1", &device.NodeInfo{ID: "n-sp1", Node: node, Devices: map[string][]device.DeviceInfo{
+		nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("n-sp1-gpu0", 0, 10)},
+	}})
+	running := makeGPUPod("running", "default", "", 1)
+	delete(running.Spec.Containers[0].Resources.Limits, "hami.io/gpu")
+	delete(running.Spec.Containers[0].Resources.Limits, "hami.io/gpumem")
+	delete(running.Spec.Containers[0].Resources.Limits, "hami.io/gpucores")
+	running.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	owner := makeGPUPod("owner", "default", "", 1)
+	owner.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	incoming := gpuPodOf1000MiB()
+	incoming.Labels[util.TaskIDLabel] = "task-1"
+	incoming.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	s.podLister = newTestPodLister(t, owner)
+	s.podManager.AddPod(running, "n-sp1", device.PodDevices{})
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
+	r.Spec.PodUID = owner.UID
+	withReservations(t, s, r)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(0), "running uses 1 CPU, the owner needs 1, and the incoming pod needs 1")
+}
+
+// Only NVIDIA GPUs are reserved. Another pod with the selected labels must not
+// take the reservation from the pod that waits for the GPU.
+func TestSuperpodCapacitySkipsReservationOwnersWithoutNvidiaGPU(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	device.DevicesMap[amd.AMDDevice] = amd.InitAMDGPUDevice(amd.AMDConfig{ResourceCountName: "amd.com/gpu"})
+	oneAMD := corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}
+	for _, tc := range []struct {
+		name, taskID string
+		limits       corev1.ResourceList
+	}{
+		{"no device", "", nil},
+		{"no device, with taskid", "web", nil},
+		{"AMD GPU", "", oneAMD},
+		{"AMD GPU, with taskid", "web", oneAMD},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSuperpodTestScheduler()
+			node := makeNodeWithLabels("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+			node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+			amdGPU := makeGPUDeviceInfo("n-sp1-amd0", 0, 10)
+			amdGPU.Type, amdGPU.DeviceVendor = amd.AMDDevice, amd.AMDDevice
+			s.addNode("n-sp1", &device.NodeInfo{ID: "n-sp1", Node: node, Devices: map[string][]device.DeviceInfo{
+				nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("n-sp1-gpu0", 0, 10)}, amd.AMDDevice: {amdGPU},
+			}})
+			other, owner, incoming := makeGPUPod("a-other", "default", "", 1), makeGPUPod("owner", "default", "", 1), gpuPodOf1000MiB()
+			incoming.Labels[util.TaskIDLabel] = "task-1"
+			if tc.taskID != "" {
+				other.Labels[util.TaskIDLabel] = tc.taskID
+			}
+			other.Spec.Containers[0].Resources.Limits = tc.limits
+			for _, pod := range []*corev1.Pod{other, owner} {
+				pod.Labels["app"] = "x"
+				pod.CreationTimestamp = metav1.NewTime(time.Now().Add(time.Hour))
+			}
+			for pod, cpu := range map[*corev1.Pod]string{other: "100m", owner: "3", incoming: "1"} {
+				pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}
+			}
+			s.podLister = newTestPodLister(t, other, owner)
+			r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
+			r.Spec.PodUID, r.Spec.PodSelector = "", &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+			withReservations(t, s, r)
+
+			capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
+			assert.NilError(t, err)
+			assert.Equal(t, capacities["sp-1"], int64(1), "the owner needs 3 of the 4 CPUs")
+		})
+	}
 }
 
 func TestSuperpodCapacityIgnoresAReservationItsPodCannotUse(t *testing.T) {

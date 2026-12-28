@@ -376,7 +376,7 @@ func (s *Scheduler) expectReservationOwners(task *corev1.Pod, requests device.Po
 	if len(reservations) == 0 {
 		return nil, nil
 	}
-	pods := s.waitingTaskPods()
+	pods := s.waitingOwners(reservations)
 	holds := make([]gpuClaim, len(reservations))
 	over := make([]bool, len(reservations))
 	reservedFor := slices.Repeat([]int{-1}, len(reservations))
@@ -527,8 +527,9 @@ func (s *Scheduler) placeOwner(pod *corev1.Pod, nodeID string, reserved []reserv
 	return nil
 }
 
-// waitingTaskPods returns the live task pods without devices in a fixed order.
-func (s *Scheduler) waitingTaskPods() []*corev1.Pod {
+// waitingOwners returns the live pods that wait for NVIDIA GPUs, the only ones
+// reserved, and that one of reservations is for, in a fixed order.
+func (s *Scheduler) waitingOwners(reservations []*gpuReservation) []*corev1.Pod {
 	if s.podLister == nil {
 		return nil
 	}
@@ -538,8 +539,13 @@ func (s *Scheduler) waitingTaskPods() []*corev1.Pod {
 		return nil
 	}
 	pods = slices.DeleteFunc(slices.Clone(pods), func(pod *corev1.Pod) bool {
+		if pod.Spec.NodeName != "" || util.IsPodInTerminatedState(pod) || util.IsPodTerminating(pod) ||
+			!slices.ContainsFunc(reservations, func(r *gpuReservation) bool { return r.owns(pod) }) {
+			return true
+		}
 		_, allocated := s.podManager.GetPod(pod)
-		return allocated || pod.Labels[util.TaskIDLabel] == "" || util.IsPodInTerminatedState(pod) || util.IsPodTerminating(pod)
+		_, types := requestedDeviceTypes(pod)
+		return allocated || !types[nvidia.NvidiaGPUDevice]
 	})
 	slices.SortFunc(pods, func(a, b *corev1.Pod) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
