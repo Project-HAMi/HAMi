@@ -527,8 +527,8 @@ func (s *Scheduler) placeOwner(pod *corev1.Pod, nodeID string, reserved []reserv
 	return nil
 }
 
-// waitingOwners returns the live pods that wait for devices and that one of
-// reservations is for, in a fixed order.
+// waitingOwners returns the live pods that wait for NVIDIA GPUs, the only ones
+// reserved, and that one of reservations is for, in a fixed order.
 func (s *Scheduler) waitingOwners(reservations []*gpuReservation) []*corev1.Pod {
 	if s.podLister == nil {
 		return nil
@@ -545,7 +545,7 @@ func (s *Scheduler) waitingOwners(reservations []*gpuReservation) []*corev1.Pod 
 		}
 		_, allocated := s.podManager.GetPod(pod)
 		_, types := requestedDeviceTypes(pod)
-		return allocated || len(types) == 0
+		return allocated || !types[nvidia.NvidiaGPUDevice]
 	})
 	slices.SortFunc(pods, func(a, b *corev1.Pod) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
