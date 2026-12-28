@@ -591,7 +591,10 @@ func (s *Scheduler) topologyGangNodePods(task *corev1.Pod, placed []*corev1.Pod,
 func topologyGangSumRequests(pods []*corev1.Pod) corev1.ResourceList {
 	used := corev1.ResourceList{}
 	for _, pod := range pods {
-		used = topologyGangAddRequests(used, topologyGangPodRequests(pod))
+		// A resident can still hold its previous allocation during a resize.
+		if pod != nil {
+			used = topologyGangAddRequests(used, existingPodRequests(pod))
+		}
 	}
 	return used
 }
