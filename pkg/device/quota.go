@@ -18,6 +18,7 @@ package device
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -734,6 +735,46 @@ func managedQuotaName(idx corev1.ResourceName) (string, bool) {
 		return "", false
 	}
 	return dn, true
+}
+
+// UnenforcedLimit is a "limits." key of a ResourceQuota that limits nothing.
+type UnenforcedLimit struct {
+	// Resource is the key without its "limits." prefix.
+	Resource string
+	// Count is set for the device count resource of a backend, which Kubernetes
+	// enforces under the "requests." prefix.
+	Count bool
+}
+
+// UnenforcedLimits returns the "limits." keys of quota, sorted by name, that
+// share a domain such as nvidia.com with a device backend but that HAMi does
+// not enforce. Kubernetes counts extended resources only under "requests.", so
+// it does not enforce them either.
+func UnenforcedLimits(quota *corev1.ResourceQuota) []UnenforcedLimit {
+	var unenforced []UnenforcedLimit
+	for key := range quota.Spec.Hard {
+		name, ok := strings.CutPrefix(key.String(), "limits.")
+		if !ok || IsManagedQuota(name) {
+			continue
+		}
+		domain, _, ok := strings.Cut(name, "/")
+		if !ok {
+			continue
+		}
+		known, count := false, false
+		for _, dev := range GetDevices() {
+			names := dev.GetResourceNames()
+			for _, res := range []string{names.ResourceCountName, names.ResourceMemoryName, names.ResourceCoreName} {
+				known = known || strings.HasPrefix(res, domain+"/")
+			}
+			count = count || names.ResourceCountName == name
+		}
+		if known {
+			unenforced = append(unenforced, UnenforcedLimit{Resource: name, Count: count})
+		}
+	}
+	slices.SortFunc(unenforced, func(a, b UnenforcedLimit) int { return strings.Compare(a.Resource, b.Resource) })
+	return unenforced
 }
 
 // logQuotasLocked requires q.mutex to be held.

@@ -24,11 +24,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/record"
+
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
 
 func TestRecordAllocationDecodeFailureEvent(t *testing.T) {
@@ -220,4 +224,60 @@ func TestRecordScheduleFilterResultEvent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQuotaKeyNotEnforcedEvents(t *testing.T) {
+	previous := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = previous })
+	device.DevicesMap = map[string]device.Devices{
+		nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{
+			ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem", ResourceCoreName: "nvidia.com/gpucores",
+		}),
+	}
+	recorder := record.NewFakeRecorder(10)
+	s := &Scheduler{eventRecorder: recorder, quotaManager: &device.QuotaManager{Quotas: map[string]*device.DeviceQuota{}}}
+	events := func() []string {
+		var got []string
+		for len(recorder.Events) > 0 {
+			got = append(got, <-recorder.Events)
+		}
+		return got
+	}
+	quota := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu", Namespace: "team-a"},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			"limits.nvidia.com/gpu":       resource.MustParse("4"),
+			"limits.nvidia.com/gpumemory": resource.MustParse("8000"),
+			"limits.nvidia.com/gpumem":    resource.MustParse("8000"),
+		}},
+	}
+	countWarning := "Warning QuotaKeyNotEnforced limits.nvidia.com/gpu is not enforced; use requests.nvidia.com/gpu to limit the device count"
+	typoWarning := "Warning QuotaKeyNotEnforced limits.nvidia.com/gpumemory is not enforced; HAMi enforces only device memory and core resources"
+
+	s.onAddQuota(quota)
+	assert.Equal(t, []string{countWarning, typoWarning}, events())
+
+	// The quota controller rewrites the status on every pod event.
+	status := quota.DeepCopy()
+	status.Status.Used = corev1.ResourceList{"limits.nvidia.com/gpu": resource.MustParse("1")}
+	s.onUpdateQuota(quota, status)
+	assert.Empty(t, events())
+
+	// A relist can deliver a recreated quota as an update.
+	recreated := status.DeepCopy()
+	recreated.UID = "recreated"
+	s.onUpdateQuota(status, recreated)
+	assert.Equal(t, []string{countWarning, typoWarning}, events())
+
+	fixed := status.DeepCopy()
+	delete(fixed.Spec.Hard, "limits.nvidia.com/gpumemory")
+	s.onUpdateQuota(status, fixed)
+	assert.Equal(t, []string{countWarning}, events())
+
+	delete(fixed.Spec.Hard, "limits.nvidia.com/gpu")
+	s.onUpdateQuota(status, fixed)
+	assert.Empty(t, events())
+
+	s.eventRecorder = nil
+	s.onAddQuota(quota)
 }
