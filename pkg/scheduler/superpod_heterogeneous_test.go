@@ -494,21 +494,38 @@ func TestMixedSuperpodPlacementNeedsRoomForPodsNotCreatedYet(t *testing.T) {
 	}
 }
 
-func TestMixedSuperpodPlacementCountsSiblingWithoutOneVendor(t *testing.T) {
+func TestMixedSuperpodPlacementWithTwoVendors(t *testing.T) {
 	if err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem", ResourceMemoryPercentageName: "hami.io/gpumem-percentage", ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1},
-		AMDGPUConfig: amd.AMDConfig{ResourceCountName: "amd.com/gpu", ResourceMemoryName: "amd.com/gpumem", ResourceMemoryPercentageName: "amd.com/gpumem-percentage", ResourceCoreName: "amd.com/gpucores"},
+		AMDGPUConfig: amd.AMDConfig{ResourceCountName: "amd.com/gpu", ResourceMemoryName: "amd.com/gpumem", ResourceMemoryPercentageName: "amd.com/gpumem-percentage", ResourceCoreName: "amd.com/gpucores", ComputeSharing: true},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	amdLimits := func(memory string) corev1.ResourceList {
+		return corev1.ResourceList{"amd.com/gpu": resource.MustParse("1"), "amd.com/gpumem": resource.MustParse(memory), "amd.com/gpucores": resource.MustParse("2")}
+	}
+	pod := mixedTaskPod("current", "4", gpuLimits("100"), amdLimits("1000"))
+	nvidiaOnly := mixedTaskPod("sibling", "4", gpuLimits("100"), gpuLimits("100"))
 	node, info := amdSuperpodNode(t, device.GetDevices()[amd.AMDDevice], 1, 32, 2)
 	info.Devices["NVIDIA"] = []device.DeviceInfo{makeGPUDeviceInfo("nvidia-gpu", 0, 10)}
 	s := newSuperpodTestScheduler()
 	s.addNode(node.Name, info)
-	pod := mixedTaskPod("current", "4", gpuLimits("100"), corev1.ResourceList{"amd.com/gpu": resource.MustParse("1"), "amd.com/gpumem": resource.MustParse("1000")})
-	s.podLister = newTestPodLister(t, pod, mixedTaskPod("sibling", "4", gpuLimits("100"), gpuLimits("100")))
+	s.podLister = newTestPodLister(t, pod, nvidiaOnly)
 	if mixedNodesLeft(t, s, pod, node.Name) != 1 {
 		t.Fatal("the node fits the pod and its sibling that needs no AMD card")
+	}
+
+	// Only one of the two pods that need the AMD card fits.
+	info.Devices["NVIDIA"][0].Count = 1
+	s = newSuperpodTestScheduler()
+	s.addNode(node.Name, info)
+	s.registerSuperpodNode("b", map[string]string{util.SuperPodIDLabel: "sp"}, 1, 1)
+	s.registerSuperpodNode("c", map[string]string{util.SuperPodIDLabel: "sp"}, 1, 1)
+	pod = mixedTaskPod("current", "6", gpuLimits("100"), amdLimits("16000"))
+	nvidiaOnly = mixedTaskPod("sibling", "6", gpuLimits("100"))
+	s.podLister = newTestPodLister(t, pod, nvidiaOnly, mixedTaskPod("second", "6", gpuLimits("200"), amdLimits("16000")))
+	if left := mixedNodesLeft(t, s, pod, node.Name, "b", "c"); left != 0 {
+		t.Fatalf("%d nodes left for two pods that need the same AMD card", left)
 	}
 }
 
@@ -519,6 +536,16 @@ func (d remoteRequestDevices) GenerateResourceRequests(ctr *corev1.Container) (d
 	request, err := d.noFitDevices.GenerateResourceRequests(ctr)
 	request.Type = remotegpu.RemoteGPUDevice
 	return request, err
+}
+
+// siblingRemoteDevices sees a remote request only for the memory of the sibling.
+type siblingRemoteDevices struct{ device.Devices }
+
+func (d siblingRemoteDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
+	if ctr.Resources.Limits.Name("hami.io/gpumem", resource.DecimalSI).Value() != 300 {
+		return device.ContainerDeviceRequest{}, nil
+	}
+	return d.Devices.GenerateResourceRequests(ctr)
 }
 
 func TestMixedSuperpodPlacementDoesNotCallRemoteGPUFit(t *testing.T) {
@@ -537,5 +564,10 @@ func TestMixedSuperpodPlacementDoesNotCallRemoteGPUFit(t *testing.T) {
 	if podDeviceDemands(pod, requests)[remotegpu.RemoteGPUDevice].slots == 0 {
 		t.Fatalf("the pod has to request a remote GPU, got %v", requests)
 	}
+	mixedNodesLeft(t, s, pod, "n1")
+
+	// The same holds when only a waiting sibling requests a remote GPU.
+	device.DevicesMap[remotegpu.RemoteGPUDevice] = siblingRemoteDevices{device.DevicesMap[remotegpu.RemoteGPUDevice]}
+	s.podLister = newTestPodLister(t, pod, mixedTaskPod("remote", "2", gpuLimits("300")))
 	mixedNodesLeft(t, s, pod, "n1")
 }

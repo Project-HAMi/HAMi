@@ -301,28 +301,29 @@ func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, 
 // of the estimate until a superpod holds the task. Superpods the estimate
 // rejected come last.
 func (s *Scheduler) validateMixedSuperpods(ctx *superpodContext, task *corev1.Pod, nodes map[string]*NodeUsage) error {
-	requests, err := device.Resourcereqs(task)
-	if err != nil || !differentContainerDeviceRequests(requests) {
+	waiting, own, err := s.waitingSuperpodSiblings(task)
+	if err != nil || !differentContainerDeviceRequests(own.requests) {
 		return err
 	}
-	demands := podDeviceDemands(task, requests)
-	for typ := range demands {
-		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
-		if remoteDeviceType(typ) {
-			return nil
-		}
+	// The estimate stands when the task needs cards of several backends, which
+	// Fit counts one by one, or remote ones: a RemoteGPU Fit that runs out of
+	// cards reads the fleet over the network.
+	_, types := requestedDeviceTypes(task)
+	for _, sibling := range waiting {
+		maps.Copy(types, sibling.types)
+	}
+	if len(types) != 1 || types[remotegpu.RemoteGPUDevice] {
+		return nil
 	}
 	anchorFits := func(spid string) bool {
 		for nodeID, usage := range nodes {
 			if s.currentNode(nodeID, usage.Node).Labels[util.SuperPodIDLabel] != spid {
 				continue
 			}
-			fits := true
-			for typ, demand := range demands {
-				fits = fits && (demand.slots <= 0 || countPodsByFit(usage, task, requests, typ, 1) > 0)
-			}
-			if fits {
-				return true
+			for typ := range types {
+				if countPodsByFit(usage, task, own.requests, typ, 1) > 0 {
+					return true
+				}
 			}
 		}
 		return false
@@ -1389,16 +1390,9 @@ func (s *Scheduler) collectSuperpodCapacitiesWithFit(spids map[string]struct{}, 
 		}
 		var fitting int64 = math.MaxInt64
 		for typ, demand := range podDeviceDemands(pod, requests) {
-			if demand.slots <= 0 {
-				continue
+			if demand.slots > 0 {
+				fitting = min(fitting, countPodsByFitChoices(usage, pod, requests, typ, limit, ownCount, siblings...))
 			}
-			typeFit := countPodsByFitChoices(usage, pod, requests, typ, limit, ownCount, siblings...)
-			for _, sibling := range siblings {
-				if ownCount > 0 && !sibling.types[typ] {
-					typeFit = saturatingAdd(typeFit, sibling.count)
-				}
-			}
-			fitting = min(fitting, typeFit, limit)
 		}
 		if fitting == math.MaxInt64 {
 			return 0
