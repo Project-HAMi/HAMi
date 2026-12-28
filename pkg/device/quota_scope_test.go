@@ -274,6 +274,47 @@ func TestScopedAndNamespaceQuota(t *testing.T) {
 	}
 }
 
+func TestBlockingQuotaForPod(t *testing.T) {
+	initTest()
+	qm := newScopeTestManager()
+	const core = "nvidia.com/gpucore"
+	all := scopedMemQuota("all", "3000", nil)
+	all.Spec.Hard["requests."+core] = resource.MustParse("80")
+	qm.AddQuota(all)
+	qm.AddQuota(scopedMemQuota("team", "2000", nil))
+	high := scopedMemQuota("high", "1000", nil, priorityIn("high"))
+	high.Spec.Hard["requests."+core] = resource.MustParse("50")
+	qm.AddQuota(high)
+	qm.AddUsage(scopePod("a", "high"), PodDevices{"NVIDIA": {{{UUID: "GPU-0", Usedmem: 600, Usedcores: 30}}}})
+	qm.AddUsage(scopePod("b", "low"), PodDevices{"NVIDIA": {{{UUID: "GPU-1", Usedmem: 400, Usedcores: 10}}}})
+
+	pod := scopePod("new", "high")
+	if got := qm.BlockingQuotaForPod(pod, 400, 20, "NVIDIA"); got != nil {
+		t.Fatalf("request at both scoped limits blocked by %+v", got)
+	}
+	check := func(mem, cores int64, want QuotaExceeded) {
+		t.Helper()
+		if got := qm.BlockingQuotaForPod(pod, mem, cores, "NVIDIA"); got == nil || *got != want {
+			t.Errorf("request (%d, %d): got %+v, want %+v", mem, cores, got, want)
+		}
+	}
+	check(401, 20, QuotaExceeded{Name: "high", Resource: scopeTestMem, Used: 600, Limit: 1000})
+	check(400, 21, QuotaExceeded{Name: "high", Resource: core, Used: 30, Limit: 50})
+	// Several scoped quotas block the pod, the first by name is reported.
+	for _, name := range []string{"b-high", "a-high", "c-high"} {
+		qm.AddQuota(scopedMemQuota(name, "900", nil, priorityIn("high")))
+	}
+	for range 20 {
+		check(401, 21, QuotaExceeded{Name: "a-high", Resource: scopeTestMem, Used: 600, Limit: 900})
+	}
+
+	pod.Spec.PriorityClassName = "low"
+	check(1001, 40, QuotaExceeded{Name: "team", Resource: scopeTestMem, Used: 1000, Limit: 2000})
+	check(1000, 41, QuotaExceeded{Name: "all", Resource: core, Used: 40, Limit: 80})
+	qm.AddQuota(scopedMemQuota("budget", "2000", nil))
+	check(1001, 40, QuotaExceeded{Name: "budget", Resource: scopeTestMem, Used: 1000, Limit: 2000})
+}
+
 func TestHypotheticalExclusionUsesRecordedQuota(t *testing.T) {
 	initTest()
 	qm := newScopeTestManager()

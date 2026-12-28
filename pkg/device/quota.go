@@ -180,9 +180,28 @@ func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tenta
 	return mem, core
 }
 
+// QuotaExceeded describes the ResourceQuota blocking admission.
+type QuotaExceeded struct {
+	Name, Resource string
+	Used, Limit    int64
+}
+
+// BlockingQuotaForPod returns the first failed quota check, or nil if the pod fits.
+func (q *QuotaManager) BlockingQuotaForPod(pod *corev1.Pod, memreq, coresreq int64, deviceName string) *QuotaExceeded {
+	var blocked QuotaExceeded
+	if q.fitQuotaForPod(pod, memreq, coresreq, deviceName, &blocked) {
+		return nil
+	}
+	return &blocked
+}
+
 // FitQuotaForPod checks a request of pod against the quotas without scopes of
 // its namespace and against the quotas with scopes that match the pod.
 func (q *QuotaManager) FitQuotaForPod(pod *corev1.Pod, memreq int64, coresreq int64, deviceName string) bool {
+	return q.fitQuotaForPod(pod, memreq, coresreq, deviceName, nil)
+}
+
+func (q *QuotaManager) fitQuotaForPod(pod *corev1.Pod, memreq, coresreq int64, deviceName string, blocked *QuotaExceeded) bool {
 	devs, ok := GetDevices()[deviceName]
 	if !ok {
 		return true
@@ -190,12 +209,23 @@ func (q *QuotaManager) FitQuotaForPod(pod *corev1.Pod, memreq int64, coresreq in
 	resourceNames := devs.GetResourceNames()
 	q.mutex.RLock()
 	defer q.mutex.RUnlock()
-	return q.fitQuotaLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq) &&
-		q.fitScopedLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq)
+	return q.fitQuotaLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq, blocked) &&
+		q.fitScopedLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq, blocked)
+}
+
+// The effective namespace limit is the minimum across unscoped objects.
+// Resolve its owner only for a webhook denial, breaking ties by name.
+func (q *QuotaManager) describeLimitLocked(namespace, resource string, quota *Quota, blocked *QuotaExceeded) {
+	*blocked = QuotaExceeded{Resource: resource, Used: quota.Used, Limit: quota.Limit}
+	for name, limits := range q.objectLimits[namespace] {
+		if limit, ok := limits[resource]; ok && limit == quota.Limit && (blocked.Name == "" || name < blocked.Name) {
+			blocked.Name = name
+		}
+	}
 }
 
 // fitQuotaLocked requires q.mutex to be held for reading.
-func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreResourceName string, memreq, coresreq int64) bool {
+func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreResourceName string, memreq, coresreq int64, blocked *QuotaExceeded) bool {
 	dq := q.Quotas[pod.Namespace]
 	if dq == nil {
 		return true
@@ -213,12 +243,18 @@ func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreReso
 		klog.V(4).InfoS("resourceMem quota judging", "quota limit", memQuota.Limit, "used", memQuota.Used, "alloc", memreq)
 		if memQuota.LimitSet && memQuota.Used+memreq > memQuota.Limit {
 			klog.V(4).InfoS("resourceMem quota not fitted", "limit", memQuota.Limit, "used", memQuota.Used, "alloc", memreq)
+			if blocked != nil {
+				q.describeLimitLocked(pod.Namespace, memResourceName, memQuota, blocked)
+			}
 			return false
 		}
 	}
 	coreQuota, ok := (*dq)[coreResourceName]
 	if ok && wantsCores && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
 		klog.V(4).InfoS("resourceCores quota not fitted", "limit", coreQuota.Limit, "used", coreQuota.Used, "alloc", coresreq)
+		if blocked != nil {
+			q.describeLimitLocked(pod.Namespace, coreResourceName, coreQuota, blocked)
+		}
 		return false
 	}
 	return true
