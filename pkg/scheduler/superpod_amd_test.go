@@ -175,3 +175,29 @@ func TestCountFittingPodsAMDMixedContainers(t *testing.T) {
 		})
 	}
 }
+
+func TestCountFittingPodsAMDRespectsCardAnnotations(t *testing.T) {
+	backend := initAMDSuperpodTestDevices(t, false)
+	_, info := amdSuperpodNode(t, backend, 2, 100, 1)
+	info.Devices[amd.AMDDevice][0].Type = "AMD-MI210"
+	info.Devices[amd.AMDDevice][1].Type = "AMD-MI300"
+
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		want        int64
+	}{
+		{name: "unconstrained", want: 2},
+		{name: "use-gputype selects one card", annotations: map[string]string{amd.AMDInUse: "MI300"}, want: 1},
+		{name: "nouse-gpuuuid excludes one card", annotations: map[string]string{amd.AMDNoUseUUID: "GPU-0"}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := amdPod(map[string]string{"amd.com/gpu": "1"})
+			pod.Annotations = tc.annotations
+			requests, err := device.Resourcereqs(pod)
+			assert.NilError(t, err)
+			node := buildNodeUsage(info, pod)
+			assert.Equal(t, (&Scheduler{}).countFittingPods(node, pod, requests, math.MaxInt64), tc.want)
+		})
+	}
+}

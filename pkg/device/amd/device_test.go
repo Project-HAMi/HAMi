@@ -1713,3 +1713,16 @@ func TestAMDDevices_Fit_NumaBindingInsufficientCandidatesExcludesNumaNotFit(t *t
 	assert.Assert(t, strings.Contains(reason, common.ExclusiveDeviceAllocateConflict), "expected ExclusiveDeviceAllocateConflict in reason: %s", reason)
 	assert.Assert(t, strings.Contains(reason, common.AllocatedCardsInsufficientRequest), "expected AllocatedCardsInsufficientRequest in reason: %s", reason)
 }
+
+func TestPodAcceptsDevice(t *testing.T) {
+	dev := InitAMDGPUDevice(AMDConfig{})
+	mi210 := &device.DeviceUsage{ID: "gpu-0", Type: "AMD-MI210"}
+	mi300 := &device.DeviceUsage{ID: "gpu-1", Type: "AMD-MI300"}
+
+	assert.Assert(t, dev.PodAcceptsDevice(&corev1.Pod{}, mi210))
+	assert.Assert(t, dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AMDInUse: "MI210"}}}, mi210))
+	assert.Assert(t, !dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AMDInUse: "MI210"}}}, mi300))
+	assert.Assert(t, !dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AMDNoUse: "MI210"}}}, mi210))
+	assert.Assert(t, dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AMDUseUUID: "gpu-1"}}}, mi300))
+	assert.Assert(t, !dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AMDNoUseUUID: "gpu-0"}}}, mi210))
+}

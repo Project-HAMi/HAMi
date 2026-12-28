@@ -463,6 +463,13 @@ func (amddevice *AMDDevices) CordonedDevices(annotations map[string]string) map[
 	return common.CordonedDevices(annotations)
 }
 
+// PodAcceptsDevice reports whether the pod's type and UUID annotations allow
+// the GPU, as Fit checks them.
+func (amddevice *AMDDevices) PodAcceptsDevice(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	_, found, _ := amddevice.checkType(pod.GetAnnotations(), *dev, device.ContainerDeviceRequest{Type: AMDDevice})
+	return found && device.CheckUUID(pod.GetAnnotations(), dev.ID, AMDUseUUID, AMDNoUseUUID, amddevice.CommonWord())
+}
+
 func (amddevice *AMDDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeinfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	if !assertLinkBind(pod.GetAnnotations()) || request.Nums < 2 {
 		return amddevice.fit(devices, request, pod, nodeinfo, allocated, false)
