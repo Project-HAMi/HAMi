@@ -153,6 +153,20 @@ func (dev *Devices) containerRequestsAnyAscendResource(ctr *corev1.Container) bo
 	return false
 }
 
+// containerAsksForAscendNPU reports whether the container asks for at least
+// one NPU of any configured Ascend chip.
+func (dev *Devices) containerAsksForAscendNPU(ctr *corev1.Container) bool {
+	for _, name := range dev.allAscendResourceNames {
+		if q, ok := ctr.Resources.Limits[name]; ok && !q.IsZero() {
+			return true
+		}
+		if q, ok := ctr.Resources.Requests[name]; ok && !q.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
 func lastEnvValueEquals(env []corev1.EnvVar, name, value string) bool {
 	// kubelet will dedupes same-name env and the last one wins, so iterate backward
 	for _, e := range slices.Backward(env) {
@@ -163,6 +177,31 @@ func lastEnvValueEquals(env []corev1.EnvVar, name, value string) bool {
 		return e.ValueFrom == nil && e.Value == value
 	}
 	return false
+}
+
+// hideNPUs clears an ASCEND_VISIBLE_DEVICES the image or spec sets, when
+// overwrite env is on for the container, so a container given no NPU sees none.
+func (dev *Devices) hideNPUs(ctr *corev1.Container, p *corev1.Pod) {
+	// The container-level JSON is decoded once and cached.
+	podMode, _ := util.ParsePodOverwriteEnv(p.Annotations[util.OverwriteEnvAnnotationKey])
+	if ctrMode, listed := cachedContainerOverwriteEnv(p.Annotations[util.OverwriteEnvContainersAnnotationKey], ctr.Name); listed {
+		podMode = ctrMode
+	}
+	inject := false
+	switch podMode {
+	case util.OverwriteEnvOn:
+		inject = true
+	case util.OverwriteEnvOff:
+		inject = false
+	default:
+		inject = dev.overwriteEnv
+	}
+	if inject && !lastEnvValueEquals(ctr.Env, "ASCEND_VISIBLE_DEVICES", "") {
+		ctr.Env = append(ctr.Env, corev1.EnvVar{
+			Name:  "ASCEND_VISIBLE_DEVICES",
+			Value: "",
+		})
+	}
 }
 
 func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
@@ -176,26 +215,7 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		if dev.containerRequestsAnyAscendResource(ctr) {
 			return false, nil
 		}
-		// The container-level JSON is decoded once and cached.
-		podMode, _ := util.ParsePodOverwriteEnv(p.Annotations[util.OverwriteEnvAnnotationKey])
-		if ctrMode, listed := cachedContainerOverwriteEnv(p.Annotations[util.OverwriteEnvContainersAnnotationKey], ctr.Name); listed {
-			podMode = ctrMode
-		}
-		inject := false
-		switch podMode {
-		case util.OverwriteEnvOn:
-			inject = true
-		case util.OverwriteEnvOff:
-			inject = false
-		default:
-			inject = dev.overwriteEnv
-		}
-		if inject && !lastEnvValueEquals(ctr.Env, "ASCEND_VISIBLE_DEVICES", "") {
-			ctr.Env = append(ctr.Env, corev1.EnvVar{
-				Name:  "ASCEND_VISIBLE_DEVICES",
-				Value: "",
-			})
-		}
+		dev.hideNPUs(ctr, p)
 		return false, nil
 	}
 
@@ -204,6 +224,12 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 	// vNPU mode or template check, since the pod may land on a node without the
 	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
 	if count.IsZero() && !isENPU {
+		// It asks for no NPU, so it must not see one either, as a container
+		// without the resource does not. An NPU of another chip it asks for
+		// is served through the same variable, so it is left alone then.
+		if !dev.containerAsksForAscendNPU(ctr) {
+			dev.hideNPUs(ctr, p)
+		}
 		return true, nil
 	}
 
