@@ -18,6 +18,7 @@ package iluvatar
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -79,4 +80,78 @@ func TestFit_WholeCardRequestRespectsMemoryQuota(t *testing.T) {
 			assert.Equal(t, got[dev.CommonWord()][0].Usedmem, int64(cardUnits*MemoryFactor))
 		})
 	}
+}
+
+// TestFit_MultiCardRequestChargesWholeCards covers a request for more than one
+// card that also sets memory. Admission gives every card all of its cores, so
+// the pod holds whole cards, and Fit must charge whole cards to the card and to
+// the quota rather than the memory the pod declared.
+func TestFit_MultiCardRequestChargesWholeCards(t *testing.T) {
+	oldDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = oldDevices })
+	dev := &IluvatarDevices{config: IluvatarConfig{
+		CommonWord:         "MR-V100",
+		ChipName:           "MR-V100",
+		ResourceCountName:  "iluvatar.ai/MR-V100-vgpu",
+		ResourceMemoryName: "iluvatar.ai/MR-V100.vMem",
+		ResourceCoreName:   "iluvatar.ai/MR-V100.vCore",
+	}}
+	device.DevicesMap = map[string]device.Devices{dev.CommonWord(): dev}
+
+	const cardUnits = 128 // a 32 GiB card in 256 MiB units
+	for _, tc := range []struct {
+		name  string
+		limit int64
+		fit   bool
+	}{
+		{name: "quota of one card", limit: cardUnits, fit: false},
+		{name: "quota of two cards", limit: 2 * cardUnits, fit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: fmt.Sprintf("multi-card-%d", tc.limit)}}
+			addMemoryQuota(t, pod.Namespace, dev.config.ResourceMemoryName, tc.limit)
+			ctr := &corev1.Container{Name: "train", Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"iluvatar.ai/MR-V100-vgpu": resource.MustParse("2"),
+					"iluvatar.ai/MR-V100.vMem": resource.MustParse("4"),
+				},
+			}}
+			_, err := dev.MutateAdmission(ctr, pod)
+			assert.NilError(t, err)
+			request, err := dev.GenerateResourceRequests(ctr)
+			assert.NilError(t, err)
+			assert.Equal(t, request.Coresreq, int64(100))
+			cards := []*device.DeviceUsage{
+				{ID: "ilu-0", Index: 0, Type: dev.CommonWord(), Health: true, Count: 10, Totalmem: cardUnits * MemoryFactor, Totalcore: 100},
+				{ID: "ilu-1", Index: 1, Type: dev.CommonWord(), Health: true, Count: 10, Totalmem: cardUnits * MemoryFactor, Totalcore: 100},
+			}
+
+			fit, got, reason := dev.Fit(cards, request, pod, &device.NodeInfo{}, &device.PodDevices{})
+			if !tc.fit {
+				assert.Assert(t, !fit, "two whole cards must not fit a quota of one card")
+				assert.Assert(t, strings.Contains(reason, common.ResourceQuotaNotFit), "reason: %s", reason)
+				return
+			}
+			assert.Assert(t, fit, "reason: %s", reason)
+			assert.Equal(t, len(got[dev.CommonWord()]), 2)
+			for _, d := range got[dev.CommonWord()] {
+				assert.Equal(t, d.Usedmem, int64(cardUnits*MemoryFactor))
+				assert.Equal(t, d.Usedcores, int64(100))
+			}
+		})
+	}
+}
+
+// Charging the whole card must not hide that the card is too small.
+func TestFit_MultiCardRequestLargerThanTheCard(t *testing.T) {
+	const cardUnits = 128
+	dev := &IluvatarDevices{config: IluvatarConfig{CommonWord: "MR-V100"}}
+	cards := []*device.DeviceUsage{
+		{ID: "ilu-0", Index: 0, Type: dev.CommonWord(), Health: true, Count: 10, Totalmem: cardUnits * MemoryFactor, Totalcore: 100},
+		{ID: "ilu-1", Index: 1, Type: dev.CommonWord(), Health: true, Count: 10, Totalmem: cardUnits * MemoryFactor, Totalcore: 100},
+	}
+	request := device.ContainerDeviceRequest{Nums: 2, Type: dev.CommonWord(), Memreq: (cardUnits + 1) * MemoryFactor, Coresreq: 100}
+	fit, _, reason := dev.Fit(cards, request, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Assert(t, !fit)
+	assert.Assert(t, strings.Contains(reason, common.CardInsufficientMemory), "reason: %s", reason)
 }
