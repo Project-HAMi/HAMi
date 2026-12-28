@@ -1453,3 +1453,27 @@ func TestGetNodeDevicesEmptyInventory(t *testing.T) {
 	}})
 	assert.Assert(t, err != nil)
 }
+
+func Test_MutateAdmission_ZeroCountSkipsEnvInjection(t *testing.T) {
+	dev := IluvatarDevices{
+		config: IluvatarConfig{
+			CommonWord:         "MR-V100",
+			ChipName:           "MR-V100",
+			ResourceCountName:  "iluvatar.ai/MR-V100-vgpu",
+			ResourceMemoryName: "iluvatar.ai/MR-V100.vMem",
+			ResourceCoreName:   "iluvatar.ai/MR-V100.vCore",
+		},
+	}
+	ctr := &corev1.Container{
+		Name: "cpu-sidecar",
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				"iluvatar.ai/MR-V100-vgpu": *resource.NewQuantity(0, resource.DecimalSI),
+			},
+		},
+	}
+	ok, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, ok, true)
+	assert.Equal(t, len(ctr.Env), 0)
+}
