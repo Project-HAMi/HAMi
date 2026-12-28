@@ -41,7 +41,11 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
+	"github.com/Project-HAMi/HAMi/pkg/device/iluvatar"
+	"github.com/Project-HAMi/HAMi/pkg/device/metax"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	schedulerpolicy "github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
@@ -397,6 +401,19 @@ func (s *Scheduler) collectRackFittingPods(ctx *superpodContext, task *corev1.Po
 	return nil
 }
 
+// followsNvidiaCoreRules reports whether the Fit of a backend gives a request
+// for all 100 cores only a card no pod uses, and a request without cores only a
+// card with cores left, as NVIDIA Fit does.
+func followsNvidiaCoreRules(deviceType string) bool {
+	switch deviceType {
+	case nvidia.NvidiaGPUDevice, hygon.HygonHCUDevice, metax.MetaxGPUDevice, cambricon.CambriconMLUDevice:
+		return true
+	}
+	// Iluvatar registers one backend per configured card model.
+	_, ok := device.GetDevices()[deviceType].(*iluvatar.IluvatarDevices)
+	return ok
+}
+
 type devicePodDemand struct {
 	slots            int64
 	minDevices       int64
@@ -511,9 +528,9 @@ func (s *Scheduler) countFittingPods(
 			} else if mpsV3 && staticSMs == 0 && coresPerSlot == 0 {
 				coresPerSlot = 100
 			}
-			// As in NVIDIA Fit: a request for all 100 cores needs a GPU no pod
-			// uses, and a request without cores needs a GPU with cores left.
-			if deviceType == nvidia.NvidiaGPUDevice {
+			// As in Fit: a request for all 100 cores needs a GPU no pod uses,
+			// and a request without cores needs a GPU with cores left.
+			if followsNvidiaCoreRules(deviceType) {
 				if usage.Totalcore == 100 && coresPerSlot == 100 && usage.Used > 0 {
 					deviceCapacity = 0
 				}
