@@ -433,8 +433,12 @@ func (s *Scheduler) countFittingPods(
 		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
 		// AMD books compute units and memory per container, so the pod's sum does not tell them.
 		_, resolved := device.GetDevices()[deviceType].(device.ScoringResourceRequests)
+		// NVIDIA Fit gives a whole-core container an idle GPU and keeps a
+		// container without cores off a GPU whose cores are taken, so the
+		// pod's average cores per GPU do not tell where mixed containers go.
+		mixedCores := deviceType == nvidia.NvidiaGPUDevice && containerCoresDiffer(resourceRequests, deviceType)
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
-		if coreMask || resolved || mutex && !remoteDeviceType(deviceType) {
+		if coreMask || resolved || mixedCores || mutex && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))
 			continue
 		}
@@ -756,6 +760,24 @@ func podDeviceDemands(pod *corev1.Pod, requests device.PodDeviceRequests) map[st
 		}
 	}
 	return appDemand
+}
+
+// containerCoresDiffer reports whether the containers of a pod that request
+// deviceType ask for different cores per device.
+func containerCoresDiffer(requests device.PodDeviceRequests, deviceType string) bool {
+	first := int64(-1)
+	for _, containerRequests := range requests {
+		request, ok := containerRequests[deviceType]
+		if !ok || request.Nums <= 0 {
+			continue
+		}
+		if first < 0 {
+			first = request.Coresreq
+		} else if request.Coresreq != first {
+			return true
+		}
+	}
+	return false
 }
 
 func ceilDiv(value, divisor int64) int64 {
