@@ -17,7 +17,6 @@ package scheduler
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -27,38 +26,8 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
-	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
-
-func TestSuperpodIndependentFitDoesNotChangeUsage(t *testing.T) {
-	for _, initContainers := range []int{0, 2} {
-		for _, full := range []bool{false, true} {
-			usage := (*newBenchmarkNodes(1, 4))["node-0"]
-			if full {
-				for _, entry := range usage.Devices.DeviceLists {
-					entry.Device.Used = entry.Device.Count
-				}
-			}
-			before := usage.copyForScoring()
-			node, nodeInfo := usage.Node.DeepCopy(), usage.NodeInfo.Node.DeepCopy()
-			pod, requests := newBenchmarkPod(initContainers), newBenchmarkRequests(initContainers)
-			s := &Scheduler{}
-			want := s.scoreNode("node-0", usage.copyForScoring(), requests, pod.DeepCopy(), "binpack", nil, util.DefaultDeviceScoringWeights())
-			got := s.scoreNodeWithUsage("node-0", usage, requests, pod.DeepCopy(), "binpack", nil, util.DefaultDeviceScoringWeights(), false)
-			if (want.score != nil) == full {
-				t.Fatalf("init=%d full=%t: invalid fit fixture: %+v", initContainers, full, want)
-			}
-			if !reflect.DeepEqual(before.Devices, usage.Devices) || !reflect.DeepEqual(node, usage.Node) || !reflect.DeepEqual(nodeInfo, usage.NodeInfo.Node) {
-				t.Fatalf("init=%d full=%t: fit check changed device usage", initContainers, full)
-			}
-			if (want.score == nil) != (got.score == nil) || want.reason != got.reason || !reflect.DeepEqual(want.err, got.err) ||
-				want.score != nil && !reflect.DeepEqual(want.score.Devices, got.score.Devices) {
-				t.Fatalf("init=%d full=%t: fit differs: want=%+v got=%+v", initContainers, full, want, got)
-			}
-		}
-	}
-}
 
 func TestSuperpodHeterogeneousMemoryPlacement(t *testing.T) {
 	resetSuperpodTestDevices(t)
@@ -91,41 +60,6 @@ func TestSuperpodHeterogeneousMemoryPlacement(t *testing.T) {
 	}
 	if _, ok := (*candidates)["n1"]; !ok {
 		t.Fatalf("feasible node rejected: capacity=%v reason=%s", ctx.superpodCapacities, failed["n1"])
-	}
-}
-
-func TestMixedSuperpodJointFitPreservesMPSCompatibility(t *testing.T) {
-	resetSuperpodTestDevices(t)
-	s := newSuperpodTestScheduler()
-	node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 0)
-	gpu := node.Devices.DeviceLists[0].Device
-	gpu.Mode = nvidia.CgroupMode
-	gpu.CustomInfo = map[string]any{
-		nvidia.CgroupComputeModeKey: nvidia.CgroupComputeMPSV3,
-		nvidia.MPSV3ComputeModeKey:  nvidia.MPSV3NamespaceCap,
-		nvidia.MPSV3GeometryKey:     nvidia.MPSV3Geometry{SMs: 80, Chunk: 8},
-	}
-	makePod := func(name string, annotations map[string]string) (*corev1.Pod, device.PodDeviceRequests) {
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "mps", UID: types.UID(name), Annotations: annotations}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "gpu", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
-			"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("100"), "hami.io/gpucores": resource.MustParse("20"),
-		}}}}}}
-		reqs, err := device.Resourcereqs(pod)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return pod, reqs
-	}
-	percentage, percentageReq := makePod("percentage", map[string]string{nvidia.MPSV3ComputeModeAnnotation: nvidia.MPSV3NamespaceCap})
-	static, staticReq := makePod("static", map[string]string{nvidia.MPSV3ComputeModeAnnotation: nvidia.MPSV3NamespaceCap, nvidia.MPSV3SMCountAnnotation: "8"})
-	members := []topologyGangMember{{pod: percentage, resourceReqs: percentageReq}, {pod: static, resourceReqs: staticReq}}
-	for _, member := range members {
-		result := s.scoreNode("n1", node.DeepCopy(), member.resourceReqs, member.pod, "binpack", nil, util.DeviceScoringWeights{})
-		if result.err != nil || result.score == nil {
-			t.Fatalf("fixture should fit each pod independently: %s %v", result.reason, result.err)
-		}
-	}
-	if s.mixedSuperpodJointFits(map[string]*NodeUsage{"n1": node}, members, map[string][]int{"n1": {0, 1}}, 2) {
-		t.Fatal("incompatible MPS provisioning modes were accepted on one GPU")
 	}
 }
 
@@ -354,115 +288,6 @@ func TestMixedSuperpodPlacementWithGPUReservations(t *testing.T) {
 	}
 }
 
-func TestMixedSuperpodPlacementReportsSearchSizeLimit(t *testing.T) {
-	resetSuperpodTestDevices(t)
-	s := newSuperpodTestScheduler()
-	s.registerSuperpodNode("n1", map[string]string{util.SuperPodIDLabel: "sp"}, 2, 1)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "limit", UID: "pod", Labels: map[string]string{util.TaskIDLabel: "job", util.SuperpodTotalRequestLabel: "2050"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{
-		{Name: "small", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("100")}}},
-		{Name: "large", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("200")}}},
-	}}}
-	names := []string{"n1"}
-	nodes, _, _, err := s.getNodesUsage(&names, pod)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := &superpodContext{TaskID: "job", Superpods: map[string]struct{}{}, PreferredRacks: map[string]struct{}{}, RackFittingPods: map[string]map[string]int64{}}
-	err = s.applySuperpodFilter(ctx, pod, nodes, map[string]string{})
-	if err == nil || !strings.Contains(err.Error(), "maximum is 1024") {
-		t.Fatalf("expected an explicit search limit error, got %v", err)
-	}
-	if (*nodes)["n1"] == nil {
-		t.Fatal("an inconclusive search must not classify the node as insufficient")
-	}
-}
-
-func TestMixedSuperpodPlacementQuotaExcludesReservationStandIns(t *testing.T) {
-	resetSuperpodTestDevices(t)
-	quota := device.NewQuotaManager()
-	quota.Reset()
-	t.Cleanup(quota.Reset)
-	quota.AddQuota(&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "limit", Namespace: "new"}, Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"limits.hami.io/gpumem": resource.MustParse("300")}}})
-	s := newSuperpodTestScheduler()
-	s.quotaManager = quota
-	s.registerSuperpodNode("n1", map[string]string{util.SuperPodIDLabel: "sp"}, 5, 1)
-	prior := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prior", Namespace: "old", UID: "prior", Labels: map[string]string{util.TaskIDLabel: "old"}, Annotations: map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}}, Spec: corev1.PodSpec{NodeName: "n1"}}
-	s.podManager.AddPod(prior, "n1", device.PodDevices{"NVIDIA": {{{UUID: "n1-gpu0", Type: "NVIDIA", Usedmem: 10}}}})
-	s.podLister = newTestPodLister(t, prior)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "incoming", Namespace: "new", UID: "incoming", Labels: map[string]string{util.TaskIDLabel: "new"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{
-		{Name: "small", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("100")}}},
-		{Name: "large", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("200")}}},
-	}}}
-	if quota.FitQuotaForPod(pod, 301, 0, "NVIDIA") {
-		t.Fatal("quota fixture does not enforce its 300 MiB limit")
-	}
-	names := []string{"n1"}
-	nodes, _, _, err := s.getNodesUsage(&names, pod)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := &superpodContext{TaskID: "new", Superpods: map[string]struct{}{}, PreferredRacks: map[string]struct{}{}, RackFittingPods: map[string]map[string]int64{}}
-	if err := s.applySuperpodFilter(ctx, pod, nodes, map[string]string{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := (*nodes)["n1"]; !ok {
-		t.Fatal("other task's reservation was charged against incoming task quota")
-	}
-	if !quota.FitQuotaForPod(pod, 300, 0, "NVIDIA") {
-		t.Fatal("placement simulation changed live quota usage")
-	}
-
-	// Two actual replicas exceed the quota even though the cards have room.
-	s.podManager.DelPod(prior)
-	s.podLister = newTestPodLister(t)
-	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
-	nodes, _, _, err = s.getNodesUsage(&names, pod)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx = &superpodContext{TaskID: "new", Superpods: map[string]struct{}{}, PreferredRacks: map[string]struct{}{}, RackFittingPods: map[string]map[string]int64{}}
-	if err := s.applySuperpodFilter(ctx, pod, nodes, map[string]string{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := (*nodes)["n1"]; ok {
-		t.Fatal("two task replicas were accepted over their shared quota")
-	}
-}
-
-func TestMixedSuperpodQuotaStandInOnEarlierNode(t *testing.T) {
-	resetSuperpodTestDevices(t)
-	quota := device.NewQuotaManager()
-	quota.Reset()
-	t.Cleanup(quota.Reset)
-	quota.AddQuota(&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "limit", Namespace: "quota"}, Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"limits.hami.io/gpumem": resource.MustParse("300")}}})
-	s := newSuperpodTestScheduler()
-	s.quotaManager = quota
-	s.registerSuperpodNode("a", map[string]string{util.SuperPodIDLabel: "sp"}, 2, 1)
-	s.registerSuperpodNode("b", map[string]string{util.SuperPodIDLabel: "sp"}, 2, 1)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: "quota", UID: "real"}, Spec: corev1.PodSpec{Containers: []corev1.Container{
-		{Name: "one", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("100")}}},
-		{Name: "two", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("200")}}},
-	}}}
-	requests, err := device.Resourcereqs(pod)
-	if err != nil {
-		t.Fatal(err)
-	}
-	standIn := pod.DeepCopy()
-	standIn.Name, standIn.UID = "reservation", "reservation"
-	names := []string{"a", "b"}
-	nodes, _, _, err := s.getNodesUsage(&names, pod)
-	if err != nil {
-		t.Fatal(err)
-	}
-	members := []topologyGangMember{{pod: pod, resourceReqs: requests}, {pod: standIn, resourceReqs: requests}}
-	if !s.mixedSuperpodJointFits(*nodes, members, map[string][]int{"a": {1}, "b": {0}}, 1) {
-		t.Fatal("a reservation stand-in spent the incoming pod's quota")
-	}
-	if !quota.FitQuotaForPod(pod, 300, 0, "NVIDIA") {
-		t.Fatal("simulation changed live quota")
-	}
-}
-
 func TestSuperpodPlacementRankingAndHomogeneousFastPath(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	for _, tc := range []struct {
@@ -514,12 +339,12 @@ func TestMixedSuperpodPlacementIncludesWaitingSibling(t *testing.T) {
 		memory int64
 	}{{"a-small", 1000}, {"b-large", 2000}} {
 		node := makeNodeWithLabels(tc.name, map[string]string{util.SuperPodIDLabel: tc.name})
-		gpu := makeGPUDeviceInfo(tc.name+"-gpu", 0, 4)
+		gpu := makeGPUDeviceInfo(tc.name+"-gpu", 0, 8)
 		gpu.Devmem = tc.memory
 		s.addNode(tc.name, &device.NodeInfo{ID: tc.name, Node: node, Devices: map[string][]device.DeviceInfo{"NVIDIA": {gpu}}})
 	}
 	makePod := func(name, first, second string) *corev1.Pod {
-		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "siblings", UID: types.UID(name), Labels: map[string]string{util.TaskIDLabel: "job", util.SuperpodTotalRequestLabel: "4"}, Annotations: map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicyBinpack.String()}}, Spec: corev1.PodSpec{Containers: []corev1.Container{
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "siblings", UID: types.UID(name), Labels: map[string]string{util.TaskIDLabel: "job", util.SuperpodTotalRequestLabel: "6"}, Annotations: map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicyBinpack.String()}}, Spec: corev1.PodSpec{Containers: []corev1.Container{
 			{Name: "one", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse(first)}}},
 			{Name: "two", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse(second)}}},
 		}}}

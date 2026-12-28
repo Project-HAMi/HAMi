@@ -60,3 +60,29 @@ func TestSuperpodHeterogeneousCoreFallback(t *testing.T) {
 		t.Fatal("expected the feasible SuperPod to survive validation")
 	}
 }
+
+func TestSuperpodMixedFallbackWhenOnlyExcludedNodeFits(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("small", map[string]string{util.SuperPodIDLabel: "a"}, 3, 10)
+	s.registerSuperpodNode("excluded", map[string]string{util.SuperPodIDLabel: "a"}, 3, 10)
+	s.registerSuperpodNode("big", map[string]string{util.SuperPodIDLabel: "b"}, 6, 10)
+	existing := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: "repro", UID: "existing"}}
+	s.podManager.AddPod(existing, "small", device.PodDevices{"NVIDIA": {{{UUID: "small-gpu0", Type: "NVIDIA", Usedcores: 66}, {UUID: "small-gpu1", Type: "NVIDIA", Usedcores: 66}, {UUID: "small-gpu2", Type: "NVIDIA", Usedcores: 66}}}})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "repro", UID: "worker", Labels: map[string]string{util.TaskIDLabel: "job"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{
+		{Name: "large", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpucores": resource.MustParse("60"), "hami.io/gpumem": resource.MustParse("1")}}},
+		{Name: "small", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("2"), "hami.io/gpucores": resource.MustParse("20"), "hami.io/gpumem": resource.MustParse("1")}}},
+	}}}
+	names := []string{"small", "big"}
+	nodes, _, _, err := s.getNodesUsage(&names, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &superpodContext{TaskID: "job", Superpods: map[string]struct{}{}, PreferredRacks: map[string]struct{}{}, RackFittingPods: map[string]map[string]int64{}}
+	if err = s.applySuperpodFilter(ctx, pod, nodes, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if (*nodes)["small"] != nil || (*nodes)["big"] == nil {
+		t.Fatalf("expected fallback to the offered node that fits, got %v", *nodes)
+	}
+}

@@ -420,7 +420,7 @@ func (s *Scheduler) topologyGangNodeAssignment(nodeID string, usage *NodeUsage, 
 		}
 		canFit, seen := fitsAlone[member.pod]
 		if !seen {
-			result := s.scoreNodeWithUsage(nodeID, usage, member.resourceReqs, member.pod, member.nodePolicy, member.nodeAffinity, member.weights, false)
+			result := s.scoreNode(nodeID, usage.copyForScoring(), member.resourceReqs, member.pod, member.nodePolicy, member.nodeAffinity, member.weights)
 			canFit = result.err == nil && result.score != nil
 			fitsAlone[member.pod] = canFit
 		}
