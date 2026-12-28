@@ -2,7 +2,8 @@
 
 本文面向运维人员，提供**两种部署方式**，每种方式从空白机（仅安装了 PPU
 驱动，无 K8s）开始，到业务 Pod 从 HAMi 调度 PPU 的完整教程。设计与
-验收细节见同目录 [DESIGN.md](DESIGN.md)。
+验收细节见同目录 [DESIGN.md](DESIGN.md)。内网镜像仓库 tag 与部署映射见
+同目录 [REGISTRY.md](REGISTRY.md)。
 
 ## 如何选择部署方式
 
@@ -343,6 +344,9 @@ kubeadm/kubelet/kubectl → init → bridge CNI → 验证）。
 ## 2.4 部署自研插件（Pod/DS 模式，与方式一的唯一差异）
 
 > **v2.11.0-ppu.2 最终组件镜像（2026-12-25）**：
+> 内网仓库 `registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.2`
+> （与下方本地名同 digest；完整 tag/digest/部署映射见
+> [REGISTRY.md](REGISTRY.md)），本地兼容名
 > `docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.2`
 > （sha256 `728ced80543049379bd54823f17d8f44d0a315d8b03956b2d23201b185394a7b`，
 > hami 镜像 ubuntu 层 + buildkit Dockerfile 正规构建 + 改名二进制 +
@@ -851,9 +855,12 @@ kubectl label node <node> alibabacloud.com/ppu-mig-config-profile=baseline
 kubectl label node <node> alibabacloud.com/ppu-mig-config-profile-
 ```
 
-**镜像**（离线环境实测路径）：docker.io/aliyun library 仓库均不可
-达（`pull access denied`/`i/o timeout`），用节点本地镜像 +
-`imagePullPolicy: IfNotPresent`。810E 实测用本地
+**镜像**（内网仓库/离线环境）：内网仓库正式运行时镜像为
+`registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.2`
+（来源本地 `docker.io/library/hami-scheduler:ppu-test`，仅需完整
+`nsenter`；拉取/部署映射见 [REGISTRY.md](REGISTRY.md)）。离线环境
+docker.io/aliyun library 仓库均不可达（`pull access denied`/`i/o timeout`），
+用节点本地镜像 + `imagePullPolicy: IfNotPresent`。810E 实测用本地
 `docker.io/library/hami-scheduler:ppu-test`（ubuntu:22.04 base，
 util-linux 完整版 nsenter）。镜像要求仅一条：带完整 `nsenter`
 （util-linux）。多节点分发：
@@ -1021,8 +1028,10 @@ checkpoint 一致。v1 备份留于 `ppu-smi-exporter.py.v1`。
 **大模型部署示例**（Qwen3-Next-80B-A3B-Instruct-AWQ-4bit，vllm
 0.27.0 + PPU SAIL kernel，810E 单卡 96GB 实测通过）：
 
-1. 镜像 `asllm:2.2.1-post.qwen4.devel-...`（OSS
-   `oss://jefft/images/`，`ctr -n k8s.io images import` 后打短 tag）；
+1. 镜像 `registry.pubdev.cloud/ai-platform/asllm-ppu:2.2.1-post.qwen4.devel-pytorch2.13.0-ubuntu24.04-sail2.2.0-cuda13.0-sglang0.5.22-vllm0.27.0-py312`
+   （本地别名 `asllm:qwen4-devel`；内网部署映射见 [REGISTRY.md](REGISTRY.md)；
+   OSS `oss://jefft/images/asllm_2.2.1-post.qwen4.devel-...tar`，
+   `ctr -n k8s.io images import` 后打短 tag）；
    模型权重 `oss://jefft/modelsTest/`（ossutil，hosts 指
    `173.197.64.27`，AK 见厂商文档）；
 2. Pod 清单参考 `examples/qwen3next-80b-a3b-awq-pod.yaml`：
@@ -1295,7 +1304,12 @@ hami_gpu_shared_count{...} 1    hami_node_gpu_memory_allocated_ratio{...} 1
 >   已修正 `imageTag: v2.11.0-ppu.2`（此前误留 ppu.1）；
 > - 本地 `dist/hami-ppu-device-plugin-v2.11.0-ppu.2.tar`（320M，sha256
 >   `dfc623dd…a186b4`）为最终新组件镜像导出 tar；`dist/hami-offline-v2.11.0-ppu.1/`
->   保留为历史版本。
+>   保留为历史版本；
+> - **2026-12-28 内网镜像仓库交付**：`registry.pubdev.cloud/ai-platform`
+>   已推 `hami-ppu:v2.11.0-ppu.2`、`hami-ppu-device-plugin:v2.11.0-ppu.2`、
+>   `hami-ppu-manager-runtime:v2.11.0-ppu.2` 与 Helm
+>   `hami-ppu:2.11.0-ppu.2`，并纳入 `asllm-ppu` 推理镜像（首次推送完成
+>   后生效）；完整 tag/digest/部署方式固化在 [REGISTRY.md](REGISTRY.md)。
 
 ### 产物（dist/hami-offline-v2.11.0-ppu.1/，302MB）
 

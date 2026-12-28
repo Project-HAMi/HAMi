@@ -19,6 +19,25 @@
 monitor / 全部非 nvidia 硬件插件（含 PPU）不受影响；nvidia 卡场景
 请用官方镜像。
 
+## 内网镜像仓库交付（registry.pubdev.cloud）
+
+v2.11.0-ppu.2 内网仓库交付目标为 `registry.pubdev.cloud/ai-platform`
+（Harbor 私有，拉取需凭证）；有 registry 的环境推荐直接按仓库拉取/部署
+（与离线包二选一，勿混用版本；`asllm-ppu` 大镜像首次推送耗时较长，
+拉取前按 digest 校验）：
+
+| 组件 | 仓库 tag | 部署方式 |
+|---|---|---|
+| HAMi 控制面 | `hami-ppu:v2.11.0-ppu.2` | Helm OCI：`oci://registry.pubdev.cloud/ai-platform/hami-ppu:2.11.0-ppu.2`（release `hami`，`kube-system`） |
+| PPU plugin / exporter | `hami-ppu-device-plugin:v2.11.0-ppu.2` | DS `ppu-mig-device-plugin-ds` + `ppu-smi-exporter-ds`（复用同镜像） |
+| MIG manager 运行时 | `hami-ppu-manager-runtime:v2.11.0-ppu.2` | DS `ppu-mig-manager`（`scripts/ppu-mig-ds-deploy.sh`） |
+| Qwen4 推理镜像 | `asllm-ppu:2.2.1-post.qwen4.devel-pytorch2.13.0-ubuntu24.04-sail2.2.0-cuda13.0-sglang0.5.22-vllm0.27.0-py312` | `examples/ppu/qwen4-*.yaml` 业务 Pod |
+
+> Harbor 为私有仓库，拉取需凭证；完整 tag、digest、Helm OCI 安装命令、
+> 节点镜像映射与 DS 部署/验收步骤见
+> [pkg/device/ppu/REGISTRY.md](../../pkg/device/ppu/REGISTRY.md)。
+> 本离线包章节继续适用于无 registry 环境。
+
 ## 前置条件
 
 1. Kubernetes ≥ 1.23，containerd 运行时；

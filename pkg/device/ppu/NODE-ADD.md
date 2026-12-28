@@ -3,7 +3,8 @@
 > **适用**：单 master（kubeadm）集群新增 PPU 节点（如 810E +
 > node2）。与 DEPLOY.md 的关系：DEPLOY.md 覆盖首节点（810E）全
 > 流程，本文只写**增量**——节点预检/join/节点级组件/资产/多机
-> 验收；组件部署细节引用 DEPLOY.md 对应章节。
+> 验收；组件部署细节引用 DEPLOY.md 对应章节。内网镜像仓库 tag/digest
+> 与部署映射见 [REGISTRY.md](REGISTRY.md)。
 >
 > **基线参照**：810E 实测 2026-12-16；假设新节点同批次交付
 > （驱动预装、数据盘预组）。不同批次按 A 节预检表逐项对齐。
@@ -296,7 +297,9 @@ DS 化：plugin/exporter/manager 均为 `kube-system` 下 DS，升级=
 `kubectl rollout restart ds`（秒级滚动，已跑 pod 无损——kubelet checkpoint
 保留设备注入，tp2pp2 双 pod 107 分钟运行实测无中断）。
 
-**镜像**：`hami-ppu-device-plugin:v2.11.0-ppu.2`（源码 `cmd/hami-ppu-device-plugin`
+**镜像**：内网仓库 `registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.2`
+（与本地名 `hami-ppu-device-plugin:v2.11.0-ppu.2` 同 digest，完整 tag/digest
+与拉取/部署映射见 [REGISTRY.md](REGISTRY.md)；源码 `cmd/hami-ppu-device-plugin`
 构建+`ppu-smi` 打包；base=hami 镜像 ubuntu 层；buildkit Dockerfile 正规构建，
 镜像 sha256 `728ced80…394a7b`；本地导出 tar
 `dist/hami-ppu-device-plugin-v2.11.0-ppu.2.tar`，334,817,792 字节，sha256
@@ -364,6 +367,9 @@ hosts/ossutil/凭证从 810E 拷贝（`/root/.ossutilconfig`，**权限
 600，含 AK/SK 勿入库**），或按厂商文档配置：
 
 ```bash
+# 内网 registry 镜像 tag/digest 与部署映射见 REGISTRY.md（asllm-ppu 完整 tag）：
+#   registry.pubdev.cloud/ai-platform/asllm-ppu:2.2.1-post.qwen4.devel-pytorch2.13.0-ubuntu24.04-sail2.2.0-cuda13.0-sglang0.5.22-vllm0.27.0-py312
+# 离线导入方式：
 # 镜像（39.4GB）+ 模型（49.27GB）内网约 2 分钟（~700MB/s）
 ossutil cp oss://jefft/images/<asllm-tar> /bmcp/images/
 ctr -n k8s.io images import /bmcp/images/<asllm-tar>
