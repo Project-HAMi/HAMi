@@ -166,6 +166,9 @@ spec:
             - --gpu-scheduler-policy={{ .Values.scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy }}
             - --node-affinity-score-weight={{ .Values.scheduler.defaultSchedulerPolicy.nodeAffinityScoreWeight | default 0 }}
             - --taint-toleration-score-weight={{ .Values.scheduler.defaultSchedulerPolicy.taintTolerationScoreWeight | default 0 }}
+            - "--topology-tier-labels={{ .Values.scheduler.topology.tierLabels }}"
+            - --topology-mode={{ .Values.scheduler.topology.mode }}
+            - --topology-score-weight={{ .Values.scheduler.topology.scoreWeight }}
             - --force-overwrite-default-scheduler={{ .Values.scheduler.forceOverwriteDefaultScheduler}}
             - --device-config-file=/device-config.yaml
             - --leader-elect={{ .Values.scheduler.leaderElect }}

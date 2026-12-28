@@ -85,6 +85,16 @@ scheduler:
     # over the highest count among candidate nodes (0..1). `0` disables it. HAMi returns a single node from Filter, so other kube-scheduler score plugins are still ignored.
     # Values above `30` let the taint outweigh GPU usage.
     taintTolerationScoreWeight: 0
+  topology:
+    # -- Comma-separated node label keys that describe the interconnect hierarchy, from the smallest domain to the largest, for example `hami.io/rackid,hami.io/superpodid`.
+    # `key=N` pins an explicit tier level; every entry must use the same style. Only node labels are accepted. Empty, the default, disables the topology model.
+    # Passed as `--topology-tier-labels`. Pods still opt in with topology annotations.
+    tierLabels: ""
+    # -- Default mode for Pods that opt into topology-aware scheduling without naming one: `hard` rejects nodes outside the allowed tier, `soft` only ranks closer nodes higher.
+    # The `hami.io/topology-mode` Pod annotation overrides it. Passed as `--topology-mode`.
+    mode: soft
+    # -- (float) Weight of the locality bonus the topology scorer adds to a node's score. `0` disables the bonus. Passed as `--topology-score-weight`.
+    scoreWeight: 20
   # -- Address the scheduler serves Prometheus metrics on, as `[host]:port`. The chart also takes the port from it for the `metrics` container port.
   metricsBindAddress: ":9395"
   # -- Address of the pprof server, used only when `--profiling` is added to `scheduler.extender.extraArgs`. Keep it on loopback and reach it

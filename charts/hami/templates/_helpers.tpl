@@ -566,4 +566,16 @@ is not hcu. Any other explicit value is kept.
     {{- fail (printf "scheduler.preemption.enabled requires kube-scheduler 1.38 or later, got %s" $version) -}}
   {{- end -}}
 {{- end -}}
+{{- if not (kindIs "map" .Values.scheduler.topology) -}}
+  {{- fail "scheduler.topology must be an object with tierLabels, mode, and scoreWeight" -}}
+{{- end -}}
+{{- $topologyMode := lower (trim (toString .Values.scheduler.topology.mode)) -}}
+{{- if not (has $topologyMode (list "hard" "soft")) -}}
+  {{- fail (printf "scheduler.topology.mode must be hard or soft, got %q" .Values.scheduler.topology.mode) -}}
+{{- end -}}
+{{- $topologyWeight := .Values.scheduler.topology.scoreWeight -}}
+{{- $topologyWeightNumeric := has (kindOf $topologyWeight) (list "int" "int64" "float64") -}}
+{{- if or (not $topologyWeightNumeric) (lt (float64 $topologyWeight) 0.0) -}}
+  {{- fail (printf "scheduler.topology.scoreWeight must be a finite number greater than or equal to 0, got %v" $topologyWeight) -}}
+{{- end -}}
 {{- end -}}
