@@ -16,6 +16,7 @@ limitations under the License.
 package device
 
 import (
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -144,5 +145,40 @@ func TestRequestsQuotaScalesMemoryAndHandlesCoreAndUnknownResources(t *testing.T
 	}
 	if !q.FitQuotaForPod(pod, 2, 0, "NVIDIA") {
 		t.Error("unmanaged or unrelated keys must not create a memory quota")
+	}
+}
+
+func TestUnenforcedLimits(t *testing.T) {
+	preserveQuotaTestDevices(t)
+	DevicesMap = map[string]Devices{
+		"NVIDIA": &MockDevices{resourceNames: ResourceNames{
+			ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem", ResourceCoreName: "nvidia.com/gpucores",
+		}},
+		// A backend without memory and core resources.
+		"TPU": &MockDevices{resourceNames: ResourceNames{ResourceCountName: "google.com/tpu"}},
+	}
+	quota := &corev1.ResourceQuota{Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{}}}
+	for _, key := range []corev1.ResourceName{
+		"limits.nvidia.com/gpumemory",
+		"limits.nvidia.com/gpu",
+		"limits.google.com/tpu",
+		"limits.nvidia.com/gpumem-percentage",
+		// Enforced by HAMi.
+		"limits.nvidia.com/gpumem", "limits.nvidia.com/gpucores",
+		// Kubernetes can enforce these.
+		"requests.nvidia.com/gpu", "requests.nvidia.com/gpumemory", "limits.cpu", "pods",
+		// Not a domain of a backend.
+		"limits.example.com/gpu", "limits.nvidia.com.example.com/gpu",
+	} {
+		quota.Spec.Hard[key] = resource.MustParse("1")
+	}
+	want := []UnenforcedLimit{
+		{Resource: "google.com/tpu", Count: true},
+		{Resource: "nvidia.com/gpu", Count: true},
+		{Resource: "nvidia.com/gpumem-percentage"},
+		{Resource: "nvidia.com/gpumemory"},
+	}
+	if got := UnenforcedLimits(quota); !slices.Equal(got, want) {
+		t.Errorf("UnenforcedLimits() = %v, want %v", got, want)
 	}
 }
