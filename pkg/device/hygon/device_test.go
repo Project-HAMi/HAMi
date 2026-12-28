@@ -2048,3 +2048,22 @@ func TestModelMatchesPrefixEdgeCases(t *testing.T) {
 		assert.Equal(t, hygonModelToken(""), false)
 	})
 }
+
+func TestPodAcceptsDevice(t *testing.T) {
+	prevPrefix := configuredResourcePrefix
+	t.Cleanup(func() { configuredResourcePrefix = prevPrefix })
+	configuredResourcePrefix = "hcu"
+
+	dev := &HCUDevices{}
+	k100 := &device.DeviceUsage{ID: "dcu-0", Type: "HCU-K100"}
+	z100 := &device.DeviceUsage{ID: "dcu-1", Type: "HCU-Z100"}
+	otherPrefix := &device.DeviceUsage{ID: "dcu-2", Type: "DCU-K100"}
+
+	assert.Assert(t, dev.PodAcceptsDevice(&corev1.Pod{}, k100))
+	assert.Assert(t, !dev.PodAcceptsDevice(&corev1.Pod{}, otherPrefix))
+	assert.Assert(t, dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{HCUInUse: "K100"}}}, k100))
+	assert.Assert(t, !dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{HCUInUse: "K100"}}}, z100))
+	assert.Assert(t, !dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{HCUNoUse: "K100"}}}, k100))
+	assert.Assert(t, dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{HCUUseUUID: "dcu-1"}}}, z100))
+	assert.Assert(t, !dev.PodAcceptsDevice(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{HCUNoUseUUID: "dcu-0"}}}, k100))
+}

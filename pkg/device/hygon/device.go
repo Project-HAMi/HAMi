@@ -472,6 +472,13 @@ func (hcu *HCUDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, 
 	return nil
 }
 
+// PodAcceptsDevice reports whether the pod's type and UUID annotations allow
+// the DCU, as Fit checks them.
+func (hcu *HCUDevices) PodAcceptsDevice(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	_, found, _ := hcu.checkType(pod.GetAnnotations(), *dev, device.ContainerDeviceRequest{Type: HygonHCUDevice})
+	return found && device.CheckUUID(pod.GetAnnotations(), dev.ID, HCUUseUUID, HCUNoUseUUID, hcu.CommonWord())
+}
+
 func (hcu *HCUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	k := request
 	originReq := k.Nums
