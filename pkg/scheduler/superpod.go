@@ -41,11 +41,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
-	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
-	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
-	"github.com/Project-HAMi/HAMi/pkg/device/iluvatar"
-	"github.com/Project-HAMi/HAMi/pkg/device/metax"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	schedulerpolicy "github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
@@ -401,19 +397,6 @@ func (s *Scheduler) collectRackFittingPods(ctx *superpodContext, task *corev1.Po
 	return nil
 }
 
-// followsNvidiaCoreRules reports whether the Fit of a backend gives a request
-// for all 100 cores only a card no pod uses, and a request without cores only a
-// card with cores left, as NVIDIA Fit does.
-func followsNvidiaCoreRules(deviceType string) bool {
-	switch deviceType {
-	case nvidia.NvidiaGPUDevice, hygon.HygonHCUDevice, metax.MetaxGPUDevice, cambricon.CambriconMLUDevice:
-		return true
-	}
-	// Iluvatar registers one backend per configured card model.
-	_, ok := device.GetDevices()[deviceType].(*iluvatar.IluvatarDevices)
-	return ok
-}
-
 type devicePodDemand struct {
 	slots            int64
 	minDevices       int64
@@ -422,8 +405,9 @@ type devicePodDemand struct {
 	cores            int64
 }
 
-// countFittingPods estimates capacity arithmetically from device slots,
-// per-device memory/core headroom, and the node's remaining host resources.
+// countFittingPods returns how many copies of pod fit the node, within its
+// remaining host resources. NVIDIA and RemoteGPU capacity is estimated from
+// device slots and per-device memory/core headroom, the others replay Fit.
 // Multi-GPU cgroup pods are counted only among cards that would receive the
 // same hard memory limit, matching NVIDIA Fit. A device counts when the pod or
 // a sibling that requests its type accepts it.
@@ -447,11 +431,12 @@ func (s *Scheduler) countFittingPods(
 		if demand.slots <= 0 {
 			continue
 		}
-		_, coreMask := device.GetDevices()[deviceType].(device.CoreMaskAccounting)
-		// AMD books compute units and memory per container, so the pod's sum does not tell them.
-		_, resolved := device.GetDevices()[deviceType].(device.ScoringResourceRequests)
+		// Every backend has its own card, core and memory rules, so Fit counts
+		// the pods. NVIDIA keeps the arithmetic below.
+		_, registered := device.GetDevices()[deviceType]
+		byFit := mutex || registered && deviceType != nvidia.NvidiaGPUDevice
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
-		if coreMask || resolved || mutex && !remoteDeviceType(deviceType) {
+		if byFit && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))
 			continue
 		}
@@ -528,9 +513,9 @@ func (s *Scheduler) countFittingPods(
 			} else if mpsV3 && staticSMs == 0 && coresPerSlot == 0 {
 				coresPerSlot = 100
 			}
-			// As in Fit: a request for all 100 cores needs a GPU no pod uses,
-			// and a request without cores needs a GPU with cores left.
-			if followsNvidiaCoreRules(deviceType) {
+			// As in NVIDIA Fit: a request for all 100 cores needs a GPU no pod
+			// uses, and a request without cores needs a GPU with cores left.
+			if deviceType == nvidia.NvidiaGPUDevice {
 				if usage.Totalcore == 100 && coresPerSlot == 100 && usage.Used > 0 {
 					deviceCapacity = 0
 				}
