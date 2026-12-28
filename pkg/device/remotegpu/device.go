@@ -222,8 +222,14 @@ func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.
 	}
 	// The API server checks these quantities only after mutating admission,
 	// and accepts a whole number past int64 that the scheduler cannot read.
-	if _, _, err := requestedCards(ctr); err != nil {
+	count, _, err := requestedCards(ctr)
+	if err != nil {
 		return false, err
+	}
+	// An explicit zero still identifies the resource to the webhook, but
+	// this container has no server and must keep its own CUDA environment.
+	if count == 0 {
+		return true, nil
 	}
 	if err := armClientLibraries(ctr, pod); err != nil {
 		return false, err
