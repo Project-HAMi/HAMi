@@ -351,6 +351,7 @@ func (q *QuotaManager) fitScopedLocked(pod *corev1.Pod, memName, coreName string
 	}
 	scopes := scopesOf(pod)
 	hypo := q.hypotheticalFor(pod)
+	fits := true
 	for name, sq := range quotas {
 		if !sq.matches(scopes) {
 			continue
@@ -359,17 +360,21 @@ func (q *QuotaManager) fitScopedLocked(pod *corev1.Pod, memName, coreName string
 		extraCore := hypo.scoped(pod.Namespace, sq, coreName)
 		memExceeded := memName != "" && !sq.fits(memName, extraMem+memreq)
 		if memExceeded || (coreName != "" && coresreq > 0 && !sq.fits(coreName, extraCore+coresreq)) {
-			if blocked != nil {
+			klog.V(4).InfoS("scoped quota not fitted", "namespace", pod.Namespace, "quotaName", name,
+				"limits", sq.limits, "used", sq.used, "memreq", memreq, "coresreq", coresreq)
+			if blocked == nil {
+				return false
+			}
+			// The map has no order, so report the first quota by name.
+			if fits || name < blocked.Name {
 				resource := coreName
 				if memExceeded {
 					resource = memName
 				}
 				*blocked = QuotaExceeded{Name: name, Resource: resource, Used: sq.used[resource], Limit: sq.limits[resource]}
 			}
-			klog.V(4).InfoS("scoped quota not fitted", "namespace", pod.Namespace, "quotaName", name,
-				"limits", sq.limits, "used", sq.used, "memreq", memreq, "coresreq", coresreq)
-			return false
+			fits = false
 		}
 	}
-	return true
+	return fits
 }

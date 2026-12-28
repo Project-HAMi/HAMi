@@ -300,6 +300,13 @@ func TestBlockingQuotaForPod(t *testing.T) {
 	}
 	check(401, 20, QuotaExceeded{Name: "high", Resource: scopeTestMem, Used: 600, Limit: 1000})
 	check(400, 21, QuotaExceeded{Name: "high", Resource: core, Used: 30, Limit: 50})
+	// Several scoped quotas block the pod, the first by name is reported.
+	for _, name := range []string{"b-high", "a-high", "c-high"} {
+		qm.AddQuota(scopedMemQuota(name, "900", nil, priorityIn("high")))
+	}
+	for range 20 {
+		check(401, 21, QuotaExceeded{Name: "a-high", Resource: scopeTestMem, Used: 600, Limit: 900})
+	}
 
 	pod.Spec.PriorityClassName = "low"
 	check(1001, 40, QuotaExceeded{Name: "team", Resource: scopeTestMem, Used: 1000, Limit: 2000})
