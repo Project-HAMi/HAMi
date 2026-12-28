@@ -384,6 +384,14 @@ func (ilu *IluvatarDevices) Fit(devices []*device.DeviceUsage, request device.Co
 			//This incurs an issue
 			memreq = dev.Totalmem * k.MemPercentagereq / 100
 		}
+		if originReq > 1 {
+			// Cards are not shared for a request of more than one: admission
+			// gives each card all of its cores. Charge the whole card, also
+			// when the pod declares less memory, so it counts against quota,
+			// as Mthreads and Cambricon do. A pod that declares more than the
+			// card has still does not fit.
+			memreq = max(memreq, dev.Totalmem)
+		}
 		if !device.FitPodQuota(pod, allocated, k.Type, tmpDevs[k.Type], device.ContainerDevice{
 			UUID: dev.ID, Type: k.Type, Usedmem: memreq, Usedcores: k.Coresreq,
 		}) {
