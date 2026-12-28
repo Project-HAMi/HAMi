@@ -88,6 +88,38 @@ type superpodContext struct {
 	superpodCapacities map[string]int64
 }
 
+// differentContainerDeviceRequests reports whether device-using containers
+// request different amounts. Containers with no device request need no GPU
+// placement and do not make an otherwise homogeneous request heterogeneous.
+func differentContainerDeviceRequests(requests device.PodDeviceRequests) bool {
+	var first device.ContainerDeviceRequests
+	var firstCount int
+	for _, container := range requests {
+		active := 0
+		for typ, request := range container {
+			if request.Nums <= 0 {
+				continue
+			}
+			active++
+			if first != nil {
+				previous, ok := first[typ]
+				if !ok || previous != request {
+					return true
+				}
+			}
+		}
+		if active == 0 {
+			continue
+		}
+		if first == nil {
+			first, firstCount = container, active
+		} else if firstCount != active {
+			return true
+		}
+	}
+	return false
+}
+
 // prepareSuperpodContext resolves the superpod constraints for task. Returns
 // nil unless the superpod node-scheduler policy is active and the pod carries
 // a hami.io/taskid label.
@@ -233,6 +265,9 @@ func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, 
 			if err != nil {
 				return fmt.Errorf("failed to collect superpod capacities: %w", err)
 			}
+			if err := s.validateMixedSuperpods(ctx, task, *nodes); err != nil {
+				return fmt.Errorf("failed to validate superpod placement: %w", err)
+			}
 		}
 		klog.V(4).InfoS("Superpod capacity filter",
 			"taskid", ctx.TaskID,
@@ -258,6 +293,82 @@ func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, 
 		"superpods", len(ctx.Superpods),
 		"rejectedNodes", rejected,
 		"remainingNodes", len(*nodes))
+	return nil
+}
+
+// validateMixedSuperpods checks the estimated capacities with backend Fit when
+// the containers of the pod request different amounts. It follows the ranking
+// of the estimate until a superpod holds the task. Superpods the estimate
+// rejected come last.
+func (s *Scheduler) validateMixedSuperpods(ctx *superpodContext, task *corev1.Pod, nodes map[string]*NodeUsage) error {
+	waiting, own, err := s.waitingSuperpodSiblings(task)
+	if err != nil || !differentContainerDeviceRequests(own.requests) {
+		return err
+	}
+	// The estimate stands when the task needs cards of several backends, which
+	// Fit counts one by one, or remote ones: a RemoteGPU Fit that runs out of
+	// cards reads the fleet over the network.
+	_, types := requestedDeviceTypes(task)
+	for _, sibling := range waiting {
+		maps.Copy(types, sibling.types)
+	}
+	if len(types) != 1 || types[remotegpu.RemoteGPUDevice] {
+		return nil
+	}
+	anchorFits := func(spid string) bool {
+		for nodeID, usage := range nodes {
+			if s.currentNode(nodeID, usage.Node).Labels[util.SuperPodIDLabel] != spid {
+				continue
+			}
+			for typ := range types {
+				if countPodsByFit(usage, task, own.requests, typ, 1) > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	keepAll := ctx.TaskAnchored || schedulerpolicy.NodePolicyUsesSpread(resolveNodeSchedulerPolicy(task))
+	ranks := make(map[int64]map[string]struct{})
+	unchecked := make(map[string]struct{}, len(ctx.superpodCapacities))
+	for spid, rank := range ctx.superpodCapacities {
+		if rank < ctx.demandPods {
+			rank = math.MaxInt64
+		} else if keepAll {
+			rank = ctx.demandPods
+		}
+		if ranks[rank] == nil {
+			ranks[rank] = make(map[string]struct{})
+		}
+		ranks[rank][spid] = struct{}{}
+		unchecked[spid] = struct{}{}
+	}
+	var capacities map[string]int64
+	for i, rank := range slices.Sorted(maps.Keys(ranks)) {
+		// Each pass reads every node, so one pass checks all ranks after the best.
+		if i < 2 {
+			spids := ranks[rank]
+			if i == 1 {
+				spids = unchecked
+			}
+			if capacities, err = s.collectSuperpodCapacitiesWithFit(spids, task, ctx.demandPods); err != nil {
+				return err
+			}
+		}
+		found := false
+		for spid := range ranks[rank] {
+			delete(unchecked, spid)
+			if capacities[spid] >= ctx.demandPods && anchorFits(spid) {
+				ctx.superpodCapacities[spid] = max(ctx.superpodCapacities[spid], ctx.demandPods)
+				found = true
+			} else {
+				ctx.superpodCapacities[spid] = 0
+			}
+		}
+		if found {
+			break
+		}
+	}
 	return nil
 }
 
@@ -589,6 +700,11 @@ func wholeRemoteCards(requests device.PodDeviceRequests, deviceType string) (som
 // copies of the pod fit, copies of the siblings follow.
 // Only then does a pod that does not fit need a rollback.
 func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit int64, siblings ...superpodSibling) int64 {
+	return countPodsByFitChoices(node, pod, requests, deviceType, hostFitLimit, 0, siblings...)
+}
+
+// A positive ownCount bounds each known choice when validating a mixed task.
+func countPodsByFitChoices(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, deviceType string, hostFitLimit, ownCount int64, siblings ...superpodSibling) int64 {
 	copyNode := &NodeUsage{
 		Node:     node.Node,
 		NodeInfo: node.NodeInfo,
@@ -617,9 +733,9 @@ func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceR
 		nodeInfo = &device.NodeInfo{ID: node.Node.Name, Node: node.Node}
 	}
 	types := map[string]struct{}{deviceType: {}}
-	choices := []superpodSibling{{pod: pod, requests: requests}}
+	choices := []superpodSibling{{pod: pod, requests: requests, count: ownCount}}
 	for _, sibling := range siblings {
-		if sibling.types[deviceType] {
+		if sibling.types[deviceType] && sibling.pod != pod {
 			choices = append(choices, sibling)
 		}
 	}
@@ -663,7 +779,8 @@ func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceR
 				filtered[c] = device.ContainerDeviceRequests{deviceType: r}
 			}
 		}
-		for count < limit {
+		var placed int64
+		for count < limit && (ownCount == 0 || placed < choice.count) {
 			var before []*schedulerpolicy.DeviceListsScore
 			if i < len(choices)-1 {
 				for _, entry := range copyNode.Devices.DeviceLists {
@@ -675,6 +792,7 @@ func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceR
 				break
 			}
 			count++
+			placed++
 		}
 	}
 	return count
@@ -1214,6 +1332,10 @@ func (s *Scheduler) resolveSuperpodTotalRequest(task *corev1.Pod, single int64) 
 // each requested superpod using a full node snapshot, then reserves the
 // outstanding replica counts of other tasks already anchored there.
 func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, currentTask *corev1.Pod) (map[string]int64, error) {
+	return s.collectSuperpodCapacitiesWithFit(spids, currentTask, 0)
+}
+
+func (s *Scheduler) collectSuperpodCapacitiesWithFit(spids map[string]struct{}, currentTask *corev1.Pod, fitLimit int64) (map[string]int64, error) {
 	capacities := make(map[string]int64, len(spids))
 	if len(spids) == 0 {
 		return capacities, nil
@@ -1251,6 +1373,14 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	if err != nil {
 		return nil, err
 	}
+	if fitLimit > 0 {
+		// Pods of the task that do not exist yet are taken as copies of this one.
+		missing := fitLimit - own.count
+		for _, sibling := range waiting {
+			missing -= sibling.count
+		}
+		own.count += max(missing, 0)
+	}
 	// The pods of each choice need enough cards of their own.
 	choices := append([]superpodSibling{own}, waiting...)
 	choiceCapacities := make(map[string][]int64, len(spids))
@@ -1266,6 +1396,25 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 	if err != nil {
 		return nil, err
 	}
+	reservations, err := s.collectAnchoredTaskReservations(spids, *overall, currentTask)
+	if err != nil {
+		return nil, err
+	}
+	count := func(usage *NodeUsage, pod *corev1.Pod, requests device.PodDeviceRequests, limit, ownCount int64, siblings ...superpodSibling) int64 {
+		if fitLimit == 0 {
+			return s.countFittingPods(usage, pod, requests, limit, siblings...)
+		}
+		var fitting int64 = math.MaxInt64
+		for typ, demand := range podDeviceDemands(pod, requests) {
+			if demand.slots > 0 {
+				fitting = min(fitting, countPodsByFitChoices(usage, pod, requests, typ, limit, ownCount, siblings...))
+			}
+		}
+		if fitting == math.MaxInt64 {
+			return 0
+		}
+		return fitting
+	}
 	for nodeID, usage := range *overall {
 		if usage == nil || usage.Node == nil {
 			continue
@@ -1276,6 +1425,9 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 		}
 		spid := node.Labels[util.SuperPodIDLabel]
 		if _, wanted := spids[spid]; !wanted {
+			continue
+		}
+		if fitLimit > 0 && len(waiting) == 0 && capacities[spid] >= saturatingAdd(fitLimit, reservations[spid]) {
 			continue
 		}
 		usable := make([]superpodSibling, 0, len(waiting))
@@ -1304,7 +1456,10 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 				continue
 			}
 			limit := hostLimits[demands[choice.demand]][nodeID]
-			fitting := s.countFittingPods(usage, choice.pod, choice.requests, limit)
+			if fitLimit > 0 {
+				limit = min(limit, saturatingAdd(fitLimit, reservations[spid]))
+			}
+			fitting := count(usage, choice.pod, choice.requests, limit, 0)
 			for _, key := range reservedChoices[nodeID] {
 				if key == choice.key {
 					fitting++
@@ -1320,14 +1475,17 @@ func (s *Scheduler) collectSuperpodCapacities(spids map[string]struct{}, current
 		// cannot use.
 		if ownUsable || len(usable) > 1 && most > 0 {
 			limit := hostLimits[demands[base.demand]][nodeID]
-			together := s.countFittingPods(usage, base.pod, base.requests, limit, usable...)
+			if fitLimit > 0 {
+				limit = min(limit, saturatingAdd(fitLimit, reservations[spid]))
+			}
+			var choiceCount int64
+			if fitLimit > 0 && len(waiting) > 0 {
+				choiceCount = saturatingAdd(base.count, reservations[spid])
+			}
+			together := count(usage, base.pod, base.requests, limit, choiceCount, usable...)
 			most = max(most, min(together+siblings[nodeID], limit))
 		}
 		capacities[spid] += most
-	}
-	reservations, err := s.collectAnchoredTaskReservations(spids, *overall, currentTask)
-	if err != nil {
-		return nil, err
 	}
 	for spid, reserved := range reservations {
 		capacities[spid] -= reserved
