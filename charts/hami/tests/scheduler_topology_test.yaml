@@ -1,0 +1,56 @@
+suite: Scheduler topology flags
+templates:
+  - scheduler/deployment.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+  - validate-values.yaml
+tests:
+  - it: passes the disabled topology defaults to the extender
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].command
+          content: --topology-tier-labels=""
+        template: scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[1].command
+          content: --topology-mode=soft
+        template: scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[1].command
+          content: --topology-score-weight=20
+        template: scheduler/deployment.yaml
+
+  - it: passes configured topology flags to the extender
+    set:
+      scheduler.topology.tierLabels: hami.io/rackid,hami.io/superpodid
+      scheduler.topology.mode: hard
+      scheduler.topology.scoreWeight: 0
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].command
+          content: --topology-tier-labels="hami.io/rackid,hami.io/superpodid"
+        template: scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[1].command
+          content: --topology-mode=hard
+        template: scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[1].command
+          content: --topology-score-weight=0
+        template: scheduler/deployment.yaml
+
+  - it: rejects a topology mode other than hard or soft
+    set:
+      scheduler.topology.mode: nearest
+    asserts:
+      - failedTemplate:
+          errorPattern: scheduler.topology.mode must be hard or soft
+        template: validate-values.yaml
+
+  - it: rejects a negative topology score weight
+    set:
+      scheduler.topology.scoreWeight: -1
+    asserts:
+      - failedTemplate:
+          errorPattern: scheduler.topology.scoreWeight must be a finite number greater than or equal to 0
+        template: validate-values.yaml
