@@ -503,6 +503,11 @@ type nodeScoreResult struct {
 }
 
 func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, userNodePolicy string, pref *policy.PreferredNodeAffinity, weights util.DeviceScoringWeights) nodeScoreResult {
+	return s.scoreNodeWithUsage(nodeID, node, resourceReqs, task, userNodePolicy, pref, weights, true)
+}
+
+// scoreNodeWithUsage can avoid updating the input when only a fit check is needed.
+func (s *Scheduler) scoreNodeWithUsage(nodeID string, node *NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, userNodePolicy string, pref *policy.PreferredNodeAffinity, weights util.DeviceScoringWeights, updateUsage bool) nodeScoreResult {
 	viewStatus(*node)
 
 	nodeInfo := node.NodeInfo
@@ -517,8 +522,11 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 
 	baseTypes := nodeDeviceBaseTypes(node.Devices)
 	allocTypes := allocationTypeKeys(resourceReqs, baseTypes)
-	peakUsage := snapshotPeakUsage(node.Devices)
 	numInitContainers := len(task.Spec.InitContainers)
+	var peakUsage map[deviceKey]peakUsageSnapshot
+	if updateUsage || numInitContainers > 0 {
+		peakUsage = snapshotPeakUsage(node.Devices)
+	}
 	sidecarIdx := sidecarInitIndexes(task)
 
 	appNodeCopy := node.copyForScoring()
@@ -529,8 +537,11 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 		Devices: make(device.PodDevices),
 		Score:   0,
 	}
-	score.ComputeDefaultScore(appNodeCopy.Devices)
-	snapshot := score.SnapshotDevice(appNodeCopy.Devices)
+	var snapshot []*device.DeviceUsage
+	if updateUsage {
+		score.ComputeDefaultScore(appNodeCopy.Devices)
+		snapshot = score.SnapshotDevice(appNodeCopy.Devices)
+	}
 
 	if numInitContainers > 0 {
 		allocs, fit, reason := allocateInitContainers(appNodeCopy, nodeID, resourceReqs, task, nodeInfo, allocTypes, sidecarIdx, numInitContainers, peakUsage, weights)
@@ -554,13 +565,14 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 		return nodeScoreResult{reason: common.GenReason(map[string]int{common.ResourceQuotaNotFit: 1}, 1)}
 	}
 
-	applyPeakUsage(node, appNodeCopy, peakUsage)
-
-	score.OverrideScore(snapshot, userNodePolicy)
-	if pref != nil {
-		score.Node = s.currentNode(nodeID, node.Node)
+	if updateUsage {
+		applyPeakUsage(node, appNodeCopy, peakUsage)
+		score.OverrideScore(snapshot, userNodePolicy)
+		if pref != nil {
+			score.Node = s.currentNode(nodeID, node.Node)
+		}
+		score.AddNodeAffinityScore(pref, userNodePolicy, config.NodeAffinityScoreWeight)
 	}
-	score.AddNodeAffinityScore(pref, userNodePolicy, config.NodeAffinityScoreWeight)
 	klog.V(4).InfoS(common.NodeFitPod, "pod", klog.KObj(task), "node", nodeID, "score", score.Score)
 
 	return nodeScoreResult{score: &score}

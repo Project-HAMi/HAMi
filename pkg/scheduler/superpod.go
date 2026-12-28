@@ -86,6 +86,39 @@ type superpodContext struct {
 	// superpodCapacities maps each candidate superpod to its number of fitting
 	// copies of the current pod, populated during the filter stage.
 	superpodCapacities map[string]int64
+	validatedNodes     map[string]struct{}
+}
+
+// differentContainerDeviceRequests reports whether device-using containers
+// request different amounts. Containers with no device request need no GPU
+// placement and do not make an otherwise homogeneous request heterogeneous.
+func differentContainerDeviceRequests(requests device.PodDeviceRequests) bool {
+	var first device.ContainerDeviceRequests
+	var firstCount int
+	for _, container := range requests {
+		active := 0
+		for typ, request := range container {
+			if request.Nums <= 0 {
+				continue
+			}
+			active++
+			if first != nil {
+				previous, ok := first[typ]
+				if !ok || previous != request {
+					return true
+				}
+			}
+		}
+		if active == 0 {
+			continue
+		}
+		if first == nil {
+			first, firstCount = container, active
+		} else if firstCount != active {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareSuperpodContext resolves the superpod constraints for task. Returns
@@ -234,6 +267,18 @@ func (s *Scheduler) applySuperpodFilter(ctx *superpodContext, task *corev1.Pod, 
 				return fmt.Errorf("failed to collect superpod capacities: %w", err)
 			}
 		}
+		if ctx.demandPods > 0 {
+			requests, reqErr := device.Resourcereqs(task)
+			if reqErr != nil {
+				return reqErr
+			}
+			if differentContainerDeviceRequests(requests) {
+				ctx.validatedNodes, err = s.mixedSuperpodNodes(ctx, task, requests, *nodes)
+				if err != nil {
+					return fmt.Errorf("failed to validate superpod placement: %w", err)
+				}
+			}
+		}
 		klog.V(4).InfoS("Superpod capacity filter",
 			"taskid", ctx.TaskID,
 			"taskAnchored", taskAnchored,
@@ -297,6 +342,20 @@ func (s *Scheduler) rejectNodesBySuperpod(ctx *superpodContext, task *corev1.Pod
 				"reason", "node has no superpod label")
 			delete(*nodes, nodeID)
 			rejected++
+			continue
+		}
+		if ctx.validatedNodes != nil {
+			if _, inTask := ctx.Superpods[spid]; ctx.TaskAnchored && !inTask {
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodMismatch: 1}, 1)
+				delete(*nodes, nodeID)
+				rejected++
+				continue
+			}
+			if _, ok := ctx.validatedNodes[nodeID]; !ok {
+				failedNodes[nodeID] = common.GenReason(map[string]int{common.SuperpodInsufficientCapacity: 1}, 1)
+				delete(*nodes, nodeID)
+				rejected++
+			}
 			continue
 		}
 		if ctx.TaskAnchored {
