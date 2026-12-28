@@ -16,6 +16,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -25,7 +26,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
+	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
@@ -288,18 +293,17 @@ func TestMixedSuperpodPlacementWithGPUReservations(t *testing.T) {
 	}
 }
 
-func TestSuperpodPlacementRankingAndHomogeneousFastPath(t *testing.T) {
+func TestSuperpodPlacementRanking(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	for _, tc := range []struct {
 		name        string
 		secondMem   string
 		secondCards int
 		wantSecond  bool
-		validated   bool
 	}{
-		{name: "mixed keeps best estimate", secondMem: "200", secondCards: 4, validated: true},
-		{name: "mixed keeps equal best estimates", secondMem: "200", secondCards: 2, wantSecond: true, validated: true},
-		{name: "homogeneous keeps original path", secondMem: "100", secondCards: 4},
+		{name: "mixed keeps best estimate", secondMem: "200", secondCards: 4},
+		{name: "mixed keeps equal best estimates", secondMem: "200", secondCards: 2, wantSecond: true},
+		{name: "homogeneous keeps best estimate", secondMem: "100", secondCards: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSuperpodTestScheduler()
@@ -315,7 +319,8 @@ func TestSuperpodPlacementRankingAndHomogeneousFastPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := &superpodContext{TaskID: "rank", Superpods: map[string]struct{}{}, PreferredRacks: map[string]struct{}{}, RackFittingPods: map[string]map[string]int64{}}
-			if err := s.applySuperpodFilter(ctx, pod, nodes, map[string]string{}); err != nil {
+			failed := map[string]string{}
+			if err := s.applySuperpodFilter(ctx, pod, nodes, failed); err != nil {
 				t.Fatal(err)
 			}
 			if _, ok := (*nodes)["first"]; !ok {
@@ -324,8 +329,8 @@ func TestSuperpodPlacementRankingAndHomogeneousFastPath(t *testing.T) {
 			if _, ok := (*nodes)["second"]; ok != tc.wantSecond {
 				t.Fatalf("second SuperPod allowed=%t, want %t; capacities=%v", ok, tc.wantSecond, ctx.superpodCapacities)
 			}
-			if (ctx.validatedNodes != nil) != tc.validated {
-				t.Fatalf("validation ran=%t, want %t", ctx.validatedNodes != nil, tc.validated)
+			if want := common.GenReason(map[string]int{common.SuperpodNotBestFit: 1}, 1); !tc.wantSecond && failed["second"] != want {
+				t.Fatalf("second SuperPod refused with %q, want %q", failed["second"], want)
 			}
 		})
 	}
@@ -385,7 +390,152 @@ func TestMixedSuperpodPlacementUsesAMDComputeUnits(t *testing.T) {
 	if err := s.applySuperpodFilter(ctx, pod, nodes, map[string]string{}); err != nil {
 		t.Fatal(err)
 	}
-	if (*nodes)[node.Name] == nil || ctx.validatedNodes == nil {
-		t.Fatal("valid AMD compute-unit placement was rejected or not checked")
+	if (*nodes)[node.Name] == nil {
+		t.Fatal("valid AMD compute-unit placement was rejected")
 	}
+}
+
+func TestMixedSuperpodPlacementPassesDoNotGrowWithSuperpods(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	lists := func(superpods int) int {
+		s := newSuperpodTestScheduler()
+		names := make([]string, superpods)
+		for i := range names {
+			names[i] = fmt.Sprintf("n%d", i)
+			s.registerSuperpodNode(names[i], map[string]string{util.SuperPodIDLabel: names[i]}, 2*(i+1), 1)
+		}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "passes", UID: "pod", Labels: map[string]string{util.TaskIDLabel: "job", util.SuperpodTotalRequestLabel: "100"}, Annotations: map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicyBinpack.String()}}, Spec: corev1.PodSpec{Containers: []corev1.Container{
+			{Name: "one", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("100")}}},
+			{Name: "two", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse("200")}}},
+		}}}
+		lister := &countingPodLister{PodLister: newTestPodLister(t, pod)}
+		s.podLister = lister
+		nodes, _, _, err := s.getNodesUsage(&names, pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lister.lists = 0
+		ctx := &superpodContext{TaskID: "job", Superpods: map[string]struct{}{}, PreferredRacks: map[string]struct{}{}, RackFittingPods: map[string]map[string]int64{}}
+		if err := s.applySuperpodFilter(ctx, pod, nodes, map[string]string{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(*nodes) != 0 {
+			t.Fatalf("no SuperPod fits the task, got %v", *nodes)
+		}
+		return lister.lists
+	}
+	if few, many := lists(3), lists(9); few == 0 || many != few {
+		t.Fatalf("pods listed %d times for 3 SuperPods and %d times for 9", few, many)
+	}
+}
+
+// mixedTaskPod returns a pod with one container per resource list.
+func mixedTaskPod(name, total string, containers ...corev1.ResourceList) *corev1.Pod {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "mixed", UID: types.UID(name), Labels: map[string]string{util.TaskIDLabel: "job", util.SuperpodTotalRequestLabel: total}}}
+	for i, limits := range containers {
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: fmt.Sprintf("c%d", i), Resources: corev1.ResourceRequirements{Limits: limits}})
+	}
+	return pod
+}
+
+func gpuLimits(memory string) corev1.ResourceList {
+	return corev1.ResourceList{"hami.io/gpu": resource.MustParse("1"), "hami.io/gpumem": resource.MustParse(memory)}
+}
+
+// mixedNodesLeft returns how many nodes the superpod filter keeps for pod.
+func mixedNodesLeft(t *testing.T, s *Scheduler, pod *corev1.Pod, names ...string) int {
+	t.Helper()
+	nodes, _, _, err := s.getNodesUsage(&names, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &superpodContext{TaskID: "job", Superpods: map[string]struct{}{}, PreferredRacks: map[string]struct{}{}, RackFittingPods: map[string]map[string]int64{}}
+	if err := s.applySuperpodFilter(ctx, pod, nodes, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	return len(*nodes)
+}
+
+func TestMixedSuperpodPlacementLeavesRoomForAnotherTask(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	s := newSuperpodTestScheduler()
+	s.registerSuperpodNode("n1", map[string]string{util.SuperPodIDLabel: "sp"}, 8, 10)
+	prior := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prior", Namespace: "old", UID: "prior", Labels: map[string]string{util.TaskIDLabel: "old"}, Annotations: map[string]string{util.SuperpodAdmittedTotalAnnotation: "2"}}, Spec: corev1.PodSpec{NodeName: "n1"}}
+	s.podManager.AddPod(prior, "n1", device.PodDevices{"NVIDIA": {{{UUID: "n1-gpu0", Type: "NVIDIA", Usedmem: 10}}}})
+	pod := mixedTaskPod("current", "4", gpuLimits("100"), gpuLimits("200"))
+	s.podLister = newTestPodLister(t, prior, pod, mixedTaskPod("sibling", "4", gpuLimits("300"), gpuLimits("400")))
+	if mixedNodesLeft(t, s, pod, "n1") != 1 {
+		t.Fatal("the node has room for the task and for the outstanding pod of the other task")
+	}
+}
+
+func TestMixedSuperpodPlacementNeedsRoomForPodsNotCreatedYet(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	for _, tc := range []struct {
+		name   string
+		second int64
+		want   int
+	}{{"one node fits the current pod", 250, 0}, {"two nodes fit the current pod", 300, 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSuperpodTestScheduler()
+			names := []string{"a", "b", "c"}
+			for i, memory := range []int64{250, tc.second, 300} {
+				gpu := makeGPUDeviceInfo(names[i]+"-gpu", 0, 8)
+				gpu.Devmem = memory
+				s.addNode(names[i], &device.NodeInfo{ID: names[i], Node: makeNodeWithLabels(names[i], map[string]string{util.SuperPodIDLabel: "sp"}), Devices: map[string][]device.DeviceInfo{"NVIDIA": {gpu}}})
+			}
+			// Two copies of the current pod and one sibling.
+			pod := mixedTaskPod("current", "6", gpuLimits("100"), gpuLimits("200"))
+			s.podLister = newTestPodLister(t, pod, mixedTaskPod("sibling", "6", gpuLimits("10"), gpuLimits("10")))
+			if left := mixedNodesLeft(t, s, pod, names...); left != tc.want {
+				t.Fatalf("%d nodes left, want %d", left, tc.want)
+			}
+		})
+	}
+}
+
+func TestMixedSuperpodPlacementCountsSiblingWithoutOneVendor(t *testing.T) {
+	if err := initTestDevices(t, &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem", ResourceMemoryPercentageName: "hami.io/gpumem-percentage", ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1},
+		AMDGPUConfig: amd.AMDConfig{ResourceCountName: "amd.com/gpu", ResourceMemoryName: "amd.com/gpumem", ResourceMemoryPercentageName: "amd.com/gpumem-percentage", ResourceCoreName: "amd.com/gpucores"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	node, info := amdSuperpodNode(t, device.GetDevices()[amd.AMDDevice], 1, 32, 2)
+	info.Devices["NVIDIA"] = []device.DeviceInfo{makeGPUDeviceInfo("nvidia-gpu", 0, 10)}
+	s := newSuperpodTestScheduler()
+	s.addNode(node.Name, info)
+	pod := mixedTaskPod("current", "4", gpuLimits("100"), corev1.ResourceList{"amd.com/gpu": resource.MustParse("1"), "amd.com/gpumem": resource.MustParse("1000")})
+	s.podLister = newTestPodLister(t, pod, mixedTaskPod("sibling", "4", gpuLimits("100"), gpuLimits("100")))
+	if mixedNodesLeft(t, s, pod, node.Name) != 1 {
+		t.Fatal("the node fits the pod and its sibling that needs no AMD card")
+	}
+}
+
+// remoteRequestDevices reads the same limits as requests for a remote GPU.
+type remoteRequestDevices struct{ noFitDevices }
+
+func (d remoteRequestDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
+	request, err := d.noFitDevices.GenerateResourceRequests(ctr)
+	request.Type = remotegpu.RemoteGPUDevice
+	return request, err
+}
+
+func TestMixedSuperpodPlacementDoesNotCallRemoteGPUFit(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	device.DevicesMap[remotegpu.RemoteGPUDevice] = remoteRequestDevices{noFitDevices{device.DevicesMap[nvidia.NvidiaGPUDevice], t}}
+	s := newSuperpodTestScheduler()
+	gpu := makeGPUDeviceInfo("gpu", 0, 10)
+	remote := makeGPUDeviceInfo("server/gpu", 0, 10)
+	remote.Type, remote.DeviceVendor = remotegpu.RemoteGPUDevice, remotegpu.RemoteGPUDevice
+	s.addNode("n1", &device.NodeInfo{ID: "n1", Node: makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"}), Devices: map[string][]device.DeviceInfo{"NVIDIA": {gpu}, remotegpu.RemoteGPUDevice: {remote}}})
+	pod := mixedTaskPod("current", "2", gpuLimits("100"), gpuLimits("200"))
+	requests, err := device.Resourcereqs(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if podDeviceDemands(pod, requests)[remotegpu.RemoteGPUDevice].slots == 0 {
+		t.Fatalf("the pod has to request a remote GPU, got %v", requests)
+	}
+	mixedNodesLeft(t, s, pod, "n1")
 }
