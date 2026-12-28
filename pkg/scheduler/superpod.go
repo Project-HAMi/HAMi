@@ -639,6 +639,20 @@ func countPodsByFit(node *NodeUsage, pod *corev1.Pod, requests device.PodDeviceR
 			return false
 		}
 		applyPeakUsage(copyNode, copyNode, peak)
+		// Fit reads the pods on a card, e.g. their MetaX app class. Without a
+		// UID the copy is another pod to the next one.
+		replica := *pod
+		replica.UID = ""
+		placed := &device.PodInfo{Pod: &replica, NodeID: node.Node.Name, Devices: device.CollapseInitContainerUsage(pod, score.Devices)}
+		for _, ctrDevices := range placed.Devices[deviceType] {
+			for _, d := range ctrDevices {
+				for _, entry := range copyNode.Devices.DeviceLists {
+					if entry.Device.ID == d.UUID {
+						entry.Device.PodInfos = append(entry.Device.PodInfos, placed)
+					}
+				}
+			}
+		}
 		return true
 	}
 	var count int64
