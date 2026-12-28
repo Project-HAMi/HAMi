@@ -334,6 +334,35 @@ func TestSuperpodCapacityCountsAReservationOwnerWithoutTaskID(t *testing.T) {
 	assert.Equal(t, capacities["sp-1"], int64(0), "running uses 1 CPU, the owner needs 1, and the incoming pod needs 1")
 }
 
+// A pod that asks for no GPU can carry the selected labels too. It must not
+// take the reservation from the pod that waits for the GPU.
+func TestSuperpodCapacitySkipsReservationOwnersWithoutDevices(t *testing.T) {
+	s := newSuperpodTestScheduler()
+	node := makeNodeWithLabels("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	s.addNode("n-sp1", &device.NodeInfo{ID: "n-sp1", Node: node, Devices: map[string][]device.DeviceInfo{
+		nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("n-sp1-gpu0", 0, 10)},
+	}})
+	web, owner, incoming := makeGPUPod("a-web", "default", "", 1), makeGPUPod("owner", "default", "", 1), gpuPodOf1000MiB()
+	incoming.Labels[util.TaskIDLabel] = "task-1"
+	web.Spec.Containers[0].Resources.Limits = nil
+	for _, pod := range []*corev1.Pod{web, owner} {
+		pod.Labels["app"] = "x"
+		pod.CreationTimestamp = metav1.NewTime(time.Now().Add(time.Hour))
+	}
+	for pod, cpu := range map[*corev1.Pod]string{web: "100m", owner: "3", incoming: "1"} {
+		pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu)}
+	}
+	s.podLister = newTestPodLister(t, web, owner)
+	r := reservingOn("r", "n-sp1", "n-sp1-gpu0", 1000)
+	r.Spec.PodUID, r.Spec.PodSelector = "", &metav1.LabelSelector{MatchLabels: map[string]string{"app": "x"}}
+	withReservations(t, s, r)
+
+	capacities, err := s.collectSuperpodCapacities(map[string]struct{}{"sp-1": {}}, incoming)
+	assert.NilError(t, err)
+	assert.Equal(t, capacities["sp-1"], int64(1), "the owner needs 3 of the 4 CPUs")
+}
+
 func TestSuperpodCapacityIgnoresAReservationItsPodCannotUse(t *testing.T) {
 	s := newSuperpodTestScheduler()
 	s.registerSuperpodNode("n-sp1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 1, 10)
