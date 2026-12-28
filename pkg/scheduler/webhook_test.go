@@ -265,6 +265,58 @@ func TestPodHasDifferentScheduler(t *testing.T) {
 	}
 }
 
+func TestWebhookReportsBlockingQuota(t *testing.T) {
+	resetQuotaManager(t)
+	oldScheduler := config.SchedulerName
+	t.Cleanup(func() { config.SchedulerName = oldScheduler })
+	initHAMiScheduler(t)
+	qm := device.GetLocalCache()
+	add := func(name string, key corev1.ResourceName, limit, priority string) {
+		rq := &corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: name},
+			Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{key: resource.MustParse(limit)}},
+		}
+		if priority != "" {
+			rq.Spec.ScopeSelector = &corev1.ScopeSelector{MatchExpressions: []corev1.ScopedResourceSelectorRequirement{{
+				ScopeName: corev1.ResourceQuotaScopePriorityClass, Operator: corev1.ScopeSelectorOpIn, Values: []string{priority},
+			}}}
+		}
+		qm.AddQuota(rq)
+	}
+	add("all-jobs", "requests.hami.io/gpumem", "131072", "")
+	add("training", "requests.hami.io/gpumem", "65536", "training")
+	for priority, used := range map[string]int64{"training": 61440, "inference": 12288} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: priority}, Spec: corev1.PodSpec{PriorityClassName: priority}}
+		qm.AddUsage(pod, device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-" + priority, Usedmem: used, Usedcores: 30}}}})
+	}
+	pod := admissionGPUPod(nil)
+	pod.Namespace, pod.Spec.PriorityClassName = "team", "training"
+	pod.Spec.Containers[0].Resources.Limits["hami.io/gpumem"] = resource.MustParse("8192")
+	denied := func(want string) {
+		t.Helper()
+		resp := admitPod(t, pod)
+		if resp.Allowed || resp.Result.Code != http.StatusForbidden || !strings.Contains(resp.Result.Message, want) {
+			t.Errorf("expected quota denial containing %q, got %+v", want, resp.Result)
+		}
+	}
+	denied("quota=training, resource=hami.io/gpumem, used=61440, limit=65536")
+	pod.Spec.PriorityClassName = "inference"
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Fatalf("inference should fit: %v", resp.Result)
+	}
+	add("team-budget", "requests.hami.io/gpumem", "80000", "")
+	denied("quota=team-budget, resource=hami.io/gpumem, used=73728, limit=80000")
+
+	pod.Annotations = map[string]string{nvidia.AllocateMode: nvidia.HamiCoreMode}
+	pod.Spec.Containers[0].Resources.Limits["hami.io/gpumem"] = resource.MustParse("1024")
+	pod.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = resource.MustParse("20")
+	add("inference-cores", "requests.hami.io/gpucores", "40", "inference")
+	denied("quota=inference-cores, resource=hami.io/gpucores, used=30, limit=40")
+	pod.Spec.PriorityClassName = "training"
+	add("team-cores", "requests.hami.io/gpucores", "70", "")
+	denied("quota=team-cores, resource=hami.io/gpucores, used=60, limit=70")
+}
+
 func TestFitResourceQuota(t *testing.T) {
 	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"

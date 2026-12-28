@@ -568,9 +568,10 @@ func fitResourceQuota(pod *corev1.Pod) error {
 		}
 
 		klog.V(5).Infof("Checking quota for device %s: memory %d, cores %d", deviceName, memoryReq, coresReq)
-		if !device.GetLocalCache().FitQuotaForPod(pod, memoryReq, coresReq, deviceName) {
+		if blocked := device.GetLocalCache().BlockingQuotaForPod(pod, memoryReq, coresReq, deviceName); blocked != nil {
 			klog.Infof(template+" - Denying admission", pod.Namespace, pod.Name, pod.UID)
-			return fmt.Errorf("exceeding resource quota for device %s", deviceName)
+			return fmt.Errorf("exceeding resource quota for device %s: quota=%s, resource=%s, used=%d, limit=%d",
+				deviceName, blocked.Name, blocked.Resource, blocked.Used, blocked.Limit)
 		}
 	}
 	return nil
