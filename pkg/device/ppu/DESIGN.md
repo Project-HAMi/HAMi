@@ -872,6 +872,13 @@ node 注解 alibabacloud.com/ppu-mig-layout ──────┘
 - **诊断日志**（InfoS 级，保留）：`Fit dispatch` 输出
   branch/candidates/hasCardInfo/gpuPolicy/cards——本次排障实锤
   走哪个分支的依据。
+- **平台前置校验边界**：MIG 规格要求全部候选节点存在完整布局注解
+  （设备条目与 allocatable 对齐）；`topology-aware` 额外要求
+  `topology.pairs` 覆盖布局中全部物理卡对且分数为合法整数，否则
+  平台拒绝提交并提示布局注解或拓扑信息缺失。平台仅对 PPU MIG 暴露
+  卡级 `topology-aware`，整卡策略不接受卡级策略；节点级仅
+  `binpack`/`spread`；`mutex` 未暴露为平台选项（PPU `Fit` 已按
+  `Used>0` 独占拒绝）。
 
 **E2E 实测**（810E，ppu0+ppu1 各 2×`28u.4g48gb`，集群默认
 `gpuPolicy=spread`，hami-scheduler 滚动升级新二进制后）：

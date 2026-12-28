@@ -413,6 +413,13 @@ HAMi scheduler 的 PPU 后端解析该注解获得每实例的卡归属（`ppuCa
 与 ScoreNode 碎片感知。**注解缺失时 Fit 安全退化为倒序 FirstFit**
 （v2.1 行为），不影响调度可用性。
 
+> 中台平台侧校验：PPU MIG 规格要求所有候选节点的布局注解完整且与
+> allocatable 对齐；选择 `topology-aware` 时还要求 `topology.pairs`
+> 覆盖节点布局中的全部物理卡对且分数为整数。平台仅对 PPU MIG 暴露
+> 卡级 `topology-aware`（整卡策略不暴露），节点级策略仅
+> `binpack`/`spread`；`mutex` 未作为平台选项暴露，PPU 实例按独占
+> 调度（HAMi `Fit` 拒绝已占用设备）。
+
 **③ 确认官方插件不存在**（接管模式不与官方插件并存，会双重上报）：
 
 ```bash
@@ -1434,7 +1441,8 @@ curl http://173.197.233.45:30090/-/healthy
 > scheduler 暴露指标名为 `hami_gpu_*` / `hami_vgpu_*` / `hami_node_*` /
 > `hami_scheduler_*`（非 GPUDevice* 旧名）；`hami_host_gpu_utilization_ratio` 与
 > `hami_host_gpu_memory_used_bytes` 属运行时使用视图指标，PPU 侧由
-> ppu-smi-exporter 的 `ppu_*` 指标覆盖（中台 `HAMI_RUNTIME_VENDORS` 暂无 ppu）。
+> ppu-smi-exporter 的 `ppu_*` 指标覆盖（中台 `HAMI_RUNTIME_VENDORS` 已包含
+> `ppu`，按设备级指标提供使用视图，无容器级指标时返回 allocation-only 语义）。
 
 ### 中台暴露（待新增端口映射）
 
