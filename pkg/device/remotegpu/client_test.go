@@ -580,3 +580,56 @@ func TestClientDeliveryReadmissionWithEmptyArguments(t *testing.T) {
 		t.Fatalf("readmission with empty arguments failed: %v", err)
 	}
 }
+
+func TestRemoteGPUOverridesDuplicateClientEnv(t *testing.T) {
+	oldCount, oldImage := RemoteGPUResourceCount, RemoteGPUClientImage
+	t.Cleanup(func() { RemoteGPUResourceCount, RemoteGPUClientImage = oldCount, oldImage })
+	RemoteGPUResourceCount, RemoteGPUClientImage = "nvidia.com/remote-gpu", "lupine-client:test"
+	dev := &RemoteGPUDevices{}
+	ctr := remoteClientContainer("train")
+	// A chart's extraEnv can repeat values supplied by its defaults.
+	ctr.Env = []corev1.EnvVar{
+		{Name: lupineServerEnv, Value: "default:14833"},
+		{Name: visibleDevicesEnv, Value: "0"},
+		{Name: "NVIDIA_VISIBLE_DEVICES", Value: "none"},
+		{Name: "JOB", Value: "train"},
+		{Name: lupineServerEnv, Value: "old:14833"},
+		{Name: visibleDevicesEnv, Value: "1"},
+		{Name: "NVIDIA_VISIBLE_DEVICES", Value: "all"},
+	}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{ctr}}}
+	c := &pod.Spec.Containers[0]
+	wantOrder := []string{
+		lupineServerEnv, visibleDevicesEnv, "NVIDIA_VISIBLE_DEVICES", "JOB",
+		"LUPINE_LIB", "LUPINE_LIBCUDA", remotePodUIDEnv, lupineWorkloadIDEnv,
+	}
+	for pass := range 2 {
+		if _, err := dev.MutateAdmission(c, pod); err != nil {
+			t.Fatal(err)
+		}
+		FinalizeAdmission(pod)
+		var gotOrder []string
+		for _, env := range c.Env {
+			gotOrder = append(gotOrder, env.Name)
+		}
+		if !reflect.DeepEqual(gotOrder, wantOrder) {
+			t.Errorf("admission pass %d: env order = %v, want %v", pass+1, gotOrder, wantOrder)
+		}
+	}
+	// Kubelet processes env in order, so the last occurrence wins.
+	effective := map[string]corev1.EnvVar{}
+	counts := map[string]int{}
+	for _, e := range c.Env {
+		effective[e.Name] = e
+		counts[e.Name]++
+	}
+	for name, key := range map[string]string{lupineServerEnv: LupineServerAnno, visibleDevicesEnv: VisibleDevicesAnnoPrefix + c.Name} {
+		src := effective[name].ValueFrom
+		if counts[name] != 1 || src == nil || src.FieldRef == nil || src.FieldRef.FieldPath != "metadata.annotations['"+key+"']" {
+			t.Errorf("%s has %d entries, effective value %q", name, counts[name], effective[name].Value)
+		}
+	}
+	if counts["NVIDIA_VISIBLE_DEVICES"] != 1 || effective["NVIDIA_VISIBLE_DEVICES"].Value != "void" || effective["JOB"].Value != "train" {
+		t.Error("client isolation or unrelated environment changed")
+	}
+}
