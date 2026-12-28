@@ -110,3 +110,37 @@ func TestCountFittingPodsSeesPlacedCopies(t *testing.T) {
 		})
 	}
 }
+
+// An idle card can still have the QoS policy of an earlier pod in the cache.
+// The first copy replaces it, so it must not keep the next ones away.
+func TestCountFittingPodsIgnoresStaleMetaxQos(t *testing.T) {
+	assert.NilError(t, initTestDevices(t, &config.Config{MetaxConfig: metax.MetaxConfig{
+		ResourceCountName: "metax-tech.com/gpu", ResourceVCountName: "metax-tech.com/sgpu",
+		ResourceVMemoryName: "metax-tech.com/vmemory", ResourceVCoreName: "metax-tech.com/vcore",
+	}}))
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+	s := NewScheduler()
+	s.addNode(node.Name, &device.NodeInfo{ID: node.Name, Node: node, Devices: map[string][]device.DeviceInfo{metax.MetaxSGPUDevice: {{
+		ID: "card-0", Type: metax.MetaxSGPUDevice, DeviceVendor: metax.MetaxSGPUDevice, Count: 4, Devmem: 65536, Devcore: 100, Health: true,
+		CustomInfo: map[string]any{"QosPolicy": metax.BestEffort},
+	}}}})
+	pod := func(name, qos string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, UID: types.UID(name), Annotations: map[string]string{metax.MetaxSGPUQosPolicy: qos}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
+		}
+	}
+	// A fixed-share pod was placed on the card and is gone again.
+	device.GetDevices()[metax.MetaxSGPUDevice].PatchAnnotations(pod("earlier", metax.FixedShare), &map[string]string{}, device.PodDevices{
+		metax.MetaxSGPUDevice: {{{UUID: "card-0", Type: metax.MetaxSGPUDevice, Usedcores: 10, CustomInfo: map[string]any{"QosPolicy": metax.BestEffort}}}},
+	})
+
+	requests := device.PodDeviceRequests{{metax.MetaxSGPUDevice: {Nums: 1, Type: metax.MetaxSGPUDevice, Memreq: 1024, Coresreq: 10}}}
+	names := []string{node.Name}
+	for _, qos := range []string{metax.BestEffort, metax.BurstShare} {
+		worker := pod("worker", qos)
+		usage, _, _, err := s.getNodesUsage(&names, worker)
+		assert.NilError(t, err)
+		assert.Equal(t, s.countFittingPods((*usage)[node.Name], worker, requests, 4), int64(4), qos)
+	}
+}

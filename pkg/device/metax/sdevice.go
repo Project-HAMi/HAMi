@@ -598,7 +598,7 @@ func (sdev *MetaxSDevices) checkPodDeviceQos(reqQos string, usage device.DeviceU
 	}
 
 	devQos := ""
-	if qos, ok := sdev.jqCache.Get(usage.ID); ok {
+	if qos, ok := sdev.jqCache.Get(usage.ID); ok && !podsShareDeviceQos(usage) {
 		devQos = qos
 	} else {
 		if value, ok := usage.CustomInfo["QosPolicy"]; ok {
@@ -614,6 +614,28 @@ func (sdev *MetaxSDevices) checkPodDeviceQos(reqQos string, usage device.DeviceU
 	} else {
 		return false
 	}
+}
+
+// podsShareDeviceQos reports whether the pods that set the QoS policy of a
+// device all have the one in its usage. An entry in jqCache is then left from
+// an earlier pod.
+func podsShareDeviceQos(usage device.DeviceUsage) bool {
+	devQos, ok := usage.CustomInfo["QosPolicy"].(string)
+	if !ok {
+		return false
+	}
+	found := false
+	for _, info := range usage.PodInfos {
+		annos := info.GetAnnotations()
+		if annos[MetaxSGPUAppClass] == Online {
+			continue
+		}
+		if annos[MetaxSGPUQosPolicy] != devQos {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func (sdev *MetaxSDevices) addJitteryQos(reqQos string, devs device.PodSingleDevice) {
