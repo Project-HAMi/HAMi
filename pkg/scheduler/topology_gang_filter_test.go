@@ -1325,6 +1325,94 @@ func TestGangHoldKeepsANodeTheMemberCanUse(t *testing.T) {
 	}
 }
 
+// The trial placement has to see what kube-scheduler and Filter see.
+func TestGangHoldTrialMatchesTheRealPlacement(t *testing.T) {
+	const index = "batch.kubernetes.io/job-completion-index"
+	request := func(gpus, cpus int64) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = *resource.NewQuantity(gpus, resource.DecimalSI)
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": *resource.NewQuantity(cpus, resource.DecimalSI)}
+		}
+	}
+	indexed := func(i string) func(*corev1.Pod) {
+		return func(p *corev1.Pod) { p.Labels = map[string]string{index: i} }
+	}
+	port := func(p *corev1.Pod) { p.Spec.Containers[0].Ports = []corev1.ContainerPort{{HostPort: 8080}} }
+	amdCard := func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"amd.com/gpu": resource.MustParse("1"), "amd.com/gpumem": resource.MustParse("100")}
+	}
+	lowCPU := func(names ...string) func(*gangCluster) {
+		return func(c *gangCluster) {
+			for _, name := range names {
+				c.updateNode(name, func(n *corev1.Node) { n.Status.Allocatable["cpu"] = resource.MustParse("2") })
+			}
+		}
+	}
+	// resident is a Pod on node1 without a device.
+	resident := func(mutate func(*corev1.Pod)) func(*gangCluster) {
+		return func(c *gangCluster) {
+			c.pod("resident", "", 0, 0, 0, mutate, func(p *corev1.Pod) {
+				p.Spec.NodeName, p.Spec.Containers[0].Resources.Limits = "node1", nil
+			})
+		}
+	}
+	type mutate = []func(*corev1.Pod)
+	for _, tt := range []struct {
+		name         string
+		gpus         int
+		member, core int64
+		change       func(*gangCluster)
+		waiting      [2]mutate
+		ordinary     mutate
+		node         string
+		fits         bool
+	}{
+		{name: "same host port on another device type", gpus: 1, member: 100, waiting: [2]mutate{{port}, {port}}, ordinary: mutate{amdCard, port}, node: "node1"},
+		{name: "another device type", gpus: 1, member: 100, waiting: [2]mutate{{port}, {port}}, ordinary: mutate{amdCard}, node: "node1", fits: true},
+		{name: "a resident uses the CPU of the other node", gpus: 4, member: 100, core: 100, change: resident(request(0, 6)), waiting: [2]mutate{{request(4, 4)}}, node: "node2"},
+		{name: "the other node has too little CPU", gpus: 4, member: 100, core: 100, change: lowCPU("node1"), waiting: [2]mutate{{request(4, 4)}}, node: "node2"},
+		{name: "no node has the CPU", gpus: 4, member: 100, core: 100, change: func(c *gangCluster) {
+			lowCPU("node1", "node2")(c)
+			occupyGPU(c, c.pod("used", "", 0, 0, 100), "node2", 0)
+		}, waiting: [2]mutate{{request(4, 4)}}, node: "node1", fits: true},
+		{name: "two members swap nodes", gpus: 4, member: 100, core: 100, waiting: [2]mutate{{request(4, 0)}, {request(1, 0)}}, node: "node1", fits: true},
+		{name: "the index decides the node", gpus: 1, member: 70, core: 10, change: resident(func(p *corev1.Pod) {
+			p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+				RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+					TopologyKey: corev1.LabelHostname, LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{index: "0"}},
+				}},
+			}}
+		}), waiting: [2]mutate{{indexed("0")}, {indexed("1")}}, node: "node1", fits: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGangCluster(t, rackNodes(3), tt.gpus)
+			require.NoError(t, initTestDevices(t, &config.Config{
+				NvidiaConfig: nvidia.NvidiaConfig{ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem", ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1},
+				AMDGPUConfig: amd.AMDConfig{ResourceCountName: "amd.com/gpu", ResourceMemoryName: "amd.com/gpumem", ResourceMemoryPercentageName: "amd.com/gpumem-percentage", ResourceCoreName: "amd.com/gpucores"},
+			}))
+			info, err := c.s.GetNode("node1")
+			require.NoError(t, err)
+			info.Devices[amd.AMDDevice] = []device.DeviceInfo{{ID: "amd-0", Count: 10, Devmem: 8192, Devcore: 100, Type: amd.AMDDevice, Health: true, DeviceVendor: amd.AMDDevice}}
+			c.s.addNode("node1", info)
+			size := 1
+			for _, waiting := range tt.waiting {
+				if waiting != nil {
+					size++
+				}
+			}
+			first := c.pod("a-0", "a", size, 1, tt.member, request(int64(tt.gpus), 0))
+			for i := range size - 1 {
+				c.pod(fmt.Sprintf("a-%d", i+1), "a", size, 1, tt.member, tt.waiting[i]...)
+			}
+			c.place(first, "node0")
+			if tt.change != nil {
+				tt.change(c)
+			}
+			assert.Equal(t, tt.fits, c.filter(c.pod("ordinary", "", 0, 0, tt.core, tt.ordinary...), tt.node) != "")
+		})
+	}
+}
+
 // A sidecar keeps its card while a later init container runs.
 func TestTopologyPodDeviceDemandByPhase(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:1], 1)

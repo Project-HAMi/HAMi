@@ -1019,6 +1019,7 @@ func (s *Scheduler) applyTopologyGangHoldView(task *corev1.Pod, nodes *map[strin
 		return
 	}
 	usage := s.topologyGangHoldUsage(task, *nodes, claims, view.ignore)
+	s.useLiveNodes(usage)
 	liveDemand := make(map[string]topologyGangHoldDemand, len(claims))
 	nodePods := s.topologyGangNodePods(task, nil, view.ignore)
 	for _, claim := range claims {
@@ -1101,10 +1102,16 @@ type topologyGangHoldDemand struct {
 	trials map[string]*topologyGangTrial
 }
 
+// topologyGangMaxFreshTrials bounds the time one Filter call spends on a large gang.
+const topologyGangMaxFreshTrials = 8
+
 // topologyGangTrial is a trial placement on private copies of the nodes.
 type topologyGangTrial struct {
 	usage map[string]*NodeUsage
 	pods  map[string][]*corev1.Pod
+	// retries is how many nodes can still get a fresh trial. Each costs a whole
+	// placement, and only members that differ can fit in another order.
+	retries int
 }
 
 func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string]*NodeUsage, claims []topologyForeignClaim, liveDemand map[string]topologyGangHoldDemand, task *corev1.Pod, nodeID string) bool {
@@ -1148,9 +1155,6 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 				enough = enough && freeByType[typ]-consumed[typ] >= need
 			}
 		}
-		if !takes {
-			continue
-		}
 		// The total says neither whether a member gets its cards on one node nor
 		// whether it can use them, and shared cards may still have room.
 		live := liveDemand[claim.gangKey]
@@ -1168,8 +1172,19 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 			}
 			return false
 		}
-		if len(trial.pods[nodeID]) > 0 && s.topologyGangTryPlace(claim.nodes, usage, live, trial, task, nodeID) == nil {
-			return false
+		conflicts := func(member *corev1.Pod) bool { return s.topologyGangAntiAffinityConflicts(task, member) }
+		if len(trial.pods[nodeID]) == 0 || !takes && !slices.ContainsFunc(trial.pods[nodeID], conflicts) {
+			continue
+		}
+		// Different members may fit once those on the other nodes move as well.
+		if s.topologyGangTryPlace(claim.nodes, usage, live, trial, task, nodeID) == nil {
+			if trial.retries == 0 {
+				return false
+			}
+			trial.retries--
+			if s.topologyGangTryPlace(claim.nodes, usage, live, nil, task, nodeID) == nil {
+				return false
+			}
 		}
 	}
 	return true
@@ -1225,8 +1240,9 @@ func (s *Scheduler) topologyGangTryPlace(claimNodes []string, usage map[string]*
 				trial.usage[id] = node
 			}
 			conflicts := func(other *corev1.Pod) bool { return s.topologyGangAntiAffinityConflicts(pod, other) }
-			if pod != task && (!topologyGangMemberMatchesNode(pod, node.Node) ||
-				slices.ContainsFunc(demand.nodePods[id], conflicts) || slices.ContainsFunc(trial.pods[id], conflicts)) {
+			others := slices.Concat(demand.nodePods[id], trial.pods[id])
+			if pod != task && (!topologyGangMemberMatchesNode(pod, node.Node) || slices.ContainsFunc(others, conflicts) ||
+				!topologyGangNativeFits(node.Node, topologyGangSumRequests(others), len(others), pod)) {
 				continue
 			}
 			result := s.scoreNode(id, node, reqs, pod, resolveNodeSchedulerPolicy(pod), nil, weights)
@@ -1249,14 +1265,22 @@ func (s *Scheduler) topologyGangTryPlace(claimNodes []string, usage map[string]*
 	if classes == nil {
 		return nil
 	}
+	if slices.Max(classes) > 0 {
+		trial.retries = topologyGangMaxFreshTrials
+	}
 	// The nodes before the one an equal member took refused that member.
 	first := make(map[int]int)
 	for i, class := range classes {
-		at := place(peers[i].pod, claimNodes[first[class]:]...)
+		start := first[class]
+		at := place(peers[i].pod, claimNodes[start:]...)
+		if at < 0 {
+			// Anti-affinity can still tell members of one class apart by a per-Pod label.
+			at, start = place(peers[i].pod, claimNodes[:start]...), 0
+		}
 		if at < 0 {
 			return nil
 		}
-		first[class] += at
+		first[class] = start + at
 	}
 	return trial
 }
