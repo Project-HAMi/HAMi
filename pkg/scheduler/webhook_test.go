@@ -3164,8 +3164,11 @@ func TestChangingWebhookSkipLabelDenied(t *testing.T) {
 	allowNodeWriters(t, "system:serviceaccount:hami-system:hami-scheduler")
 	forged := map[string]string{remotegpu.ServerDevicesAnno: "GPU-1,GPU-2,GPU-3"}
 
-	labeled := func(annotations map[string]string, label, remoteGPU bool) *corev1.Pod {
+	labeled := func(annotations map[string]string, label, remoteGPU, plain bool) *corev1.Pod {
 		pod := scheduledGPUPod("hami-scheduler", annotations)
+		if plain {
+			pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		}
 		pod.Labels = map[string]string{}
 		if label {
 			pod.Labels["hami.io/webhook"] = "ignore"
@@ -3182,6 +3185,7 @@ func TestChangingWebhookSkipLabelDenied(t *testing.T) {
 		annotations        map[string]string
 		oldLabel, newLabel bool
 		remoteGPU          bool
+		plain              bool
 		username           string
 		allowed            bool
 	}{
@@ -3189,18 +3193,123 @@ func TestChangingWebhookSkipLabelDenied(t *testing.T) {
 		{name: "added with scheduler-owned annotations", annotations: forged, newLabel: true, username: tenant},
 		{name: "dropped by a HAMi component", annotations: forged, oldLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
 		{name: "added by a HAMi component", annotations: forged, newLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
-		{name: "dropped without scheduler-owned annotations", oldLabel: true, username: tenant, allowed: true},
-		{name: "added without scheduler-owned annotations", newLabel: true, username: tenant, allowed: true},
+		{name: "dropped without device request or annotations", oldLabel: true, plain: true, username: tenant, allowed: true},
+		{name: "added without device request or annotations", newLabel: true, plain: true, username: tenant, allowed: true},
+		{name: "added to a pending GPU pod without annotations", newLabel: true, username: tenant},
+		{name: "dropped from a pending GPU pod without annotations", oldLabel: true, username: tenant},
+		{name: "added to a pending GPU pod by a HAMi component", newLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
 		{name: "added to a RemoteGPU pod without annotations", newLabel: true, remoteGPU: true, username: tenant},
 		{name: "dropped from a RemoteGPU pod without annotations", oldLabel: true, remoteGPU: true, username: tenant},
 		{name: "added to a RemoteGPU pod by a HAMi component", newLabel: true, remoteGPU: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
 		{name: "kept", annotations: forged, oldLabel: true, newLabel: true, username: tenant, allowed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			oldPod := labeled(tc.annotations, tc.oldLabel, tc.remoteGPU)
-			newPod := labeled(tc.annotations, tc.newLabel, tc.remoteGPU)
+			oldPod := labeled(tc.annotations, tc.oldLabel, tc.remoteGPU, tc.plain)
+			newPod := labeled(tc.annotations, tc.newLabel, tc.remoteGPU, tc.plain)
 			if resp := updatePod(t, oldPod, newPod, tc.username); resp.Allowed != tc.allowed {
 				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
+			}
+		})
+	}
+}
+
+// Adding hami.io/webhook=ignore to a pending pod HAMi places would hide every
+// later update from this webhook once the scheduler writes the allocation,
+// bypassing both allocation guards and placed-request immutability.
+func TestWebhookSkipLabelDeniedBeforePlacement(t *testing.T) {
+	initPlacedRequestDevices(t)
+	const hami = "system:serviceaccount:hami-system:hami-scheduler"
+	const tenant = "system:serviceaccount:team-b:builder"
+	allowNodeWriters(t, hami)
+
+	initContainerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "init-gpu", Namespace: "team-b"},
+		Spec: corev1.PodSpec{
+			SchedulerName: "hami-scheduler",
+			InitContainers: []corev1.Container{{
+				Name: "prep",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("1")},
+				},
+			}},
+			Containers: []corev1.Container{{Name: "main"}},
+		},
+	}
+	zeroCountPod := podRequesting("hami.io/gpu", "hami-scheduler", nil)
+	zeroCountPod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("0")
+
+	for _, tc := range []struct {
+		name        string
+		pod         *corev1.Pod
+		drop        bool
+		username    string
+		allowed     bool
+		wantMessage string
+	}{
+		{
+			name:        "pending NVIDIA pod",
+			pod:         podRequesting("hami.io/gpu", "hami-scheduler", nil),
+			username:    tenant,
+			wantMessage: "a request for hami.io/gpu",
+		},
+		{
+			name:        "pending NVIDIA pod drop skip label",
+			pod:         podRequesting("hami.io/gpu", "hami-scheduler", nil),
+			drop:        true,
+			username:    tenant,
+			wantMessage: "a request for hami.io/gpu",
+		},
+		{
+			name:        "pending Ascend pod with mode annotation",
+			pod:         podRequesting("huawei.com/Ascend910B", "hami-scheduler", map[string]string{ascend.VNPUModeAnnotation: ascend.VNPUModeHamiCore}),
+			username:    tenant,
+			wantMessage: "a request for huawei.com/Ascend910B",
+		},
+		{
+			name:        "pending MetaX sGPU pod with app-class annotation",
+			pod:         podRequesting("metax-tech.com/sgpu", "hami-scheduler", map[string]string{metax.MetaxSGPUAppClass: metax.Online}),
+			username:    tenant,
+			wantMessage: "a request for metax-tech.com/sgpu",
+		},
+		{
+			name:        "pending pod with GPU in init container",
+			pod:         initContainerPod,
+			username:    tenant,
+			wantMessage: "a request for hami.io/gpu",
+		},
+		{
+			name:     "GPU pod for another scheduler",
+			pod:      podRequesting("hami.io/gpu", "different-scheduler", nil),
+			username: tenant,
+			allowed:  true,
+		},
+		{
+			name:     "zero-count GPU pod",
+			pod:      zeroCountPod,
+			username: tenant,
+			allowed:  true,
+		},
+		{
+			name:     "pending Ascend pod by HAMi component",
+			pod:      podRequesting("huawei.com/Ascend910B", "hami-scheduler", map[string]string{ascend.VNPUModeAnnotation: ascend.VNPUModeHamiCore}),
+			username: hami,
+			allowed:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := tc.pod.DeepCopy()
+			newPod := tc.pod.DeepCopy()
+			if tc.drop {
+				oldPod.Labels = map[string]string{remotegpu.WebhookSkipLabel: remotegpu.WebhookSkipValue}
+			} else {
+				newPod.Labels = map[string]string{remotegpu.WebhookSkipLabel: remotegpu.WebhookSkipValue}
+			}
+			resp := updatePod(t, oldPod, newPod, tc.username)
+			if resp.Allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
+			}
+			if tc.wantMessage != "" && !strings.Contains(resp.Result.Message, tc.wantMessage) {
+				t.Errorf("denial message %q does not contain %q", resp.Result.Message, tc.wantMessage)
 			}
 		})
 	}

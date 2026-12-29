@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -264,10 +265,11 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 	// Kubernetes calls the webhook when either object matches its selector,
 	// so both changes are seen here. Dropping the label would let annotations
 	// that admission never checked through, and adding it would let the pod
-	// rewrite its allocation in later updates the webhook no longer sees. A
-	// RemoteGPU pod is held to this before its allocation is written, since
-	// the annotations come later and the label would already hide them. It is
-	// known by its request, as its hami.io/remote-gpu label may be gone.
+	// rewrite its allocation or placed request annotations in later updates
+	// the webhook no longer sees. Any pod HAMi places for a device is held to
+	// this before its allocation is written, since the annotations come later
+	// and the label would already hide them. A RemoteGPU pod is also checked
+	// by its own request and label, as its hami.io/remote-gpu label may be gone.
 	if skipped, skips := oldPod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue, pod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue; skipped != skips {
 		guarded, found := schedulerOwnedAnnotation(pod)
 		if !found {
@@ -277,6 +279,8 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 			guarded, found = "a request for "+remotegpu.RemoteGPUResourceCount, true
 		} else if !found && (oldPod.Labels[remotegpu.RemoteGPUPodLabel] == "true" || pod.Labels[remotegpu.RemoteGPUPodLabel] == "true") {
 			guarded, found = "label "+remotegpu.RemoteGPUPodLabel, true
+		} else if !found {
+			guarded, found = guardedDeviceRequest(oldPod, pod)
 		}
 		if found && !canWriteNodes(ctx, req.UserInfo) {
 			verb := "removed from"
@@ -327,6 +331,25 @@ func usesThisScheduler(pod *corev1.Pod) bool {
 		return !usesOtherScheduler(pod)
 	}
 	return pod.Spec.SchedulerName == config.SchedulerName
+}
+
+// guardedDeviceRequest reports a HAMi-managed device resource requested by a
+// pod this scheduler places. Its allocation annotations are written only when
+// the scheduler places it, and backends may also read its request annotations
+// after placement, so the skip label must not hide updates beforehand.
+func guardedDeviceRequest(oldPod, newPod *corev1.Pod) (string, bool) {
+	if !usesThisScheduler(newPod) {
+		return "", false
+	}
+	devices := device.GetDevices()
+	for _, name := range slices.Sorted(maps.Keys(devices)) {
+		dev := devices[name]
+		if device.PodRequiresDevice(dev, oldPod) || device.PodRequiresDevice(dev, newPod) {
+			res := dev.GetResourceNames()
+			return "a request for " + cmp.Or(res.ResourceCountName, res.ResourceCoreName, res.ResourceMemoryName, name), true
+		}
+	}
+	return "", false
 }
 
 func remoteGPUSelectorChanged(oldPod, pod *corev1.Pod) bool {
