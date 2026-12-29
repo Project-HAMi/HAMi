@@ -52,6 +52,8 @@ jobs:
         run: bash hack/test-e2e-cleanup.sh
       - name: Test Helm installer cleanup
         run: bash hack/test-util.sh
+      - name: Test library replacement
+        run: bash hack/test-vgpu-init.sh
 
       - name: install Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
