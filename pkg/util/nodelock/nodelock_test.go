@@ -1614,3 +1614,61 @@ func TestGenerateNodeLockKeyByPodKeepsSubSecondPrecision(t *testing.T) {
 		t.Fatalf("whole-second lock no longer parses: %v", err)
 	}
 }
+
+// TestLockNodeUnexpiredHolder covers a lock that has not timed out. It belongs
+// to its holder only while that pod can still be handed an allocation on the
+// node. A pod the kubelet rejected before Allocate stays in the API as Failed,
+// and waiting for the timeout would block every other device pod on the node.
+func TestLockNodeUnexpiredHolder(t *testing.T) {
+	const nodeName = "gpu-node-1"
+	for _, tc := range []struct {
+		name      string
+		phase     corev1.PodPhase
+		boundTo   string
+		wantTaken bool
+	}{
+		{name: "rejected by the kubelet", phase: corev1.PodFailed, boundTo: nodeName, wantTaken: true},
+		{name: "finished", phase: corev1.PodSucceeded, boundTo: nodeName, wantTaken: true},
+		{name: "running after its lock release failed", phase: corev1.PodRunning, boundTo: nodeName, wantTaken: true},
+		{name: "same name bound to another node", phase: corev1.PodPending, boundTo: "gpu-node-2", wantTaken: true},
+		{name: "waiting for Allocate", phase: corev1.PodPending, boundTo: nodeName},
+		{name: "lock taken, not bound yet", phase: corev1.PodPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeLocks = newNodeLockManager()
+			lockValue := time.Now().Format(time.RFC3339Nano) + NodeLockSep + "default" + NodeLockSep + "holder"
+			client.KubeClient = fake.NewClientset(
+				&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName, Annotations: map[string]string{NodeLockKey: lockValue}}},
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "holder", Namespace: "default"},
+					Spec:       corev1.PodSpec{NodeName: tc.boundTo},
+					Status:     corev1.PodStatus{Phase: tc.phase},
+				},
+			)
+
+			next := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "next", Namespace: "default"}}
+			err := LockNode(nodeName, "", next)
+
+			node, getErr := client.KubeClient.CoreV1().Nodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
+			if getErr != nil {
+				t.Fatalf("failed to read the node back: %v", getErr)
+			}
+			got := node.Annotations[NodeLockKey]
+			if tc.wantTaken {
+				if err != nil {
+					t.Fatalf("the lock was not handed over: %v", err)
+				}
+				if !strings.HasSuffix(got, NodeLockSep+"next") {
+					t.Fatalf("the lock is %q, want it held by the next pod", got)
+				}
+				return
+			}
+			if !errors.Is(err, ErrNodeLockContention) {
+				t.Fatalf("want a contention error the scheduler can retry, got %v", err)
+			}
+			if got != lockValue {
+				t.Fatalf("the lock changed to %q, want it left at %q", got, lockValue)
+			}
+		})
+	}
+}

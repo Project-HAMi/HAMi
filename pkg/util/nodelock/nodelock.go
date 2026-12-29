@@ -267,27 +267,47 @@ const (
 	deviceBindAllocating      = "allocating"
 )
 
-// podAwaitingAllocation reports whether the pod named by a node lock is still
-// pending and marked allocating, which is the window in which the device
-// plugin reads that lock to find out which pod its Allocate belongs to. A pod
-// that is gone, has moved past Pending, or has finished allocating (a pod that
-// stays Pending on an image pull after its lock release failed) can no longer
-// be handed an allocation, so its lock is free to take.
+// lockHolder returns the pod named by a node lock, or nil when that pod can no
+// longer be handed an allocation on the node: it is gone, it has moved past
+// Pending, or it is bound to another node. A pod the kubelet rejects before
+// Allocate ends up Failed and keeps its object, so nothing else releases the
+// lock it took in Bind.
+func lockHolder(ctx context.Context, nodeName, ns, name string) (*corev1.Pod, error) {
+	pod, err := client.GetClient().CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if pod.Status.Phase != "" && pod.Status.Phase != corev1.PodPending {
+		return nil, nil
+	}
+	// Bind takes the lock before it sets the node, so an empty node name says nothing.
+	if pod.Spec.NodeName != "" && pod.Spec.NodeName != nodeName {
+		return nil, nil
+	}
+	return pod, nil
+}
+
+// podAwaitingAllocation reports whether the pod named by an expired node lock
+// is still pending and marked allocating, which is the window in which the
+// device plugin reads that lock to find out which pod its Allocate belongs to.
+// Besides a pod that lockHolder rules out, a pod that has finished allocating
+// (one that stays Pending on an image pull after its lock release failed) can
+// no longer be handed an allocation, so its lock is free to take.
 //
 // The lock records only a namespace and a name, so a later pod can carry the
 // same one, as a StatefulSet replacement does. A pod created after the lock was
 // taken cannot be the pod the lock was taken for, and holding the node for it
 // would keep the node locked for as long as it stays pending, so only a pod
 // that already existed counts as the holder.
-func podAwaitingAllocation(ctx context.Context, ns, name string, lockTime time.Time) (bool, error) {
+func podAwaitingAllocation(ctx context.Context, nodeName, ns, name string, lockTime time.Time) (bool, error) {
 	if ns == "" || name == "" {
 		return false, nil
 	}
-	pod, err := client.GetClient().CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
+	pod, err := lockHolder(ctx, nodeName, ns, name)
+	if err != nil || pod == nil {
 		return false, err
 	}
 	if pod.CreationTimestamp.After(lockTime) {
@@ -334,7 +354,7 @@ func LockNode(nodeName string, lockname string, pods *corev1.Pod) error {
 		// crossed with this one, so a pod reclaiming its own expired lock
 		// still re-stamps it below and keeps its place.
 		if ns != pods.Namespace || previousPodName != pods.Name {
-			waiting, err := podAwaitingAllocation(ctx, ns, previousPodName, lockTime)
+			waiting, err := podAwaitingAllocation(ctx, nodeName, ns, previousPodName, lockTime)
 			if err != nil {
 				return err
 			}
@@ -354,12 +374,13 @@ func LockNode(nodeName string, lockname string, pods *corev1.Pod) error {
 		return nil
 	} else if ns != "" && previousPodName != "" {
 		// Check dangling nodeLock
-		if _, err := client.GetClient().CoreV1().Pods(ns).Get(ctx, previousPodName, metav1.GetOptions{}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				klog.ErrorS(err, "Failed to get pod of NodeLock", "podName", previousPodName, "namespace", ns)
-				return err
-			}
-			klog.InfoS("Previous pod of NodeLock not found, releasing lock", "podName", previousPodName, "namespace", ns, "nodeLock", node.Annotations[NodeLockKey])
+		holder, err := lockHolder(ctx, nodeName, ns, previousPodName)
+		if err != nil {
+			klog.ErrorS(err, "Failed to get pod of NodeLock", "podName", previousPodName, "namespace", ns)
+			return err
+		}
+		if holder == nil {
+			klog.InfoS("Previous pod of NodeLock is gone or past allocation, releasing lock", "podName", previousPodName, "namespace", ns, "nodeLock", node.Annotations[NodeLockKey])
 			skipOwnerCheck = true
 		}
 	}
