@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1247,6 +1249,82 @@ func TestGangHoldLeavesRoomForFractionalMembers(t *testing.T) {
 	}
 }
 
+// The rack has enough free cards for both, but not on a node the member can use.
+func TestGangHoldKeepsANodeTheMemberCanUse(t *testing.T) {
+	gpus := func(n int64) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = *resource.NewQuantity(n, resource.DecimalSI)
+		}
+	}
+	annotate := func(key, value string) func(*corev1.Pod) {
+		return func(p *corev1.Pod) { metav1.SetMetaDataAnnotation(&p.ObjectMeta, key, value) }
+	}
+	spread := annotate(util.NodeSchedulerPolicyAnnotationKey, util.NodeSchedulerPolicySpread.String())
+	h100 := annotate(nvidia.GPUInUse, "H100")
+	onePerNode := func(p *corev1.Pod) {
+		p.Labels = map[string]string{"job": "a"}
+		p.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+				TopologyKey: corev1.LabelHostname, LabelSelector: &metav1.LabelSelector{MatchLabels: p.Labels},
+			}},
+		}}
+	}
+	for _, tt := range []struct {
+		name string
+		// used is how many of the 4 cards are taken on node1 and node2.
+		used     [2]int
+		a100     string
+		member   []func(*corev1.Pod)
+		ordinary []func(*corev1.Pod)
+		// want is how many of 6 ordinary Pods the nodes take, in any order.
+		want []int
+	}{
+		{name: "one node stays whole", member: []func(*corev1.Pod){gpus(4)}, ordinary: []func(*corev1.Pod){spread}, want: []int{4}},
+		{name: "a partly used node stays usable", used: [2]int{0, 2}, member: []func(*corev1.Pod){gpus(4)}, ordinary: []func(*corev1.Pod){spread}, want: []int{2}},
+		{name: "cards of another type are no replacement", a100: "node2", member: []func(*corev1.Pod){gpus(4), h100}, ordinary: []func(*corev1.Pod){h100}, want: nil},
+		{name: "cards of another type stay usable", a100: "node2", member: []func(*corev1.Pod){gpus(4), h100}, ordinary: []func(*corev1.Pod){spread}, want: []int{4}},
+		{name: "one member per node", used: [2]int{3, 4}, member: []func(*corev1.Pod){onePerNode}, ordinary: []func(*corev1.Pod){spread}, want: []int{3}},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, late member %t", tt.name, late), func(t *testing.T) {
+				c := newGangCluster(t, rackNodes(3), 4)
+				for i, name := range c.nodeNames {
+					info, err := c.s.GetNode(name)
+					require.NoError(t, err)
+					for j := range info.Devices[nvidia.NvidiaGPUDevice] {
+						info.Devices[nvidia.NvidiaGPUDevice][j].Type = "NVIDIA-H100"
+						if name == tt.a100 {
+							info.Devices[nvidia.NvidiaGPUDevice][j].Type = "NVIDIA-A100"
+						}
+					}
+					c.s.addNode(name, info)
+					for gpu := 0; i > 0 && gpu < tt.used[i-1]; gpu++ {
+						occupyGPU(c, c.pod(fmt.Sprintf("used-%s-%d", name, gpu), "", 0, 0, 100), name, gpu)
+					}
+				}
+				first, second := c.pod("a-0", "a", 2, 1, 100, tt.member...), c.pod("a-1", "a", 2, 1, 100, tt.member...)
+				c.place(first, "node0")
+				if late {
+					c.remove(second.Name)
+				}
+				got := make(map[string]int)
+				for i := range 6 {
+					pod := c.pod(fmt.Sprintf("ordinary-%d", i), "", 0, 0, 100, tt.ordinary...)
+					if node := c.filter(pod); node != "" {
+						require.Empty(t, c.bind(pod, node))
+						got[node]++
+					}
+				}
+				assert.Equal(t, tt.want, slices.Sorted(maps.Values(got)))
+				if late {
+					second = c.pod("a-1-new", "a", 2, 1, 100, tt.member...)
+				}
+				c.place(second)
+			})
+		}
+	}
+}
+
 // A sidecar keeps its card while a later init container runs.
 func TestTopologyPodDeviceDemandByPhase(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:1], 1)
@@ -1343,16 +1421,16 @@ func TestGangClaimSurvivesRestartWithoutWaitingMember(t *testing.T) {
 }
 
 // What cannot be placed for sure keeps the hold.
-func TestTopologyGangFitsBesideRefusesWhatItCannotPlace(t *testing.T) {
+func TestTopologyGangTryPlaceRefusesWhatItCannotPlace(t *testing.T) {
 	c := newGangCluster(t, cceTopologyNodes()[:1], 1)
 	usage := map[string]*NodeUsage{}
 	plain := c.pod("plain", "", 0, 0, 10)
-	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, nil, plain, "node0"), "no known member")
-	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, []*corev1.Pod{plain}, plain, "node0"), "no usage for the node")
+	assert.Nil(t, c.s.topologyGangTryPlace([]string{"node0"}, usage, topologyGangHoldDemand{}, nil, plain, "node0"), "no known member")
+	assert.Nil(t, c.s.topologyGangTryPlace([]string{"node0"}, usage, topologyGangHoldDemand{members: []*corev1.Pod{plain}}, nil, plain, "node0"), "no usage for the node")
 	invalid := c.pod("invalid", "", 0, 0, 10, func(p *corev1.Pod) {
 		p.Annotations = map[string]string{util.DeviceScoringWeightsAnnotationKey: "invalid"}
 	})
-	assert.False(t, c.s.topologyGangFitsBeside([]string{"node0"}, usage, []*corev1.Pod{invalid}, nil, ""), "unreadable weights")
+	assert.Nil(t, c.s.topologyGangTryPlace([]string{"node0"}, usage, topologyGangHoldDemand{members: []*corev1.Pod{invalid}}, nil, nil, ""), "unreadable weights")
 }
 
 // The claim of a one-node rack moves to that node when the rack joins another

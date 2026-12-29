@@ -1020,11 +1020,14 @@ func (s *Scheduler) applyTopologyGangHoldView(task *corev1.Pod, nodes *map[strin
 	}
 	usage := s.topologyGangHoldUsage(task, *nodes, claims, view.ignore)
 	liveDemand := make(map[string]topologyGangHoldDemand, len(claims))
+	nodePods := s.topologyGangNodePods(task, nil, view.ignore)
 	for _, claim := range claims {
 		if _, ok := liveDemand[claim.gangKey]; ok {
 			continue
 		}
-		liveDemand[claim.gangKey] = s.topologyClaimLiveDemand(claim.gangKey)
+		demand := s.topologyClaimLiveDemand(claim.gangKey)
+		demand.nodePods = nodePods
+		liveDemand[claim.gangKey] = demand
 	}
 	rejected := make([]string, 0)
 	for nodeID := range *nodes {
@@ -1090,9 +1093,18 @@ type topologyGangHoldDemand struct {
 	byType  map[string]int
 	members []*corev1.Pod
 	known   bool
-	// fits caches by claimed domain whether the members fit at all, so a gang
-	// that is stuck anyway costs one trial and not one per candidate node.
-	fits map[string]bool
+	// nodePods are the Pods on each node, for the members' anti-affinity.
+	nodePods map[string][]*corev1.Pod
+	// trials caches by claimed domain where the members go without the Pod being
+	// scheduled, nil when they do not fit. That Pod can only be in their way on
+	// a node they take, so the others cost no trial.
+	trials map[string]*topologyGangTrial
+}
+
+// topologyGangTrial is a trial placement on private copies of the nodes.
+type topologyGangTrial struct {
+	usage map[string]*NodeUsage
+	pods  map[string][]*corev1.Pod
 }
 
 func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string]*NodeUsage, claims []topologyForeignClaim, liveDemand map[string]topologyGangHoldDemand, task *corev1.Pod, nodeID string) bool {
@@ -1128,82 +1140,125 @@ func (s *Scheduler) topologyGangHoldAllows(tree *topology.Tree, usage map[string
 			}
 			continue
 		}
+		takes, enough := false, true
 		for typ, need := range remainingByType {
 			// A Pod that asks for another device type takes nothing of this one.
-			if consumed[typ] == 0 || freeByType[typ]-consumed[typ] >= need {
+			if consumed[typ] > 0 {
+				takes = true
+				enough = enough && freeByType[typ]-consumed[typ] >= need
+			}
+		}
+		if !takes {
+			continue
+		}
+		// The total says neither whether a member gets its cards on one node nor
+		// whether it can use them, and shared cards may still have room.
+		live := liveDemand[claim.gangKey]
+		trial, checked := live.trials[claim.domain]
+		if !checked {
+			trial = s.topologyGangTryPlace(claim.nodes, usage, live, nil, nil, "")
+			if live.trials != nil {
+				live.trials[claim.domain] = trial
+			}
+		}
+		if trial == nil {
+			// The gang is stuck with or without this Pod.
+			if enough {
 				continue
 			}
-			// Whole free cards are too few, but shared cards may still have room.
-			live := liveDemand[claim.gangKey]
-			fits, checked := live.fits[claim.domain]
-			if !checked {
-				fits = s.topologyGangFitsBeside(claim.nodes, usage, live.members, nil, "")
-				if live.fits != nil {
-					live.fits[claim.domain] = fits
-				}
-			}
-			if !fits || !s.topologyGangFitsBeside(claim.nodes, usage, live.members, task, nodeID) {
-				return false
-			}
-			break
+			return false
+		}
+		if len(trial.pods[nodeID]) > 0 && s.topologyGangTryPlace(claim.nodes, usage, live, trial, task, nodeID) == nil {
+			return false
 		}
 	}
 	return true
 }
 
-// topologyGangFitsBeside places task on nodeID the way Filter would, and then
-// each remaining gang member on the first claimed node that fits it. Without a
-// task it checks the members alone. Members are ordered by request size. A miss can be a false negative, which only keeps the
-// hold.
-func (s *Scheduler) topologyGangFitsBeside(claimNodes []string, usage map[string]*NodeUsage, members []*corev1.Pod, task *corev1.Pod, nodeID string) bool {
-	if len(members) == 0 {
-		return false
+// topologyGangTryPlace puts each remaining gang member on the first claimed node
+// that fits it, and returns nil when one does not fit. With a task it starts
+// from base, the trial without it: it places task on nodeID the way Filter
+// would, and then again only the members base has on that node. Members are
+// ordered by request size. A miss can be a false negative.
+func (s *Scheduler) topologyGangTryPlace(claimNodes []string, usage map[string]*NodeUsage, demand topologyGangHoldDemand, base *topologyGangTrial, task *corev1.Pod, nodeID string) *topologyGangTrial {
+	members := demand.members
+	if base != nil {
+		members = base.pods[nodeID]
 	}
-	trial := make(map[string]*NodeUsage, len(claimNodes))
-	place := func(pod *corev1.Pod, nodes ...string) bool {
+	if len(members) == 0 {
+		return nil
+	}
+	if base != nil {
+		// The nodes before this one refused these members in base already.
+		claimNodes = claimNodes[slices.Index(claimNodes, nodeID):]
+	}
+	trial := &topologyGangTrial{usage: make(map[string]*NodeUsage, len(claimNodes)), pods: make(map[string][]*corev1.Pod)}
+	// place returns the index of the node that takes pod, or -1.
+	place := func(pod *corev1.Pod, nodes ...string) int {
 		reqs, err := device.Resourcereqs(pod)
 		if err != nil {
-			return false
+			return -1
 		}
 		for typ := range topologyPodDeviceDemand(pod) {
 			if remoteDeviceType(typ) {
 				// Remote cards are shared by all nodes, so per-node copies
 				// would count one card more than once.
-				return false
+				return -1
 			}
 		}
 		weights, err := util.GetDeviceScoringWeightsByPod(pod)
 		if err != nil {
-			return false
+			return -1
 		}
-		for _, id := range nodes {
-			node := trial[id]
+		for i, id := range nodes {
+			node := trial.usage[id]
 			if node == nil {
-				if usage[id] == nil {
+				node = usage[id]
+				if base != nil && id != nodeID && base.usage[id] != nil {
+					node = base.usage[id]
+					trial.pods[id] = slices.Clone(base.pods[id])
+				}
+				if node == nil {
 					continue
 				}
-				node = usage[id].copyForScoring()
-				trial[id] = node
+				node = node.copyForScoring()
+				trial.usage[id] = node
 			}
-			if pod != task && !topologyGangMemberMatchesNode(pod, node.Node) {
+			conflicts := func(other *corev1.Pod) bool { return s.topologyGangAntiAffinityConflicts(pod, other) }
+			if pod != task && (!topologyGangMemberMatchesNode(pod, node.Node) ||
+				slices.ContainsFunc(demand.nodePods[id], conflicts) || slices.ContainsFunc(trial.pods[id], conflicts)) {
 				continue
 			}
 			result := s.scoreNode(id, node, reqs, pod, resolveNodeSchedulerPolicy(pod), nil, weights)
 			if result.err == nil && result.score != nil {
-				return true
+				trial.pods[id] = append(trial.pods[id], pod)
+				return i
 			}
 		}
-		return false
+		return -1
 	}
-	if task != nil && !place(task, nodeID) {
-		return false
+	if task != nil && place(task, nodeID) < 0 {
+		return nil
 	}
-	for _, member := range members {
-		if !place(member, claimNodes...) {
-			return false
+	peers := make([]topologyGangMember, len(members))
+	for i, member := range members {
+		// A stand-in can be the very Pod it conflicts with.
+		peers[i].pod = new(*member)
+	}
+	classes := topologyGangMemberClasses(peers)
+	if classes == nil {
+		return nil
+	}
+	// The nodes before the one an equal member took refused that member.
+	first := make(map[int]int)
+	for i, class := range classes {
+		at := place(peers[i].pod, claimNodes[first[class]:]...)
+		if at < 0 {
+			return nil
 		}
+		first[class] += at
 	}
-	return true
+	return trial
 }
 
 // topologyClaimLiveDeviceDemand is the exclusive device count a half placed
@@ -1300,7 +1355,7 @@ func (s *Scheduler) topologyClaimLiveDemand(group string) topologyGangHoldDemand
 	}
 	finished := s.topologyGangFinishedCount(sample, group, size, boundOthers, pendingOthers)
 	slotsLeft := size - placed - finished
-	demand := topologyGangHoldDemand{byType: map[string]int{}, known: true, fits: map[string]bool{}}
+	demand := topologyGangHoldDemand{byType: map[string]int{}, known: true, trials: map[string]*topologyGangTrial{}}
 	if slotsLeft <= 0 {
 		return demand
 	}
