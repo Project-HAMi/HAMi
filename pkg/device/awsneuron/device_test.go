@@ -18,15 +18,16 @@ package awsneuron
 
 import (
 	"fmt"
+	"strings"
 	"testing"
-
-	"github.com/Project-HAMi/HAMi/pkg/device"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"k8s.io/apimachinery/pkg/api/resource"
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 )
 
 func Test_MutateAdmission(t *testing.T) {
@@ -1227,6 +1228,169 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 			req, err := dev.GenerateResourceRequests(ctr)
 			if err != nil || req.Nums != 0 {
 				t.Fatalf("GenerateResourceRequests() = %+v, %v; want no device", req, err)
+			}
+		})
+	}
+}
+
+func TestFitResourceQuota(t *testing.T) {
+	const countName, coreName = "aws.amazon.com/neuron", "aws.amazon.com/neuroncore"
+	dev := InitAWSNeuronDevice(AWSNeuronConfig{
+		ResourceCountName: countName,
+		ResourceCoreName:  coreName,
+	})
+	oldDevices := device.DevicesMap
+	device.DevicesMap = map[string]device.Devices{AWSNeuronDevice: dev}
+	t.Cleanup(func() { device.DevicesMap = oldDevices })
+
+	inf2Device := func(idx uint, id string, usedCores int64) *device.DeviceUsage {
+		used := int64(0)
+		if usedCores != 0 {
+			used = 1
+		}
+		return &device.DeviceUsage{
+			Index:      idx,
+			ID:         id,
+			Count:      2,
+			Used:       used,
+			Totalcore:  0b11,
+			Usedcores:  usedCores,
+			Type:       AWSNeuronDevice,
+			Health:     true,
+			CustomInfo: map[string]any{AWSNodeType: "inf2.8xlarge"},
+		}
+	}
+	inf1Device := func(idx uint, id string, usedCores int64) *device.DeviceUsage {
+		used := int64(0)
+		if usedCores != 0 {
+			used = 1
+		}
+		return &device.DeviceUsage{
+			Index:      idx,
+			ID:         id,
+			Count:      4,
+			Used:       used,
+			Totalcore:  0b1111,
+			Usedcores:  usedCores,
+			Type:       AWSNeuronDevice,
+			Health:     true,
+			CustomInfo: map[string]any{AWSNodeType: "inf1.6xlarge"},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		devices   []*device.DeviceUsage
+		request   device.ContainerDeviceRequest
+		allocated *device.PodDevices
+		usedDevs  device.PodDevices
+		coreLimit int64
+		wantFit   bool
+		wantUUID  string
+	}{
+		{
+			name:      "single whole device rejected past core quota",
+			devices:   []*device.DeviceUsage{inf1Device(0, "dev-0", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice},
+			coreLimit: 2,
+			wantFit:   false,
+		},
+		{
+			name:      "single whole device rejected under zero core quota",
+			devices:   []*device.DeviceUsage{inf2Device(0, "dev-0", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice},
+			coreLimit: 0,
+			wantFit:   false,
+		},
+		{
+			name:      "single whole device fits exact core quota",
+			devices:   []*device.DeviceUsage{inf2Device(0, "dev-0", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice},
+			coreLimit: 2,
+			wantFit:   true,
+			wantUUID:  "dev-0",
+		},
+		{
+			name:      "high core bitmask counted by popcount fits exact quota",
+			devices:   []*device.DeviceUsage{inf1Device(0, "dev-0", 0b0011)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice, TotalCoresreq: 2},
+			coreLimit: 2,
+			wantFit:   true,
+			wantUUID:  "dev-0",
+		},
+		{
+			name:      "single neuroncore rejected when namespace quota already used",
+			devices:   []*device.DeviceUsage{inf2Device(0, "dev-0", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice, TotalCoresreq: 1},
+			usedDevs:  device.PodDevices{AWSNeuronDevice: {{{UUID: "other-0", Type: AWSNeuronDevice, Usedcores: 0b11}}}},
+			coreLimit: 2,
+			wantFit:   false,
+		},
+		{
+			name:      "earlier container cores count against pod quota",
+			devices:   []*device.DeviceUsage{inf2Device(0, "dev-0", 0b11), inf2Device(1, "dev-1", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice, TotalCoresreq: 2},
+			allocated: &device.PodDevices{AWSNeuronDevice: {{{UUID: "dev-0", Type: AWSNeuronDevice, Usedcores: 0b11}}}},
+			coreLimit: 3,
+			wantFit:   false,
+		},
+		{
+			name:      "smaller device chosen when larger device exceeds quota",
+			devices:   []*device.DeviceUsage{inf2Device(0, "small-0", 0), inf1Device(1, "large-1", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice},
+			coreLimit: 2,
+			wantFit:   true,
+			wantUUID:  "small-0",
+		},
+		{
+			name:      "multi-device whole-card request rejected past core quota",
+			devices:   []*device.DeviceUsage{inf2Device(0, "dev-0", 0), inf2Device(1, "dev-1", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 2, Type: AWSNeuronDevice},
+			coreLimit: 2,
+			wantFit:   false,
+		},
+		{
+			name:      "multi-device neuroncore request rejected past core quota",
+			devices:   []*device.DeviceUsage{inf2Device(0, "dev-0", 0), inf2Device(1, "dev-1", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice, TotalCoresreq: 3},
+			coreLimit: 2,
+			wantFit:   false,
+		},
+		{
+			name:      "multi-device neuroncore request fits exact core quota",
+			devices:   []*device.DeviceUsage{inf2Device(0, "dev-0", 0), inf2Device(1, "dev-1", 0)},
+			request:   device.ContainerDeviceRequest{Nums: 1, Type: AWSNeuronDevice, TotalCoresreq: 3},
+			coreLimit: 3,
+			wantFit:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ns := "awsneuron-quota-" + strings.ReplaceAll(tt.name, " ", "-")
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns}}
+			quota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "neuron-quota", Namespace: ns},
+				Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+					corev1.ResourceName("limits." + coreName): *resource.NewQuantity(tt.coreLimit, resource.DecimalSI),
+				}},
+			}
+			qm := device.NewQuotaManager()
+			qm.AddQuota(quota)
+			t.Cleanup(func() { device.GetLocalCache().DelQuota(quota) })
+			if len(tt.usedDevs) > 0 {
+				holder := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "holder", Namespace: ns}}
+				qm.AddUsage(holder, tt.usedDevs)
+				t.Cleanup(func() { device.GetLocalCache().RmUsage(holder, tt.usedDevs) })
+			}
+
+			fit, res, reason := dev.Fit(tt.devices, tt.request, pod, &device.NodeInfo{}, tt.allocated)
+			assert.Equal(t, fit, tt.wantFit, "reason: %q", reason)
+			if !tt.wantFit {
+				assert.Assert(t, strings.Contains(reason, common.ResourceQuotaNotFit), "reason: %q", reason)
+				assert.Equal(t, len(res[AWSNeuronDevice]), 0)
+			} else if tt.wantUUID != "" {
+				assert.Equal(t, res[AWSNeuronDevice][0].UUID, tt.wantUUID)
 			}
 		})
 	}

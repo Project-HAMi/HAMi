@@ -606,6 +606,11 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 				}
 			}
 		}
+		if !device.FitPodQuota(pod, allocated, AWSNeuronDevice, tmpDevs[request.Type]) {
+			reason[common.ResourceQuotaNotFit] += len(tmpDevs[request.Type])
+			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "devices", len(tmpDevs[request.Type]))
+			return false, map[string]device.ContainerDevices{}, common.GenReason(reason, len(devices))
+		}
 		return true, tmpDevs, ""
 	}
 	for i, v := range slices.Backward(devices) {
@@ -663,14 +668,20 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 			reason[common.CardInsufficientCore]++
 			continue
 		}
-		tmpDevs[k.Type] = append(tmpDevs[k.Type], device.ContainerDevice{
+		candidate := device.ContainerDevice{
 			Idx:        int(dev.Index),
 			UUID:       dev.ID,
 			Type:       k.Type,
 			Usedmem:    0,
 			Usedcores:  selected,
 			CustomInfo: coreAllocationInfo(dev.CustomInfo, selected),
-		})
+		}
+		if !device.FitPodQuota(pod, allocated, AWSNeuronDevice, nil, candidate) {
+			reason[common.ResourceQuotaNotFit]++
+			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "device", dev.ID, "cores", countMaskAvailable(selected))
+			continue
+		}
+		tmpDevs[k.Type] = append(tmpDevs[k.Type], candidate)
 		klog.V(4).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs)
 		return true, tmpDevs, ""
 	}

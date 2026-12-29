@@ -17,6 +17,7 @@ package device
 
 import (
 	"bytes"
+	"math/bits"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1127,5 +1128,97 @@ func TestPodQuotaUsageWithContainerSlot(t *testing.T) {
 	release()
 	if GetLocalCache().slotN.Load() != 0 {
 		t.Fatalf("slotN = %d after duplicate release, want 0", GetLocalCache().slotN.Load())
+	}
+}
+
+type coreMaskMockDevices struct{ *MockDevices }
+
+func (*coreMaskMockDevices) AccumulateCores(used, allocated int64) int64 { return used | allocated }
+
+func (*coreMaskMockDevices) CountAllocatedCores(allocated int64) int64 {
+	return int64(bits.OnesCount64(uint64(allocated)))
+}
+
+func TestPodQuotaUsageCoreMaskAccounting(t *testing.T) {
+	oldDevices := DevicesMap
+	t.Cleanup(func() { DevicesMap = oldDevices })
+
+	const dev = "AWSNeuron"
+	DevicesMap = map[string]Devices{
+		dev: &coreMaskMockDevices{&MockDevices{resourceNames: ResourceNames{
+			ResourceCoreName: "aws.amazon.com/neuroncore",
+		}}},
+	}
+
+	qm := NewQuotaManager()
+	for _, tt := range []struct {
+		name      string
+		init      []corev1.Container
+		allocated PodDevices
+		tentative ContainerDevices
+		candidate ContainerDevice
+		limit     int64
+		wantCores int64
+		wantFit   bool
+	}{
+		{
+			name:      "high bitmask counts set bits not mask value",
+			candidate: ContainerDevice{UUID: "dev-0", Usedcores: 0b1100},
+			limit:     2,
+			wantCores: 2,
+			wantFit:   true,
+		},
+		{
+			name:      "high bitmask over limit rejected",
+			candidate: ContainerDevice{UUID: "dev-0", Usedcores: 0b1110},
+			limit:     2,
+			wantCores: 3,
+			wantFit:   false,
+		},
+		{
+			name:      "multi-device bitmasks summed by popcount",
+			tentative: ContainerDevices{{UUID: "dev-0", Usedcores: 0b1100}},
+			candidate: ContainerDevice{UUID: "dev-1", Usedcores: 0b0111},
+			limit:     5,
+			wantCores: 5,
+			wantFit:   true,
+		},
+		{
+			name:      "init and app sharing same core bit count once",
+			init:      []corev1.Container{{Name: "init"}},
+			allocated: PodDevices{dev: {{{UUID: "dev-0", Usedcores: 0b0001}}}},
+			candidate: ContainerDevice{UUID: "dev-0", Usedcores: 0b0001},
+			limit:     1,
+			wantCores: 1,
+			wantFit:   true,
+		},
+		{
+			name:      "init and app on distinct core bits count union",
+			init:      []corev1.Container{{Name: "init"}},
+			allocated: PodDevices{dev: {{{UUID: "dev-0", Usedcores: 0b0001}}}},
+			candidate: ContainerDevice{UUID: "dev-0", Usedcores: 0b0010},
+			limit:     1,
+			wantCores: 2,
+			wantFit:   false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: t.Name()},
+				Spec:       corev1.PodSpec{InitContainers: tt.init},
+			}
+			qm.Quotas[pod.Namespace] = &DeviceQuota{
+				"aws.amazon.com/neuroncore": &Quota{Limit: tt.limit, LimitSet: true},
+			}
+			t.Cleanup(func() { delete(qm.Quotas, pod.Namespace) })
+
+			_, gotCores := PodQuotaUsage(pod, &tt.allocated, dev, tt.tentative, tt.candidate)
+			if gotCores != tt.wantCores {
+				t.Fatalf("PodQuotaUsage() cores = %d, want %d", gotCores, tt.wantCores)
+			}
+			if gotFit := FitPodQuota(pod, &tt.allocated, dev, tt.tentative, tt.candidate); gotFit != tt.wantFit {
+				t.Fatalf("FitPodQuota() = %v, want %v", gotFit, tt.wantFit)
+			}
+		})
 	}
 }

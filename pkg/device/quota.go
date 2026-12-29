@@ -107,8 +107,8 @@ func (q *QuotaManager) Reset() {
 // devType when the current container gets the tentative devices plus the
 // candidates. allocated holds the devices of the pod's earlier containers;
 // init container usage is collapsed the same way the scheduler records it.
-// Neither allocated nor tentative is modified. Usedcores is summed as a plain
-// number, so backends that store a core bitmask in it need their own count.
+// Neither allocated nor tentative is modified. Backends implementing
+// CoreMaskAccounting have Usedcores counted as bitmasks.
 func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentative ContainerDevices, candidates ...ContainerDevice) bool {
 	mem, core := PodQuotaUsage(pod, allocated, devType, tentative, candidates...)
 	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
@@ -172,10 +172,15 @@ func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tenta
 		hypo[devType] = append(hypo[devType], cur)
 	}
 
+	coreAccounting, coresAreMasks := GetDevices()[devType].(CoreMaskAccounting)
 	for _, ctrDevs := range CollapseInitContainerUsage(pod, hypo)[devType] {
 		for _, val := range ctrDevs {
 			mem += val.Usedmem
-			core += val.Usedcores
+			if coresAreMasks {
+				core += coreAccounting.CountAllocatedCores(val.Usedcores)
+			} else {
+				core += val.Usedcores
+			}
 		}
 	}
 	return mem, core
