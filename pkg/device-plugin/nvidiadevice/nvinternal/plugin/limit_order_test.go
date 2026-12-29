@@ -41,6 +41,11 @@ const (
 // allocateWithLimits runs Allocate for a container that holds the annotated devices.
 func allocateWithLimits(t *testing.T, annotation string, ids []string, preferred bool, env ...corev1.EnvVar) *kubeletdevicepluginv1beta1.ContainerAllocateResponse {
 	t.Helper()
+	return allocateContainerWithLimits(t, annotation, ids, preferred, corev1.Container{Name: "c0", Env: env})
+}
+
+func allocateContainerWithLimits(t *testing.T, annotation string, ids []string, preferred bool, ctr corev1.Container) *kubeletdevicepluginv1beta1.ContainerAllocateResponse {
+	t.Helper()
 	setupInRequestDevices(t)
 	previous := enableGetPreferredAllocation
 	enableGetPreferredAllocation = preferred
@@ -63,7 +68,7 @@ func allocateWithLimits(t *testing.T, annotation string, ids []string, preferred
 			Name: "test-pod", Namespace: "default", UID: "pod-uid",
 			Annotations: map[string]string{"hami.io/vgpu-devices-to-allocate": annotation},
 		},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c0", Env: env}}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{ctr}},
 	}
 	setupFakeClient(t, pod)
 	mockAllocateGlobals(t, pod)
@@ -171,6 +176,39 @@ func TestAllocate_MemoryLimitsWithPodCUDAOrder(t *testing.T) {
 			require.Equal(t, "40000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_0"])
 			require.Equal(t, "8000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_1"])
 			require.NotContains(t, response.Envs, "CUDA_DEVICE_ORDER")
+			require.NotContains(t, string(content), "CUDA_DEVICE_ORDER")
+		})
+	}
+}
+
+// TestAllocate_MemoryLimitsWithPodGPUSelection checks that a container that picks its own GPUs, or
+// takes variables from a source the plugin does not read, keeps the allocation order of the limits
+// and the GPU order it had.
+func TestAllocate_MemoryLimitsWithPodGPUSelection(t *testing.T) {
+	visible := func(value string) corev1.EnvVar { return corev1.EnvVar{Name: "CUDA_VISIBLE_DEVICES", Value: value} }
+	pciOrder := corev1.EnvVar{Name: "CUDA_DEVICE_ORDER", Value: "PCI_BUS_ID"}
+	configMap := []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "settings"},
+	}}}
+	for _, tc := range []struct {
+		name string
+		ctr  corev1.Container
+	}{
+		{name: "UUID list", ctr: corev1.Container{Env: []corev1.EnvVar{visible(limitGPU10 + "," + limitGPU0)}}},
+		{name: "index list", ctr: corev1.Container{Env: []corev1.EnvVar{visible("1,0")}}},
+		{name: "list before PCI bus order", ctr: corev1.Container{Env: []corev1.EnvVar{visible("1,0"), pciOrder}}},
+		{name: "envFrom", ctr: corev1.Container{EnvFrom: configMap}},
+		{name: "envFrom with PCI bus order", ctr: corev1.Container{EnvFrom: configMap, Env: []corev1.EnvVar{pciOrder}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.ctr.Name = "c0"
+			response := allocateContainerWithLimits(t, limitGPU10+",NVIDIA,40000,50:"+limitGPU0+",NVIDIA,8000,50:;",
+				[]string{limitGPU0 + "-0", limitGPU10 + "-0"}, false, tc.ctr)
+			require.Equal(t, "40000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_0"])
+			require.Equal(t, "8000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_1"])
+			require.NotContains(t, response.Envs, "CUDA_DEVICE_ORDER")
+			content, err := os.ReadFile(findMount(response.Mounts, overrideEnvContainerPath).HostPath)
+			require.NoError(t, err)
 			require.NotContains(t, string(content), "CUDA_DEVICE_ORDER")
 		})
 	}

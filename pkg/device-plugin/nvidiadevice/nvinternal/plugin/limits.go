@@ -57,6 +57,9 @@ const (
 	// cudaPCIBusOrder makes CUDA number the GPUs like NVML does.
 	cudaPCIBusOrder = "PCI_BUS_ID"
 
+	// cudaVisibleDevicesEnv picks the container's GPUs and their order.
+	cudaVisibleDevicesEnv = "CUDA_VISIBLE_DEVICES"
+
 	// sharedCacheName is HAMi-core's shared accounting file in the container's
 	// cache directory. The directory is unique to the container and recreated on
 	// every allocation.
@@ -83,13 +86,21 @@ var limitsContainerEnvs = []string{
 	"LIBCUDA_LOG_LEVEL",
 }
 
-// allowsPCIBusOrder reports whether ctr leaves the GPU order to the plugin or
-// asks for the PCI bus order itself. The last value wins, as in the container.
-// A valueFrom reference is not resolved here, so it may be another order.
+// allowsPCIBusOrder reports whether the memory limits of ctr can follow the PCI
+// bus order: ctr leaves the GPU order to the plugin, or asks for that order
+// itself (the last value wins, as in the container). CUDA numbers the GPUs of
+// CUDA_VISIBLE_DEVICES as listed, so ctr must not set it. The plugin does not
+// read valueFrom and envFrom sources, which may hold another order or a list.
 func allowsPCIBusOrder(ctr *corev1.Container) bool {
+	if len(ctr.EnvFrom) > 0 {
+		return false
+	}
 	allowed := true
 	for _, env := range ctr.Env {
-		if env.Name == cudaDeviceOrderEnv {
+		switch env.Name {
+		case cudaVisibleDevicesEnv:
+			return false
+		case cudaDeviceOrderEnv:
 			allowed = env.ValueFrom == nil && env.Value == cudaPCIBusOrder
 		}
 	}
