@@ -41,6 +41,13 @@ func asking(name string, priority int32, mem int64) *corev1.Pod {
 	return pod
 }
 
+// askingCores is asking for 1000 MiB and cores.
+func askingCores(name string, cores int64) *corev1.Pod {
+	pod := asking(name, 0, 1000)
+	pod.Spec.Containers[0].Resources.Limits["hami.io/gpucores"] = *resource.NewQuantity(cores, resource.DecimalSI)
+	return pod
+}
+
 // nominationScheduler returns a scheduler whose lister holds the given pods,
 // so a test nominates one by setting its status. node-x has one 8192 MiB GPU.
 func nominationScheduler(t *testing.T, pods ...*corev1.Pod) *Scheduler {
@@ -77,6 +84,24 @@ func filterOn(t *testing.T, s *Scheduler, pod *corev1.Pod, node string) bool {
 	res, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &[]string{node}})
 	assert.NilError(t, err)
 	return res.NodeNames != nil && len(*res.NodeNames) == 1 && (*res.NodeNames)[0] == node
+}
+
+// A pod without gpucores does not fit on a GPU whose cores are all used, so
+// other pods must not use them up while it waits for its victims.
+func Test_Preempt_KeepsACoreForANominatedPodWithoutCores(t *testing.T) {
+	high, first := asking("high", 0, 4500), askingCores("first", 50)
+	half, rest := askingCores("half", 50), askingCores("rest", 49)
+	s := nominationScheduler(t, high, first, half, rest)
+	low := holding(trackedOn(moveNodeX, "low", -10), 8000)
+	track(t, s, low)
+	preemptOn(t, s, high, moveNodeX, "low")
+	s.podManager.DelPod(low.Pod)
+	high.Status.NominatedNodeName = moveNodeX
+
+	assert.Assert(t, filterOn(t, s, first, moveNodeX))
+	assert.Assert(t, !filterOn(t, s, half, moveNodeX), "it would use up the cores")
+	assert.Assert(t, filterOn(t, s, rest, moveNodeX), "one core is left")
+	assert.Assert(t, filterOn(t, s, high, moveNodeX), "the pod gets the room it preempted for")
 }
 
 // Until a nominated pod gets its node, its planned devices are held back from
@@ -238,8 +263,8 @@ func Test_Preempt_HoldsDevicesForNominatedPod(t *testing.T) {
 	})
 }
 
-// The entry holds the planned devices. A MIG placement the pod carries from an
-// earlier attempt is not part of it.
+// The entry holds the planned devices, with a core for a pod without gpucores.
+// A MIG placement the pod carries from an earlier attempt is not part of it.
 func Test_reservationFor(t *testing.T) {
 	pod := movePod()
 	pod.Annotations = map[string]string{
@@ -261,7 +286,10 @@ func Test_reservationFor(t *testing.T) {
 
 	assert.Equal(t, held.UID, pod.UID)
 	assert.Equal(t, held.NodeID, moveNodeX)
-	assert.DeepEqual(t, held.Devices, planned.devices)
+	assert.DeepEqual(t, held.Devices, device.PodDevices{nvidia.NvidiaGPUDevice: {{
+		{UUID: gpu, Type: nvidia.NvidiaGPUDevice, Usedmem: 1000, Usedcores: 1},
+	}}})
+	assert.Equal(t, planned.devices[nvidia.NvidiaGPUDevice][0][0].Usedcores, int64(0), "the plan itself must not be changed")
 	assert.DeepEqual(t, held.RawDevices, planned.rawDevices)
 	_, stale := held.Annotations[nvidia.MigAllocationsAnnotation]
 	assert.Assert(t, !stale, "the placement of an earlier attempt must not be held back")

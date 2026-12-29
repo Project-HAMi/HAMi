@@ -110,6 +110,22 @@ func Test_Filter_KeepsReservedDevicesForTheOwner(t *testing.T) {
 	assert.Equal(t, gpuUsedWith(t, s, other), int64(8000), "owner and small, without the reservation")
 }
 
+// A pod without gpucores does not fit on a GPU whose cores are all used, so
+// other pods must not use them up next to its reservation.
+func Test_Filter_KeepsACoreForAnOwnerWithoutCores(t *testing.T) {
+	owner, first := asking("owner", 0, 4000), askingCores("first", 50)
+	half, rest := askingCores("half", 50), askingCores("rest", 49)
+	s := nominationScheduler(t, owner, first, half, rest)
+	sync := withReservations(t, s, reserving("r", "owner", 4000))
+
+	assert.Assert(t, filterOn(t, s, first, moveNodeX))
+	assert.Assert(t, !filterOn(t, s, half, moveNodeX), "it would use up the cores")
+	assert.Assert(t, filterOn(t, s, rest, moveNodeX), "one core is left")
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationHeld, message)
+	assert.Assert(t, filterOn(t, s, owner, moveNodeX), "the reservation is held, so its owner fits")
+}
+
 func Test_Filter_IgnoresAnExpiredReservation(t *testing.T) {
 	other := asking("other", 0, 4000)
 	s := nominationScheduler(t, other)
@@ -184,6 +200,18 @@ func Test_syncReservations(t *testing.T) {
 		assert.Equal(t, phase, reservationReleased)
 		assert.Equal(t, gpuUsedWith(t, s, asking("other", 0, 1)), int64(5000), "a released one holds nothing")
 	})
+}
+
+// As in Fit, a reservation without cores needs a GPU with a core left.
+func Test_syncReservations_WithoutCores(t *testing.T) {
+	for used, want := range map[int64]string{99: reservationHeld, 100: reservationReleased} {
+		s := nominationScheduler(t)
+		running := trackedOn(moveNodeX, "running", 0)
+		running.Devices[nvidia.NvidiaGPUDevice][0][0].Usedcores = used
+		track(t, s, running)
+		phase, _ := withReservations(t, s, reserving("r", "owner", 1000))("r")
+		assert.Equal(t, phase, want, "%d cores are used", used)
+	}
 }
 
 // A podUID reservation names a pod that exists, so once that pod is deleted

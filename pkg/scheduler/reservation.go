@@ -201,11 +201,18 @@ type gpuClaim struct {
 	takesOver []k8stypes.UID
 }
 
+// heldCores returns the cores to hold back on an NVIDIA GPU for a pod that asks
+// for cores of it. Fit refuses a pod without gpucores on a GPU whose cores are
+// all used, so other pods must leave it one.
+func heldCores(cores int64) int64 {
+	return max(cores, 1)
+}
+
 func (r *gpuReservation) claim() gpuClaim {
 	var held device.ContainerDevices
 	for _, d := range r.Spec.Devices {
 		held = append(held, device.ContainerDevice{
-			UUID: d.UUID, Type: nvidia.NvidiaGPUDevice, Usedmem: d.MemoryMiB, Usedcores: d.Cores,
+			UUID: d.UUID, Type: nvidia.NvidiaGPUDevice, Usedmem: d.MemoryMiB, Usedcores: heldCores(d.Cores),
 		})
 	}
 	return gpuClaim{&device.PodInfo{
@@ -763,8 +770,7 @@ func (s *Scheduler) reservationMisfit(r *gpuReservation, counted []*gpuReservati
 			return fmt.Sprintf("GPU %s is cordoned", want.UUID)
 		case d.Usedmem > d.Totalmem, d.Used > d.Count, d.Usedcores > d.Totalcore,
 			// As in Fit, all cores means no other pod on the GPU.
-			want.Cores == d.Totalcore && d.Used > 1,
-			want.Cores == 0 && d.Usedcores == d.Totalcore:
+			want.Cores == d.Totalcore && d.Used > 1:
 			return fmt.Sprintf("GPU %s has no room", want.UUID)
 		}
 	}

@@ -412,7 +412,13 @@ func reservationFor(pod *corev1.Pod, nodeName string, planned plannedDevices) *d
 		}
 		holder.Annotations[nvidia.MigAllocationsAnnotation] = planned.migPlacements
 	}
-	return &device.PodInfo{Pod: holder, NodeID: nodeName, Devices: planned.devices, RawDevices: planned.rawDevices}
+	devices := planned.devices.DeepCopy()
+	for _, containerDevices := range devices[nvidia.NvidiaGPUDevice] {
+		for i := range containerDevices {
+			containerDevices[i].Usedcores = heldCores(containerDevices[i].Usedcores)
+		}
+	}
+	return &device.PodInfo{Pod: holder, NodeID: nodeName, Devices: devices, RawDevices: planned.rawDevices}
 }
 
 // nominatedReservations returns pod cache entries that hold the planned
