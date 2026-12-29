@@ -239,6 +239,14 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 				klog.InfoS("skip MIG device with no discovered profile capacity", "id", UUID, "model", Model)
 				continue
 			}
+			unmanaged, err := plugin.migMgr.unmanagedPlacements(idx, ndev)
+			if isUnusableGPUError(err) {
+				klog.Errorf("skipping device uuid=%s: %v", UUID, err)
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			withdrawMigPlacements(info.MIGProfiles, unmanaged)
 			info.Count = 0
 			for _, profile := range info.MIGProfiles {
 				if int64(profile.InstanceCount) > info.Count {
@@ -261,6 +269,19 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		return cmp.Or(cmp.Compare(a.Index, b.Index), strings.Compare(a.ID, b.ID))
 	})
 	return &res, nil
+}
+
+// withdrawMigPlacements removes the placements that overlap an occupied one.
+// A profile without placements stays registered, because the containers that
+// already use it are checked against the registered profiles.
+func withdrawMigPlacements(profiles []device.MigProfile, occupied []nvml.GpuInstancePlacement) {
+	for i := range profiles {
+		profiles[i].Placements = slices.DeleteFunc(profiles[i].Placements, func(p device.MigPlacement) bool {
+			return slices.ContainsFunc(occupied, func(o nvml.GpuInstancePlacement) bool {
+				return placementsOverlap(nvml.GpuInstancePlacement{Start: p.Start, Size: p.Size}, o)
+			})
+		})
+	}
 }
 
 func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model string) []device.MigProfile {
