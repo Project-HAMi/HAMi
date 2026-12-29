@@ -355,12 +355,12 @@ func LockNode(nodeName string, lockname string, pods *corev1.Pod) error {
 	} else if ns != "" && previousPodName != "" {
 		// Check dangling nodeLock. A pod the kubelet rejected before Allocate is Failed and never releases it.
 		if holder, err := client.GetClient().CoreV1().Pods(ns).Get(ctx, previousPodName, metav1.GetOptions{}); err != nil ||
-			holder.Status.Phase == corev1.PodFailed || holder.Status.Phase == corev1.PodSucceeded {
+			holder.Status.Phase != "" && holder.Status.Phase != corev1.PodPending {
 			if err != nil && !apierrors.IsNotFound(err) {
 				klog.ErrorS(err, "Failed to get pod of NodeLock", "podName", previousPodName, "namespace", ns)
 				return err
 			}
-			klog.InfoS("Previous pod of NodeLock not found or finished, releasing lock", "podName", previousPodName, "namespace", ns, "nodeLock", node.Annotations[NodeLockKey])
+			klog.InfoS("Previous pod of NodeLock not found or past Pending, releasing lock", "podName", previousPodName, "namespace", ns, "nodeLock", node.Annotations[NodeLockKey])
 			skipOwnerCheck = true
 		}
 	}

@@ -1615,8 +1615,8 @@ func TestGenerateNodeLockKeyByPodKeepsSubSecondPrecision(t *testing.T) {
 	}
 }
 
-func TestLockNodeTakesLockOfFinishedPod(t *testing.T) {
-	for phase, taken := range map[corev1.PodPhase]bool{corev1.PodFailed: true, corev1.PodSucceeded: true, corev1.PodPending: false} {
+func TestLockNodeTakesLockOfPodPastPending(t *testing.T) {
+	for phase, taken := range map[corev1.PodPhase]bool{corev1.PodFailed: true, corev1.PodSucceeded: true, corev1.PodRunning: true, corev1.PodPending: false} {
 		t.Run(string(phase), func(t *testing.T) {
 			nodeLocks = newNodeLockManager()
 			holder := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "holder", Namespace: "default"}, Status: corev1.PodStatus{Phase: phase}}
@@ -1624,8 +1624,10 @@ func TestLockNodeTakesLockOfFinishedPod(t *testing.T) {
 				Name: "node", Annotations: map[string]string{NodeLockKey: GenerateNodeLockKeyByPod(holder)},
 			}})
 			err := LockNode("node", "", &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "next", Namespace: "default"}})
-			if taken && err != nil || !taken && !errors.Is(err, ErrNodeLockContention) {
-				t.Fatalf("holder is %s, LockNode returned %v", phase, err)
+			node, _ := client.KubeClient.CoreV1().Nodes().Get(t.Context(), "node", metav1.GetOptions{})
+			lock := node.Annotations[NodeLockKey]
+			if taken != (err == nil) || taken != strings.HasSuffix(lock, ",next") || !taken && !errors.Is(err, ErrNodeLockContention) {
+				t.Fatalf("holder is %s, LockNode returned %v and the lock is %s", phase, err, lock)
 			}
 		})
 	}

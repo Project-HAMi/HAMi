@@ -59,7 +59,7 @@ find "$SOURCE_DIR" -type f | while read -r source_file; do
         # If MD5 values are different, copy the file. Running containers have the
         # old one mapped and crash if it is written in place, so replace it.
         if [ "$source_md5" != "$dest_md5" ]; then
-            cp --remove-destination "$source_file" "$dest_file"
+            cp "$source_file" "$dest_file.new" && mv -f "$dest_file.new" "$dest_file"
             echo "Copied: $source_file -> $dest_file"
         else
             echo "Skipped (same MD5): $source_file"
