@@ -39,7 +39,7 @@ func TestAlignContainerDevicesWithAllocatedIDsMatchesByUUID(t *testing.T) {
 	aligned, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, []string{
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67b-1",
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67a-0",
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "GPU-03f69c50-207a-2038-9b45-23cac89cb67b", aligned[0].UUID)
 	require.Equal(t, int64(12000), aligned[0].Usedmem)
@@ -61,7 +61,7 @@ func TestAlignContainerDevicesWithAllocatedIDsFallsBackPositionally(t *testing.T
 	aligned, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, []string{
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67c-0",
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67d-1",
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "GPU-03f69c50-207a-2038-9b45-23cac89cb67c", aligned[0].UUID)
 	require.Equal(t, int64(40000), aligned[0].Usedmem)
@@ -81,7 +81,7 @@ func TestAlignContainerDevicesWithAllocatedIDsPartialMatch(t *testing.T) {
 	aligned, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, []string{
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67e-0",
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67a-1",
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "GPU-03f69c50-207a-2038-9b45-23cac89cb67e", aligned[0].UUID)
 	require.Equal(t, int64(12000), aligned[0].Usedmem)
@@ -101,7 +101,7 @@ func TestAlignContainerDevicesWithAllocatedIDsMatchesAnnotatedReplicaUUIDs(t *te
 	aligned, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, []string{
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67b-1",
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67a-0",
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "GPU-03f69c50-207a-2038-9b45-23cac89cb67b", aligned[0].UUID)
 	require.Equal(t, int64(12000), aligned[0].Usedmem)

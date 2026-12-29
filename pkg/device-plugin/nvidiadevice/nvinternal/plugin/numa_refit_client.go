@@ -149,7 +149,8 @@ func (plugin *NvidiaDevicePlugin) tryNumaRefit(ctx context.Context, pod *corev1.
 	allowedUUIDs := allowedPhysicalDeviceIDs(req.AvailableDeviceIDs)
 	newDevices, err := plugin.requestNumaRefit(ctx, pod, containerIndex, allowedUUIDs)
 	if err == nil {
-		replicas, selectErr := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(req.AvailableDeviceIDs, req.MustIncludeDeviceIDs, newDevices, int(req.AllocationSize))
+		replicas, selectErr := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(req.AvailableDeviceIDs, req.MustIncludeDeviceIDs, newDevices,
+			reusableInitGPUs(pod, podContainerNameAt(pod, containerIndex)), int(req.AllocationSize))
 		if selectErr == nil {
 			klog.InfoS("NUMA refit succeeded", "pod", klog.KObj(pod), "container", containerIndex, "devices", replicas)
 			return replicas, nil

@@ -1376,7 +1376,8 @@ func (plugin *NvidiaDevicePlugin) GetPreferredAllocation(ctx context.Context, r 
 
 	for idx, req := range r.ContainerRequests {
 		if idx < len(nonEmptyAnnotations) {
-			devices, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(req.AvailableDeviceIDs, req.MustIncludeDeviceIDs, nonEmptyAnnotations[idx], int(req.AllocationSize))
+			devices, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(req.AvailableDeviceIDs, req.MustIncludeDeviceIDs, nonEmptyAnnotations[idx],
+				reusableInitGPUs(pendingPod, podContainerNameAt(pendingPod, annotationIndices[idx])), int(req.AllocationSize))
 			if err == nil {
 				klog.V(5).Infof("selectPreferredDevice: %v", devices)
 				response.ContainerResponses = append(response.ContainerResponses, &kubeletdevicepluginv1beta1.ContainerPreferredAllocationResponse{
@@ -1441,7 +1442,38 @@ func (plugin *NvidiaDevicePlugin) reportAnnotatedDeviceMismatch(pod *corev1.Pod,
 	klog.InfoS(message, "err", err, "pod", klog.KObj(pod), "containerRequest", containerRequest, "numaAlignment", string(mode))
 }
 
-func (plugin *NvidiaDevicePlugin) selectPreferredDeviceIDsFromAnnotatedDevices(available, required []string, desired device.ContainerDevices, allocationSize int) ([]string, error) {
+// reusableInitGPUs returns the GPUs of the init containers that finish before
+// the named container starts. Kubelet gives their replicas to the containers
+// after them before it takes any other, whichever GPU the scheduler chose.
+func reusableInitGPUs(pod *corev1.Pod, containerName string) map[string]bool {
+	allocated, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations)
+	if err != nil {
+		klog.ErrorS(err, "failed to decode the GPUs of the init containers", "pod", klog.KObj(pod))
+		return nil
+	}
+	device.AlignLegacyInitSlots(pod, allocated)
+	rows := allocated[nvidia.NvidiaGPUDevice]
+	gpus := make(map[string]bool)
+	for i := range pod.Spec.InitContainers {
+		if i >= len(rows) || pod.Spec.InitContainers[i].Name == containerName {
+			break
+		}
+		// A sidecar keeps running, so kubelet does not reuse its replicas.
+		if util.IsSidecarContainer(&pod.Spec.InitContainers[i]) {
+			continue
+		}
+		for _, dev := range rows[i] {
+			gpus[physicalDeviceID(dev.UUID)] = true
+		}
+	}
+	return gpus
+}
+
+// selectPreferredDeviceIDsFromAnnotatedDevices picks replicas of the annotated
+// GPUs. A required replica on another GPU is accepted only if it is reused from
+// an init container: it then stands in for one annotated GPU, which Allocate
+// gives to the container anyway.
+func (plugin *NvidiaDevicePlugin) selectPreferredDeviceIDsFromAnnotatedDevices(available, required []string, desired device.ContainerDevices, reusable map[string]bool, allocationSize int) ([]string, error) {
 	if len(desired) < allocationSize {
 		return nil, fmt.Errorf("annotated devices %d smaller than requested allocation size %d", len(desired), allocationSize)
 	}
@@ -1464,18 +1496,38 @@ func (plugin *NvidiaDevicePlugin) selectPreferredDeviceIDsFromAnnotatedDevices(a
 		availableByPhysical[physicalDeviceID(id)] = append(availableByPhysical[physicalDeviceID(id)], id)
 	}
 
+	missing := make([]string, 0, allocationSize)
 	for _, dev := range desired[:allocationSize] {
 		physicalID := physicalDeviceID(dev.UUID)
 		if requiredByPhysical[physicalID] > 0 {
 			requiredByPhysical[physicalID]--
 			continue
 		}
+		missing = append(missing, physicalID)
+	}
+	need := len(missing)
+	for physicalID, count := range requiredByPhysical {
+		if reusable[physicalID] {
+			need -= count
+		}
+	}
+
+	unavailable := ""
+	for _, physicalID := range missing {
+		if need == 0 {
+			break
+		}
 		candidates := availableByPhysical[physicalID]
 		if len(candidates) == 0 {
-			return nil, fmt.Errorf("%w %s", errAnnotatedDeviceUnavailable, physicalID)
+			unavailable = physicalID
+			continue
 		}
 		selected = append(selected, candidates[0])
 		availableByPhysical[physicalID] = candidates[1:]
+		need--
+	}
+	if need > 0 {
+		return nil, fmt.Errorf("%w %s", errAnnotatedDeviceUnavailable, unavailable)
 	}
 
 	if len(selected) != allocationSize {
@@ -1507,7 +1559,7 @@ func physicalDeviceID(id string) string {
 	return id
 }
 
-func (plugin *NvidiaDevicePlugin) alignContainerDevicesWithAllocatedIDs(devreq device.ContainerDevices, deviceIDs []string) (device.ContainerDevices, error) {
+func (plugin *NvidiaDevicePlugin) alignContainerDevicesWithAllocatedIDs(devreq device.ContainerDevices, deviceIDs []string, reusable map[string]bool) (device.ContainerDevices, error) {
 	if len(devreq) != len(deviceIDs) {
 		return nil, errors.New("device number not matched")
 	}
@@ -1533,7 +1585,9 @@ func (plugin *NvidiaDevicePlugin) alignContainerDevicesWithAllocatedIDs(devreq d
 		}
 	}
 	// Entries without a UUID match keep the previous behavior: adopt the
-	// kubelet selected device in annotation order.
+	// kubelet selected device in annotation order. A replica reused from an
+	// init container is no selection for this container, so the entry keeps the
+	// GPU on which the scheduler accounts for it.
 	next := 0
 	for i := range aligned {
 		if matched[i] {
@@ -1544,6 +1598,9 @@ func (plugin *NvidiaDevicePlugin) alignContainerDevicesWithAllocatedIDs(devreq d
 		}
 		aligned[i] = devreq[next]
 		aligned[i].UUID = physicalDeviceID(deviceIDs[i])
+		if reusable[aligned[i].UUID] {
+			aligned[i].UUID = physicalDeviceID(devreq[next].UUID)
+		}
 		used[next] = true
 	}
 
@@ -1701,7 +1758,7 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 				return &kubeletdevicepluginv1beta1.AllocateResponse{}, errors.New("device number not matched")
 			}
 			if enableGetPreferredAllocation && plugin.operatingMode != "mig" {
-				alignedDevreq, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, reqs.ContainerRequests[idx].DevicesIds)
+				alignedDevreq, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, reqs.ContainerRequests[idx].DevicesIds, reusableInitGPUs(current, currentCtr.Name))
 				if err != nil {
 					PodAllocationFailed(nodename, current, NodeLockNvidia)
 					return &kubeletdevicepluginv1beta1.AllocateResponse{}, err

@@ -367,7 +367,7 @@ func TestSelectPreferredDeviceIDsFromAnnotatedDevices(t *testing.T) {
 		{UUID: "GPU-03f69c50-207a-2038-9b45-23cac89cb681"},
 	}
 
-	got, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(available, required, desired, len(desired))
+	got, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(available, required, desired, nil, len(desired))
 	require.NoError(t, err)
 	require.Len(t, got, len(desired))
 	require.Contains(t, got, "GPU-03f69c50-207a-2038-9b45-23cac89cb67d-1")
@@ -394,7 +394,7 @@ func TestSelectPreferredDeviceIDsFromAnnotatedDevicesErrorsWhenAnnotatedUUIDMiss
 		{UUID: "GPU-03f69c50-207a-2038-9b45-23cac89cb67c"}, // Missing from available
 	}
 
-	_, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(available, nil, desired, len(desired))
+	_, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(available, nil, desired, nil, len(desired))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "GPU-03f69c50-207a-2038-9b45-23cac89cb67c")
 }
@@ -851,7 +851,7 @@ func TestSelectPreferredDeviceIDsWithPhysicalMIGReservations(t *testing.T) {
 		{UUID: "GPU-03f69c50-207a-2038-9b45-23cac89cb67c"},
 	}
 
-	got, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(available, nil, desired, 3)
+	got, err := plugin.selectPreferredDeviceIDsFromAnnotatedDevices(available, nil, desired, nil, 3)
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 	// Should select one slice from each physical GPU
@@ -993,7 +993,7 @@ func TestAlignContainerDevicesWithAllocatedIDsPreservesMetadata(t *testing.T) {
 	aligned, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, []string{
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67a-0",
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67b-1",
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(3000), aligned[0].Usedmem)
 	require.Equal(t, int64(50), aligned[0].Usedcores)
@@ -1010,7 +1010,7 @@ func TestAlignContainerDevicesWithAllocatedIDsRejectsLengthMismatch(t *testing.T
 	_, err := plugin.alignContainerDevicesWithAllocatedIDs(devreq, []string{
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67a-0",
 		"GPU-03f69c50-207a-2038-9b45-23cac89cb67b-1",
-	})
+	}, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "device number not matched")
 }

@@ -50,6 +50,7 @@ func TestSelectPreferredMismatchErrorIsTyped(t *testing.T) {
 		[]string{numaTestGPUB + "-0", numaTestGPUB + "-1"},
 		nil,
 		device.ContainerDevices{{UUID: numaTestGPUA, Type: nvidia.NvidiaGPUDevice}},
+		nil,
 		1)
 	require.Error(t, err)
 	require.ErrorIs(t, err, errAnnotatedDeviceUnavailable)
@@ -64,6 +65,7 @@ func TestSelectPreferredOtherErrorsAreNotTyped(t *testing.T) {
 		[]string{numaTestGPUA + "-0"},
 		nil,
 		device.ContainerDevices{{UUID: numaTestGPUA, Type: nvidia.NvidiaGPUDevice}},
+		nil,
 		2)
 	require.Error(t, err)
 	require.False(t, errors.Is(err, errAnnotatedDeviceUnavailable))
