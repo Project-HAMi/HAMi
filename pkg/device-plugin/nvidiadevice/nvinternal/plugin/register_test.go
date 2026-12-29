@@ -1597,6 +1597,9 @@ func TestFailedScanKeepsRegisteredMigProfiles(t *testing.T) {
 			card.GetGpuInstancePossiblePlacementsFunc = func(*nvml.GpuInstanceProfileInfo) ([]nvml.GpuInstancePlacement, nvml.Return) {
 				return nil, nvml.SUCCESS
 			}
+			card.GetGpuInstancesFunc = func(*nvml.GpuInstanceProfileInfo) ([]nvml.GpuInstance, nvml.Return) {
+				return nil, nvml.SUCCESS
+			}
 			return card, ret
 		},
 	}
@@ -1604,9 +1607,11 @@ func TestFailedScanKeepsRegisteredMigProfiles(t *testing.T) {
 	for _, id := range []string{"GPU-0", "GPU-1"} {
 		devices[id] = &rm.Device{Device: kubeletdevicepluginv1beta1.Device{ID: id, Health: "Healthy"}}
 	}
+	manager := newMigInstanceManager(lib)
+	manager.initialized = true
 	p := &NvidiaDevicePlugin{
 		operatingMode:   nvidia.MigMode,
-		migMgr:          &MigInstanceManager{nvmllib: lib, initialized: true},
+		migMgr:          manager,
 		rm:              &rm.ResourceManagerMock{DevicesFunc: func() rm.Devices { return devices }},
 		schedulerConfig: nvidia.NvidiaConfig{MigProfileAllowlist: []device.AllowedMigProfiles{{Models: []string{"A100-SXM4-40GB"}, Profiles: []string{"1g.5gb"}}}},
 	}

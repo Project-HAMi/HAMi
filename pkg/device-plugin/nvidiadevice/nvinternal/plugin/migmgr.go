@@ -740,6 +740,56 @@ func (m *MigInstanceManager) renamedActiveAllocations(reserved map[migAllocation
 	return renamed
 }
 
+// unmanagedPlacements returns the placements of the GPU instances on dev that
+// this manager does not track. It never reclaims them, so no allocation can use
+// these slices. The caller must hold an admitted operation.
+func (m *MigInstanceManager) unmanagedPlacements(gpuIndex int, dev nvml.Device) ([]nvml.GpuInstancePlacement, error) {
+	// EnsureAllocation holds the lock until a new instance is tracked.
+	lk := m.gpuLock(gpuIndex)
+	lk.Lock()
+	defer lk.Unlock()
+
+	managed := make(map[uint32]struct{})
+	m.mu.Lock()
+	for key, inst := range m.byAllocation {
+		if key.GPUIndex == gpuIndex {
+			managed[inst.GIID] = struct{}{}
+		}
+	}
+	m.mu.Unlock()
+
+	var placements []nvml.GpuInstancePlacement
+	for profileID := range nvml.GPU_INSTANCE_PROFILE_COUNT {
+		profileInfo, ret := dev.GetGpuInstanceProfileInfo(profileID)
+		if ret == nvml.ERROR_NOT_SUPPORTED || ret == nvml.ERROR_INVALID_ARGUMENT {
+			continue
+		}
+		if ret != nvml.SUCCESS {
+			return nil, &gpuQueryError{msg: fmt.Sprintf("gpu %d get GI profile %d: %s", gpuIndex, profileID, nvml.ErrorString(ret)), ret: ret}
+		}
+		instances, ret := dev.GetGpuInstances(&profileInfo)
+		if ret == nvml.ERROR_NOT_SUPPORTED || ret == nvml.ERROR_INVALID_ARGUMENT {
+			continue
+		}
+		if ret != nvml.SUCCESS {
+			return nil, &gpuQueryError{msg: fmt.Sprintf("gpu %d list GI profile %d: %s", gpuIndex, profileID, nvml.ErrorString(ret)), ret: ret}
+		}
+		for _, gi := range instances {
+			info, ret := gi.GetInfo()
+			if ret == nvml.ERROR_NOT_FOUND {
+				continue
+			}
+			if ret != nvml.SUCCESS {
+				return nil, &gpuQueryError{msg: fmt.Sprintf("gpu %d get GI info: %s", gpuIndex, nvml.ErrorString(ret)), ret: ret}
+			}
+			if _, ok := managed[info.Id]; !ok {
+				placements = append(placements, info.Placement)
+			}
+		}
+	}
+	return placements, nil
+}
+
 func (m *MigInstanceManager) compatibleIdleAllocationLocked(gpuIndex int, profile string, placement nvml.GpuInstancePlacement) (migAllocationKey, bool) {
 	for key, inst := range m.byAllocation {
 		if key.GPUIndex == gpuIndex && key.Start == placement.Start && key.Size == placement.Size &&
