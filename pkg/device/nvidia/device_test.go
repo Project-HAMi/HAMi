@@ -461,6 +461,45 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 			wantCore: false,
 		},
 		{
+			name:   "zero memory is unset and exclusive",
+			config: defaultConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("0"),
+			},
+			wantCore:   true,
+			expectCore: 100,
+		},
+		{
+			name:   "zero percentage is unset and exclusive",
+			config: defaultConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":               resource.MustParse("1"),
+				"nvidia.com/gpumem-percentage": resource.MustParse("0"),
+			},
+			wantCore:   true,
+			expectCore: 100,
+		},
+		{
+			name:   "zero percentage with a memory size stays shareable",
+			config: defaultConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":               resource.MustParse("1"),
+				"nvidia.com/gpumem":            resource.MustParse("8192"),
+				"nvidia.com/gpumem-percentage": resource.MustParse("0"),
+			},
+			wantCore: false,
+		},
+		{
+			name:   "zero memory with a default memory stays shareable",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":    resource.MustParse("1"),
+				"nvidia.com/gpumem": resource.MustParse("0"),
+			},
+			wantCore: false,
+		},
+		{
 			name: "memory name empty treated as exclusive",
 			config: NvidiaConfig{
 				ResourceCountName:            "nvidia.com/gpu",
