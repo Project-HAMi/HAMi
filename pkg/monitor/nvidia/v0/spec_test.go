@@ -878,6 +878,32 @@ func TestSpec_WithoutProcesses(t *testing.T) {
 	}
 }
 
+func TestSpec_WithoutProcessesPreservesPreviousExclusions(t *testing.T) {
+	sr := &sharedRegionT{num: 1, procnum: 3}
+	sr.procs[0] = shrregProcSlotT{pid: 10, status: 1}
+	sr.procs[0].used[0].total = 1
+	sr.procs[0].deviceUtil[0].smUtil = 1
+	sr.procs[1] = shrregProcSlotT{pid: 20, status: 1}
+	sr.procs[1].used[0].total = 10
+	sr.procs[1].deviceUtil[0].smUtil = 10
+	sr.procs[2] = shrregProcSlotT{pid: 30, status: 1}
+	sr.procs[2].used[0].total = 100
+	sr.procs[2].deviceUtil[0].smUtil = 100
+
+	first := Spec{sr: sr}.WithoutProcesses([]int32{10})
+	second := first.WithoutProcesses([]int32{20})
+
+	if got := first.DeviceMemoryTotal(0); got != 110 {
+		t.Errorf("first total = %d, want 110", got)
+	}
+	if got := second.DeviceMemoryTotal(0); got != 100 {
+		t.Errorf("chained total = %d, want 100", got)
+	}
+	if got := second.DeviceSmUtil(0); got != 100 {
+		t.Errorf("chained sm util = %d, want 100", got)
+	}
+}
+
 // Snapshot freezes the process slots; later writes to the region do not change
 // its totals, and WithoutProcesses keeps the frozen slots.
 func TestSpec_Snapshot(t *testing.T) {

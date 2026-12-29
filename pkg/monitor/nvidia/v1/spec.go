@@ -17,6 +17,7 @@ limitations under the License.
 package v1
 
 import (
+	"maps"
 	"slices"
 	"sync/atomic"
 	"unsafe"
@@ -159,7 +160,8 @@ func (s Spec) Snapshot() Spec {
 // the given container PIDs. HAMi-core clears a slot's status when its process
 // exits normally, but not when the process ends with _exit or a signal.
 func (s Spec) WithoutProcesses(pids []int32) Spec {
-	exited := make(map[int32]struct{}, len(pids))
+	exited := make(map[int32]struct{}, len(s.exited)+len(pids))
+	maps.Copy(exited, s.exited)
 	for _, pid := range pids {
 		exited[pid] = struct{}{}
 	}
