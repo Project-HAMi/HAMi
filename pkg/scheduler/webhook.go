@@ -129,15 +129,17 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 
 	// 1. Process InitContainers
 	for idx := range pod.Spec.InitContainers {
-		c := &pod.Spec.InitContainers[idx]
 		for _, val := range device.GetDevices() {
+			// MutateAdmission may append to pod.Spec.InitContainers (e.g.
+			// remotegpu client delivery), reallocating its backing array.
+			c := &pod.Spec.InitContainers[idx]
 			found, err := val.MutateAdmission(c, pod)
 			if err != nil {
 				klog.Errorf("validating pod failed:%s", err.Error())
 				return admission.Denied(err.Error())
 			}
 			hasResource = hasResource || found
-			used := found && containerUsesDevice(val, c)
+			used := found && containerUsesDevice(val, &pod.Spec.InitContainers[idx])
 			usesDevice = usesDevice || used
 			isolated = isolated || used && val.CommonWord() != googletpu.GoogleTPUCommonWord
 		}

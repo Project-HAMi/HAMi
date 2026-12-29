@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"maps"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"testing"
 
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -3373,6 +3375,120 @@ func TestAnnotationPolicyCoversGuardedKeys(t *testing.T) {
 		everyPod := key == cambricon.DsmluProfileAndInstance
 		if strings.Contains(ownKeys, "'"+key+"'") != everyPod || strings.Contains(vendorKeys, "'"+key+"'") == everyPod {
 			t.Errorf("annotation-policy.yaml guards %s in the wrong scope", key)
+		}
+	}
+}
+
+func TestHandleInitContainerSliceReallocationPreservesLaterMutations(t *testing.T) {
+	oldScheduler := config.SchedulerName
+	t.Cleanup(func() { config.SchedulerName = oldScheduler })
+	config.SchedulerName = "hami-scheduler"
+	fs := flag.NewFlagSet("ascend-init-slice-test", flag.ContinueOnError)
+	ascend.ParseConfig(fs)
+	if err := fs.Parse([]string{"--enable-ascend=true"}); err != nil {
+		t.Fatalf("failed to enable the ascend backend: %v", err)
+	}
+	t.Cleanup(func() {
+		restore := flag.NewFlagSet("ascend-init-slice-restore", flag.ContinueOnError)
+		ascend.ParseConfig(restore)
+		_ = restore.Parse([]string{"--enable-ascend=false"})
+	})
+	if err := initTestDevices(t, &config.Config{
+		NvidiaConfig: defaultTestDeviceConfig().NvidiaConfig,
+		RemoteGPUConfig: remotegpu.RemoteGPUConfig{
+			ResourceCountName:  "hami.io/remote-gpu",
+			ResourceMemoryName: "hami.io/remote-gpu-memory",
+			ClientImage:        "lupine-client:test",
+		},
+		VNPUs: ascend.VNPUs{
+			OverwriteEnv: true,
+			Configs: []ascend.VNPUConfig{{
+				CommonWord:         "Ascend910B",
+				ResourceName:       "huawei.com/Ascend910B",
+				ResourceMemoryName: "huawei.com/Ascend910B-memory",
+				MemoryAllocatable:  65536,
+				MemoryCapacity:     65536,
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	restartAlways := corev1.ContainerRestartPolicyAlways
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to build the scheme: %v", err)
+	}
+	codec := serializer.NewCodecFactory(scheme).LegacyCodec(corev1.SchemeGroupVersion)
+	wh, err := NewWebHook()
+	if err != nil {
+		t.Fatalf("failed to create the webhook: %v", err)
+	}
+
+	// device.GetDevices() iterates a map; repeat so remotegpu runs before ascend.
+	for attempt := range 32 {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "sidecar-remote-gpu", Namespace: "default"},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{
+					Name:          "sidecar",
+					Image:         "busybox",
+					RestartPolicy: &restartAlways,
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"hami.io/remote-gpu": resource.MustParse("1"),
+						},
+					},
+				}},
+				Containers: []corev1.Container{{Name: "app", Image: "busybox"}},
+			},
+		}
+		podBytes, err := runtime.Encode(codec, pod)
+		if err != nil {
+			t.Fatalf("failed to encode the pod: %v", err)
+		}
+		resp := wh.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				UID:       "test-uid",
+				Namespace: pod.Namespace,
+				Name:      pod.Name,
+				Object:    runtime.RawExtension{Raw: podBytes},
+			},
+		})
+		if !resp.Allowed {
+			t.Fatalf("attempt %d: expected pod to be admitted, got %v", attempt, resp.Result)
+		}
+		patchBytes, err := json.Marshal(resp.Patches)
+		if err != nil {
+			t.Fatalf("attempt %d: marshal patches: %v", attempt, err)
+		}
+		patch, err := jsonpatch.DecodePatch(patchBytes)
+		if err != nil {
+			t.Fatalf("attempt %d: decode patches: %v", attempt, err)
+		}
+		patchedBytes, err := patch.Apply(podBytes)
+		if err != nil {
+			t.Fatalf("attempt %d: apply patches: %v", attempt, err)
+		}
+		var patchedPod corev1.Pod
+		if err := json.Unmarshal(patchedBytes, &patchedPod); err != nil {
+			t.Fatalf("attempt %d: unmarshal patched pod: %v", attempt, err)
+		}
+		if len(patchedPod.Spec.InitContainers) != 2 {
+			t.Fatalf("attempt %d: expected 2 initContainers, got %d", attempt, len(patchedPod.Spec.InitContainers))
+		}
+		sidecar := patchedPod.Spec.InitContainers[1]
+		if sidecar.Name != "sidecar" {
+			t.Fatalf("attempt %d: expected sidecar at initContainers[1], got %q", attempt, sidecar.Name)
+		}
+		hasAscendHide := false
+		for _, env := range sidecar.Env {
+			if env.Name == "ASCEND_VISIBLE_DEVICES" && env.Value == "" {
+				hasAscendHide = true
+			}
+		}
+		if !hasAscendHide {
+			t.Fatalf("attempt %d: sidecar init container lost ASCEND_VISIBLE_DEVICES=\"\" after InitContainers reallocation; env=%+v", attempt, sidecar.Env)
 		}
 	}
 }
