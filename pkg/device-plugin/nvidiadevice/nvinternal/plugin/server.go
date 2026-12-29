@@ -42,6 +42,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1550,6 +1551,36 @@ func (plugin *NvidiaDevicePlugin) alignContainerDevicesWithAllocatedIDs(devreq d
 	return aligned, nil
 }
 
+// devicesInMemoryLimitOrder returns devreq in the order the container numbers its GPUs, so that
+// CUDA_DEVICE_MEMORY_LIMIT_<n> is the limit of GPU n: by PCI bus, like the NVML indices of the
+// node. The scheduler and the kubelet list the GPUs in other orders. It reports whether the order
+// matters, which it does not when the limits are equal.
+func (plugin *NvidiaDevicePlugin) devicesInMemoryLimitOrder(devreq device.ContainerDevices) (device.ContainerDevices, bool) {
+	if !slices.ContainsFunc(devreq, func(dev device.ContainerDevice) bool { return dev.Usedmem != devreq[0].Usedmem }) {
+		return devreq, false
+	}
+	var devices rm.Devices
+	if plugin.rm != nil {
+		devices = plugin.rm.Devices()
+	}
+	indices := make(map[string]int, len(devreq))
+	for _, dev := range devreq {
+		index := ""
+		if known := devices.GetByID(physicalDeviceID(dev.UUID)); known != nil {
+			index = known.Index
+		}
+		n, err := strconv.Atoi(index)
+		if err != nil {
+			klog.Warningf("GPU %s has no NVML index (%q), keeping the allocation order of the memory limits", dev.UUID, index)
+			return devreq, false
+		}
+		indices[dev.UUID] = n
+	}
+	return slices.SortedStableFunc(slices.Values(devreq), func(a, b device.ContainerDevice) int {
+		return indices[a.UUID] - indices[b.UUID]
+	}), true
+}
+
 // Allocate which return list of devices.
 func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdevicepluginv1beta1.AllocateRequest) (_ *kubeletdevicepluginv1beta1.AllocateResponse, err error) {
 	// Kubelet may issue Allocate calls concurrently. The pending-pod
@@ -1759,7 +1790,12 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 					return nil, err
 				}
 			} else if plugin.operatingMode != "mig" {
-				for i, dev := range devreq {
+				limitDevices, ordered := plugin.devicesInMemoryLimitOrder(devreq)
+				if ordered && !slices.ContainsFunc(currentCtr.Env, func(env corev1.EnvVar) bool { return env.Name == cudaDeviceOrderEnv }) {
+					// CUDA numbers the fastest GPU first by default.
+					response.Envs[cudaDeviceOrderEnv] = "PCI_BUS_ID"
+				}
+				for i, dev := range limitDevices {
 					limitKey := fmt.Sprintf("CUDA_DEVICE_MEMORY_LIMIT_%v", i)
 					response.Envs[limitKey] = fmt.Sprintf("%vm", dev.Usedmem)
 				}
@@ -1837,7 +1873,10 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 						found = true
 					}
 				}
-				if !found {
+				if found {
+					// Without HAMi-core there are no limits to match.
+					delete(response.Envs, cudaDeviceOrderEnv)
+				} else {
 					response.Mounts = append(response.Mounts, &kubeletdevicepluginv1beta1.Mount{ContainerPath: "/etc/ld.so.preload",
 						HostPath: hostHookPath + "/vgpu/ld.so.preload",
 						ReadOnly: true},

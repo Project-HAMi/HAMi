@@ -50,6 +50,10 @@ const (
 	// CUDA_DEVICE_MEMORY_LIMIT_<i> variables.
 	memoryLimitEnvPrefix = "CUDA_DEVICE_MEMORY_LIMIT"
 
+	// cudaDeviceOrderEnv selects how CUDA numbers the GPUs, and so which GPU
+	// each per-device memory limit belongs to.
+	cudaDeviceOrderEnv = "CUDA_DEVICE_ORDER"
+
 	// sharedCacheName is HAMi-core's shared accounting file in the container's
 	// cache directory. The directory is unique to the container and recreated on
 	// every allocation.
@@ -62,6 +66,7 @@ var limitsResponseEnvs = []string{
 	"CUDA_DEVICE_SM_LIMIT",
 	"CUDA_DEVICE_MEMORY_SHARED_CACHE",
 	"CUDA_OVERSUBSCRIBE",
+	cudaDeviceOrderEnv,
 	"LIBCUDA_LOG_LEVEL",
 	util.CoreLimitSwitch,
 	hostpid.EnvironmentVariable,
