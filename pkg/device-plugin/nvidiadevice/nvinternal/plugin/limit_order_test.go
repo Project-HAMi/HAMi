@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/rm"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 )
@@ -138,16 +139,60 @@ func TestAllocate_WholeGPUsKeepCUDAOrder(t *testing.T) {
 	require.NotContains(t, response.Envs, "CUDA_DEVICE_ORDER")
 }
 
-// TestAllocate_MemoryLimitsKeepPodCUDAOrder checks that a container that chooses its own GPU
-// order keeps it, in the environment and in the limits file.
-func TestAllocate_MemoryLimitsKeepPodCUDAOrder(t *testing.T) {
-	response := allocateWithLimits(t, limitGPU10+",NVIDIA,40000,50:"+limitGPU0+",NVIDIA,8000,50:;",
-		[]string{limitGPU0 + "-0", limitGPU10 + "-0"}, false,
-		corev1.EnvVar{Name: "CUDA_DEVICE_ORDER", Value: "FASTEST_FIRST"})
-	require.NotContains(t, response.Envs, "CUDA_DEVICE_ORDER")
-	content, err := os.ReadFile(findMount(response.Mounts, overrideEnvContainerPath).HostPath)
-	require.NoError(t, err)
-	require.NotContains(t, string(content), "CUDA_DEVICE_ORDER")
+// TestAllocate_MemoryLimitsWithPodCUDAOrder checks that the limits are numbered by PCI bus only
+// when the container numbers its GPUs that way. Any other order it chooses keeps the allocation
+// order of the limits, and is not replaced by the limits file.
+func TestAllocate_MemoryLimitsWithPodCUDAOrder(t *testing.T) {
+	order := func(value string) corev1.EnvVar { return corev1.EnvVar{Name: "CUDA_DEVICE_ORDER", Value: value} }
+	for _, tc := range []struct {
+		name string
+		env  []corev1.EnvVar
+		pci  bool
+	}{
+		{name: "PCI bus", env: []corev1.EnvVar{order("PCI_BUS_ID")}, pci: true},
+		{name: "fastest first", env: []corev1.EnvVar{order("FASTEST_FIRST")}},
+		{name: "last value wins", env: []corev1.EnvVar{order("PCI_BUS_ID"), order("FASTEST_FIRST")}},
+		{name: "unresolved reference", env: []corev1.EnvVar{{Name: "CUDA_DEVICE_ORDER", ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "order"},
+		}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := allocateWithLimits(t, limitGPU10+",NVIDIA,40000,50:"+limitGPU0+",NVIDIA,8000,50:;",
+				[]string{limitGPU0 + "-0", limitGPU10 + "-0"}, false, tc.env...)
+			content, err := os.ReadFile(findMount(response.Mounts, overrideEnvContainerPath).HostPath)
+			require.NoError(t, err)
+			if tc.pci {
+				require.Equal(t, "8000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_0"])
+				require.Equal(t, "40000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_1"])
+				// A login session does not have the container's environment.
+				require.Contains(t, string(content), "CUDA_DEVICE_ORDER=PCI_BUS_ID\n")
+				return
+			}
+			require.Equal(t, "40000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_0"])
+			require.Equal(t, "8000m", response.Envs["CUDA_DEVICE_MEMORY_LIMIT_1"])
+			require.NotContains(t, response.Envs, "CUDA_DEVICE_ORDER")
+			require.NotContains(t, string(content), "CUDA_DEVICE_ORDER")
+		})
+	}
+}
+
+// TestDevicesInMemoryLimitOrder_Replicas checks that a GPU is found when the inventory lists its
+// time-slicing replicas instead of the GPU itself.
+func TestDevicesInMemoryLimitOrder_Replicas(t *testing.T) {
+	devices := map[string]*rm.Device{}
+	for id, index := range map[string]string{limitGPU0: "0", limitGPU10: "10"} {
+		for replica := range 2 {
+			dev := &rm.Device{Index: index, Replicas: 2}
+			dev.ID = string(rm.NewAnnotatedID(id, replica))
+			devices[dev.ID] = dev
+		}
+	}
+	plugin := newTestPluginWithRM(t, devices)
+	ordered, ok := plugin.devicesInMemoryLimitOrder(device.ContainerDevices{
+		{UUID: limitGPU10, Usedmem: 40000}, {UUID: limitGPU0, Usedmem: 8000},
+	})
+	require.True(t, ok)
+	require.Equal(t, []string{limitGPU0, limitGPU10}, []string{ordered[0].UUID, ordered[1].UUID})
 }
 
 // TestAllocate_MemoryLimitsOfUnknownGPU checks that a GPU the plugin has no index for leaves the
