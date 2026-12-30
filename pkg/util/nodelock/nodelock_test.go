@@ -157,6 +157,32 @@ func TestReleaseNodeLockPreservesConcurrentLockAfterConflict(t *testing.T) {
 	}
 }
 
+func TestReleaseNodeLockRetriesFailedNodeRead(t *testing.T) {
+	nodeLocks = newNodeLockManager()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"}}
+	clientSet := fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node",
+		Annotations: map[string]string{NodeLockKey: GenerateNodeLockKeyByPod(pod)},
+	}})
+	client.KubeClient = clientSet
+	getCalls := 0
+	clientSet.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		getCalls++
+		return getCalls == 1, nil, errors.New("API server unavailable")
+	})
+
+	if err := ReleaseNodeLock("node", "", pod, false); err != nil {
+		t.Fatalf("ReleaseNodeLock() error = %v, want nil", err)
+	}
+	node, err := clientSet.CoreV1().Nodes().Get(t.Context(), "node", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get node: %v", err)
+	}
+	if lock, ok := node.Annotations[NodeLockKey]; ok {
+		t.Fatalf("node is still locked: %s", lock)
+	}
+}
+
 func TestReleaseNodeLockPreservesReplacedLegacyLockAfterConflict(t *testing.T) {
 	nodeLocks = newNodeLockManager()
 	nodeName := "node-release-legacy-conflict"
