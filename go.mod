@@ -3,7 +3,7 @@ module github.com/Project-HAMi/HAMi
 go 1.27.5
 
 require (
-	dario.cat/mergo v1.0.2
+	dario.cat/mergo v1.1.0
 	github.com/NVIDIA/go-dcgm v1.4802.1
 	github.com/NVIDIA/go-gpuallocator v0.6.0
 	github.com/NVIDIA/go-nvlib v0.14.0
