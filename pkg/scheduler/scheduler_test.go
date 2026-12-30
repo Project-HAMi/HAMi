@@ -4124,11 +4124,11 @@ func Test_register_LastSyncSuccessTime(t *testing.T) {
 	assert.Equal(t, int64(1), s.LastSyncSuccessTime())
 }
 
-// Test_register_OverviewIncludesCachedNodesOutsideSelector covers a cached node
-// that stops matching the registration selector. The selector controls which
-// nodes are refreshed, but overviewstatus must continue to include the entire
-// registered-node cache for metrics.
-func Test_register_OverviewIncludesCachedNodesOutsideSelector(t *testing.T) {
+// Test_register_OverviewMatchesCacheForNodesOutsideSelector covers a cached node
+// that stops matching the registration selector. register drops that node from
+// the cache, and overviewstatus, which reports the whole cache for metrics,
+// drops it too.
+func Test_register_OverviewMatchesCacheForNodesOutsideSelector(t *testing.T) {
 	oldDevicesMap := device.DevicesMap
 	device.DevicesMap = map[string]device.Devices{}
 	t.Cleanup(func() { device.DevicesMap = oldDevicesMap })
@@ -4160,9 +4160,10 @@ func Test_register_OverviewIncludesCachedNodesOutsideSelector(t *testing.T) {
 	s.register(labels.SelectorFromSet(labels.Set{"registration": "enabled"}))
 
 	overview := *s.InspectAllNodesUsage()
-	require.Len(t, overview, 2)
+	require.Len(t, overview, 1)
 	assert.Assert(t, overview["node-a"] != nil)
-	assert.Assert(t, overview["node-b"] != nil)
+	_, err := s.GetNode(unselectedNode.Name)
+	require.Error(t, err)
 }
 
 // TestFilterInvalidDeviceRequestFailsClosed makes sure a pod whose container

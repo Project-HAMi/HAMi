@@ -1356,6 +1356,13 @@ func (s *Scheduler) onDelNode(obj any) {
 	nodelockutil.CleanupNodeLock(nodeName)
 	s.rmNode(nodeName)
 	s.cleanupNodeUsage(nodeName)
+	forgetNodeDevices(nodeName)
+}
+
+// forgetNodeDevices drops what the device backends remember about a node, so
+// its devices are read again if the node comes back. It does not write to the
+// Node object.
+func forgetNodeDevices(nodeName string) {
 	for devType, devInstance := range device.GetDevices() {
 		device.ForgetRegisteredDevices(devType, nodeName)
 		if nd, ok := devInstance.(*nvidia.NvidiaGPUDevices); ok {
@@ -1364,6 +1371,23 @@ func (s *Scheduler) onDelNode(obj any) {
 		if rd, ok := devInstance.(*remotegpu.RemoteGPUDevices); ok {
 			_ = rd.NodeCleanUp(nodeName)
 		}
+	}
+}
+
+// forgetUnlistedNodesLocked drops cached nodes that register did not list. A
+// node leaves the list when it is deleted, which onDelNode also handles, or
+// when it stops matching --node-label-selector, which nothing else notices.
+// Kept in the cache, such a node would go on taking pods for devices the
+// scheduler no longer reads. The caller must hold s.lock.
+func (s *Scheduler) forgetUnlistedNodesLocked(listed []*corev1.Node) {
+	keep := make(map[string]struct{}, len(listed))
+	for _, n := range listed {
+		keep[n.Name] = struct{}{}
+	}
+	for _, nodeName := range s.rmNodesExcept(keep) {
+		klog.InfoS("Node is no longer listed, removing it from the scheduler cache", "nodeName", nodeName)
+		forgetNodeDevices(nodeName)
+		delete(s.printedLog, nodeName)
 	}
 }
 
@@ -1752,6 +1776,7 @@ func (s *Scheduler) register(labelSelector labels.Selector) {
 			}
 		}
 	}
+	s.forgetUnlistedNodesLocked(rawNodes)
 	_, overallnodeMap, _, err := s.getNodesUsage(nil, nil)
 	if err != nil {
 		klog.ErrorS(err, "Failed to get node usage")
