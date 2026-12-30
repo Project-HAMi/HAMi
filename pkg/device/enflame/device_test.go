@@ -1320,3 +1320,40 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 		})
 	}
 }
+
+func TestScoringResourcesResolvesMemoryAndCores(t *testing.T) {
+	backend := InitEnflameDevice(EnflameConfig{})
+	card := &device.DeviceUsage{
+		CustomInfo: map[string]any{
+			"profiles": map[string]string{
+				"1g.10gb": "p1",
+				"2g.20gb": "p2",
+				"3g.30gb": "p3",
+				"4g.40gb": "p4",
+			},
+			"maxSlice": int64(4),
+		},
+	}
+
+	mem, cores := backend.ScoringResources(card, device.ContainerDeviceRequest{Memreq: 3, MemPercentagereq: enflameRequestModeDirect})
+	assert.Equal(t, mem, int64(30720))
+	assert.Equal(t, cores, int64(75))
+
+	mem, cores = backend.ScoringResources(card, device.ContainerDeviceRequest{Memreq: 20, MemPercentagereq: enflameRequestModeBySpec})
+	assert.Equal(t, mem, int64(20480))
+	assert.Equal(t, cores, int64(50))
+
+	mem, cores = backend.ScoringResources(nil, device.ContainerDeviceRequest{Memreq: 3})
+	assert.Equal(t, mem, int64(0))
+	assert.Equal(t, cores, int64(0))
+
+	overflowCard := &device.DeviceUsage{
+		CustomInfo: map[string]any{
+			"profiles": map[string]string{"1g.9007199254740992gb": "overflow"},
+			"maxSlice": int64(1),
+		},
+	}
+	mem, cores = backend.ScoringResources(overflowCard, device.ContainerDeviceRequest{Memreq: 1, MemPercentagereq: enflameRequestModeDirect})
+	assert.Equal(t, mem, int64(0))
+	assert.Equal(t, cores, int64(0))
+}

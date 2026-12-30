@@ -447,6 +447,22 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	}, nil
 }
 
+func validDRSProfile(profile drsProfileCandidate) bool {
+	return profile.Size > 0 && profile.CorePercent >= 0 && profile.MemoryGB > 0 && profile.MemoryGB <= math.MaxInt64/1024
+}
+
+// ScoringResources returns the memory and core percentage Enflame Fit books on dev.
+func (enf *EnflameDevices) ScoringResources(dev *device.DeviceUsage, request device.ContainerDeviceRequest) (int64, int64) {
+	if dev == nil {
+		return 0, 0
+	}
+	profile, ok := enf.selectProfileByRequest([]*device.DeviceUsage{dev}, request)
+	if !ok || !validDRSProfile(profile) {
+		return 0, 0
+	}
+	return profile.MemoryGB * 1024, profile.CorePercent
+}
+
 func (dev *EnflameDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
 	return 0
 }
@@ -495,16 +511,10 @@ func (enf *EnflameDevices) Fit(devices []*device.DeviceUsage, request device.Con
 		return false, tmpDevs, "core limit out of range"
 	}
 	isMutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
+	// Size and core percent must stay non-negative and MemoryGB*1024 must fit
+	// int64 so later room comparisons cannot wrap.
 	profile, profileMatch := enf.selectProfileByRequest(devices, k)
-	if !profileMatch {
-		reason[common.ModeNotFit]++
-		return false, tmpDevs, common.GenReason(reason, len(devices))
-	}
-	// Size and core percent must stay non-negative: a wrapped value is negative
-	// and the "enough room" comparisons below would then succeed. Memory is
-	// stored in MiB, so a MemoryGB above MaxInt64/1024 wraps the product the
-	// same way.
-	if profile.Size <= 0 || profile.CorePercent < 0 || profile.MemoryGB <= 0 || profile.MemoryGB > math.MaxInt64/1024 {
+	if !profileMatch || !validDRSProfile(profile) {
 		reason[common.ModeNotFit]++
 		return false, tmpDevs, common.GenReason(reason, len(devices))
 	}

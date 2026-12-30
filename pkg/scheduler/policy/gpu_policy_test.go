@@ -22,10 +22,12 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
+	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 func TestDeviceUsageListLen(t *testing.T) {
@@ -1119,6 +1121,103 @@ func TestAMDScoreMemoryMatchesFit(t *testing.T) {
 			want := float32(util.Weight) * (float32(tc.want) / float32(tc.total))
 			if score.Score != want {
 				t.Fatalf("memory score = %v, want %v", score.Score, want)
+			}
+		})
+	}
+}
+
+func registerEnflameScoring(t *testing.T) {
+	t.Helper()
+	previous := device.DevicesMap
+	oldSupport, hadSupport := device.SupportDevices[enflame.EnflameVGCUDevice]
+	oldDRS, oldMem, oldCore := enflame.EnflameResourceNameDRSGCU, enflame.EnflameResourceNameGCUMemory, enflame.EnflameResourceNameGCUCore
+	oldVGCU, oldVGCUPct := enflame.EnflameResourceNameVGCU, enflame.EnflameResourceNameVGCUPercentage
+	t.Cleanup(func() {
+		device.DevicesMap = previous
+		if hadSupport {
+			device.SupportDevices[enflame.EnflameVGCUDevice] = oldSupport
+		} else {
+			delete(device.SupportDevices, enflame.EnflameVGCUDevice)
+		}
+		enflame.EnflameResourceNameDRSGCU = oldDRS
+		enflame.EnflameResourceNameGCUMemory = oldMem
+		enflame.EnflameResourceNameGCUCore = oldCore
+		enflame.EnflameResourceNameVGCU = oldVGCU
+		enflame.EnflameResourceNameVGCUPercentage = oldVGCUPct
+	})
+	device.DevicesMap = map[string]device.Devices{
+		enflame.EnflameVGCUDevice: enflame.InitEnflameDevice(enflame.EnflameConfig{}),
+	}
+}
+
+func TestEnflameScoreMatchesFit(t *testing.T) {
+	registerEnflameScoring(t)
+	backend := device.GetDevices()[enflame.EnflameVGCUDevice]
+	profiles := map[string]string{
+		"1g.10gb": "p1",
+		"2g.20gb": "p2",
+		"3g.30gb": "p3",
+		"4g.40gb": "p4",
+	}
+	for _, tc := range []struct {
+		name   string
+		limits corev1.ResourceList
+		weight util.DeviceScoringWeights
+		want   func(booked device.ContainerDevice) float32
+	}{
+		{
+			name:   "drs-gcu memory score matches Fit",
+			limits: corev1.ResourceList{"enflame.com/drs-gcu": resource.MustParse("3")},
+			weight: util.DeviceScoringWeights{Memory: 1},
+			want: func(booked device.ContainerDevice) float32 {
+				return float32(util.Weight) * (float32(booked.Usedmem) / 40960.0)
+			},
+		},
+		{
+			name:   "drs-gcu core score matches Fit",
+			limits: corev1.ResourceList{"enflame.com/drs-gcu": resource.MustParse("3")},
+			weight: util.DeviceScoringWeights{Core: 1},
+			want: func(booked device.ContainerDevice) float32 {
+				return float32(util.Weight) * (float32(booked.Usedcores) / 100.0)
+			},
+		},
+		{
+			name:   "gcu-memory in GiB matches Fit",
+			limits: corev1.ResourceList{"enflame.com/gcu-memory": resource.MustParse("20")},
+			weight: util.DeviceScoringWeights{Memory: 1, Core: 1},
+			want: func(booked device.ContainerDevice) float32 {
+				return float32(util.Weight) * (float32(booked.Usedmem)/40960.0 + float32(booked.Usedcores)/100.0)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &device.DeviceUsage{
+				ID:           "gcu-0",
+				Type:         enflame.EnflameVGCUDevice,
+				DeviceVendor: enflame.EnflameVGCUCommonWord,
+				Health:       true,
+				Count:        4,
+				Totalmem:     40960,
+				Totalcore:    100,
+				CustomInfo: map[string]any{
+					"profiles": profiles,
+					"maxSlice": int64(4),
+				},
+			}
+			req, err := backend.GenerateResourceRequests(&corev1.Container{
+				Name:      "main",
+				Resources: corev1.ResourceRequirements{Limits: tc.limits},
+			})
+			assert.NilError(t, err)
+			ok, selected, reason := backend.Fit([]*device.DeviceUsage{card}, req, &corev1.Pod{}, &device.NodeInfo{}, &device.PodDevices{})
+			if !ok {
+				t.Fatalf("Fit failed: %s", reason)
+			}
+			booked := selected[enflame.EnflameVGCUDevice][0]
+			score := &DeviceListsScore{Device: card}
+			score.ComputeScore(device.ContainerDeviceRequests{enflame.EnflameVGCUDevice: req}, tc.weight)
+			if want := tc.want(booked); score.Score != want {
+				t.Fatalf("score = %v, want %v (booked mem=%d cores=%d)", score.Score, want, booked.Usedmem, booked.Usedcores)
 			}
 		})
 	}
