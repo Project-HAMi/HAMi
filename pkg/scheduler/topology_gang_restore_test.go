@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/util"
@@ -67,4 +68,32 @@ func TestGangClaimRestoreUnlimitedTierLastMemberDoesNotClaimCluster(t *testing.T
 				"last remaining member with unlimited tier must not claim cluster-wide MaxTier domain")
 		})
 	}
+}
+
+// TestGangClaimRestoreCountsGatedSiblingsBeforeSucceededPods verifies that
+// when all pending members are gated, an older succeeded pod is not counted
+// against slots still owned by those gated members.
+func TestGangClaimRestoreCountsGatedSiblingsBeforeSucceededPods(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 3, 1, 100)
+	c.place(a[0])
+
+	for _, pod := range a[1:] {
+		c.sync(pod.Name, func(p *corev1.Pod) {
+			p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "wait"}}
+		})
+	}
+	stale := c.pod("a-old-succeeded", "a", 3, 1, 100)
+	c.finish(stale.Name)
+
+	simulateSchedulerRestart(c)
+	c.s.allocLock.Lock()
+	c.s.restoreTopologyGangClaims()
+	c.s.allocLock.Unlock()
+
+	group := topologyGroupKey(a[0])
+	owned := c.s.topologyDomainLease.OwnedDomains(group)
+	require.NotEmpty(t, owned, "bound gang with gated siblings must hold a Domain Lease after restart")
+	assert.Equal(t, 2, c.s.topologyDomainLease.ForeignRemaining("other", owned[0]),
+		"two gated siblings still need two slots; stale succeeded pod must not shrink remaining")
 }

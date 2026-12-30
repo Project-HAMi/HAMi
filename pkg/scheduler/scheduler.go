@@ -1033,8 +1033,8 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 				continue
 			}
 			_, size, _ := topologyHardGangLease(pod)
-			boundCount, _, _ := s.topologyGangMemberCounts(pod, group)
-			finished := s.topologyGangFinishedCount(pod, group, size, boundCount, 0)
+			boundCount, reservedCount, pendingCount := s.topologyGangMemberCounts(pod, group)
+			finished := s.topologyGangFinishedCount(pod, group, size, boundCount, reservedCount+pendingCount)
 			if pod.Spec.NodeName != "" {
 				boundCount++
 			}
