@@ -1,0 +1,62 @@
+suite: Device ID strategy
+templates:
+  - device-plugin/daemonsetnvidia.yaml
+  - device-plugin/configmap.yaml
+  - scheduler/configmap.yaml
+  - scheduler/device-configmap.yaml
+capabilities:
+  majorVersion: 1
+  minorVersion: 31
+tests:
+  - it: sets DEVICE_ID_STRATEGY to uuid by default
+    template: device-plugin/daemonsetnvidia.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].env
+          content:
+            name: DEVICE_ID_STRATEGY
+            value: "uuid"
+
+  - it: sets DEVICE_ID_STRATEGY when configured to uuid
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.deviceIDStrategy: uuid
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].env
+          content:
+            name: DEVICE_ID_STRATEGY
+            value: "uuid"
+
+  - it: sets DEVICE_ID_STRATEGY when configured to index
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.deviceIDStrategy: index
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].env
+          content:
+            name: DEVICE_ID_STRATEGY
+            value: "index"
+
+  - it: omits DEVICE_ID_STRATEGY when empty
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.deviceIDStrategy: ""
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].env
+          content:
+            name: DEVICE_ID_STRATEGY
+          any: true
+
+  - it: omits DEVICE_ID_STRATEGY when null
+    template: device-plugin/daemonsetnvidia.yaml
+    set:
+      devicePlugin.deviceIDStrategy: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "device-plugin")].env
+          content:
+            name: DEVICE_ID_STRATEGY
+          any: true

@@ -157,6 +157,10 @@ spec:
               value: all
             - name: DEVICE_LIST_STRATEGY
               value: {{ .Values.devicePlugin.deviceListStrategy }}
+            {{- if and (kindIs "string" .Values.devicePlugin.deviceIDStrategy) .Values.devicePlugin.deviceIDStrategy }}
+            - name: DEVICE_ID_STRATEGY
+              value: {{ .Values.devicePlugin.deviceIDStrategy | quote }}
+            {{- end }}
             - name: HOOK_PATH
               value: {{ .Values.global.gpuHookPath }}
             {{- if .Values.devicePlugin.mpsV3.enabled }}
