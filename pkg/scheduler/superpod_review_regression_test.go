@@ -405,9 +405,9 @@ func TestReview3830PodWithoutDevicesDoesNotLowerDemand(t *testing.T) {
 }
 
 // A terminating pod of an anchored task stays in PodManager while it still
-// holds its GPU. collectAnchoredTaskReservations must ignore it rather than
+// holds its GPU. collectAnchoredTaskReservations must count it rather than
 // passing a nil pod to PodManager.GetPod.
-func TestCollectAnchoredTaskReservationsSkipsTerminatingPod(t *testing.T) {
+func TestCollectAnchoredTaskReservationsCountsTerminatingPod(t *testing.T) {
 	live := review3830Pod("task-a-0", "team-a", "task-a", "2", "superpod")
 	terminating := review3830Pod("task-a-1", "team-a", "task-a", "2", "superpod")
 	incoming := review3830Pod("task-b-0", "team-b", "task-b", "1", "superpod")
@@ -435,5 +435,14 @@ func TestCollectAnchoredTaskReservationsSkipsTerminatingPod(t *testing.T) {
 	reserved, _ := review3830Reservations(t, s)
 	if reserved != 0 {
 		t.Errorf("got reserved=%d, want 0", reserved)
+	}
+
+	// The admitted total still counts when only the terminating pod records it.
+	delete(admittedLive.Annotations, util.SuperpodAdmittedTotalAnnotation)
+	admittedTerminating.Annotations[util.SuperpodAdmittedTotalAnnotation] = "3"
+	s.podManager.UpdatePod(admittedLive)
+	s.podManager.UpdatePod(admittedTerminating)
+	if reserved, _ = review3830Reservations(t, s); reserved != 1 {
+		t.Errorf("got reserved=%d, want 1", reserved)
 	}
 }

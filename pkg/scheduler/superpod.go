@@ -1786,7 +1786,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 	}
 
 	anchoredSuperpods := make(map[superpodTaskKey]map[string]struct{})
-	accountedPodsByTask := make(map[superpodTaskKey]map[string]struct{})
+	accountedPodsByTask := make(map[superpodTaskKey]map[string]*corev1.Pod)
 	for key, group := range taskPods {
 		if currentTask != nil &&
 			key.namespace == currentTask.Namespace &&
@@ -1816,7 +1816,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 			}
 			if anchoredSuperpods[key] == nil {
 				anchoredSuperpods[key] = make(map[string]struct{})
-				accountedPodsByTask[key] = make(map[string]struct{})
+				accountedPodsByTask[key] = make(map[string]*corev1.Pod)
 			}
 			anchoredSuperpods[key][spid] = struct{}{}
 		}
@@ -1872,7 +1872,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 					}
 				}
 				if hasAllocation {
-					accountedPodsByTask[key][podKey] = struct{}{}
+					accountedPodsByTask[key][podKey] = podInfo.Pod
 				}
 			}
 		}
@@ -1882,12 +1882,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		// Only a pod that holds devices proves an admission. A pod that skipped
 		// the webhook can carry the annotation without ever being scheduled here.
 		var recordedTotal int64
-		for podKey := range accountedPodsByTask[key] {
-			// A terminating pod still holds its devices but is not in taskPods.
-			pod := taskPods[key][podKey]
-			if pod == nil {
-				continue
-			}
+		for _, pod := range accountedPodsByTask[key] {
 			if _, allocated := s.podManager.GetPod(pod); !allocated {
 				continue
 			}
