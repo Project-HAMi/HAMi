@@ -131,7 +131,7 @@ func Test_MutateAdmission(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "reject zero neuron core count",
+			name: "admit zero neuron core count as no device",
 			args: struct {
 				ctr *corev1.Container
 				p   *corev1.Pod
@@ -145,8 +145,7 @@ func Test_MutateAdmission(t *testing.T) {
 				},
 				p: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{}},
 			},
-			want: false,
-			err:  fmt.Errorf("aws.amazon.com/neuroncore must be greater than 0"),
+			want: true,
 		},
 		{
 			name: "reject negative neuron core count",
@@ -569,7 +568,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 			},
 		},
 		{
-			name: "reject zero neuron core request when admission is bypassed",
+			name: "zero neuron core request asks for no device",
 			args: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
@@ -577,8 +576,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 					},
 				},
 			},
-			want:    device.ContainerDeviceRequest{},
-			wantErr: true,
+			want: device.ContainerDeviceRequest{},
 		},
 		{
 			name: "reject negative neuron core request when admission is bypassed",
@@ -1204,7 +1202,10 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 		{name: "zero count in limits", limits: map[string]string{"aws.amazon.com/neuron": "0"}},
 		{name: "zero count in requests", requests: map[string]string{"aws.amazon.com/neuron": "0"}},
 		{name: "zero count with cores is still rejected", limits: map[string]string{"aws.amazon.com/neuron": "0", "aws.amazon.com/neuroncore": "2"}, wantErr: true},
-		{name: "zero cores is still rejected", limits: map[string]string{"aws.amazon.com/neuroncore": "0"}, wantErr: true},
+		{name: "zero cores in limits", limits: map[string]string{"aws.amazon.com/neuroncore": "0"}},
+		{name: "zero cores in requests", requests: map[string]string{"aws.amazon.com/neuroncore": "0"}},
+		{name: "zero count and zero cores", limits: map[string]string{"aws.amazon.com/neuron": "0", "aws.amazon.com/neuroncore": "0"}},
+		{name: "zero cores with a count is routed by the count", limits: map[string]string{"aws.amazon.com/neuron": "-1", "aws.amazon.com/neuroncore": "0"}, wantErr: true},
 	}
 
 	for _, tt := range tests {
