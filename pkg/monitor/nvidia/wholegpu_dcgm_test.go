@@ -199,6 +199,29 @@ func Test_dcgmWholeGPUCollector_GpuInstanceSmUtil(t *testing.T) {
 			assert.Equal(t, col.GpuInstanceSmUtil("GPU-parent-uuid", 5, "MIG-x"), tc.want, "case %s", tc.name)
 		}
 	})
+
+	t.Run("DCGM blank sentinels and non-finite floats yield 0", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  float64
+		}{
+			{"DCGM_FT_FP64_BLANK", dcgm.DCGM_FT_FP64_BLANK},
+			{"DCGM_FT_FP64_NOT_FOUND", dcgm.DCGM_FT_FP64_NOT_FOUND},
+			{"DCGM_FT_FP64_NOT_SUPPORTED", dcgm.DCGM_FT_FP64_NOT_SUPPORTED},
+			{"DCGM_FT_FP64_NOT_PERMISSIONED", dcgm.DCGM_FT_FP64_NOT_PERMISSIONED},
+			{"NaN", math.NaN()},
+			{"+Inf", math.Inf(1)},
+			{"-Inf", math.Inf(-1)},
+		}
+		for _, tc := range cases {
+			fake := &fakeLatestValuesQuerier{vals: []dcgm.FieldValue_v1{
+				{FieldID: dcgm.DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO, FieldType: dcgm.DCGM_FT_DOUBLE, Status: 0, Value: dcgmDoubleBytes(tc.raw)},
+			}}
+			col := newMigTestCollector(fake)
+			seedMigHierarchy(col, "GPU-parent-uuid", 5, 7)
+			assert.Equal(t, col.GpuInstanceSmUtil("GPU-parent-uuid", 5, "MIG-x"), uint64(0), "case %s", tc.name)
+		}
+	})
 }
 
 func Test_dcgmWholeGPUCollector_ensureInit_retry(t *testing.T) {
