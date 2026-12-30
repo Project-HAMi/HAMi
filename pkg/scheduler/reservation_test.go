@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +63,23 @@ func enableReservations(t *testing.T) {
 	t.Cleanup(func() { config.GPUReservations = previous })
 }
 
+// existsInAPI makes sure the API server has a pod with the UID owner, as it
+// has the owner of a podUID reservation. It does not add the pod to the cache.
+func existsInAPI(t *testing.T, s *Scheduler, namespace string, owner k8stypes.UID) {
+	t.Helper()
+	if owner == "" || s.kubeClient == nil {
+		return
+	}
+	pods, err := s.kubeClient.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{})
+	assert.NilError(t, err)
+	if slices.ContainsFunc(pods.Items, func(pod corev1.Pod) bool { return pod.UID == owner }) {
+		return
+	}
+	stub := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "reservation-owner-" + string(owner), UID: owner}}
+	_, err = s.kubeClient.CoreV1().Pods(namespace).Create(context.Background(), stub, metav1.CreateOptions{})
+	assert.NilError(t, err)
+}
+
 // withReservations gives s the reservations, and returns a function that runs
 // the leader's sync, shows s the result and returns the phase and message.
 func withReservations(t *testing.T, s *Scheduler, reservations ...*gpuReservation) func(name string) (string, string) {
@@ -78,6 +96,9 @@ func withReservations(t *testing.T, s *Scheduler, reservations ...*gpuReservatio
 		objs = append(objs, obj)
 	}
 	enableReservations(t)
+	for _, r := range reservations {
+		existsInAPI(t, s, r.Namespace, r.Spec.PodUID)
+	}
 	s.reservationLister = cache.NewGenericLister(indexer, gpuReservations.GroupResource())
 	s.dynamicClient = fake.NewSimpleDynamicClient(runtime.NewScheme(), objs...)
 	s.synced.Store(true)
@@ -367,6 +388,7 @@ func Test_startReservations(t *testing.T) {
 	assert.NilError(t, err)
 	obj := &unstructured.Unstructured{Object: content}
 	obj.SetGroupVersionKind(gpuReservations.GroupVersion().WithKind("GPUReservation"))
+	existsInAPI(t, s, "default", "owner")
 	s.stopCh = make(chan struct{})
 	defer close(s.stopCh)
 	s.synced.Store(true)

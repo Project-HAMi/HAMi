@@ -616,6 +616,8 @@ func (s *Scheduler) syncReservations() {
 	if !s.leaderManager.IsLeader() || !s.synced.Load() {
 		return
 	}
+	// Before allocLock, because it may read the API server.
+	s.recordOwnersGone(s.activeReservations())
 	s.allocLock.Lock()
 	changed := map[*gpuReservation]gpuReservationStatus{}
 	var counted []*gpuReservation
@@ -656,6 +658,49 @@ func (s *Scheduler) syncReservations() {
 		}
 		klog.InfoS("Updated a GPU reservation", "reservation", klog.KRef(r.Namespace, r.Name), "phase", status.Phase, "message", status.Message)
 		s.recordReservationPhaseEvent(r, status)
+	}
+}
+
+// recordOwnersGone records as deleted the podUID owners that neither the pod
+// cache nor the API server has. A pod deleted while no scheduler ran, during an
+// upgrade or after a crash, leaves no delete event, and its reservation would
+// hold the GPUs until the TTL. The API server is read only for an owner the
+// cache misses, once per namespace. The owner existed before its reservation,
+// so a missing UID means the pod is gone. A failed read is tried again on the
+// next run.
+func (s *Scheduler) recordOwnersGone(reservations []*gpuReservation) {
+	if s.podLister == nil || s.kubeClient == nil {
+		return
+	}
+	live := map[string]map[k8stypes.UID]struct{}{}
+	for _, r := range reservations {
+		owner := r.Spec.PodUID
+		if owner == "" || s.deletedOwners.has(owner) || r.expired() {
+			continue
+		}
+		cached, err := s.podLister.Pods(r.Namespace).List(labels.Everything())
+		if err != nil || slices.ContainsFunc(cached, func(pod *corev1.Pod) bool { return pod.UID == owner }) {
+			continue
+		}
+		uids, read := live[r.Namespace]
+		if !read {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			pods, err := s.kubeClient.CoreV1().Pods(r.Namespace).List(ctx, metav1.ListOptions{})
+			cancel()
+			if err != nil {
+				klog.V(4).InfoS("Failed to look up the owner of a GPU reservation", "reservation", klog.KRef(r.Namespace, r.Name), "err", err)
+				continue
+			}
+			uids = make(map[k8stypes.UID]struct{}, len(pods.Items))
+			for i := range pods.Items {
+				uids[pods.Items[i].UID] = struct{}{}
+			}
+			live[r.Namespace] = uids
+		}
+		if _, exists := uids[owner]; !exists {
+			klog.InfoS("The owner of a GPU reservation is gone", "reservation", klog.KRef(r.Namespace, r.Name), "podUID", owner)
+			s.deletedOwners.add(owner, time.Now())
+		}
 	}
 }
 
