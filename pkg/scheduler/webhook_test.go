@@ -2154,9 +2154,9 @@ func allowNodeWriters(t *testing.T, usernames ...string) {
 		review.Status.Allowed = allowed[review.Spec.User]
 		return true, review, nil
 	})
-	previous := client.KubeClient
-	client.KubeClient = kubeClient
-	t.Cleanup(func() { client.KubeClient = previous })
+	previous := client.ReviewClient
+	client.ReviewClient = kubeClient
+	t.Cleanup(func() { client.ReviewClient = previous })
 }
 
 func scheduledGPUPod(schedulerName string, annotations map[string]string) *corev1.Pod {
