@@ -1832,7 +1832,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 			}
 			seenPods := make(map[string]struct{})
 			for _, podInfo := range nodeDevice.Device.PodInfos {
-				if podInfo == nil || podInfo.Pod == nil || util.IsPodInTerminatedState(podInfo.Pod) || util.IsPodTerminating(podInfo.Pod) {
+				if podInfo == nil || podInfo.Pod == nil {
 					continue
 				}
 				podKey := podInfo.Namespace + "/" + podInfo.Name
@@ -1883,6 +1883,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		// the webhook can carry the annotation without ever being scheduled here.
 		var recordedTotal int64
 		for podKey := range accountedPodsByTask[key] {
+			// A terminating pod still holds its devices but is not in taskPods.
 			pod := taskPods[key][podKey]
 			if pod == nil {
 				continue

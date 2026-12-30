@@ -430,10 +430,10 @@ func TestCollectAnchoredTaskReservationsSkipsTerminatingPod(t *testing.T) {
 	}
 	s.podLister = newTestPodLister(t, admittedLive, admittedTerminating, incoming)
 
-	// Must not panic when collecting reservations for task-b; admitted total 2
-	// minus 1 live pod leaves 1 reserved slot.
+	// Must not panic when collecting reservations for task-b. The terminating
+	// pod still holds its slot, so nothing is reserved on top of it.
 	reserved, _ := review3830Reservations(t, s)
-	if reserved != 1 {
-		t.Errorf("got reserved=%d, want 1", reserved)
+	if reserved != 0 {
+		t.Errorf("got reserved=%d, want 0", reserved)
 	}
 }
