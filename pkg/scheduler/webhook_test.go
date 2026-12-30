@@ -3100,7 +3100,7 @@ func TestWebhookAdmitsZeroDeviceCounts(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
-	for _, name := range []string{"nvidia.com/gpu", "mthreads.com/vgpu", "aws.amazon.com/neuron", "enflame.com/drs-gcu"} {
+	for _, name := range []string{"nvidia.com/gpu", "mthreads.com/vgpu", "aws.amazon.com/neuron", "aws.amazon.com/neuroncore", "enflame.com/drs-gcu"} {
 		t.Run(name, func(t *testing.T) {
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "zero-count", Namespace: "zero-count-test"},
