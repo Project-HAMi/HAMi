@@ -44,6 +44,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
@@ -1341,6 +1342,26 @@ func TestGangHoldTrialMatchesTheRealPlacement(t *testing.T) {
 	amdCard := func(p *corev1.Pod) {
 		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"amd.com/gpu": resource.MustParse("1"), "amd.com/gpumem": resource.MustParse("100")}
 	}
+	remoteCard := func(p *corev1.Pod) {
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"hami.io/remote-gpu": resource.MustParse("1")}
+	}
+	remoteServer := func(c *gangCluster) {
+		server := lupineServerNode("server", "10.0.0.5", []*device.DeviceInfo{fleetGPU("GPU-remote", 8192)})
+		_, err := c.api.CoreV1().Nodes().Create(t.Context(), server, metav1.CreateOptions{})
+		require.NoError(t, err)
+		info, err := c.s.GetNode("node1")
+		require.NoError(t, err)
+		remote, err := device.GetDevices()[remotegpu.RemoteGPUCommonWord].GetNodeDevices(*info.Node)
+		require.NoError(t, err)
+		require.Len(t, remote, 1)
+		info.Devices[remotegpu.RemoteGPUCommonWord] = []device.DeviceInfo{*remote[0]}
+		c.s.addNode("node1", info)
+	}
+	cpu := func(n string) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse(n)}
+		}
+	}
 	lowCPU := func(names ...string) func(*gangCluster) {
 		return func(c *gangCluster) {
 			for _, name := range names {
@@ -1371,6 +1392,17 @@ func TestGangHoldTrialMatchesTheRealPlacement(t *testing.T) {
 		{name: "another device type", gpus: 1, member: 100, waiting: [2]mutate{{port}, {port}}, ordinary: mutate{amdCard}, node: "node1", fits: true},
 		{name: "a resident uses the CPU of the other node", gpus: 4, member: 100, core: 100, change: resident(request(0, 6)), waiting: [2]mutate{{request(4, 4)}}, node: "node2"},
 		{name: "the other node has too little CPU", gpus: 4, member: 100, core: 100, change: lowCPU("node1"), waiting: [2]mutate{{request(4, 4)}}, node: "node2"},
+		{name: "another device type takes the CPU", gpus: 1, member: 100, change: lowCPU("node2"), waiting: [2]mutate{{request(1, 6)}}, ordinary: mutate{amdCard, cpu("4")}, node: "node1"},
+		{name: "another device type leaves enough CPU", gpus: 1, member: 100, change: lowCPU("node2"), waiting: [2]mutate{{request(1, 6)}}, ordinary: mutate{amdCard, cpu("1")}, node: "node1", fits: true},
+		{name: "same host port on a remote card", gpus: 1, member: 100, change: remoteServer, waiting: [2]mutate{{port}, {port}}, ordinary: mutate{remoteCard, port}, node: "node1"},
+		{name: "the member with that port fits elsewhere", gpus: 1, member: 100, change: remoteServer, waiting: [2]mutate{{port}}, ordinary: mutate{remoteCard, port}, node: "node1", fits: true},
+		{name: "the quota stops the gang anyway", gpus: 3, member: 100, change: func(c *gangCluster) {
+			occupyGPU(c, c.pod("used", "", 0, 0, 100), "node2", 0)
+			c.s.quotaManager.AddQuota(&corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "cores", Namespace: "default"},
+				Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"limits.hami.io/gpucores": resource.MustParse("600")}},
+			})
+		}, waiting: [2]mutate{{request(2, 0)}, {request(2, 0)}}, node: "node2", fits: true},
 		{name: "no node has the CPU", gpus: 4, member: 100, core: 100, change: func(c *gangCluster) {
 			lowCPU("node1", "node2")(c)
 			occupyGPU(c, c.pod("used", "", 0, 0, 100), "node2", 0)
@@ -1387,8 +1419,9 @@ func TestGangHoldTrialMatchesTheRealPlacement(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newGangCluster(t, rackNodes(3), tt.gpus)
 			require.NoError(t, initTestDevices(t, &config.Config{
-				NvidiaConfig: nvidia.NvidiaConfig{ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem", ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1},
-				AMDGPUConfig: amd.AMDConfig{ResourceCountName: "amd.com/gpu", ResourceMemoryName: "amd.com/gpumem", ResourceMemoryPercentageName: "amd.com/gpumem-percentage", ResourceCoreName: "amd.com/gpucores"},
+				NvidiaConfig:    nvidia.NvidiaConfig{ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem", ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1},
+				AMDGPUConfig:    amd.AMDConfig{ResourceCountName: "amd.com/gpu", ResourceMemoryName: "amd.com/gpumem", ResourceMemoryPercentageName: "amd.com/gpumem-percentage", ResourceCoreName: "amd.com/gpucores"},
+				RemoteGPUConfig: remotegpu.RemoteGPUConfig{ResourceCountName: "hami.io/remote-gpu", ResourceMemoryName: "hami.io/remote-gpu-memory"},
 			}))
 			info, err := c.s.GetNode("node1")
 			require.NoError(t, err)
