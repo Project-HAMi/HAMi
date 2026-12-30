@@ -82,20 +82,13 @@ func (dev *AWSNeuronDevices) CommonWord() string {
 func (dev *AWSNeuronDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	count, countRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCountName))
 	core, coreRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCoreName))
-	// An explicit zero count or NeuronCore count asks for no device, which is
-	// how GenerateResourceRequests reads it too. Denying it would reject every
-	// pod that templates its count down to 0, and a template that turns
-	// Neuron off often zeroes both.
-	if coreRequested && isZero(core) {
-		if !countRequested || isZero(count) {
-			return true, nil
-		}
-		coreRequested = false
+	// Explicit zeros ask for no device, which is how GenerateResourceRequests
+	// reads them too. Denying them would reject every pod that templates its
+	// count down to 0. A resource that is not set reads as zero here.
+	if (countRequested || coreRequested) && count.IsZero() && core.IsZero() {
+		return true, nil
 	}
 	if countRequested {
-		if isZero(count) && !coreRequested {
-			return true, nil
-		}
 		_, err := validateResourceRequest(count, dev.resourceCountName)
 		return err == nil, err
 	}
@@ -116,12 +109,6 @@ func resourceQuantity(ctr *corev1.Container, name corev1.ResourceName) (resource
 		quantity, ok = ctr.Resources.Requests[name]
 	}
 	return quantity, ok
-}
-
-// isZero reports whether quantity is an explicit request for none.
-func isZero(quantity resource.Quantity) bool {
-	n, isInt := quantity.AsInt64()
-	return isInt && n == 0
 }
 
 func validateResourceRequest(quantity resource.Quantity, resourceName string) (int64, error) {
@@ -305,7 +292,7 @@ func (dev *AWSNeuronDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 		// An explicit zero count means no device is requested, not an
 		// invalid request. See the nvidia backend. MutateAdmission keeps
 		// using the shared validator, which still rejects zero there.
-		if isZero(v) {
+		if zero, isInt := v.AsInt64(); isInt && zero == 0 {
 			return device.ContainerDeviceRequest{}, nil
 		}
 		n, err := validateResourceRequest(v, dev.resourceCountName)
@@ -327,10 +314,7 @@ func (dev *AWSNeuronDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 		}, nil
 	} else {
 		core, ok := resourceQuantity(ctr, awsResourceCores)
-		if ok && isZero(core) {
-			return device.ContainerDeviceRequest{}, nil
-		}
-		if ok {
+		if ok && !core.IsZero() {
 			n, err := validateResourceRequest(core, dev.resourceCoreName)
 			if err != nil {
 				klog.ErrorS(err, "Invalid awsNeuron core request", "container", ctr.Name)
