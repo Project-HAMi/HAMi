@@ -1356,6 +1356,11 @@ func (s *Scheduler) onDelNode(obj any) {
 	nodelockutil.CleanupNodeLock(nodeName)
 	s.rmNode(nodeName)
 	s.cleanupNodeUsage(nodeName)
+	forgetNodeDevices(nodeName)
+}
+
+// forgetNodeDevices makes the backends read the node's devices again if it comes back.
+func forgetNodeDevices(nodeName string) {
 	for devType, devInstance := range device.GetDevices() {
 		device.ForgetRegisteredDevices(devType, nodeName)
 		if nd, ok := devInstance.(*nvidia.NvidiaGPUDevices); ok {
@@ -1751,6 +1756,19 @@ func (s *Scheduler) register(labelSelector labels.Selector) {
 				}
 			}
 		}
+	}
+	// A node that stops matching the selector would keep taking pods from the cache.
+	cached, err := s.ListNodes()
+	if err != nil {
+		klog.ErrorS(err, "Failed to list cached nodes")
+		return
+	}
+	for _, n := range rawNodes {
+		delete(cached, n.Name)
+	}
+	for name := range cached {
+		s.rmNode(name)
+		forgetNodeDevices(name)
 	}
 	_, overallnodeMap, _, err := s.getNodesUsage(nil, nil)
 	if err != nil {
