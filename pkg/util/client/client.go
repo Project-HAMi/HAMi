@@ -40,7 +40,10 @@ type Client struct {
 
 var (
 	KubeClient kubernetes.Interface
-	once       sync.Once
+	// ReviewClient sends the webhook's access reviews. The scheduler waits for them while it
+	// patches a pod, so they must not queue behind its own requests.
+	ReviewClient kubernetes.Interface
+	once         sync.Once
 )
 
 func init() {
@@ -85,7 +88,12 @@ func InitGlobalClient(opts ...Option) {
 		if err != nil {
 			klog.Fatalf("Failed to initialize global client: %v", err)
 		}
-		KubeClient = client.Interface
+		// The limits Kubernetes uses for its own delegated access reviews.
+		reviewClient, err := NewClient(append(opts, WithQPS(200), WithBurst(400))...)
+		if err != nil {
+			klog.Fatalf("Failed to initialize review client: %v", err)
+		}
+		KubeClient, ReviewClient = client.Interface, reviewClient.Interface
 	})
 }
 

@@ -248,3 +248,16 @@ func TestClientRealNodePerformance(t *testing.T) {
 		})
 	}
 }
+
+// The scheduler waits for an access review while it patches a pod, so the
+// review must not wait for the rate limit of the scheduler's own requests.
+func TestReviewClientHasItsOwnRateLimit(t *testing.T) {
+	oldFileConfig, oldClient, oldReviewClient := fileConfig, KubeClient, ReviewClient
+	defer func() { fileConfig, KubeClient, ReviewClient = oldFileConfig, oldClient, oldReviewClient }()
+	fileConfig = func() (*rest.Config, error) { return &rest.Config{}, nil }
+	once = sync.Once{}
+	InitGlobalClient(WithQPS(5))
+
+	assert.Equal(t, KubeClient.AuthorizationV1().RESTClient().GetRateLimiter().QPS(), float32(5))
+	assert.Equal(t, ReviewClient.AuthorizationV1().RESTClient().GetRateLimiter().QPS(), float32(200))
+}

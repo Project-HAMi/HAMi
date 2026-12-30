@@ -337,7 +337,7 @@ func remoteGPUSelectorChanged(oldPod, pod *corev1.Pod) bool {
 
 // canWriteNodes asks the API server whether the caller may patch nodes.
 func canWriteNodes(ctx context.Context, user authenticationv1.UserInfo) bool {
-	kubeClient := client.GetClient()
+	kubeClient := client.ReviewClient
 	if kubeClient == nil {
 		klog.Error("No client to review node write access with, refusing the annotation change")
 		return false
