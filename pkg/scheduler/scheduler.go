@@ -1022,60 +1022,70 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 	}
 	slices.Sort(restoreGroups)
 	restoreGroups = slices.Compact(restoreGroups)
-	for _, group := range restoreGroups {
-		if !placed[group] {
-			continue
+	holdBound := func(pod *corev1.Pod, group string) {
+		if pod == nil {
+			return
 		}
-		member := cmp.Or(readable[group], readablePlaced[group], placedPods[group])
-		if pending[group] == nil {
-			pod := member
-			if pod == nil {
-				continue
-			}
-			_, size, _ := topologyHardGangLease(pod)
-			boundCount, reservedCount, pendingCount := s.topologyGangMemberCounts(pod, group)
-			finished := s.topologyGangFinishedCount(pod, group, size, boundCount, reservedCount+pendingCount)
-			if pod.Spec.NodeName != "" {
-				boundCount++
-			}
-			remaining := size - boundCount - finished
-			if boundCount > 0 && remaining > 0 {
-				if highest, _, ok := topologyRequirement(pod); ok && highest == unlimitedTier && remaining == 1 {
-					continue
-				}
-				s.holdTopologyGangClaim(pod, group, remaining)
-			}
-			continue
+		_, size, _ := topologyHardGangLease(pod)
+		boundCount, reservedCount, pendingCount := s.topologyGangMemberCounts(pod, group)
+		finished := s.topologyGangFinishedCount(pod, group, size, boundCount, reservedCount+pendingCount)
+		if pod.Spec.NodeName != "" {
+			boundCount++
 		}
-		if member == nil {
-			continue
+		remaining := size - boundCount - finished
+		if boundCount <= 0 || remaining <= 0 {
+			return
 		}
-		pod := topologyGangStandIn(pending[group], member)
+		if highest, _, ok := topologyRequirement(pod); ok && highest == unlimitedTier && remaining == 1 {
+			return
+		}
+		s.holdTopologyGangClaim(pod, group, remaining)
+	}
+	tryRestorePending := func(pendingPod, member *corev1.Pod) {
+		pod := topologyGangStandIn(pendingPod, member)
 		requests, err := device.Resourcereqs(pod)
 		if err != nil {
-			continue
+			return
 		}
 		held := append(s.nominatedReservations(pod), s.reservedFrom(pod, nil)...)
 		usage, _, failed, err := s.nodesUsageFrom(&names, pod, append(s.podManager.ListPodsInfo(), held...), nil)
 		if err != nil {
-			continue
+			return
 		}
 		plan := s.topologyPlanFor(pod)
 		if plan == nil {
-			continue
+			return
 		}
 		for i, sibling := range plan.pending {
 			plan.pending[i] = topologyGangStandIn(sibling, member)
 		}
 		s.applyTopologyFilter(plan, pod, usage, failed, false)
 		if err := s.applyTopologyGangFilter(plan, pod, requests, usage, failed, false, true); err != nil {
-			continue
+			return
 		}
 		// The Pod itself still has to pass Filter before it may bind.
 		delete(s.topologyGangLeaseAdmitted, pod.UID)
+	}
+	for _, group := range restoreGroups {
+		if !placed[group] {
+			continue
+		}
+		member := cmp.Or(readable[group], readablePlaced[group], placedPods[group])
+		if pending[group] == nil {
+			holdBound(member, group)
+			continue
+		}
+		if member == nil {
+			continue
+		}
+		tryRestorePending(pending[group], member)
 		// The Bind of a member that only holds a reservation can still fail.
 		if bound[group] {
-			s.topologyDomainLease.Confirm(group)
+			if s.topologyDomainLease.Owns(group) {
+				s.topologyDomainLease.Confirm(group)
+			} else {
+				holdBound(pending[group], group)
+			}
 		}
 	}
 }
