@@ -22,6 +22,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -355,10 +356,15 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 			}
 			coreLimit, coreAllocated := normalizeCoreMetrics(devs.Device.Type, devs.Device.Totalcore, devs.Device.Usedcores)
 			if devs.Device.Mode == "mig" {
+				// Containers of one pod can share a slice (an init container and an
+				// app container, for instance), so the same allocation may be listed
+				// more than once. Export each slice a single time.
+				var reported []device.MigAllocation
 				for _, allocation := range devs.Device.MigAllocationsInUse {
-					if !allocation.RuntimeReady {
+					if !allocation.RuntimeReady || slices.Contains(reported, allocation) {
 						continue
 					}
+					reported = append(reported, allocation)
 					klog.V(3).InfoS("MIG instance allocation",
 						"profile", allocation.Profile,
 						"gpuInstanceID", allocation.GPUInstanceID,
