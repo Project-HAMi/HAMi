@@ -163,21 +163,6 @@ func (m *nodeManager) rmNodeDevices(nodeID string, deviceVendor string) {
 	klog.InfoS("Removing device from node", "nodeName", nodeID, "deviceVendor", deviceVendor)
 }
 
-// rmNodesExcept removes every cached node whose name is not in keep and
-// returns the names it removed.
-func (m *nodeManager) rmNodesExcept(keep map[string]struct{}) []string {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-	var removed []string
-	for nodeID := range m.nodes {
-		if _, ok := keep[nodeID]; !ok {
-			delete(m.nodes, nodeID)
-			removed = append(removed, nodeID)
-		}
-	}
-	return removed
-}
-
 func (m *nodeManager) rmNode(nodeID string) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
