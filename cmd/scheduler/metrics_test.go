@@ -22,6 +22,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"go.opentelemetry.io/otel"
 	corev1 "k8s.io/api/core/v1"
@@ -1065,6 +1067,43 @@ hami_node_gpu_mig_instance_info{compute_instance_id="0",device_index="0",device_
 `
 	if err := promtestutil.CollectAndCompare(collector, strings.NewReader(want), "hami_node_gpu_mig_instance_info"); err != nil {
 		t.Fatalf("unexpected collecting result:\n%s", err)
+	}
+}
+
+// An init container and an app container can share one MIG slice, so the
+// scheduler keeps one allocation row per container for the same placement.
+// The collector must still expose that slice once, or /metrics fails to gather.
+func TestClusterManagerCollectorDedupesSharedMigSlice(t *testing.T) {
+	shared := device.MigAllocation{
+		Profile: "2g.10gb", Placement: device.MigPlacement{Start: 0, Size: 2},
+		MigUUID: "MIG-runtime", GPUInstanceID: 4, ComputeInstanceID: 0, RuntimeReady: true,
+	}
+	nodeUsage := map[string]*schedulerpkg.NodeUsage{
+		"node-1": {
+			Devices: policy.DeviceUsageList{DeviceLists: []*policy.DeviceListsScore{{
+				Device: &device.DeviceUsage{
+					ID: "GPU-parent", Index: 0, Mode: "mig", Type: "NVIDIA",
+					MigAllocationsInUse: []device.MigAllocation{shared, shared},
+				},
+			}}},
+		},
+	}
+	collector := ClusterManagerCollector{
+		ClusterManager: &ClusterManager{},
+		metricsProvider: &fakeMetricsProvider{
+			nodeUsage: nodeUsage, quotaManager: device.NewQuotaManager(), podManager: device.NewPodManager(),
+		},
+	}
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(collector)
+	rec := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := strings.Count(rec.Body.String(), "\nhami_node_gpu_mig_instance_info{"); got != 1 {
+		t.Fatalf("hami_node_gpu_mig_instance_info series = %d, want 1:\n%s", got, rec.Body.String())
 	}
 }
 
