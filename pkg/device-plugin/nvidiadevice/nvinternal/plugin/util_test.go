@@ -19,6 +19,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -30,7 +31,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -75,6 +79,49 @@ func Test_PodAllocationTrySuccess(t *testing.T) {
 	annos, ok := refreshedPod.Annotations[device.InRequestDevices[devName]]
 	if !ok || annos == "" {
 		t.Error("Expected annotations to be updated")
+	}
+}
+
+func Test_PodAllocationTrySuccess_PodReadFailsOnce(t *testing.T) {
+	previousInRequest, previousToHandle := device.InRequestDevices, device.DevicesToHandle
+	device.InRequestDevices = map[string]string{nvidia.NvidiaGPUDevice: "hami.io/vgpu-devices-to-allocate"}
+	device.DevicesToHandle = []string{(&nvidia.NvidiaGPUDevices{}).CommonWord()}
+	t.Cleanup(func() { device.InRequestDevices, device.DevicesToHandle = previousInRequest, previousToHandle })
+
+	newPod := func(uid types.UID, devices device.ContainerDevices) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "testpod", Namespace: "default", UID: uid, Annotations: map[string]string{
+			util.DeviceBindPhase:                            util.DeviceBindAllocating,
+			device.InRequestDevices[nvidia.NvidiaGPUDevice]: device.EncodePodSingleDevice(device.PodSingleDevice{devices}),
+		}}}
+	}
+	allocated := newPod("old", nil)
+	for _, tc := range []struct {
+		name      string
+		live      *corev1.Pod
+		wantPhase string
+	}{
+		{"all devices allocated", allocated, util.DeviceBindSuccess},
+		// The replacement has the same name, so the lock is now its own.
+		{"pod was replaced", newPod("new", device.ContainerDevices{{UUID: "GPU-0", Type: nvidia.NvidiaGPUDevice}}), util.DeviceBindAllocating},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewClientset()
+			client.KubeClient = fakeClient
+			require.NoError(t, createPodAndLockedNode(t, tc.live, "test-node"))
+			reads := 0
+			fakeClient.PrependReactor("get", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+				reads++
+				return reads == 1, nil, errors.New("connection refused")
+			})
+
+			PodAllocationTrySuccess("test-node", nvidia.NvidiaGPUDevice, NodeLockNvidia, allocated)
+
+			assertDeviceBindPhase(t, tc.live, tc.wantPhase)
+			node, err := fakeClient.CoreV1().Nodes().Get(t.Context(), "test-node", metav1.GetOptions{})
+			require.NoError(t, err)
+			_, locked := node.Annotations[nodelock.NodeLockKey]
+			require.Equal(t, tc.wantPhase == util.DeviceBindAllocating, locked)
+		})
 	}
 }
 

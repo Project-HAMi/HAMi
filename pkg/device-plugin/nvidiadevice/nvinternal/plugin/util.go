@@ -26,7 +26,9 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -472,7 +474,14 @@ func (nv *NvidiaDevicePlugin) dynamicMIGRecord(gpuIndex int, parentUUID, profile
 }
 
 var podAllocationTrySuccess = func(nodeName string, devName string, lockName string, pod *corev1.Pod) {
-	refreshed, err := client.GetClient().CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	// Nothing calls this again for the pod, so one failed read must not leave the node locked.
+	var refreshed *corev1.Pod
+	err := retry.OnError(nodelock.DefaultStrategy, func(err error) bool {
+		return !apierrors.IsNotFound(err)
+	}, func() (err error) {
+		refreshed, err = client.GetClient().CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+		return err
+	})
 	if err != nil {
 		klog.Errorf("Error getting pod %s/%s: %v", pod.Namespace, pod.Name, err)
 		return
