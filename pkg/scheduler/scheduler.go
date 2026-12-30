@@ -1038,8 +1038,12 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 			if pod.Spec.NodeName != "" {
 				boundCount++
 			}
-			if boundCount > 0 && boundCount+finished < size {
-				s.holdTopologyGangClaim(pod, group, size-boundCount-finished)
+			remaining := size - boundCount - finished
+			if boundCount > 0 && remaining > 0 {
+				if highest, _, ok := topologyRequirement(pod); ok && highest == unlimitedTier && remaining == 1 {
+					continue
+				}
+				s.holdTopologyGangClaim(pod, group, remaining)
 			}
 			continue
 		}
