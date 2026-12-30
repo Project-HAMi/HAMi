@@ -262,9 +262,14 @@ func (c *dcgmWholeGPUCollector) GpuInstanceSmUtil(parentGpuUuid string, nvmlInst
 			klog.V(4).Infof("wholegpu: FE_GPU_I %d field %d status %d (uuid %s)", entityID, v.FieldID, v.Status, uuidForLog)
 			continue
 		}
+		raw := v.Float64()
+		if math.IsNaN(raw) || math.IsInf(raw, 0) || raw >= dcgm.DCGM_FT_FP64_BLANK {
+			klog.V(4).Infof("wholegpu: FE_GPU_I %d field %d blank/invalid value %v (uuid %s)", entityID, v.FieldID, raw, uuidForLog)
+			continue
+		}
 		// DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO is a ratio in [0, 1]; scale it to
 		// the 0-100 percentage reported by DeviceSmUtil and clamp for safety.
-		pct := math.Round(v.Float64() * 100)
+		pct := math.Round(raw * 100)
 		if pct < 0 {
 			pct = 0
 		} else if pct > 100 {
