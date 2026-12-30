@@ -199,7 +199,14 @@ func ReleaseNodeLock(nodeName string, lockname string, pod *corev1.Pod, skipNode
 
 func releaseNodeLockLocked(nodeName string, lockname string, pod *corev1.Pod, skipNodeLockOwnerCheck bool, expectedLock *string) error {
 	ctx := context.Background()
-	node, err := client.GetClient().CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	var node *corev1.Node
+	// Nobody calls again after a failed release, so one failed read must not leave the node locked.
+	err := retry.OnError(DefaultStrategy, func(err error) bool {
+		return !apierrors.IsNotFound(err)
+	}, func() (err error) {
+		node, err = client.GetClient().CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+		return err
+	})
 	if err != nil {
 		return err
 	}
