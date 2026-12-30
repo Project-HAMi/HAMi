@@ -543,9 +543,14 @@ func (s *Scheduler) countFittingPods(
 			continue
 		}
 		// Every backend has its own card, core and memory rules, so Fit counts
-		// the pods. NVIDIA keeps the arithmetic below.
+		// the pods. NVIDIA keeps the arithmetic below, except on MIG nodes
+		// where profile rounding, slice placement, and multi-slice requests
+		// depend on Fit.
 		_, registered := device.GetDevices()[deviceType]
-		byFit := mutex || registered && deviceType != nvidia.NvidiaGPUDevice
+		hasMIG := deviceType == nvidia.NvidiaGPUDevice && slices.ContainsFunc(node.Devices.DeviceLists, func(ds *schedulerpolicy.DeviceListsScore) bool {
+			return ds != nil && ds.Device != nil && ds.Device.Mode == nvidia.MigMode
+		})
+		byFit := mutex || hasMIG || registered && deviceType != nvidia.NvidiaGPUDevice
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
 		if byFit && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))

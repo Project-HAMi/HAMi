@@ -2641,3 +2641,71 @@ func TestSuperpodReleasedAllocationDoesNotAnchorOrReserve(t *testing.T) {
 	assert.Assert(t, ctx != nil)
 	assert.Assert(t, !ctx.TaskAnchored, "task-a should not be anchored by a released allocation, got superpods %v", ctx.Superpods)
 }
+
+func TestCountFittingPodsMIGCapacityMatchesFit(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	nv := device.GetDevices()[nvidia.NvidiaGPUDevice]
+
+	migProfiles := []device.MigProfile{
+		{
+			Name: "1g.5gb", MemoryMB: 5120, Core: 14, SliceCount: 1, InstanceCount: 7,
+			Placements: []device.MigPlacement{{Start: 0, Size: 1}, {Start: 1, Size: 1}, {Start: 2, Size: 1}, {Start: 3, Size: 1}, {Start: 4, Size: 1}, {Start: 5, Size: 1}, {Start: 6, Size: 1}},
+		},
+		{
+			Name: "2g.10gb", MemoryMB: 10240, Core: 28, SliceCount: 2, InstanceCount: 3,
+			Placements: []device.MigPlacement{{Start: 0, Size: 2}, {Start: 2, Size: 2}, {Start: 4, Size: 2}},
+		},
+		{
+			Name: "3g.20gb", MemoryMB: 20480, Core: 42, SliceCount: 3, InstanceCount: 2,
+			Placements: []device.MigPlacement{{Start: 0, Size: 4}, {Start: 4, Size: 4}},
+		},
+	}
+
+	makeMigNode := func() *NodeUsage {
+		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 7, 0)
+		gpu := node.Devices.DeviceLists[0].Device
+		gpu.Totalmem = 40960
+		gpu.Mode = nvidia.MigMode
+		gpu.MigProfiles = migProfiles
+		return node
+	}
+
+	for _, tc := range []struct {
+		name     string
+		gpuCount int64
+		memMB    int64
+		wantFit  int64
+	}{
+		{name: "multi-slice on one MIG GPU", gpuCount: 2, memMB: 5120, wantFit: 3},
+		{name: "profile rounding on MIG GPU", gpuCount: 1, memMB: 6000, wantFit: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := makeGPUPod("mig-pod", "default", "task-mig", tc.gpuCount)
+			pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+				"hami.io/gpu":    *resource.NewQuantity(tc.gpuCount, resource.BinarySI),
+				"hami.io/gpumem": *resource.NewQuantity(tc.memMB, resource.BinarySI),
+			}
+			requests, err := device.Resourcereqs(pod)
+			assert.NilError(t, err)
+
+			// Verify sequential nvidia.Fit capacity matches wantFit.
+			fitNode := makeMigNode()
+			fitGPU := fitNode.Devices.DeviceLists[0].Device
+			var fitted int64
+			for {
+				ok, selected, _ := nv.Fit([]*device.DeviceUsage{fitGPU}, requests[0][nvidia.NvidiaGPUDevice], pod, fitNode.NodeInfo, &device.PodDevices{})
+				if !ok {
+					break
+				}
+				for _, ctrDev := range selected[nvidia.NvidiaGPUDevice] {
+					assert.NilError(t, nv.AddResourceUsage(pod, fitGPU, &ctrDev))
+				}
+				fitted++
+			}
+			assert.Equal(t, fitted, tc.wantFit)
+
+			got := (&Scheduler{}).countFittingPods(makeMigNode(), pod, requests, math.MaxInt64)
+			assert.Equal(t, got, fitted, "countFittingPods must match sequential Fit capacity")
+		})
+	}
+}
