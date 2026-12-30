@@ -403,3 +403,37 @@ func TestReview3830PodWithoutDevicesDoesNotLowerDemand(t *testing.T) {
 		})
 	}
 }
+
+// A terminating pod of an anchored task stays in PodManager while it still
+// holds its GPU. collectAnchoredTaskReservations must ignore it rather than
+// passing a nil pod to PodManager.GetPod.
+func TestCollectAnchoredTaskReservationsSkipsTerminatingPod(t *testing.T) {
+	live := review3830Pod("task-a-0", "team-a", "task-a", "2", "superpod")
+	terminating := review3830Pod("task-a-1", "team-a", "task-a", "2", "superpod")
+	incoming := review3830Pod("task-b-0", "team-b", "task-b", "1", "superpod")
+	s := review3830Scheduler(t, live, terminating, incoming)
+
+	// Admit both pods of task-a so both are held in PodManager on n1.
+	admittedLive := review3830Admit(t, s, live)
+	admittedTerminating := review3830Admit(t, s, terminating)
+
+	// Simulate graceful termination: DeletionTimestamp is set while the pod
+	// remains tracked in PodManager (matching onUpdatePod).
+	now := metav1.Now()
+	admittedTerminating.DeletionTimestamp = &now
+	s.podManager.AddPod(admittedTerminating, "n1", device.PodDevices{
+		nvidia.NvidiaGPUDevice: {{{UUID: "n1-gpu1", Type: nvidia.NvidiaGPUDevice, Usedmem: 1000, Usedcores: 0}}},
+	})
+	_, err := s.kubeClient.CoreV1().Pods(admittedTerminating.Namespace).Update(context.Background(), admittedTerminating, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.podLister = newTestPodLister(t, admittedLive, admittedTerminating, incoming)
+
+	// Must not panic when collecting reservations for task-b; admitted total 2
+	// minus 1 live pod leaves 1 reserved slot.
+	reserved, _ := review3830Reservations(t, s)
+	if reserved != 1 {
+		t.Errorf("got reserved=%d, want 1", reserved)
+	}
+}

@@ -1832,7 +1832,7 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 			}
 			seenPods := make(map[string]struct{})
 			for _, podInfo := range nodeDevice.Device.PodInfos {
-				if podInfo == nil || podInfo.Pod == nil {
+				if podInfo == nil || podInfo.Pod == nil || util.IsPodInTerminatedState(podInfo.Pod) || util.IsPodTerminating(podInfo.Pod) {
 					continue
 				}
 				podKey := podInfo.Namespace + "/" + podInfo.Name
@@ -1883,10 +1883,14 @@ func (s *Scheduler) collectAnchoredTaskReservations(spids map[string]struct{}, o
 		// the webhook can carry the annotation without ever being scheduled here.
 		var recordedTotal int64
 		for podKey := range accountedPodsByTask[key] {
-			if _, allocated := s.podManager.GetPod(taskPods[key][podKey]); !allocated {
+			pod := taskPods[key][podKey]
+			if pod == nil {
 				continue
 			}
-			if total, ok := superpodAdmittedTotal(taskPods[key][podKey]); ok {
+			if _, allocated := s.podManager.GetPod(pod); !allocated {
+				continue
+			}
+			if total, ok := superpodAdmittedTotal(pod); ok {
 				recordedTotal = max(recordedTotal, total)
 			}
 		}
