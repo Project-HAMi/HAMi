@@ -402,3 +402,72 @@ func TestGangClaimRestoreUnlimitedTierLastMemberDoesNotClaimCluster(t *testing.T
 		})
 	}
 }
+
+// TestGangClaimRestoreDefersFallbackClaims verifies that normal pending
+// restorations run before fallback holds, and that narrower fallback holds run
+// before wider parent-domain holds, so a wider fallback claim cannot block an
+// independent gang's rack claim while still preserving uncontested fallbacks.
+func TestGangClaimRestoreDefersFallbackClaims(t *testing.T) {
+	t.Run("normal_pending_gang_beats_wider_fallback", func(t *testing.T) {
+		c := newGangCluster(t, cceTopologyNodes()[:4], 2)
+		a := c.gang("a", 3, 2, 100)
+		b := c.gang("b", 3, 1, 100)
+		c.place(a[0], "node0")
+		c.place(b[0], "node2")
+
+		// Gate a[2] so a's normal restore fails and falls back to holdBound (tier-2).
+		c.sync(a[2].Name, func(p *corev1.Pod) {
+			p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "wait"}}
+		})
+		simulateSchedulerRestart(c)
+
+		// Gang b's normal rack restore must succeed before a's tier-2 fallback runs.
+		assert.NotEmpty(t, c.filter(b[1]), "gang b must remain schedulable in its own rack after restart")
+		assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(b[0])))
+		c.place(b[1])
+		c.place(b[2])
+		assert.False(t, c.s.topologyDomainLease.Owns(topologyGroupKey(b[0])))
+	})
+
+	t.Run("uncontested_wider_fallback_still_preserved", func(t *testing.T) {
+		c := newGangCluster(t, cceTopologyNodes()[:4], 2)
+		a := c.gang("a", 3, 2, 100)
+		rival := c.gang("r", 3, 1, 100)
+		c.place(a[0], "node0")
+
+		c.sync(a[2].Name, func(p *corev1.Pod) {
+			p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "wait"}}
+		})
+		simulateSchedulerRestart(c)
+
+		assert.Empty(t, c.filter(rival[0]), "uncontested tier-2 fallback claim must still protect gang a")
+		assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
+	})
+
+	t.Run("narrower_deferred_fallback_beats_wider_fallback", func(t *testing.T) {
+		c := newGangCluster(t, cceTopologyNodes()[:4], 2)
+		a := c.gang("a", 3, 2, 100)
+		b := c.gang("b", 3, 1, 100)
+		c.place(a[0], "node0")
+		c.place(b[0], "node2")
+
+		c.sync(a[2].Name, func(p *corev1.Pod) {
+			p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "wait"}}
+		})
+		c.sync(b[2].Name, func(p *corev1.Pod) {
+			p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "wait"}}
+		})
+		simulateSchedulerRestart(c)
+
+		c.s.allocLock.Lock()
+		c.s.restoreTopologyGangClaims()
+		c.s.allocLock.Unlock()
+
+		assert.True(t, c.s.topologyDomainLease.Owns(topologyGroupKey(b[0])),
+			"tier-1 fallback gang must claim its rack before tier-2 fallback claims the parent domain")
+		c.sync(b[2].Name, nil)
+		c.place(b[1])
+		c.place(b[2])
+		assert.False(t, c.s.topologyDomainLease.Owns(topologyGroupKey(b[0])))
+	})
+}

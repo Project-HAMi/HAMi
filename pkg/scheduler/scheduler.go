@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -1066,13 +1067,29 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 		// The Pod itself still has to pass Filter before it may bind.
 		delete(s.topologyGangLeaseAdmitted, pod.UID)
 	}
+	type deferredHold struct {
+		pod     *corev1.Pod
+		group   string
+		highest int
+	}
+	var deferred []deferredHold
+	queueHold := func(pod *corev1.Pod, group string) {
+		if pod == nil {
+			return
+		}
+		highest, _, ok := topologyRequirement(pod)
+		if !ok || highest == unlimitedTier {
+			highest = math.MaxInt
+		}
+		deferred = append(deferred, deferredHold{pod: pod, group: group, highest: highest})
+	}
 	for _, group := range restoreGroups {
 		if !placed[group] {
 			continue
 		}
 		member := cmp.Or(readable[group], readablePlaced[group], placedPods[group])
 		if pending[group] == nil {
-			holdBound(member, group)
+			queueHold(member, group)
 			continue
 		}
 		if member == nil {
@@ -1084,9 +1101,18 @@ func (s *Scheduler) restoreTopologyGangClaims() {
 			if s.topologyDomainLease.Owns(group) {
 				s.topologyDomainLease.Confirm(group)
 			} else {
-				holdBound(pending[group], group)
+				queueHold(pending[group], group)
 			}
 		}
+	}
+	// Run normal pending restorations first, then deferred holds from the
+	// narrowest tier cap outward so a wider fallback claim cannot block a
+	// narrower gang's rack claim.
+	slices.SortStableFunc(deferred, func(a, b deferredHold) int {
+		return cmp.Compare(a.highest, b.highest)
+	})
+	for _, hold := range deferred {
+		holdBound(hold.pod, hold.group)
 	}
 }
 
