@@ -267,8 +267,10 @@ func releasedAllocationPatch(pod *corev1.Pod) ([]byte, error) {
 	if hasID {
 		ops = append(ops, operation{Op: "remove", Path: annotation(util.AllocationIDAnnotation)})
 	}
-	if _, ok := pod.Annotations[util.SuperpodAdmittedTotalAnnotation]; ok {
-		ops = append(ops, operation{Op: "remove", Path: annotation(util.SuperpodAdmittedTotalAnnotation)})
+	for _, key := range []string{util.SuperpodAdmittedTotalAnnotation, util.DeviceBindPhase, util.BindTimeAnnotations} {
+		if _, ok := pod.Annotations[key]; ok {
+			ops = append(ops, operation{Op: "remove", Path: annotation(key)})
+		}
 	}
 	for _, key := range device.SupportDevices {
 		if _, ok := pod.Annotations[key]; ok {
