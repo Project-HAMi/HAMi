@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -300,6 +301,34 @@ func TestGangFilterRollsBackClaimWhenPatchFails(t *testing.T) {
 	})
 	_, err := c.s.Filter(extenderv1.ExtenderArgs{Pod: a[0], NodeNames: &c.nodeNames})
 	require.Error(t, err)
+	assert.False(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
+}
+
+// onEvent runs its function for every event.
+type onEvent struct {
+	record.EventRecorder
+	run func()
+}
+
+func (e onEvent) Event(runtime.Object, string, string, string) { e.run() }
+
+// Two members whose Binds fail at once must not leave the claim behind.
+func TestGangOverlappingBindFailuresReleaseClaim(t *testing.T) {
+	c := newGangCluster(t, cceTopologyNodes()[:2], 2)
+	a := c.gang("a", 2, 1, 100)
+	first, second := c.filter(a[0]), c.filter(a[1])
+	require.NotEmpty(t, first)
+	require.NotEmpty(t, second)
+	c.api.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return action.GetSubresource() == "binding", nil, apierrors.NewForbidden(corev1.Resource("pods"), "a", errors.New("denied"))
+	})
+	recorder := c.s.eventRecorder
+	// The first Bind reports its failure while it still holds its reservation.
+	c.s.eventRecorder = onEvent{run: func() {
+		c.s.eventRecorder = recorder
+		assert.Contains(t, c.bind(a[1], second), "denied")
+	}}
+	assert.Contains(t, c.bind(a[0], first), "denied")
 	assert.False(t, c.s.topologyDomainLease.Owns(topologyGroupKey(a[0])))
 }
 

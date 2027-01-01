@@ -2465,7 +2465,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 			// this Bind was running.
 			key := reservationKey(pi.Pod)
 			if latest, ok := s.podManager.GetPod(current); ok && latest.Spec.NodeName == "" && reservationKey(latest.Pod) == key {
-				s.removePodAllocationLocked(current)
+				s.reconcileTopologyGangLease(s.removePodAllocationLocked(current))
 				s.markReservationReleased(current.UID, key)
 				s.clearReleasedAllocation(pi.Pod)
 			}
