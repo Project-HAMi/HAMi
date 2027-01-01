@@ -118,7 +118,8 @@ func TestBindSpanWithoutParent(t *testing.T) {
 
 func TestBindSpanOnLockFailure(t *testing.T) {
 	mock := &bindLockMockDevice{lockErr: errContention, lockErrOnce: true}
-	s, args, cleanup := setupBindLockRetryTest(t, 5*time.Second, bindPod(sampledTraceparent), mock)
+	// Without the wait, the first contention fails Bind.
+	s, args, cleanup := setupBindLockRetryTest(t, 0, bindPod(sampledTraceparent), mock)
 	defer cleanup()
 	exporter := recordSpans(t)
 

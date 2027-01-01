@@ -100,13 +100,13 @@ scheduler:
   # -- Address of the pprof server, used only when `--profiling` is added to `scheduler.extender.extraArgs`. Keep it on loopback and reach it
   # with `kubectl port-forward`.
   profilingBindAddress: "127.0.0.1:6060"
-  # -- Queries per second the scheduler may send to kube-apiserver. Empty keeps the client default of 5. Raise it, with `kubeBurst`, on large clusters.
+  # -- Queries per second the scheduler may send to kube-apiserver. Empty keeps the default of 50, as in kube-scheduler. Raise it, with `kubeBurst`, on large clusters.
   kubeQPS: ""
-  # -- Request burst the scheduler may send to kube-apiserver. Empty keeps the client default of 10.
+  # -- Request burst the scheduler may send to kube-apiserver. Empty keeps the default of 100.
   kubeBurst: ""
   # -- Timeout in seconds for scheduler requests to kube-apiserver. Empty or `0` means no timeout.
   kubeTimeout: ""
-  # -- How long Bind retries locking a node held by another member of the same PodGroup, as a duration such as `28s`.
+  # -- How long Bind waits for a node locked by another pod, as a duration such as `28s`.
   # Empty keeps the default of `28s`, and `0` disables the retry. Keep it below `extenderHTTPTimeout`.
   nodeLockRetryTimeout: ""
   # -- Timeout in seconds that kube-scheduler gives each call to the HAMi extender. Keep it above `nodeLockRetryTimeout`, or kube-scheduler

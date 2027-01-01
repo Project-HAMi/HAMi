@@ -2287,7 +2287,7 @@ func (s *Scheduler) releaseAllDevices(node *corev1.Node, pod *corev1.Pod) {
 }
 
 func (s *Scheduler) acquireNodeLocks(node *corev1.Node, pod *corev1.Pod) error {
-	if !util.IsPodGroupMember(pod) || config.NodeLockRetryTimeout <= 0 {
+	if config.NodeLockRetryTimeout <= 0 {
 		return s.lockAllDevices(node, pod)
 	}
 
@@ -2300,14 +2300,22 @@ func (s *Scheduler) acquireNodeLocks(node *corev1.Node, pod *corev1.Pod) error {
 		if !nodelockutil.IsNodeLockContention(err) {
 			return err
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %v waiting for node %s to be unlocked: %w",
-				config.NodeLockRetryTimeout, node.Name, nodelockutil.ErrNodeLockContention)
-		}
-		select {
-		case <-s.stopCh:
-			return fmt.Errorf("scheduler shutting down while waiting for node lock: %w", nodelockutil.ErrNodeLockContention)
-		case <-time.After(100 * time.Millisecond):
+		// A look at the cached node costs no API call. Try the live lock every 5s
+		// anyway: the cache can be late, or the holder gone.
+		for retry := time.Now().Add(5 * time.Second); ; {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timed out after %v waiting for node %s to be unlocked: %w",
+					config.NodeLockRetryTimeout, node.Name, nodelockutil.ErrNodeLockContention)
+			}
+			select {
+			case <-s.stopCh:
+				return fmt.Errorf("scheduler shutting down while waiting for node lock: %w", nodelockutil.ErrNodeLockContention)
+			case <-time.After(100 * time.Millisecond):
+			}
+			cached, err := s.nodeLister.Get(node.Name)
+			if err != nil || cached.Annotations[nodelockutil.NodeLockKey] == "" || time.Now().After(retry) {
+				break
+			}
 		}
 	}
 }
@@ -2406,14 +2414,6 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		return res, nil
 	}
 
-	tmppatch := map[string]string{
-		util.BindTimeAnnotations: strconv.FormatInt(time.Now().Unix(), 10),
-	}
-	// GKE allocates TPU chips without reporting a HAMi device-plugin result.
-	if s.podAllocationType(current) != googletpu.GoogleTPUDevice {
-		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
-	}
-
 	// bound says the pod is, or may be, on its node, so a RemoteGPU booking
 	// must stay.
 	bound := false
@@ -2474,6 +2474,14 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		return fail(err)
 	}
 	lockSpan.End()
+
+	tmppatch := map[string]string{
+		util.BindTimeAnnotations: strconv.FormatInt(time.Now().Unix(), 10),
+	}
+	// GKE allocates TPU chips without reporting a HAMi device-plugin result.
+	if s.podAllocationType(current) != googletpu.GoogleTPUDevice {
+		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
+	}
 
 	_, patchSpan := tracing.Tracer().Start(ctx, "patch pod")
 	if err = util.PatchPodAnnotations(current, tmppatch); err != nil {

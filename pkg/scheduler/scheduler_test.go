@@ -3682,7 +3682,7 @@ func setupBindLockRetryTest(t *testing.T, retryTimeout time.Duration, pod *corev
 	return s, args, cleanup
 }
 
-func Test_Bind_NonPodGroupPodDoesNotRetry(t *testing.T) {
+func Test_Bind_PodWithoutGroupRetriesOnContention(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "pod-nogroup", Namespace: "default", UID: types.UID("uid-nogroup"),
@@ -3694,22 +3694,9 @@ func Test_Bind_NonPodGroupPodDoesNotRetry(t *testing.T) {
 
 	res, err := s.Bind(args)
 	require.NoError(t, err)
-	require.Contains(t, res.Error, "node lock contention")
-	require.Equal(t, int32(1), mock.lockCalls.Load(),
-		"non-PodGroup pod must not retry LockNode")
-	require.NoError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(`
-# HELP hami_scheduler_allocation_failures_total HAMi device allocation failures.
-# TYPE hami_scheduler_allocation_failures_total counter
-hami_scheduler_allocation_failures_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
-# HELP hami_scheduler_bind_rollbacks_total HAMi bind operations that released a reservation after failure.
-# TYPE hami_scheduler_bind_rollbacks_total counter
-hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="annotation_patch",phase="bind"} 0
-hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="bind",phase="bind"} 0
-hami_scheduler_bind_rollbacks_total{device_type="mixed",failure_reason="lock",phase="bind"} 0
-hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="annotation_patch",phase="bind"} 0
-hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="bind",phase="bind"} 0
-hami_scheduler_bind_rollbacks_total{device_type="unknown",failure_reason="lock",phase="bind"} 1
-`)), "hami_scheduler_allocation_failures_total", "hami_scheduler_bind_rollbacks_total"))
+	require.Empty(t, res.Error)
+	require.Equal(t, int32(2), mock.lockCalls.Load(),
+		"a pod outside a PodGroup must wait for the node lock too")
 }
 
 func Test_Bind_SuccessCountsAllocation(t *testing.T) {
@@ -4047,7 +4034,7 @@ func Test_lockAllDevices_Transactional(t *testing.T) {
 			"backend2": dev2,
 		}
 
-		s := Scheduler{}
+		s := Scheduler{nodeLister: informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes().Lister()}
 		err := s.acquireNodeLocks(node, pgPod)
 
 		// Verification:
