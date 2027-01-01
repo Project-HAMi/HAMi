@@ -2453,9 +2453,10 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		if release && reserved {
 			s.allocLock.Lock()
 			defer s.allocLock.Unlock()
-			// Keep what a later Filter reserved while this Bind was running.
+			// Keep what a later Filter reserved, or another Bind bound, while
+			// this Bind was running.
 			key := reservationKey(pi.Pod)
-			if latest, ok := s.podManager.GetPod(current); ok && reservationKey(latest.Pod) == key {
+			if latest, ok := s.podManager.GetPod(current); ok && latest.Spec.NodeName == "" && reservationKey(latest.Pod) == key {
 				s.removePodAllocationLocked(current)
 				s.markReservationReleased(current.UID, key)
 				s.clearReleasedAllocation(pi.Pod)

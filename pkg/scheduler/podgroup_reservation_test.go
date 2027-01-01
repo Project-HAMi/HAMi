@@ -515,12 +515,16 @@ func TestStandbyDoesNotClearReleasedAllocation(t *testing.T) {
 func TestFailedBindReleasesReservation(t *testing.T) {
 	pods := corev1.SchemeGroupVersion.WithResource("pods")
 	for name, tc := range map[string]struct {
-		err  error
-		held bool
+		err   error
+		held  bool
+		bound bool // another Bind bound the pod
+		early bool // the informer shows the pod before this Bind fails
 	}{
-		"refused":          {err: apierrors.NewForbidden(pods.GroupResource(), "job-1", errors.New("denied by a webhook"))},
-		"timeout":          {err: apierrors.NewTimeoutError("etcd", 0), held: true},
-		"already assigned": {err: apierrors.NewConflict(pods.GroupResource(), "job-1", errors.New("pod is already assigned")), held: true},
+		"refused":            {err: apierrors.NewForbidden(pods.GroupResource(), "job-1", errors.New("denied by a webhook"))},
+		"timeout":            {err: apierrors.NewTimeoutError("etcd", 0), held: true},
+		"already assigned":   {err: apierrors.NewConflict(pods.GroupResource(), "job-1", errors.New("pod is already assigned")), held: true},
+		"bound, seen before": {err: apierrors.NewForbidden(pods.GroupResource(), "job-1", errors.New("denied")), held: true, bound: true, early: true},
+		"bound, seen after":  {err: apierrors.NewForbidden(pods.GroupResource(), "job-1", errors.New("denied")), held: true, bound: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod, other := gangPod("job", 1), gangPod("other", 1)
@@ -546,14 +550,22 @@ func TestFailedBindReleasesReservation(t *testing.T) {
 				require.True(t, ok)
 				marked = stored.DeepCopy()
 				marked.ResourceVersion = "2"
+				if tc.bound {
+					marked.Spec.NodeName = gangNode
+				}
 				require.NoError(t, kubeClient.Tracker().Update(pods, marked, pod.Namespace))
+				if tc.early {
+					s.onUpdatePod(pod, marked)
+				}
 				return true, nil, tc.err
 			})
 
 			res, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: gangNode})
 			require.NoError(t, err)
 			require.Equal(t, tc.err.Error(), res.Error)
-			s.onUpdatePod(pod, marked) // the informer shows the mark late
+			if !tc.early {
+				s.onUpdatePod(pod, marked) // the informer shows the mark late
+			}
 
 			_, held := s.podManager.GetPod(pod)
 			require.Equal(t, tc.held, held)
