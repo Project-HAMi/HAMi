@@ -465,6 +465,14 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 
 	assignedNodeName, ok := newPod.Annotations[util.AssignedNodeAnnotations]
 	if !ok {
+		// Another replica released this reservation after a failed Bind.
+		if oldPod != nil && oldPod.Annotations[util.AssignedNodeAnnotations] != "" && newPod.Spec.NodeName == "" {
+			s.allocLock.Lock()
+			defer s.allocLock.Unlock()
+			if pi, held := s.podManager.GetPod(newPod); held && reservationKey(pi.Pod) == reservationKey(oldPod) {
+				s.reconcileTopologyGangLease(s.removePodAllocationLocked(newPod))
+			}
+		}
 		return
 	}
 

@@ -528,6 +528,7 @@ func TestFailedBindReleasesReservation(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod, other := gangPod("job", 1), gangPod("other", 1)
+			standby, _ := gangScheduler(t, 1) // before s: it sets the global client
 			s, kubeClient := gangScheduler(t, 1, pod, other)
 			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: gangNode}}
 			require.NoError(t, kubeClient.Tracker().Add(node))
@@ -538,6 +539,7 @@ func TestFailedBindReleasesReservation(t *testing.T) {
 
 			require.True(t, gangFilter(t, s, storeVersion(t, kubeClient, pod, "1")))
 			require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Add(livePod(t, kubeClient, pod)))
+			standby.onAddPod(livePod(t, kubeClient, pod))
 			var marked *corev1.Pod
 			kubeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				if action.GetSubresource() != "binding" {
@@ -575,6 +577,9 @@ func TestFailedBindReleasesReservation(t *testing.T) {
 				_, kept := livePod(t, kubeClient, pod).Annotations[key]
 				require.Equal(t, tc.held, kept, key)
 			}
+			standby.onUpdatePod(marked, livePod(t, kubeClient, pod))
+			_, held = standby.podManager.GetPod(pod)
+			require.Equal(t, tc.held, held, "the standby must follow")
 		})
 	}
 }
