@@ -49,3 +49,9 @@ class StreamTimingTest(unittest.TestCase):
         )
         self.assertIsNone(result["t_first"])
         self.assertEqual(result["t_tokens"], [])
+
+    def test_request_asks_for_usage(self):
+        with patch("urllib.request.urlopen", return_value=iter([])) as urlopen:
+            benchmark.send_request("http://localhost", "model", "prompt", True, 60)
+        body = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(body["stream_options"], {"include_usage": True})

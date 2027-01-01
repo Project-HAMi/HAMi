@@ -14,6 +14,7 @@ def send_request(url, model, prompt, stream, timeout):
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": stream,
+        "stream_options": {"include_usage": True},
     }).encode()
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}
