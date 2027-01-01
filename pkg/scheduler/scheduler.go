@@ -465,6 +465,14 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 
 	assignedNodeName, ok := newPod.Annotations[util.AssignedNodeAnnotations]
 	if !ok {
+		// Another replica released this reservation after a failed Bind.
+		if oldPod != nil && oldPod.Annotations[util.AssignedNodeAnnotations] != "" && newPod.Spec.NodeName == "" {
+			s.allocLock.Lock()
+			defer s.allocLock.Unlock()
+			if pi, held := s.podManager.GetPod(newPod); held && reservationKey(pi.Pod) == reservationKey(oldPod) {
+				s.reconcileTopologyGangLease(s.removePodAllocationLocked(newPod))
+			}
+		}
 		return
 	}
 
@@ -2417,6 +2425,10 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	// bound says the pod is, or may be, on its node, so a RemoteGPU booking
 	// must stay.
 	bound := false
+	// release says the pod is marked as allocating, which stops
+	// releaseOnSchedulingFailureLocked, but is surely on no node.
+	release := false
+	pi, reserved := s.podManager.GetPod(current)
 	fail := func(e error) (*extenderv1.ExtenderBindingResult, error) {
 		klog.InfoS("Release node locks", tracing.WithTraceID(span, "node", args.Node)...)
 		s.releaseAllDevices(node, current)
@@ -2446,6 +2458,18 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 			errStr = e.Error()
 		}
 		tracing.SetFailure(span, string(reason), errStr)
+		if release && reserved {
+			s.allocLock.Lock()
+			defer s.allocLock.Unlock()
+			// Keep what a later Filter reserved, or another Bind bound, while
+			// this Bind was running.
+			key := reservationKey(pi.Pod)
+			if latest, ok := s.podManager.GetPod(current); ok && latest.Spec.NodeName == "" && reservationKey(latest.Pod) == key {
+				s.reconcileTopologyGangLease(s.removePodAllocationLocked(current))
+				s.markReservationReleased(current.UID, key)
+				s.clearReleasedAllocation(pi.Pod)
+			}
+		}
 		return &extenderv1.ExtenderBindingResult{Error: errStr}, nil
 	}
 
@@ -2455,7 +2479,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 	// this Pod's short-lived pool booking just like every other bind failure.
 	remote, hasRemote := device.GetDevices()[remotegpu.RemoteGPUCommonWord].(*remotegpu.RemoteGPUDevices)
 	remoteReserved := false
-	if pi, reserved := s.podManager.GetPod(current); reserved && hasRemote {
+	if reserved && hasRemote {
 		if err := remote.ValidateReservedServer(current, pi.Devices); err != nil {
 			klog.ErrorS(err, "Reserved RemoteGPU server no longer matches pod selector", "pod", klog.KObj(current))
 			return fail(err)
@@ -2483,6 +2507,7 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
 	}
 
+	release = true
 	_, patchSpan := tracing.Tracer().Start(ctx, "patch pod")
 	if err = util.PatchPodAnnotations(current, tmppatch); err != nil {
 		tracing.SetError(patchSpan, err.Error())
@@ -2526,6 +2551,8 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		if remoteReserved {
 			bound = remote.StopServer(context.Background(), current)
 		}
+		// Any other error, such as a timeout, can hide a stored binding.
+		release = !bound && (apierrors.IsForbidden(err) || apierrors.IsBadRequest(err) || apierrors.IsInvalid(err))
 		return fail(err)
 	}
 	bindSpan.End()

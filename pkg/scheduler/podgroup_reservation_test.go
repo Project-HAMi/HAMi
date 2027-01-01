@@ -19,6 +19,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
@@ -32,8 +33,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -505,6 +508,80 @@ func TestStandbyDoesNotClearReleasedAllocation(t *testing.T) {
 	_, held := s.podManager.GetPod(pod)
 	require.False(t, held)
 	require.Contains(t, livePod(t, kubeClient, pod).Annotations, util.AssignedNodeAnnotations)
+}
+
+// TestFailedBindReleasesReservation checks that a refused Bind gives the GPU
+// back, and that one with an unknown result does not.
+func TestFailedBindReleasesReservation(t *testing.T) {
+	pods := corev1.SchemeGroupVersion.WithResource("pods")
+	for name, tc := range map[string]struct {
+		err   error
+		held  bool
+		bound bool // another Bind bound the pod
+		early bool // the informer shows the pod before this Bind fails
+	}{
+		"refused":            {err: apierrors.NewForbidden(pods.GroupResource(), "job-1", errors.New("denied by a webhook"))},
+		"timeout":            {err: apierrors.NewTimeoutError("etcd", 0), held: true},
+		"already assigned":   {err: apierrors.NewConflict(pods.GroupResource(), "job-1", errors.New("pod is already assigned")), held: true},
+		"bound, seen before": {err: apierrors.NewForbidden(pods.GroupResource(), "job-1", errors.New("denied")), held: true, bound: true, early: true},
+		"bound, seen after":  {err: apierrors.NewForbidden(pods.GroupResource(), "job-1", errors.New("denied")), held: true, bound: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod, other := gangPod("job", 1), gangPod("other", 1)
+			standby, _ := gangScheduler(t, 1) // before s: it sets the global client
+			s, kubeClient := gangScheduler(t, 1, pod, other)
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: gangNode}}
+			require.NoError(t, kubeClient.Tracker().Add(node))
+			factory := informers.NewSharedInformerFactory(kubeClient, 0)
+			s.nodeLister, s.podLister = factory.Core().V1().Nodes().Lister(), factory.Core().V1().Pods().Lister()
+			require.NoError(t, factory.Core().V1().Nodes().Informer().GetIndexer().Add(node))
+			s.eventRecorder = record.NewFakeRecorder(10)
+
+			require.True(t, gangFilter(t, s, storeVersion(t, kubeClient, pod, "1")))
+			require.NoError(t, factory.Core().V1().Pods().Informer().GetIndexer().Add(livePod(t, kubeClient, pod)))
+			standby.onAddPod(livePod(t, kubeClient, pod))
+			var marked *corev1.Pod
+			kubeClient.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "binding" {
+					return false, nil, nil
+				}
+				// The fake API server does not count the patch that marked the pod.
+				obj, err := kubeClient.Tracker().Get(pods, pod.Namespace, pod.Name)
+				require.NoError(t, err)
+				stored, ok := obj.(*corev1.Pod)
+				require.True(t, ok)
+				marked = stored.DeepCopy()
+				marked.ResourceVersion = "2"
+				if tc.bound {
+					marked.Spec.NodeName = gangNode
+				}
+				require.NoError(t, kubeClient.Tracker().Update(pods, marked, pod.Namespace))
+				if tc.early {
+					s.onUpdatePod(pod, marked)
+				}
+				return true, nil, tc.err
+			})
+
+			res, err := s.Bind(extenderv1.ExtenderBindingArgs{PodName: pod.Name, PodNamespace: pod.Namespace, PodUID: pod.UID, Node: gangNode})
+			require.NoError(t, err)
+			require.Equal(t, tc.err.Error(), res.Error)
+			if !tc.early {
+				s.onUpdatePod(pod, marked) // the informer shows the mark late
+			}
+
+			_, held := s.podManager.GetPod(pod)
+			require.Equal(t, tc.held, held)
+			require.Equal(t, !tc.held, gangFilter(t, s, other), "another pod gets the GPU only if it was released")
+			s.allocationCleanups.Wait()
+			for _, key := range []string{util.AssignedNodeAnnotations, util.DeviceBindPhase} {
+				_, kept := livePod(t, kubeClient, pod).Annotations[key]
+				require.Equal(t, tc.held, kept, key)
+			}
+			standby.onUpdatePod(marked, livePod(t, kubeClient, pod))
+			_, held = standby.podManager.GetPod(pod)
+			require.Equal(t, tc.held, held, "the standby must follow")
+		})
+	}
 }
 
 func TestReleasedAllocationPatch(t *testing.T) {
