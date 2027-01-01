@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 
+	"github.com/Project-HAMi/HAMi/pkg/util"
 	nodelockutil "github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 )
 
@@ -41,6 +43,7 @@ func Test_Bind_WaitsOnTheCachedLock(t *testing.T) {
 		Name: "node1", Annotations: map[string]string{nodelockutil.NodeLockKey: "held"}}}))
 	s.nodeLister = late.Lister()
 
+	start := time.Now().Unix()
 	done := make(chan string, 1)
 	go func() {
 		res, _ := s.Bind(args)
@@ -50,4 +53,10 @@ func Test_Bind_WaitsOnTheCachedLock(t *testing.T) {
 	require.Equal(t, int32(1), mock.lockCalls.Load())
 	require.Empty(t, <-done)
 	require.Equal(t, int32(2), mock.lockCalls.Load())
+
+	bound, err := s.kubeClient.CoreV1().Pods("default").Get(t.Context(), "waiter", metav1.GetOptions{})
+	require.NoError(t, err)
+	bindTime, err := strconv.ParseInt(bound.Annotations[util.BindTimeAnnotations], 10, 64)
+	require.NoError(t, err)
+	require.Greater(t, bindTime, start+2, "the bind time must not include the wait")
 }

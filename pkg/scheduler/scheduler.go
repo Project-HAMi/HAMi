@@ -2414,14 +2414,6 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		return res, nil
 	}
 
-	tmppatch := map[string]string{
-		util.BindTimeAnnotations: strconv.FormatInt(time.Now().Unix(), 10),
-	}
-	// GKE allocates TPU chips without reporting a HAMi device-plugin result.
-	if s.podAllocationType(current) != googletpu.GoogleTPUDevice {
-		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
-	}
-
 	// bound says the pod is, or may be, on its node, so a RemoteGPU booking
 	// must stay.
 	bound := false
@@ -2482,6 +2474,14 @@ func (s *Scheduler) Bind(args extenderv1.ExtenderBindingArgs) (*extenderv1.Exten
 		return fail(err)
 	}
 	lockSpan.End()
+
+	tmppatch := map[string]string{
+		util.BindTimeAnnotations: strconv.FormatInt(time.Now().Unix(), 10),
+	}
+	// GKE allocates TPU chips without reporting a HAMi device-plugin result.
+	if s.podAllocationType(current) != googletpu.GoogleTPUDevice {
+		tmppatch[util.DeviceBindPhase] = util.DeviceBindAllocating
+	}
 
 	_, patchSpan := tracing.Tracer().Start(ctx, "patch pod")
 	if err = util.PatchPodAnnotations(current, tmppatch); err != nil {
