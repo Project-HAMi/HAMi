@@ -106,7 +106,7 @@ scheduler:
   kubeBurst: ""
   # -- Timeout in seconds for scheduler requests to kube-apiserver. Empty or `0` means no timeout.
   kubeTimeout: ""
-  # -- How long Bind retries locking a node held by another member of the same PodGroup, as a duration such as `28s`.
+  # -- How long Bind waits for a node locked by another pod, as a duration such as `28s`.
   # Empty keeps the default of `28s`, and `0` disables the retry. Keep it below `extenderHTTPTimeout`.
   nodeLockRetryTimeout: ""
   # -- Timeout in seconds that kube-scheduler gives each call to the HAMi extender. Keep it above `nodeLockRetryTimeout`, or kube-scheduler
