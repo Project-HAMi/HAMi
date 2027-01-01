@@ -537,9 +537,17 @@ func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.Cont
 	return device.ContainerDeviceRequest{}, nil
 }
 
+// ScoreNode rewards placements whose cards share a network, so the NPUs of one
+// Pod can talk over the fastest path. Binpack takes the highest score and
+// spread the lowest, so the bonus is negated under spread to keep favouring the
+// same placement, as the node affinity and taint bonuses do.
 func (dev *Devices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
 	if !strings.HasPrefix(dev.CommonWord(), Ascend910Prefix) {
 		return 0
+	}
+	weight := float32(Ascend910NetworkWeight)
+	if policy == util.NodeSchedulerPolicySpread.String() {
+		weight = -weight
 	}
 	score := float32(0)
 	for _, containerDevices := range podDevices {
@@ -571,8 +579,8 @@ func (dev *Devices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevi
 		}
 		score += float32(maxCnt) / float32(totalCnt)
 	}
-	klog.V(4).InfoS("ScoreNode", "node", node.Name, "deviceType", dev.CommonWord(), "topology score", score, "weight", Ascend910NetworkWeight)
-	return score * Ascend910NetworkWeight
+	klog.V(4).InfoS("ScoreNode", "node", node.Name, "deviceType", dev.CommonWord(), "topology score", score, "weight", weight)
+	return score * weight
 }
 
 func (dev *Devices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
