@@ -61,8 +61,8 @@ Values are listed in the same order as in [values.yaml](values.yaml).
 | scheduler.topology.scoreWeight | float | `20` | Weight of the locality bonus the topology scorer adds to a node's score. `0` disables the bonus. Passed as `--topology-score-weight`. |
 | scheduler.metricsBindAddress | string | `":9395"` | Address the scheduler serves Prometheus metrics on, as `[host]:port`. The chart also takes the port from it for the `metrics` container port. |
 | scheduler.profilingBindAddress | string | `"127.0.0.1:6060"` | Address of the pprof server, used only when `--profiling` is added to `scheduler.extender.extraArgs`. Keep it on loopback and reach it with `kubectl port-forward`. |
-| scheduler.kubeQPS | string | `""` | Queries per second the scheduler may send to kube-apiserver. Empty keeps the client default of 5. Raise it, with `kubeBurst`, on large clusters. |
-| scheduler.kubeBurst | string | `""` | Request burst the scheduler may send to kube-apiserver. Empty keeps the client default of 10. |
+| scheduler.kubeQPS | string | `""` | Queries per second the scheduler may send to kube-apiserver. Empty keeps the default of 50, as in kube-scheduler. Raise it, with `kubeBurst`, on large clusters. |
+| scheduler.kubeBurst | string | `""` | Request burst the scheduler may send to kube-apiserver. Empty keeps the default of 100. |
 | scheduler.kubeTimeout | string | `""` | Timeout in seconds for scheduler requests to kube-apiserver. Empty or `0` means no timeout. |
 | scheduler.nodeLockRetryTimeout | string | `""` | How long Bind waits for a node locked by another pod, as a duration such as `28s`. Empty keeps the default of `28s`, and `0` disables the retry. Keep it below `extenderHTTPTimeout`. |
 | scheduler.extenderHTTPTimeout | int | `30` | Timeout in seconds that kube-scheduler gives each call to the HAMi extender. Keep it above `nodeLockRetryTimeout`, or kube-scheduler cancels Bind while the extender is still retrying a node lock. |

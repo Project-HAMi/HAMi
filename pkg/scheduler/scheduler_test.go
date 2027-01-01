@@ -4034,7 +4034,7 @@ func Test_lockAllDevices_Transactional(t *testing.T) {
 			"backend2": dev2,
 		}
 
-		s := Scheduler{}
+		s := Scheduler{nodeLister: informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes().Lister()}
 		err := s.acquireNodeLocks(node, pgPod)
 
 		// Verification:

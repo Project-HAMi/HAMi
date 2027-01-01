@@ -2286,15 +2286,6 @@ func (s *Scheduler) releaseAllDevices(node *corev1.Node, pod *corev1.Pod) {
 	}
 }
 
-// nodeLockPollInterval is how often Bind looks at the cached node while another
-// pod holds the node lock.
-const nodeLockPollInterval = 50 * time.Millisecond
-
-// acquireNodeLocks waits up to NodeLockRetryTimeout when another pod holds the
-// node lock. Pods placed on one node at the same time reach Bind at the same
-// time. Failing all but one sends them into the same backoff, so they come back
-// together and collide again while the node sits unlocked. The wait reads the
-// cached node and goes back to the API only once the lock there looks free.
 func (s *Scheduler) acquireNodeLocks(node *corev1.Node, pod *corev1.Pod) error {
 	if config.NodeLockRetryTimeout <= 0 {
 		return s.lockAllDevices(node, pod)
@@ -2309,7 +2300,9 @@ func (s *Scheduler) acquireNodeLocks(node *corev1.Node, pod *corev1.Pod) error {
 		if !nodelockutil.IsNodeLockContention(err) {
 			return err
 		}
-		for {
+		// A look at the cached node costs no API call. Try the live lock every 5s
+		// anyway: the cache can be late, or the holder gone.
+		for retry := time.Now().Add(5 * time.Second); ; {
 			if time.Now().After(deadline) {
 				return fmt.Errorf("timed out after %v waiting for node %s to be unlocked: %w",
 					config.NodeLockRetryTimeout, node.Name, nodelockutil.ErrNodeLockContention)
@@ -2317,51 +2310,14 @@ func (s *Scheduler) acquireNodeLocks(node *corev1.Node, pod *corev1.Pod) error {
 			select {
 			case <-s.stopCh:
 				return fmt.Errorf("scheduler shutting down while waiting for node lock: %w", nodelockutil.ErrNodeLockContention)
-			case <-time.After(nodeLockPollInterval):
+			case <-time.After(100 * time.Millisecond):
 			}
-			if !s.cachedNodeLockHeld(node.Name, pod) {
+			cached, err := s.nodeLister.Get(node.Name)
+			if err != nil || cached.Annotations[nodelockutil.NodeLockKey] == "" || time.Now().After(retry) {
 				break
 			}
 		}
 	}
-}
-
-// cachedNodeLockHeld reports whether the cached node still carries a lock that
-// LockNode would refuse: one of another pod that is still pending, not yet
-// expired. When the cache cannot tell, it returns false and LockNode reads the
-// live node.
-func (s *Scheduler) cachedNodeLockHeld(nodeName string, pod *corev1.Pod) bool {
-	if s.nodeLister == nil {
-		return false
-	}
-	node, err := s.nodeLister.Get(nodeName)
-	if err != nil {
-		return false
-	}
-	value, ok := node.Annotations[nodelockutil.NodeLockKey]
-	if !ok {
-		return false
-	}
-	lockTime, ns, name, err := nodelockutil.ParseNodeLock(value)
-	if err != nil || time.Since(lockTime) > nodelockutil.NodeLockTimeout {
-		return false
-	}
-	if ns == "" || name == "" {
-		// An old lock without a pod only ends by expiring.
-		return true
-	}
-	if ns == pod.Namespace && name == pod.Name {
-		return false
-	}
-	if s.podLister == nil {
-		return false
-	}
-	holder, err := s.podLister.Pods(ns).Get(name)
-	if err != nil {
-		return false
-	}
-	// LockNode frees the lock of a holder that is past Pending.
-	return holder.Status.Phase == "" || holder.Status.Phase == corev1.PodPending
 }
 
 // verifyBindTarget rejects a bind request that does not describe the live pod

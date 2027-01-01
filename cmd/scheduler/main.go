@@ -95,8 +95,8 @@ func init() {
 	rootCmd.Flags().StringVar(&config.TopologyMode, "topology-mode", util.TopologyModeSoft, "default mode for Pods that opt into topology-aware scheduling without naming one: 'hard' rejects nodes outside the allowed tier, 'soft' only ranks closer nodes higher")
 	rootCmd.Flags().Float32Var(&config.TopologyScoreWeight, "topology-score-weight", config.DefaultTopologyScoreWeight, "weight of the locality bonus the topology scorer adds to a node's score (0 disables)")
 
-	rootCmd.Flags().Float32Var(&config.QPS, "kube-qps", client.DefaultQPS, "QPS to use while talking with kube-apiserver.")
-	rootCmd.Flags().IntVar(&config.Burst, "kube-burst", client.DefaultBurst, "Burst to use while talking with kube-apiserver.")
+	rootCmd.Flags().Float32Var(&config.QPS, "kube-qps", 50, "QPS to use while talking with kube-apiserver.")
+	rootCmd.Flags().IntVar(&config.Burst, "kube-burst", 100, "Burst to use while talking with kube-apiserver.")
 	rootCmd.Flags().IntVar(&config.Timeout, "kube-timeout", client.DefaultTimeout, "Timeout to use while talking with kube-apiserver.")
 	rootCmd.Flags().BoolVar(&enableProfiling, "profiling", false, "Enable pprof profiling via HTTP server")
 	rootCmd.Flags().StringVar(&profilingBindAddress, "profiling-bind-address", "127.0.0.1:6060", "Bind address for the dedicated pprof HTTP server when profiling is enabled")
