@@ -583,15 +583,17 @@ func (dev *NvidiaGPUDevices) defaultExclusiveCoreIfNeeded(ctr *corev1.Container)
 		return false
 	}
 
-	// A memory amount of 0 is unset, as in GenerateResourceRequests.
+	// A memory amount of 0 is unset, as in GenerateResourceRequests. A memory
+	// amount above 0 wins over the percentage, as in Fit.
+	mem, memSet := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName))
+	memSet = memSet && !mem.IsZero()
 	exclusive := false
 	if qty, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryPercentageName)); ok && !qty.IsZero() {
 		pct, valid := qty.AsInt64()
-		exclusive = valid && pct == 100
+		exclusive = valid && pct == 100 && !memSet
 	} else if dev.config.DefaultMemory == 0 {
 		// With a default memory the container gets that amount, not the whole GPU.
-		mem, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName))
-		exclusive = !ok || mem.IsZero()
+		exclusive = !memSet
 	}
 
 	if !exclusive {
