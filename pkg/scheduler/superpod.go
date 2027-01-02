@@ -760,7 +760,7 @@ func countPodsByFitChoices(node *NodeUsage, pod *corev1.Pod, requests device.Pod
 		// UID the copy is another pod to the next one.
 		replica := *pod
 		replica.UID = ""
-		placed := &device.PodInfo{Pod: &replica, NodeID: node.Node.Name, Devices: device.CollapseInitContainerUsage(pod, score.Devices)}
+		placed := &device.PodInfo{Pod: &replica, NodeID: node.Node.Name, Devices: device.CollapseInitContainerUsage(pod, score.Devices), RawDevices: score.Devices}
 		for _, ctrDevices := range placed.Devices[deviceType] {
 			for _, d := range ctrDevices {
 				for _, entry := range copyNode.Devices.DeviceLists {
