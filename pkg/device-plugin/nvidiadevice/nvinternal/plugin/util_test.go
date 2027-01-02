@@ -19,6 +19,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -30,7 +31,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -76,6 +79,34 @@ func Test_PodAllocationTrySuccess(t *testing.T) {
 	if !ok || annos == "" {
 		t.Error("Expected annotations to be updated")
 	}
+}
+
+// The pod already carries the remaining devices, so an API server that cannot
+// answer a pod read must not leave the node locked.
+func Test_PodAllocationTrySuccess_WithoutPodRead(t *testing.T) {
+	setupInRequestDevices(t)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "testpod",
+			Namespace: "default",
+			Annotations: map[string]string{
+				util.DeviceBindPhase:                            util.DeviceBindAllocating,
+				device.InRequestDevices[nvidia.NvidiaGPUDevice]: ";",
+			},
+		},
+	}
+	fakeClient := setupFakeClient(t)
+	require.NoError(t, createPodAndLockedNode(t, pod, "test-node"))
+	readFails := true
+	fakeClient.PrependReactor("get", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return readFails, nil, errors.New("connection refused")
+	})
+
+	PodAllocationTrySuccess("test-node", nvidia.NvidiaGPUDevice, NodeLockNvidia, pod)
+
+	readFails = false
+	assertDeviceBindPhase(t, pod, util.DeviceBindSuccess)
+	assertNodeLockAbsent(t, "test-node")
 }
 
 func Test_PodAllocationSuccess(t *testing.T) {
