@@ -234,7 +234,8 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 			return ok, nil
 		}
 		mem, memok := ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceMemory)]
-		if !memok {
+		// A memory amount of 0 is unset, as in GenerateResourceRequests.
+		if !memok || mem.IsZero() {
 			setCores(count.Value() * coresPerMthreadsGPU)
 		} else {
 			memnum, _ := mem.AsInt64()

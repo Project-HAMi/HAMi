@@ -2246,6 +2246,39 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 	}
 }
 
+func TestMutateAdmissionZeroMemory(t *testing.T) {
+	InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	dev := &MthreadsDevices{}
+	tests := []zeroCountCase{
+		{name: "zero memory", limits: map[string]string{"mthreads.com/vgpu": "1", "mthreads.com/sgpu-memory": "0"}},
+		{name: "zero memory with cores", limits: map[string]string{"mthreads.com/vgpu": "1", "mthreads.com/sgpu-memory": "0", "mthreads.com/sgpu-core": "8"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := zeroCountContainer(tt.limits, nil)
+			if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+				t.Fatalf("MutateAdmission() error = %v, want the container admitted", err)
+			}
+			// The same request as with no memory set: one whole card.
+			req, err := dev.GenerateResourceRequests(ctr)
+			if err != nil {
+				t.Fatalf("GenerateResourceRequests() error = %v", err)
+			}
+			assert.DeepEqual(t, device.ContainerDeviceRequest{
+				Nums:             1,
+				Type:             MthreadsGPUDevice,
+				MemPercentagereq: 100,
+				Coresreq:         coresPerMthreadsGPU,
+			}, req)
+		})
+	}
+}
+
 // resetResourceNames restores the default resource names another test may
 // have changed through InitMthreadsDevice.
 func resetResourceNames() {
