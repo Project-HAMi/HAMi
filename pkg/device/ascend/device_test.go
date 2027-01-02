@@ -4986,3 +4986,18 @@ func Test_MutateAdmission_MemoryOnlyInRequests(t *testing.T) {
 	assert.Equal(t, ctr.Resources.Limits.Name(memory, resource.DecimalSI).Value(), int64(1024))
 	assert.Equal(t, ctr.Resources.Requests.Name(memory, resource.DecimalSI).Value(), int64(1024))
 }
+
+// Cards that share a network must win under both node policies.
+func Test_ScoreNode_PrefersOneNetwork(t *testing.T) {
+	dev := &Devices{config: VNPUConfig{CommonWord: Ascend910CType}}
+	score := func(policy util.SchedulerPolicyName, networks ...float64) float32 {
+		var ctr device.ContainerDevices
+		for _, id := range networks {
+			ctr = append(ctr, device.ContainerDevice{CustomInfo: map[string]any{"NetworkID": id}})
+		}
+		return dev.ScoreNode(&corev1.Node{}, device.PodSingleDevice{ctr}, nil, policy.String())
+	}
+	binpack, spread := util.NodeSchedulerPolicyBinpack, util.NodeSchedulerPolicySpread
+	assert.Assert(t, score(binpack, 0, 0) > score(binpack, 0, 1), "binpack takes the highest score")
+	assert.Assert(t, score(spread, 0, 0) < score(spread, 0, 1), "spread takes the lowest score")
+}
