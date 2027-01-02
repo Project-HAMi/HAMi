@@ -571,6 +571,9 @@ func (dev *Devices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevi
 		}
 		score += float32(maxCnt) / float32(totalCnt)
 	}
+	if policy == util.NodeSchedulerPolicySpread.String() {
+		score = -score // spread takes the lowest score
+	}
 	klog.V(4).InfoS("ScoreNode", "node", node.Name, "deviceType", dev.CommonWord(), "topology score", score, "weight", Ascend910NetworkWeight)
 	return score * Ascend910NetworkWeight
 }
