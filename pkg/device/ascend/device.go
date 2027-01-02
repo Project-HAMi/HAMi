@@ -978,7 +978,10 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 		}
 		k.Memreq = trimmedMem
 	}
-	if vnpuMode == "" && !nodeSupportHamiCore && k.Nums > 1 && k.Memreq > 0 && k.Memreq != npu.config.MemoryAllocatable {
+	// On a SuperPod a 910C request of 2 is one module, not several vNPUs.
+	// MutateAdmission rounds a request of 1 up to it.
+	module910C := npu.config.SuperPod && k.Type == Ascend910CType && k.Nums == 2
+	if vnpuMode == "" && !nodeSupportHamiCore && k.Nums > 1 && !module910C && k.Memreq > 0 && k.Memreq != npu.config.MemoryAllocatable {
 		reason[common.ModeNotFit] += len(devices)
 		klog.V(4).InfoS("Node filtered: template mode cannot split memory across multiple vNPUs", "pod", klog.KObj(pod), "nums", k.Nums, "memreq", k.Memreq)
 		return false, nil, common.GenReason(reason, len(devices))
