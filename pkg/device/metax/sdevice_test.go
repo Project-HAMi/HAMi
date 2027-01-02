@@ -2447,6 +2447,60 @@ func TestScoreExclusiveDevices(t *testing.T) {
 	}
 }
 
+func TestScoreExclusiveDevicesCountsReusedGPUOnce(t *testing.T) {
+	topoInfo := func(zone int64) map[string]any {
+		return map[string]any{
+			"LinkZone": zone,
+			"Pod.Annotations": map[string]string{
+				MetaxSGPUTopologyAware: "true",
+			},
+		}
+	}
+	twoCardZone := []*device.DeviceUsage{
+		{ID: "GPU-1", Used: 0, CustomInfo: map[string]any{"LinkZone": int64(1)}},
+		{ID: "GPU-2", Used: 0, CustomInfo: map[string]any{"LinkZone": int64(1)}},
+	}
+	threeCardZone := []*device.DeviceUsage{
+		{ID: "GPU-1", Used: 0, CustomInfo: map[string]any{"LinkZone": int64(1)}},
+		{ID: "GPU-2", Used: 0, CustomInfo: map[string]any{"LinkZone": int64(1)}},
+		{ID: "GPU-3", Used: 0, CustomInfo: map[string]any{"LinkZone": int64(1)}},
+	}
+	reusedInitAndApp := device.PodSingleDevice{
+		{{UUID: "GPU-1", Usedcores: 100, CustomInfo: topoInfo(1)}},
+		{
+			{UUID: "GPU-1", Usedcores: 100, CustomInfo: topoInfo(1)},
+			{UUID: "GPU-2", Usedcores: 100, CustomInfo: topoInfo(1)},
+		},
+	}
+	sharedInitExclusiveApp := device.PodSingleDevice{
+		{{UUID: "GPU-1", Usedcores: 50, CustomInfo: topoInfo(1)}},
+		{
+			{UUID: "GPU-1", Usedcores: 100, CustomInfo: topoInfo(1)},
+			{UUID: "GPU-2", Usedcores: 100, CustomInfo: topoInfo(1)},
+		},
+	}
+
+	if got := scoreExclusiveDevices(reusedInitAndApp, twoCardZone); got != 100 {
+		t.Errorf("exact 2-card zone score = %d, want 100", got)
+	}
+	if got := scoreExclusiveDevices(reusedInitAndApp, threeCardZone); got != 80 {
+		t.Errorf("fragmented 3-card zone score = %d, want 80", got)
+	}
+	if got := scoreExclusiveDevices(sharedInitExclusiveApp, twoCardZone); got != 100 {
+		t.Errorf("shared init + exclusive app score = %d, want 100", got)
+	}
+
+	sdev := &MetaxSDevices{}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+	for _, policy := range []string{"binpack", "spread"} {
+		clean := sdev.ScoreNode(node, reusedInitAndApp, twoCardZone, policy)
+		fragmented := sdev.ScoreNode(node, reusedInitAndApp, threeCardZone, policy)
+		if clean != 100 || fragmented != 80 {
+			t.Errorf("policy=%s ScoreNode clean=%v fragmented=%v, want 100 and 80", policy, clean, fragmented)
+		}
+	}
+}
+
 func TestCheckAppClass(t *testing.T) {
 	for _, ts := range []struct {
 		name     string
