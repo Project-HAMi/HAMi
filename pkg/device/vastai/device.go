@@ -215,6 +215,9 @@ func (dev *VastaiDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 		}
 		score += float32(maxCnt) / float32(totalCnt)
 	}
+	if policy == util.NodeSchedulerPolicySpread.String() {
+		score = -score // spread takes the lowest score
+	}
 	klog.V(4).InfoS("ScoreNode", "node", node.Name, "deviceType", dev.CommonWord(), "score", score)
 	return score
 }
