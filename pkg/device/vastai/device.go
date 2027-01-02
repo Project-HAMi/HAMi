@@ -179,6 +179,10 @@ func (dev *VastaiDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[strin
 	return *annoinput
 }
 
+// ScoreNode rewards placements whose dies sit on one physical card, so a Pod
+// keeps its dies together. Binpack takes the highest node score and spread the
+// lowest, so the bonus is negated under spread to keep favouring the same
+// placement, as the node affinity and taint bonuses do.
 func (dev *VastaiDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
 	score := float32(0)
 	for _, containerDevices := range podDevices {
@@ -214,6 +218,9 @@ func (dev *VastaiDevices) ScoreNode(node *corev1.Node, podDevices device.PodSing
 			continue
 		}
 		score += float32(maxCnt) / float32(totalCnt)
+	}
+	if policy == util.NodeSchedulerPolicySpread.String() {
+		score = -score
 	}
 	klog.V(4).InfoS("ScoreNode", "node", node.Name, "deviceType", dev.CommonWord(), "score", score)
 	return score
