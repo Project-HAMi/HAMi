@@ -30,6 +30,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 	"github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 )
@@ -1279,4 +1280,17 @@ func TestFit_CardTypeAnnotations(t *testing.T) {
 		assert.Assert(t, !ok)
 		assert.Equal(t, reason, "2/2 CardTypeMismatch")
 	})
+}
+
+func TestScoreNodePrefersOneCard(t *testing.T) {
+	score := func(policy util.SchedulerPolicyName, cards ...string) float32 {
+		var ctr device.ContainerDevices
+		for _, card := range cards {
+			ctr = append(ctr, device.ContainerDevice{CustomInfo: map[string]any{"DeviceStrategy": "die", "AIC": card}})
+		}
+		return (&VastaiDevices{}).ScoreNode(&corev1.Node{}, device.PodSingleDevice{ctr}, nil, policy.String())
+	}
+	binpack, spread := util.NodeSchedulerPolicyBinpack, util.NodeSchedulerPolicySpread
+	assert.Assert(t, score(binpack, "a", "a") > score(binpack, "a", "b"), "binpack takes the highest score")
+	assert.Assert(t, score(spread, "a", "a") < score(spread, "a", "b"), "spread takes the lowest score")
 }
