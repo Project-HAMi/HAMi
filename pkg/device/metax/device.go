@@ -177,21 +177,22 @@ func (dev *MetaxDevices) GenerateResourceRequests(ctr *corev1.Container) (device
 	return device.ContainerDeviceRequest{}, nil
 }
 
-func parseMetaxAnnos(annos string, index int) float32 {
+// parseMetaxAnnos returns the value for index; the bool is false when annos is not valid JSON or has no entry for index.
+func parseMetaxAnnos(annos string, index int) (float32, bool) {
 	scoreMap := map[int]int{}
 	err := json.Unmarshal([]byte(annos), &scoreMap)
 	if err != nil {
 		klog.Warningf("annos[%s] Unmarshal failed, %v", annos, err)
-		return 0
+		return 0, false
 	}
 
 	res, ok := scoreMap[index]
 	if !ok {
 		klog.Warningf("scoreMap[%v] not contains [%d]", scoreMap, index)
-		return 0
+		return 0, false
 	}
 
-	return float32(res)
+	return float32(res), true
 }
 
 func (dev *MetaxDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
@@ -205,8 +206,11 @@ func (dev *MetaxDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingl
 		lossAnno, ok := node.Annotations[MetaxAnnotationLoss]
 		if ok {
 			// it's preferred to select the node with lower loss
-			loss := parseMetaxAnnos(lossAnno, sum)
-			res = 2000 - loss
+			// a missing or unreadable loss must not look like zero loss
+			loss, found := parseMetaxAnnos(lossAnno, sum)
+			if found {
+				res = 2000 - loss
+			}
 
 			klog.InfoS("Detected annotations", "policy", policy, "key", MetaxAnnotationLoss, "value", lossAnno, "requesting", sum, "extract", loss)
 		}
@@ -215,7 +219,7 @@ func (dev *MetaxDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingl
 		if ok {
 			// it's preferred to select the node with higher score
 			// But we have to give it a smaller value because of Spread policy
-			score := parseMetaxAnnos(scoreAnno, sum)
+			score, _ := parseMetaxAnnos(scoreAnno, sum)
 			res = 2000 - score
 
 			klog.InfoS("Detected annotations", "policy", policy, "key", MetaxAnnotationScore, "value", scoreAnno, "requesting", sum, "extract", score)
