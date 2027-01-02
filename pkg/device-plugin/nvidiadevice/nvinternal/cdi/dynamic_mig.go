@@ -15,11 +15,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi"
 	nvcdspec "github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi/spec"
 	"k8s.io/klog/v2"
@@ -48,7 +48,7 @@ type DynamicMIGDevice struct {
 type DynamicMIGInterface interface {
 	EnsureDynamicMIGDevice(DynamicMIGDevice) (string, error)
 	RemoveDynamicMIGDevice(string) error
-	ReplaceDynamicMIGDevices([]DynamicMIGDevice) error
+	ReplaceDynamicMIGDevices(live []DynamicMIGDevice, reserved []string) error
 }
 
 var _ DynamicMIGInterface = &cdiHandler{}
@@ -268,7 +268,8 @@ func (cdi *cdiHandler) lockDynamicMIG(name string) func() {
 }
 
 // ReplaceDynamicMIGDevices runs only during startup, before Allocate is served.
-func (cdi *cdiHandler) ReplaceDynamicMIGDevices(live []DynamicMIGDevice) error {
+// It keeps the entries of the reserved MIG UUIDs, even if they are not live.
+func (cdi *cdiHandler) ReplaceDynamicMIGDevices(live []DynamicMIGDevice, reserved []string) error {
 	root := cdi.dynamicMIGRoot
 	if root == "" {
 		root = cdiRoot
@@ -312,8 +313,7 @@ func (cdi *cdiHandler) ReplaceDynamicMIGDevices(live []DynamicMIGDevice) error {
 		if err := cdi.validateDynamicMIGFile(path, uuid, name); err != nil {
 			return err
 		}
-		// A Pod may still use the entry when its GPU comes back.
-		if _, ret := cdi.nvmllib.DeviceGetHandleByUUID(saved.Devices[0].Annotations[dynamicMIGParentAnnotation]); ret != nvml.SUCCESS {
+		if slices.Contains(reserved, uuid) {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

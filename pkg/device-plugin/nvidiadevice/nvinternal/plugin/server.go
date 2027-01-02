@@ -810,7 +810,7 @@ func (plugin *NvidiaDevicePlugin) reconcileActiveMigAllocationsLocked() error {
 			return fmt.Errorf("prime MIG manager from Pod snapshot: %w", err)
 		}
 		inUse, err := plugin.migMgr.collectInUseGPUs(pods)
-		if err != nil {
+		if err != nil && !errors.Is(err, errGPUGone) {
 			return err
 		}
 		owned := map[string]migOwnershipRecord(nil)
@@ -828,7 +828,7 @@ func (plugin *NvidiaDevicePlugin) reconcileActiveMigAllocationsLocked() error {
 		}
 		klog.InfoS("mig init: restored startup layout", "inUseGPUs", sortedIntSetKeys(inUse))
 		if plugin.deviceListStrategies.AnyCDIEnabled() {
-			if err := plugin.recoverDynamicMIGCDI(); err != nil {
+			if err := plugin.recoverDynamicMIGCDI(pods); err != nil {
 				return fmt.Errorf("recover dynamic MIG CDI entries: %w", err)
 			}
 			if err := plugin.cdiHandler.CreateSpecFile(); err != nil {
@@ -989,9 +989,10 @@ func (plugin *NvidiaDevicePlugin) primeMigManagerFromPods(pods []*corev1.Pod) er
 	return nil
 }
 
-// recoverDynamicMIGCDI republishes adopted MIG instances during initialization.
+// recoverDynamicMIGCDI republishes adopted MIG instances during initialization
+// and keeps the entries that Pods reserve, also if their GPU is lost.
 // The caller holds applyMutex, including when retrying deferred initialization.
-func (plugin *NvidiaDevicePlugin) recoverDynamicMIGCDI() error {
+func (plugin *NvidiaDevicePlugin) recoverDynamicMIGCDI(pods []*corev1.Pod) error {
 	handler, ok := plugin.cdiHandler.(cdi.DynamicMIGInterface)
 	if !ok {
 		return fmt.Errorf("dynamic MIG CDI handler is unavailable")
@@ -1017,7 +1018,20 @@ func (plugin *NvidiaDevicePlugin) recoverDynamicMIGCDI() error {
 		}
 		live = append(live, record)
 	}
-	return handler.ReplaceDynamicMIGDevices(live)
+	var reserved []string
+	for _, pod := range pods {
+		if pod == nil || util.IsPodInTerminatedState(pod) {
+			continue
+		}
+		podAllocations, err := nvidia.DecodeMigAllocations(pod.Annotations[nvidia.MigAllocationsAnnotation])
+		if err != nil {
+			return err
+		}
+		for _, allocation := range podAllocations {
+			reserved = append(reserved, allocation.MigUUID)
+		}
+	}
+	return handler.ReplaceDynamicMIGDevices(live, reserved)
 }
 
 func (plugin *NvidiaDevicePlugin) ensureTrackedMIGCDI(migUUID string) error {

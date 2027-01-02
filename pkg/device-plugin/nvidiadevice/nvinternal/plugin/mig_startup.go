@@ -44,11 +44,12 @@ func sortedIntSetKeys(s map[int]struct{}) []int {
 // Failure to read Pod annotations is returned to the caller because startup
 // reset must not proceed without the authoritative allocation state. NVML
 // process detection is an additional safeguard and remains best effort.
+// With errGPUGone, the result is still valid for the other GPUs.
 func (m *MigInstanceManager) collectInUseGPUs(pods []*corev1.Pod) (map[int]struct{}, error) {
 	out := make(map[int]struct{})
 
 	annotated, err := m.kubernetesAllocatedMigGPUs(pods)
-	if err != nil {
+	if err != nil && !errors.Is(err, errGPUGone) {
 		return out, fmt.Errorf("list Kubernetes MIG allocations: %w", err)
 	}
 	for g := range annotated {
@@ -63,7 +64,7 @@ func (m *MigInstanceManager) collectInUseGPUs(pods []*corev1.Pod) (map[int]struc
 		}
 	}
 
-	return out, nil
+	return out, err
 }
 
 // activeMigGPUUUIDs returns physical GPU UUIDs referenced by live HAMi MIG
@@ -92,17 +93,19 @@ func activeMigGPUUUIDs(pods []*corev1.Pod) (map[string]struct{}, error) {
 }
 
 // kubernetesAllocatedMigGPUs resolves active Pod MIG reservations to parent GPU indices.
-// A GPU that is gone has no index and is left out.
+// A GPU that is gone has no index: it is left out, and the error is errGPUGone.
 func (m *MigInstanceManager) kubernetesAllocatedMigGPUs(pods []*corev1.Pod) (map[int]struct{}, error) {
 	uuids, err := activeMigGPUUUIDs(pods)
 	if err != nil {
 		return nil, err
 	}
 
+	var gone error
 	out := make(map[int]struct{})
 	for gpuUUID := range uuids {
 		idx, err := m.gpuUUIDToIndex(gpuUUID)
 		if errors.Is(err, errGPUGone) {
+			gone = err
 			continue
 		}
 		if err != nil {
@@ -110,7 +113,7 @@ func (m *MigInstanceManager) kubernetesAllocatedMigGPUs(pods []*corev1.Pod) (map
 		}
 		out[idx] = struct{}{}
 	}
-	return out, nil
+	return out, gone
 }
 
 // errGPUGone means that no readable GPU has the UUID, for example because the

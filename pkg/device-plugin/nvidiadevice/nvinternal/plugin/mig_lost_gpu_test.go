@@ -17,6 +17,7 @@ limitations under the License.
 package plugin
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -112,7 +113,7 @@ func TestMigRecoveryWithLostGPU(t *testing.T) {
 
 		pods, _ := plugin.listNodePods()
 		inUse, err := plugin.migMgr.kubernetesAllocatedMigGPUs(pods)
-		require.Equal(t, wantErr, err != nil, "error: %v", err)
+		require.Equal(t, !wantErr, errors.Is(err, errGPUGone), "error: %v", err)
 		require.Empty(t, inUse)
 	}
 }
@@ -122,6 +123,41 @@ func TestResolveHealthyGPUWithLostGPU(t *testing.T) {
 	index, err := lostGPUPlugin(t, nvml.ERROR_GPU_IS_LOST).migMgr.gpuUUIDToIndex("GPU-0")
 	require.NoError(t, err)
 	require.Zero(t, index)
+}
+
+// Outside mig mode, startup must not disable MIG when it cannot resolve the GPU
+// of a Pod: the GPU may be readable again by then.
+func TestNonMIGStartupKeepsMIGOfUnresolvedGPU(t *testing.T) {
+	setCalls := 0
+	dev := idleA100Device(&setCalls, nvml.DEVICE_MIG_DISABLE, nvml.DEVICE_MIG_DISABLE)
+	plugin, lib := a100HamiCorePlugin(t, dev)
+	failOnce := false
+	lib.DeviceGetHandleByIndexFunc = func(int) (nvml.Device, nvml.Return) {
+		if failOnce {
+			failOnce = false
+			return nil, nvml.ERROR_UNKNOWN
+		}
+		return dev, nvml.SUCCESS
+	}
+	pods, _ := lostGPUPlugin(t, nvml.SUCCESS).listNodePods()
+	plugin.listLiveNodePods = func() ([]*corev1.Pod, error) {
+		failOnce = true
+		return pods, nil
+	}
+	require.ErrorContains(t, plugin.applyStartupMigMode(1, nil), "in use; cannot disable MIG")
+	require.Zero(t, setCalls)
+}
+
+// The instance of a Pod is not tracked if its GPU is lost during recovery, but
+// its CDI entry must stay.
+func TestMigRecoveryKeepsCDIEntryOfUntrackedPod(t *testing.T) {
+	plugin := lostGPUPlugin(t, nvml.ERROR_GPU_IS_LOST)
+	handler := &recordingDynamicMIGCDI{}
+	plugin.cdiHandler = handler
+	pods, _ := plugin.listNodePods()
+	require.NoError(t, plugin.recoverDynamicMIGCDI(pods))
+	require.Empty(t, handler.live)
+	require.Equal(t, []string{"MIG-1"}, handler.reserved)
 }
 
 // loadHook runs hook between the adoption of Pod allocations and the restore

@@ -86,8 +86,9 @@ func TestDynamicMIGCDIResponseUsesPublishedClass(t *testing.T) {
 
 type recordingDynamicMIGCDI struct {
 	*cdi.InterfaceMock
-	live   []cdi.DynamicMIGDevice
-	remove func(string) error
+	live     []cdi.DynamicMIGDevice
+	reserved []string
+	remove   func(string) error
 }
 
 func (r *recordingDynamicMIGCDI) EnsureDynamicMIGDevice(cdi.DynamicMIGDevice) (string, error) {
@@ -101,8 +102,8 @@ func (r *recordingDynamicMIGCDI) RemoveDynamicMIGDevice(uuid string) error {
 	}
 	return nil
 }
-func (r *recordingDynamicMIGCDI) ReplaceDynamicMIGDevices(live []cdi.DynamicMIGDevice) error {
-	r.live = live
+func (r *recordingDynamicMIGCDI) ReplaceDynamicMIGDevices(live []cdi.DynamicMIGDevice, reserved []string) error {
+	r.live, r.reserved = live, reserved
 	return nil
 }
 
@@ -117,7 +118,7 @@ func TestDynamicMIGCDIStartupRecoveryUsesAdoptedGeometry(t *testing.T) {
 	m.byAllocation[key] = &migInstance{MigUUID: "MIG-test", GIID: 3, CIID: 4}
 	handler := &recordingDynamicMIGCDI{InterfaceMock: &cdi.InterfaceMock{}}
 	plugin := &NvidiaDevicePlugin{migMgr: m, cdiHandler: handler}
-	require.NoError(t, plugin.recoverDynamicMIGCDI())
+	require.NoError(t, plugin.recoverDynamicMIGCDI(nil))
 	require.Equal(t, []cdi.DynamicMIGDevice{{
 		MIGUUID: "MIG-test", ParentGPUUUID: "GPU-parent", ParentMinor: 5,
 		GPUInstanceID: 3, ComputeInstanceID: 4,
