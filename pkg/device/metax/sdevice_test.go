@@ -2447,6 +2447,19 @@ func TestScoreExclusiveDevices(t *testing.T) {
 	}
 }
 
+func TestScoreExclusiveDevicesCountsReusedGPUOnce(t *testing.T) {
+	zone := map[string]any{"LinkZone": int64(1)}
+	gpu := func(id string) device.ContainerDevice {
+		return device.ContainerDevice{UUID: id, Usedcores: 100, CustomInfo: zone}
+	}
+	// The init container and the app container both use GPU-1.
+	pod := device.PodSingleDevice{{gpu("GPU-1")}, {gpu("GPU-1"), gpu("GPU-2")}}
+	previous := []*device.DeviceUsage{{ID: "GPU-1", CustomInfo: zone}, {ID: "GPU-2", CustomInfo: zone}}
+	if got, want := scoreExclusiveDevices(pod, previous), scoreExclusiveDevices(pod[1:], previous); got != want {
+		t.Errorf("score = %d, want %d as without the init container", got, want)
+	}
+}
+
 func TestCheckAppClass(t *testing.T) {
 	for _, ts := range []struct {
 		name     string

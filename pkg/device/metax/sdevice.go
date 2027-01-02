@@ -758,9 +758,15 @@ func scoreExclusiveDevices(podDevices device.PodSingleDevice, previous []*device
 	allocatedDevices := LinkDevices{}
 	restDevices := LinkDevices{}
 
+	// App containers can reuse the GPUs of init containers; count each exclusive GPU once.
+	seen := map[string]struct{}{}
 	for _, ctrDevices := range podDevices {
 		for _, device := range ctrDevices {
 			if device.Usedcores == 100 {
+				if _, ok := seen[device.UUID]; ok {
+					continue
+				}
+				seen[device.UUID] = struct{}{}
 				linkZone := int64(0)
 				if v, ok := device.CustomInfo["LinkZone"]; ok {
 					if v, ok := v.(int64); ok {
@@ -790,15 +796,7 @@ func scoreExclusiveDevices(podDevices device.PodSingleDevice, previous []*device
 				linkZone: linkZone,
 			})
 
-			find := false
-			for _, allocatedDev := range allocatedDevices {
-				if allocatedDev.uuid == dev.ID {
-					find = true
-					break
-				}
-			}
-
-			if !find {
+			if _, ok := seen[dev.ID]; !ok {
 				restDevices = append(restDevices, &LinkDevice{
 					uuid:     dev.ID,
 					linkZone: linkZone,
