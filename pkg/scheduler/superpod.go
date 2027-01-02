@@ -574,6 +574,11 @@ func (s *Scheduler) countFittingPods(
 			}
 			return pool
 		}
+		numaBind := false
+		if deviceType == nvidia.NvidiaGPUDevice && demand.minDevices > 1 {
+			enforce, err := strconv.ParseBool(pod.Annotations[nvidia.NumaBind])
+			numaBind = err == nil && enforce
+		}
 		for _, ds := range node.Devices.DeviceLists {
 			if ds == nil || ds.Device == nil || !ds.Device.Health ||
 				ds.Device.DeviceVendor != deviceType ||
@@ -651,6 +656,9 @@ func (s *Scheduler) countFittingPods(
 				if remoteDeviceType(deviceType) {
 					// A pod gets all its remote cards from one server.
 					key = remotegpu.ServerOf(usage.ID)
+				}
+				if numaBind {
+					key += "|numa:" + strconv.Itoa(usage.Numa)
 				}
 				pool := poolFor(key)
 				pool.deviceCapacities = append(pool.deviceCapacities, deviceCapacity)
