@@ -348,6 +348,34 @@ func TestHypotheticalExclusionUsesRecordedQuota(t *testing.T) {
 	}
 }
 
+func TestHypotheticalExclusionAndAddPreservesScopedNetUsage(t *testing.T) {
+	initTest()
+	qm := newScopeTestManager()
+	q := scopedMemQuota("team", "1000", nil, priorityIn("high"))
+	q.Spec.Hard["limits.nvidia.com/gpucore"] = resource.MustParse("50")
+	qm.AddQuota(q)
+	charge := PodDevices{"NVIDIA": {{{Usedmem: 400, Usedcores: 20}}}}
+	first := scopePod("first", "high")
+	second := scopePod("second", "high")
+	qm.AddUsage(first, charge)
+
+	trial := qm.OpenHypothetical(first, second)
+	defer trial.Close()
+	trial.Exclude(first)
+	trial.Add(first, charge)
+	trial.Exclude(first)
+
+	if !qm.FitQuotaForPod(second, 600, 30, "NVIDIA") {
+		t.Fatal("re-adding an excluded pod double-counted it against the scoped quota")
+	}
+	if qm.FitQuotaForPod(second, 601, 30, "NVIDIA") || qm.FitQuotaForPod(second, 600, 31, "NVIDIA") {
+		t.Fatal("re-adding an excluded pod exceeded the scoped quota or credited it twice")
+	}
+	if !qm.FitQuotaForPod(second.DeepCopy(), 600, 30, "NVIDIA") || qm.FitQuotaForPod(second.DeepCopy(), 601, 30, "NVIDIA") {
+		t.Fatal("live scoped quota must stay unchanged")
+	}
+}
+
 func TestScopedQuotaCores(t *testing.T) {
 	initTest()
 	qm := newScopeTestManager()
