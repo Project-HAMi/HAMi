@@ -543,9 +543,10 @@ func (s *Scheduler) countFittingPods(
 			continue
 		}
 		// Every backend has its own card, core and memory rules, so Fit counts
-		// the pods. NVIDIA keeps the arithmetic below.
+		// the pods. NVIDIA keeps the arithmetic below, which knows no NUMA nodes.
 		_, registered := device.GetDevices()[deviceType]
-		byFit := mutex || registered && deviceType != nvidia.NvidiaGPUDevice
+		numaBind, _ := strconv.ParseBool(pod.Annotations[nvidia.NumaBind])
+		byFit := mutex || numaBind || registered && deviceType != nvidia.NvidiaGPUDevice
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
 		if byFit && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))
@@ -759,7 +760,7 @@ func countPodsByFitChoices(node *NodeUsage, pod *corev1.Pod, requests device.Pod
 		// UID the copy is another pod to the next one.
 		replica := *pod
 		replica.UID = ""
-		placed := &device.PodInfo{Pod: &replica, NodeID: node.Node.Name, Devices: device.CollapseInitContainerUsage(pod, score.Devices)}
+		placed := &device.PodInfo{Pod: &replica, NodeID: node.Node.Name, Devices: device.CollapseInitContainerUsage(pod, score.Devices), RawDevices: score.Devices}
 		for _, ctrDevices := range placed.Devices[deviceType] {
 			for _, d := range ctrDevices {
 				for _, entry := range copyNode.Devices.DeviceLists {

@@ -104,4 +104,13 @@ func TestCountFittingPodsFollowsNvidiaCoreRules(t *testing.T) {
 		assert.Assert(t, fit)
 		assert.Assert(t, got > 0)
 	})
+
+	t.Run("MPS v3 static SMs of counted pods are taken with numa-bind", func(t *testing.T) {
+		annotations = map[string]string{nvidia.MPSV3SMCountAnnotation: "16", nvidia.NumaBind: "true"}
+		node := mpsV3Node(0)
+		node.Devices.DeviceLists[0].Device.CustomInfo[nvidia.MPSV3GeometryKey] = nvidia.MPSV3Geometry{SMs: 72, Chunk: 2}
+		got, fit := fitCount(t, node, 23)
+		assert.Assert(t, fit)
+		assert.Equal(t, int64(4), got)
+	})
 }

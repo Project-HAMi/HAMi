@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2640,4 +2641,38 @@ func TestSuperpodReleasedAllocationDoesNotAnchorOrReserve(t *testing.T) {
 	ctx := s.prepareSuperpodContext(a1, util.NodeSchedulerPolicySuperpod.String())
 	assert.Assert(t, ctx != nil)
 	assert.Assert(t, !ctx.TaskAnchored, "task-a should not be anchored by a released allocation, got superpods %v", ctx.Superpods)
+}
+
+// With numa-bind, the GPUs of one container must share a NUMA node.
+func TestCountFittingPodsNumaBind(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	for _, tc := range []struct {
+		name                string
+		perNuma, containers int
+		numaBind            string
+		want                int64
+	}{
+		{"no NUMA node has two GPUs", 1, 1, "true", 0},
+		{"one GPU per NUMA node is left over", 3, 1, "true", 2},
+		{"each container uses its own NUMA node", 2, 2, "true", 1},
+		{"without numa-bind", 3, 1, "false", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gpus []*device.DeviceUsage
+			for i := range 2 * tc.perNuma {
+				gpus = append(gpus, &device.DeviceUsage{
+					ID: fmt.Sprintf("gpu%d", i), Index: uint(i), Numa: i / tc.perNuma, Health: true,
+					Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+					Count: 1, Totalmem: 8000, Totalcore: 100,
+				})
+			}
+			pod := makeGPUPod("pod", "default", "task", 1)
+			pod.Annotations = map[string]string{nvidia.NumaBind: tc.numaBind}
+			pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"hami.io/gpu": *resource.NewQuantity(2, resource.BinarySI)}
+			pod.Spec.Containers = slices.Repeat(pod.Spec.Containers, tc.containers)
+			requests, err := device.Resourcereqs(pod)
+			assert.NilError(t, err)
+			assert.Equal(t, (&Scheduler{}).countFittingPods(makeNodeUsageMultiDevices("n1", nil, gpus), pod, requests, math.MaxInt64), tc.want)
+		})
+	}
 }
