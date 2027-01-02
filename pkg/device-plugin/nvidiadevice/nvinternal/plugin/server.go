@@ -665,9 +665,18 @@ func (plugin *NvidiaDevicePlugin) activeMigAllocationKeys(pods []*corev1.Pod) (m
 			return nil, fmt.Errorf("decode MIG allocations for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
 		for _, allocation := range allocations {
-			gpuIndex, ok := plugin.migMgr.gpuUUIDToIndex(allocation.GPUUUID)
-			if !ok {
-				return nil, fmt.Errorf("resolve active MIG parent GPU %q", allocation.GPUUUID)
+			gpuIndex, err := plugin.migMgr.gpuUUIDToIndex(allocation.GPUUUID)
+			if errors.Is(err, errGPUGone) {
+				// The Pod still holds what the manager tracks for it, in case the GPU comes back.
+				plugin.migMgr.mu.Lock()
+				if key, tracked := plugin.migMgr.byAllocationMigUUID[allocation.MigUUID]; tracked {
+					active[key] = struct{}{}
+				}
+				plugin.migMgr.mu.Unlock()
+				continue
+			}
+			if err != nil {
+				return nil, err
 			}
 			active[allocationKey(gpuIndex, allocation.Profile, nvml.GpuInstancePlacement{Start: allocation.Placement.Start, Size: allocation.Placement.Size})] = struct{}{}
 		}
@@ -682,9 +691,9 @@ func (plugin *NvidiaDevicePlugin) annotateMigRuntimeInfo(pod *corev1.Pod) error 
 	}
 	updated := false
 	for i := range allocations {
-		gpuIndex, ok := plugin.migMgr.gpuUUIDToIndex(allocations[i].GPUUUID)
-		if !ok {
-			return fmt.Errorf("resolve MIG parent GPU %q", allocations[i].GPUUUID)
+		gpuIndex, err := plugin.migMgr.gpuUUIDToIndex(allocations[i].GPUUUID)
+		if err != nil {
+			return err
 		}
 		info, ok := plugin.migMgr.AllocationRuntimeInfo(gpuIndex, allocations[i].Profile, nvml.GpuInstancePlacement{Start: allocations[i].Placement.Start, Size: allocations[i].Placement.Size})
 		if !ok {
@@ -957,9 +966,13 @@ func (plugin *NvidiaDevicePlugin) primeMigManagerFromPods(pods []*corev1.Pod) er
 			if allocation.MigUUID == "" || allocation.GPUInstanceID == nil || allocation.ComputeInstanceID == nil {
 				return fmt.Errorf("active pod %s/%s MIG allocation lacks runtime identity", pod.Namespace, pod.Name)
 			}
-			gpuIndex, ok := plugin.migMgr.gpuUUIDToIndex(allocation.GPUUUID)
-			if !ok {
-				return fmt.Errorf("resolve active MIG parent GPU %q", allocation.GPUUUID)
+			gpuIndex, err := plugin.migMgr.gpuUUIDToIndex(allocation.GPUUUID)
+			if errors.Is(err, errGPUGone) {
+				klog.InfoS("Not adopting the MIG allocation", "pod", klog.KObj(pod), "err", err)
+				continue
+			}
+			if err != nil {
+				return err
 			}
 			if err := plugin.migMgr.AdoptAllocation(
 				gpuIndex,

@@ -382,9 +382,9 @@ func (nv *NvidiaDevicePlugin) GetContainerDeviceStrArray(c device.ContainerDevic
 		if reservation.GPUUUID != c[i].UUID {
 			return nil, fmt.Errorf("MIG reservation GPU %s does not match allocated GPU %s", reservation.GPUUUID, c[i].UUID)
 		}
-		gpuIndex, ok := nv.migMgr.gpuUUIDToIndex(reservation.GPUUUID)
-		if !ok {
-			return nil, fmt.Errorf("resolve parent GPU %s", reservation.GPUUUID)
+		gpuIndex, err := nv.migMgr.gpuUUIDToIndex(reservation.GPUUUID)
+		if err != nil {
+			return nil, err
 		}
 		placement := nvml.GpuInstancePlacement{Start: reservation.Placement.Start, Size: reservation.Placement.Size}
 		result, err := nv.migMgr.EnsureAllocation(gpuIndex, reservation.Profile, placement)

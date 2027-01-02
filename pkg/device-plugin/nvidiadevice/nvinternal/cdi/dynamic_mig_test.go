@@ -55,8 +55,12 @@ func testDynamicMIGHandler(t *testing.T) *cdiHandler {
 	require.NoError(t, os.MkdirAll(filepath.Join(base, "ci2"), 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(base, "access"), []byte("DeviceFileMinor: 42\nDeviceFileMode: 438\n"), 0600))
 	require.NoError(t, os.WriteFile(filepath.Join(base, "ci2/access"), []byte("DeviceFileMinor: 43\nDeviceFileMode: 438\n"), 0600))
+	lib := &nvmlmock.Interface{DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) {
+		return &nvmlmock.Device{}, nvml.SUCCESS
+	}}
 	return &cdiHandler{
-		vendor: "k8s.device-plugin.nvidia.com", dynamicMIGRoot: root, dynamicMIGProcRoot: proc,
+		nvmllib: lib,
+		vendor:  "k8s.device-plugin.nvidia.com", dynamicMIGRoot: root, dynamicMIGProcRoot: proc,
 		cdilibs: map[string]nvcdi.SpecGenerator{"gpu": &fakeDynamicMIGLib{commonEnv: "NVIDIA_VISIBLE_DEVICES=void", parentPath: "/dev/nvidia0"}}, driverRoot: "/", devRoot: "/",
 	}
 }
@@ -121,6 +125,23 @@ func TestDynamicMIGCDIStartupRecovery(t *testing.T) {
 	require.NoError(t, err)
 	_, err = cdiapi.ReadSpec(livePath, 0)
 	require.NoError(t, err)
+}
+
+// A Pod can outlive its GPU. If the GPU comes back, the containers of the Pod
+// need the entry to start again.
+func TestDynamicMIGCDIStartupRecoveryKeepsEntryOfLostGPU(t *testing.T) {
+	h := testDynamicMIGHandler(t)
+	dev := DynamicMIGDevice{MIGUUID: "MIG-running", ParentGPUUUID: "GPU-parent", ParentMinor: 0, GPUInstanceID: 1, ComputeInstanceID: 2}
+	_, err := h.EnsureDynamicMIGDevice(dev)
+	require.NoError(t, err)
+	path, _, err := h.dynamicMIGPath(dev.MIGUUID)
+	require.NoError(t, err)
+
+	h.nvmllib = &nvmlmock.Interface{DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) {
+		return nil, nvml.ERROR_GPU_IS_LOST
+	}}
+	require.NoError(t, h.ReplaceDynamicMIGDevices(nil))
+	require.FileExists(t, path)
 }
 
 func TestDynamicMIGCDIRegeneratesWhenCompleteSpecChanges(t *testing.T) {

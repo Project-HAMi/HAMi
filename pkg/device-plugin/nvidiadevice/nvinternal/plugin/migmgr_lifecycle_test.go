@@ -188,7 +188,7 @@ func TestMigManagerAllocationUsesOneSession(t *testing.T) {
 		GetUUIDFunc:          func() (string, nvml.Return) { return "MIG-test", nvml.SUCCESS },
 	}
 	dev := &nvmlmock.Device{
-		GetIndexFunc:   func() (int, nvml.Return) { return 0, nvml.SUCCESS },
+		GetUUIDFunc:    func() (string, nvml.Return) { return "GPU-test", nvml.SUCCESS },
 		GetMigModeFunc: func() (int, int, nvml.Return) { return nvml.DEVICE_MIG_ENABLE, nvml.DEVICE_MIG_ENABLE, nvml.SUCCESS },
 		GetGpuInstanceProfileInfoFunc: func(int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
 			return nvml.GpuInstanceProfileInfo{}, nvml.SUCCESS
@@ -209,16 +209,16 @@ func TestMigManagerAllocationUsesOneSession(t *testing.T) {
 	lib := &nvmlmock.Interface{
 		InitFunc:                   func() nvml.Return { return nvml.SUCCESS },
 		ShutdownFunc:               func() nvml.Return { return nvml.SUCCESS },
+		DeviceGetCountFunc:         func() (int, nvml.Return) { return 1, nvml.SUCCESS },
 		DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) { return dev, nvml.SUCCESS },
-		DeviceGetHandleByUUIDFunc:  func(string) (nvml.Device, nvml.Return) { return dev, nvml.SUCCESS },
 	}
 	m := newMigInstanceManager(lib)
 	if err := m.Init(); err != nil {
 		t.Fatal(err)
 	}
 	defer m.Shutdown()
-	if index, ok := m.gpuUUIDToIndex("GPU-test"); !ok || index != 0 {
-		t.Fatal("UUID resolution failed")
+	if index, err := m.gpuUUIDToIndex("GPU-test"); err != nil || index != 0 {
+		t.Fatalf("gpuUUIDToIndex = %d, %v", index, err)
 	}
 	for i := 0; i < 2; i++ {
 		result, err := m.EnsureAllocation(0, "1g.5gb", placement)

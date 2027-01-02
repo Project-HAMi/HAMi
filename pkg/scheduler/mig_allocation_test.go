@@ -86,6 +86,45 @@ func TestGetNodesUsageFailsClosedWithoutMigAllocation(t *testing.T) {
 	}
 }
 
+// A GPU that is lost leaves the node registration while a Pod still runs on it.
+// Only reservations that contradict the Pod's own devices are a reason to
+// distrust the other GPUs.
+func TestGetNodesUsageMigReservationOnUnregisteredGPU(t *testing.T) {
+	for _, tc := range []struct {
+		name, podDevice string
+		wantHealth      bool
+	}{
+		{name: "the GPU of the Pod is gone", podDevice: "GPU-lost", wantHealth: true},
+		{name: "the Pod holds another GPU", podDevice: "GPU-other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes := newNodeManager()
+			nodes.addNode("node1", &device.NodeInfo{
+				ID: "node1", Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}},
+				Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {{
+					ID: "GPU-a", Count: 7, Devmem: 40960, Devcore: 100, Mode: nvidia.MigMode, Health: true, DeviceVendor: nvidia.NvidiaGPUDevice,
+				}}},
+			})
+			pods := device.NewPodManager()
+			pods.AddPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				UID: "pod-1", Name: "pod-1", Namespace: "default",
+				Annotations: map[string]string{nvidia.MigAllocationsAnnotation: `[{"containerIndex":0,"deviceIndex":0,"gpuUUID":"GPU-lost","profile":"1g.5gb","placement":{"start":6,"size":1}}]`},
+			}}, "node1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: tc.podDevice, Usedmem: 5120, Usedcores: 14}}}})
+
+			s := Scheduler{nodeManager: nodes, podManager: pods}
+			nodeNames := []string{"node1"}
+			usage, _, _, err := s.getNodesUsage(&nodeNames, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := (*usage)["node1"].Devices.DeviceLists[0].Device
+			if got.Health != tc.wantHealth || got.Used != 0 || len(got.MigAllocationsInUse) != 0 {
+				t.Fatalf("health %v, used %d, reservations %+v, want health %v and nothing used", got.Health, got.Used, got.MigAllocationsInUse, tc.wantHealth)
+			}
+		})
+	}
+}
+
 func TestGetNodesUsageRestoresUnconsumedMigReservations(t *testing.T) {
 	nodes := newNodeManager()
 	nodes.addNode("node1", &device.NodeInfo{

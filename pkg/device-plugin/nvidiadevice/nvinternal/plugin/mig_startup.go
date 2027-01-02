@@ -11,6 +11,7 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -90,8 +91,8 @@ func activeMigGPUUUIDs(pods []*corev1.Pod) (map[string]struct{}, error) {
 	return out, nil
 }
 
-// kubernetesAllocatedMigGPUs resolves active Pod MIG reservations to parent GPU indices and
-// rejects unresolvable allocations.
+// kubernetesAllocatedMigGPUs resolves active Pod MIG reservations to parent GPU indices.
+// A GPU that is gone has no index and is left out.
 func (m *MigInstanceManager) kubernetesAllocatedMigGPUs(pods []*corev1.Pod) (map[int]struct{}, error) {
 	uuids, err := activeMigGPUUUIDs(pods)
 	if err != nil {
@@ -100,27 +101,48 @@ func (m *MigInstanceManager) kubernetesAllocatedMigGPUs(pods []*corev1.Pod) (map
 
 	out := make(map[int]struct{})
 	for gpuUUID := range uuids {
-		idx, ok := m.gpuUUIDToIndex(gpuUUID)
-		if !ok {
-			return nil, fmt.Errorf("resolve GPU UUID %s", gpuUUID)
+		idx, err := m.gpuUUIDToIndex(gpuUUID)
+		if errors.Is(err, errGPUGone) {
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		out[idx] = struct{}{}
 	}
 	return out, nil
 }
 
-func (m *MigInstanceManager) gpuUUIDToIndex(gpuUUID string) (int, bool) {
+// errGPUGone means that no readable GPU has the UUID, for example because the
+// GPU fell off the bus. A Pod can outlive its GPU.
+var errGPUGone = errors.New("GPU is gone")
+
+// gpuUUIDToIndex reads the GPUs one by one: NVML may fail a lookup by UUID
+// when any GPU is lost, not only the one asked for.
+func (m *MigInstanceManager) gpuUUIDToIndex(gpuUUID string) (int, error) {
 	done, err := m.beginOperation()
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	defer done()
-	dev, ret := m.nvmllib.DeviceGetHandleByUUID(gpuUUID)
+	count, ret := m.nvmllib.DeviceGetCount()
 	if ret != nvml.SUCCESS {
-		return 0, false
+		return 0, fmt.Errorf("resolve GPU %s: get device count: %s", gpuUUID, nvml.ErrorString(ret))
 	}
-	idx, ret := dev.GetIndex()
-	return idx, ret == nvml.SUCCESS
+	for i := range count {
+		uuid := ""
+		dev, ret := m.nvmllib.DeviceGetHandleByIndex(i)
+		if ret == nvml.SUCCESS {
+			uuid, ret = dev.GetUUID()
+		}
+		if ret != nvml.SUCCESS && !nvidia.IsUnusableGPU(ret) {
+			return 0, fmt.Errorf("resolve GPU %s: read GPU %d: %s", gpuUUID, i, nvml.ErrorString(ret))
+		}
+		if ret == nvml.SUCCESS && uuid == gpuUUID {
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("resolve GPU %s: %w", gpuUUID, errGPUGone)
 }
 
 // nvmlBusyGPUs returns the set of GPU indexes with at least one running

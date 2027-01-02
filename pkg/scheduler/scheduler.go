@@ -2184,6 +2184,9 @@ func (s *Scheduler) nodesUsageFrom(nodes *[]string, task *corev1.Pod, podsInfo [
 					}
 					if !matched {
 						klog.ErrorS(nil, "pod allocated unknown or stale device resources", "pod", klog.KRef(p.Namespace, p.Name), "nodeID", p.NodeID, "gpuUUID", udevice.UUID)
+						// The node withdrew this GPU, for example because it is lost.
+						// The reservations on it take nothing from the other GPUs.
+						delete(allocationsByGPU, udevice.UUID)
 					}
 				}
 			}

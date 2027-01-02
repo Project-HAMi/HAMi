@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi"
 	nvcdspec "github.com/NVIDIA/nvidia-container-toolkit/pkg/nvcdi/spec"
 	"k8s.io/klog/v2"
@@ -310,6 +311,10 @@ func (cdi *cdiHandler) ReplaceDynamicMIGDevices(live []DynamicMIGDevice) error {
 		name := saved.Devices[0].Name
 		if err := cdi.validateDynamicMIGFile(path, uuid, name); err != nil {
 			return err
+		}
+		// A Pod may still use the entry when its GPU comes back.
+		if _, ret := cdi.nvmllib.DeviceGetHandleByUUID(saved.Devices[0].Annotations[dynamicMIGParentAnnotation]); ret != nvml.SUCCESS {
+			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err

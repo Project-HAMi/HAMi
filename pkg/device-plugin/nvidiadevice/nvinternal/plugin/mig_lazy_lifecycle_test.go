@@ -355,11 +355,12 @@ func TestMIGReleasedAllocationBecomesIdleAndIsReused(t *testing.T) {
 }
 
 func TestMIGReusedAllocationRollsBackToIdleOnPreparationFailure(t *testing.T) {
-	dev := &nvmlmock.Device{GetIndexFunc: func() (int, nvml.Return) { return 0, nvml.SUCCESS }}
+	dev := &nvmlmock.Device{GetUUIDFunc: func() (string, nvml.Return) { return "GPU-test", nvml.SUCCESS }}
 	manager := newMigInstanceManager(&nvmlmock.Interface{
-		InitFunc:                  func() nvml.Return { return nvml.SUCCESS },
-		ShutdownFunc:              func() nvml.Return { return nvml.SUCCESS },
-		DeviceGetHandleByUUIDFunc: func(string) (nvml.Device, nvml.Return) { return dev, nvml.SUCCESS },
+		InitFunc:                   func() nvml.Return { return nvml.SUCCESS },
+		ShutdownFunc:               func() nvml.Return { return nvml.SUCCESS },
+		DeviceGetCountFunc:         func() (int, nvml.Return) { return 1, nvml.SUCCESS },
+		DeviceGetHandleByIndexFunc: func(int) (nvml.Device, nvml.Return) { return dev, nvml.SUCCESS },
 	})
 	require.NoError(t, manager.Init())
 	t.Cleanup(manager.Shutdown)
