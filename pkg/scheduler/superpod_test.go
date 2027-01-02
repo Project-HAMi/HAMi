@@ -618,7 +618,10 @@ func TestCountFittingPods(t *testing.T) {
 			{
 				ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
 				Count: 10, Totalmem: 8192, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode,
-				CustomInfo: map[string]any{nvidia.CgroupComputeModeKey: nvidia.CgroupComputeMPSV3},
+				CustomInfo: map[string]any{
+					nvidia.CgroupComputeModeKey: nvidia.CgroupComputeMPSV3,
+					nvidia.MPSV3ComputeModeKey:  nvidia.MPSV3NamespaceCap,
+				},
 			},
 		})
 		pod := makeGPUPod("pod", "default", "task-1", 1)

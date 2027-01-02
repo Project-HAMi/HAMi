@@ -517,11 +517,12 @@ type devicePodDemand struct {
 }
 
 // countFittingPods returns how many copies of pod fit the node, within its
-// remaining host resources. NVIDIA and RemoteGPU capacity is estimated from
-// device slots and per-device memory/core headroom, the others replay Fit.
-// Multi-GPU cgroup pods are counted only among cards that would receive the
-// same hard memory limit, matching NVIDIA Fit. A device counts when the pod or
-// a sibling that requests its type accepts it.
+// remaining host resources. Plain NVIDIA (hami-core and cgroup time-slicing)
+// and RemoteGPU capacity is estimated from device slots and per-device
+// memory/core headroom; the others, including NVIDIA MIG and MPS v3, replay
+// Fit. Multi-GPU cgroup pods are counted only among cards that would receive
+// the same hard memory limit, matching NVIDIA Fit. A device counts when the
+// pod or a sibling that requests its type accepts it.
 func (s *Scheduler) countFittingPods(
 	node *NodeUsage,
 	pod *corev1.Pod,
@@ -543,10 +544,11 @@ func (s *Scheduler) countFittingPods(
 			continue
 		}
 		// Every backend has its own card, core and memory rules, so Fit counts
-		// the pods. NVIDIA keeps the arithmetic below, which knows no NUMA nodes.
+		// the pods. Plain NVIDIA (hami-core and cgroup time-slicing) keeps the
+		// arithmetic below, which knows no NUMA nodes, MIG layouts, or MPS v3 rules.
 		_, registered := device.GetDevices()[deviceType]
 		numaBind, _ := strconv.ParseBool(pod.Annotations[nvidia.NumaBind])
-		byFit := mutex || numaBind || registered && deviceType != nvidia.NvidiaGPUDevice
+		byFit := mutex || numaBind || registered && (deviceType != nvidia.NvidiaGPUDevice || nvidiaNeedsFit(node, pod, siblings))
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
 		if byFit && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))
@@ -615,15 +617,9 @@ func (s *Scheduler) countFittingPods(
 					max(usage.Totalmem-usage.Usedmem, 0)/memoryPerSlot)
 			}
 			coresPerSlot := ceilDiv(demand.cores, demand.slots)
-			// cgroup time-slicing has no core quota and a MIG profile fixes the
-			// cores, matching NVIDIA Fit. MPS v3 still charges cores, all 100
-			// when the pod sets neither gpucores nor an SM count.
-			mpsV3 := nvidia.UsesMPSV3Compute(usage)
-			staticSMs, _ := nvidia.MPSV3RequestedSMs(pod.Annotations)
-			if usage.Mode == nvidia.MigMode || (usage.Mode == nvidia.CgroupMode && !mpsV3) {
+			// cgroup time-slicing has no core quota, matching NVIDIA Fit.
+			if usage.Mode == nvidia.CgroupMode {
 				coresPerSlot = 0
-			} else if mpsV3 && staticSMs == 0 && coresPerSlot == 0 {
-				coresPerSlot = 100
 			}
 			// As in NVIDIA Fit: a request for all 100 cores needs a GPU no pod
 			// uses, and a request without cores needs a GPU with cores left.
@@ -631,7 +627,7 @@ func (s *Scheduler) countFittingPods(
 				if usage.Totalcore == 100 && coresPerSlot == 100 && usage.Used > 0 {
 					deviceCapacity = 0
 				}
-				if usage.Totalcore != 0 && coresPerSlot == 0 && usage.Usedcores >= usage.Totalcore && !mpsV3 {
+				if usage.Totalcore != 0 && coresPerSlot == 0 && usage.Usedcores >= usage.Totalcore {
 					deviceCapacity = 0
 				}
 			}
@@ -645,9 +641,6 @@ func (s *Scheduler) countFittingPods(
 				key := ""
 				if demand.minDevices > 1 && usage.Mode == nvidia.CgroupMode {
 					key = "cgroup:" + strconv.FormatInt(memoryPerSlot, 10)
-					if nvidia.UsesMPSV3Compute(usage) {
-						key += "/" + strconv.FormatInt(coresPerSlot, 10)
-					}
 				}
 				if remoteDeviceType(deviceType) {
 					// A pod gets all its remote cards from one server.
@@ -676,6 +669,37 @@ func (s *Scheduler) countFittingPods(
 		fittingPods = min(fittingPods, typeFit)
 	}
 	return min(fittingPods, max(hostFitLimit, 0))
+}
+
+// nvidiaNeedsFit reports whether NVIDIA capacity on node must be counted with
+// Fit instead of linear memory/core division. MIG placement depends on slice
+// profiles and free placements, and MPS v3 depends on SM geometry, compute
+// strategy, remainder chunks, and running pods.
+func nvidiaNeedsFit(node *NodeUsage, pod *corev1.Pod, siblings []superpodSibling) bool {
+	for _, ds := range node.Devices.DeviceLists {
+		if ds == nil || ds.Device == nil || !ds.Device.Health ||
+			ds.Device.DeviceVendor != nvidia.NvidiaGPUDevice ||
+			!deviceTypeMatches(ds.Device.Type, nvidia.NvidiaGPUDevice) {
+			continue
+		}
+		if ds.Device.Mode == nvidia.MigMode || nvidia.UsesMPSV3Compute(ds.Device) {
+			return true
+		}
+	}
+	hasMPSV3Annotation := func(p *corev1.Pod) bool {
+		for _, key := range nvidia.MPSV3RequestAnnotations {
+			if _, ok := p.Annotations[key]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if hasMPSV3Annotation(pod) {
+		return true
+	}
+	return slices.ContainsFunc(siblings, func(s superpodSibling) bool {
+		return s.types[nvidia.NvidiaGPUDevice] && hasMPSV3Annotation(s.pod)
+	})
 }
 
 // wholeRemoteCards reports whether some and whether all containers get their
@@ -764,7 +788,7 @@ func countPodsByFitChoices(node *NodeUsage, pod *corev1.Pod, requests device.Pod
 		for _, ctrDevices := range placed.Devices[deviceType] {
 			for _, d := range ctrDevices {
 				for _, entry := range copyNode.Devices.DeviceLists {
-					if entry.Device.ID == d.UUID {
+					if entry.Device.ID == d.UUID && !slices.Contains(entry.Device.PodInfos, placed) {
 						entry.Device.PodInfos = append(entry.Device.PodInfos, placed)
 					}
 				}

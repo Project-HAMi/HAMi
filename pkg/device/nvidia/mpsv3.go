@@ -403,7 +403,7 @@ func mpsV3StaticSMsFit(pod *corev1.Pod, dev *device.DeviceUsage, allocated *devi
 	}
 	for _, p := range dev.PodInfos {
 		// A NUMA refit lists the pod itself, whose other containers are in allocated.
-		if p.UID == pod.UID {
+		if pod.UID != "" && p.UID == pod.UID {
 			continue
 		}
 		sets, _ := mpsV3PodGPUSet(p)
