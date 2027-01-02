@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2642,76 +2643,36 @@ func TestSuperpodReleasedAllocationDoesNotAnchorOrReserve(t *testing.T) {
 	assert.Assert(t, !ctx.TaskAnchored, "task-a should not be anchored by a released allocation, got superpods %v", ctx.Superpods)
 }
 
-func TestCountFittingPodsNumaBindMatchesFit(t *testing.T) {
+// With numa-bind, the GPUs of one container must share a NUMA node.
+func TestCountFittingPodsNumaBind(t *testing.T) {
 	resetSuperpodTestDevices(t)
-	nv := device.GetDevices()[nvidia.NvidiaGPUDevice]
-
-	makeNumaNode := func(perNuma int) *NodeUsage {
-		devices := make([]*device.DeviceUsage, 0, perNuma*2)
-		for numa := range 2 {
-			for idx := range perNuma {
-				devices = append(devices, &device.DeviceUsage{
-					ID:           fmt.Sprintf("n1-numa%d-gpu%d", numa, idx),
-					Index:        uint(numa*perNuma + idx),
-					Type:         nvidia.NvidiaGPUDevice,
-					DeviceVendor: nvidia.NvidiaGPUDevice,
-					Count:        1,
-					Totalmem:     8000,
-					Totalcore:    100,
-					Numa:         numa,
-					Health:       true,
-				})
-			}
-		}
-		return makeNodeUsageMultiDevices("n1", nil, devices)
-	}
-
 	for _, tc := range []struct {
-		name     string
-		perNuma  int
-		numaBind string
-		wantFit  int64
+		name                string
+		perNuma, containers int
+		numaBind            string
+		want                int64
 	}{
-		{name: "1+1 equal GPUs across NUMA with numa-bind", perNuma: 1, numaBind: "true", wantFit: 0},
-		{name: "3+3 equal GPUs across NUMA with numa-bind", perNuma: 3, numaBind: "true", wantFit: 2},
-		{name: "3+3 equal GPUs across NUMA without numa-bind", perNuma: 3, numaBind: "false", wantFit: 3},
+		{"no NUMA node has two GPUs", 1, 1, "true", 0},
+		{"one GPU per NUMA node is left over", 3, 1, "true", 2},
+		{"each container uses its own NUMA node", 2, 2, "true", 1},
+		{"without numa-bind", 3, 1, "false", 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pod := makeGPUPod("numa-pod", "default", "task-numa", 2)
-			pod.Annotations = map[string]string{nvidia.NumaBind: tc.numaBind}
-			pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
-				"hami.io/gpu": *resource.NewQuantity(2, resource.BinarySI),
+			var gpus []*device.DeviceUsage
+			for i := range 2 * tc.perNuma {
+				gpus = append(gpus, &device.DeviceUsage{
+					ID: fmt.Sprintf("gpu%d", i), Index: uint(i), Numa: i / tc.perNuma, Health: true,
+					Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+					Count: 1, Totalmem: 8000, Totalcore: 100,
+				})
 			}
+			pod := makeGPUPod("pod", "default", "task", 1)
+			pod.Annotations = map[string]string{nvidia.NumaBind: tc.numaBind}
+			pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"hami.io/gpu": *resource.NewQuantity(2, resource.BinarySI)}
+			pod.Spec.Containers = slices.Repeat(pod.Spec.Containers, tc.containers)
 			requests, err := device.Resourcereqs(pod)
 			assert.NilError(t, err)
-
-			fitNode := makeNumaNode(tc.perNuma)
-			fitDevices := make([]*device.DeviceUsage, len(fitNode.Devices.DeviceLists))
-			for i, ds := range fitNode.Devices.DeviceLists {
-				fitDevices[i] = ds.Device
-			}
-			var fitted int64
-			for {
-				ok, selected, reason := nv.Fit(fitDevices, requests[0][nvidia.NvidiaGPUDevice], pod, fitNode.NodeInfo, &device.PodDevices{})
-				if !ok {
-					if tc.perNuma == 1 && tc.numaBind == "true" {
-						assert.Assert(t, common.ParseReason(reason)[common.NumaNotFit] > 0, "expected NumaNotFit, got %q", reason)
-					}
-					break
-				}
-				for _, ctrDev := range selected[nvidia.NvidiaGPUDevice] {
-					for _, d := range fitDevices {
-						if d.ID == ctrDev.UUID {
-							assert.NilError(t, nv.AddResourceUsage(pod, d, &ctrDev))
-						}
-					}
-				}
-				fitted++
-			}
-			assert.Equal(t, fitted, tc.wantFit)
-
-			got := (&Scheduler{}).countFittingPods(makeNumaNode(tc.perNuma), pod, requests, math.MaxInt64)
-			assert.Equal(t, got, fitted, "countFittingPods must match sequential Fit capacity")
+			assert.Equal(t, (&Scheduler{}).countFittingPods(makeNodeUsageMultiDevices("n1", nil, gpus), pod, requests, math.MaxInt64), tc.want)
 		})
 	}
 }

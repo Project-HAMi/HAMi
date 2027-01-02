@@ -543,9 +543,10 @@ func (s *Scheduler) countFittingPods(
 			continue
 		}
 		// Every backend has its own card, core and memory rules, so Fit counts
-		// the pods. NVIDIA keeps the arithmetic below.
+		// the pods. NVIDIA keeps the arithmetic below, which knows no NUMA nodes.
 		_, registered := device.GetDevices()[deviceType]
-		byFit := mutex || registered && deviceType != nvidia.NvidiaGPUDevice
+		numaBind, _ := strconv.ParseBool(pod.Annotations[nvidia.NumaBind])
+		byFit := mutex || numaBind || registered && deviceType != nvidia.NvidiaGPUDevice
 		// A RemoteGPU Fit that runs out of cards reads the fleet over the network.
 		if byFit && !remoteDeviceType(deviceType) {
 			fittingPods = min(fittingPods, countPodsByFit(node, pod, resourceRequests, deviceType, hostFitLimit, siblings...))
@@ -573,11 +574,6 @@ func (s *Scheduler) countFittingPods(
 				pools[key] = pool
 			}
 			return pool
-		}
-		numaBind := false
-		if deviceType == nvidia.NvidiaGPUDevice && demand.minDevices > 1 {
-			enforce, err := strconv.ParseBool(pod.Annotations[nvidia.NumaBind])
-			numaBind = err == nil && enforce
 		}
 		for _, ds := range node.Devices.DeviceLists {
 			if ds == nil || ds.Device == nil || !ds.Device.Health ||
@@ -656,9 +652,6 @@ func (s *Scheduler) countFittingPods(
 				if remoteDeviceType(deviceType) {
 					// A pod gets all its remote cards from one server.
 					key = remotegpu.ServerOf(usage.ID)
-				}
-				if numaBind {
-					key += "|numa:" + strconv.Itoa(usage.Numa)
 				}
 				pool := poolFor(key)
 				pool.deviceCapacities = append(pool.deviceCapacities, deviceCapacity)
