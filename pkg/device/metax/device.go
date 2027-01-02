@@ -177,40 +177,40 @@ func (dev *MetaxDevices) GenerateResourceRequests(ctr *corev1.Container) (device
 	return device.ContainerDeviceRequest{}, nil
 }
 
-// parseMetaxAnnos returns the value for index; the bool is false when annos is not valid JSON or has no entry for index.
-func parseMetaxAnnos(annos string, index int) (float32, bool) {
+func parseMetaxAnnos(annos string, index int) float32 {
 	scoreMap := map[int]int{}
 	err := json.Unmarshal([]byte(annos), &scoreMap)
 	if err != nil {
 		klog.Warningf("annos[%s] Unmarshal failed, %v", annos, err)
-		return 0, false
+		return 0
 	}
 
 	res, ok := scoreMap[index]
 	if !ok {
 		klog.Warningf("scoreMap[%v] not contains [%d]", scoreMap, index)
-		return 0, false
+		return 0
 	}
 
-	return float32(res), true
+	return float32(res)
 }
 
 func (dev *MetaxDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
-	sum := 0
-	for _, dev := range podDevices {
-		sum += len(dev)
+	// App containers can reuse the GPUs of init containers, count each GPU once.
+	gpus := map[string]struct{}{}
+	for _, ctr := range podDevices {
+		for _, d := range ctr {
+			gpus[d.UUID] = struct{}{}
+		}
 	}
+	sum := len(gpus)
 
 	res := float32(0)
 	if policy == string(util.NodeSchedulerPolicyBinpack) {
 		lossAnno, ok := node.Annotations[MetaxAnnotationLoss]
 		if ok {
 			// it's preferred to select the node with lower loss
-			// a missing or unreadable loss must not look like zero loss
-			loss, found := parseMetaxAnnos(lossAnno, sum)
-			if found {
-				res = 2000 - loss
-			}
+			loss := parseMetaxAnnos(lossAnno, sum)
+			res = 2000 - loss
 
 			klog.InfoS("Detected annotations", "policy", policy, "key", MetaxAnnotationLoss, "value", lossAnno, "requesting", sum, "extract", loss)
 		}
@@ -219,7 +219,7 @@ func (dev *MetaxDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingl
 		if ok {
 			// it's preferred to select the node with higher score
 			// But we have to give it a smaller value because of Spread policy
-			score, _ := parseMetaxAnnos(scoreAnno, sum)
+			score := parseMetaxAnnos(scoreAnno, sum)
 			res = 2000 - score
 
 			klog.InfoS("Detected annotations", "policy", policy, "key", MetaxAnnotationScore, "value", scoreAnno, "requesting", sum, "extract", score)

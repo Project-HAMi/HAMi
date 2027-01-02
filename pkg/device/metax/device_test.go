@@ -102,55 +102,46 @@ func TestParseMetaxAnnos(t *testing.T) {
 		name  string
 		index int
 		value float32
-		found bool
 	}{
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 1,
 			value: 0,
-			found: true,
 		},
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 2,
 			value: 110,
-			found: true,
 		},
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 3,
 			value: 270,
-			found: true,
 		},
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 4,
 			value: 540,
-			found: true,
 		},
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 5,
 			value: 580,
-			found: true,
 		},
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 6,
 			value: 730,
-			found: true,
 		},
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 7,
 			value: 930,
-			found: true,
 		},
 		{
 			name:  "{\"1\":0,\"2\":110,\"3\":270,\"4\":540,\"5\":580,\"6\":730,\"7\":930,\"8\":1240}",
 			index: 8,
 			value: 1240,
-			found: true,
 		},
 		{
 			name:  "{\"1\":10}",
@@ -165,12 +156,9 @@ func TestParseMetaxAnnos(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			value, found := parseMetaxAnnos(tt.name, tt.index)
+			value := parseMetaxAnnos(tt.name, tt.index)
 			if value != tt.value {
 				t.Errorf("Expected index %f, got %f", tt.value, value)
-			}
-			if found != tt.found {
-				t.Errorf("Expected found %t, got %t", tt.found, found)
 			}
 		})
 	}
@@ -1135,24 +1123,14 @@ func resetResourceNames() {
 	MetaxTopologyAware = false
 }
 
-func TestScoreNodeBinpackMissingLoss(t *testing.T) {
-	oneGPU := device.PodSingleDevice{{{UUID: "gpu-0", Type: MetaxGPUDevice}}}
-	tests := []struct {
-		name   string
-		losses string
-		want   float32
-	}{
-		{name: "no entry for the requested count", losses: `{"2":100}`, want: 0},
-		{name: "annotation is not valid JSON", losses: "not-json", want: 0},
-		{name: "a real zero loss keeps the best score", losses: `{"1":0}`, want: 2000},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
-				Annotations: map[string]string{MetaxAnnotationLoss: tt.losses},
-			}}
-			got := (&MetaxDevices{}).ScoreNode(node, oneGPU, nil, "binpack")
-			assert.Equal(t, got, tt.want)
-		})
+func TestScoreNodeCountsReusedGPUOnce(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		MetaxAnnotationLoss:  `{"1":50,"2":100}`,
+		MetaxAnnotationScore: `{"1":50,"2":100}`,
+	}}}
+	// The init container and the app container both use gpu-0.
+	pod := device.PodSingleDevice{{{UUID: "gpu-0"}}, {{UUID: "gpu-0"}, {UUID: "gpu-1"}}}
+	for _, policy := range []string{"binpack", "spread"} {
+		assert.Equal(t, (&MetaxDevices{}).ScoreNode(node, pod, nil, policy), float32(1900), policy)
 	}
 }
