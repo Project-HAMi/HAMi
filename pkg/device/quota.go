@@ -67,11 +67,10 @@ type QuotaManager struct {
 // HypotheticalUsage tracks quota changes in one simulation. Only the Pods
 // it was opened for see it, so a concurrent admission keeps reading live usage.
 type HypotheticalUsage struct {
-	quota    *QuotaManager
-	pods     []*corev1.Pod
-	nsUsed   map[string]map[string]int64
-	usages   map[string][]*podUsage
-	excluded map[string]map[string]struct{}
+	quota  *QuotaManager
+	pods   []*corev1.Pod
+	nsUsed map[string]map[string]int64
+	usages map[string]map[string]*podUsage
 }
 
 var localCache QuotaManager
@@ -269,7 +268,7 @@ func (q *QuotaManager) OpenHypothetical(pods ...*corev1.Pod) *HypotheticalUsage 
 		quota:  q,
 		pods:   pods,
 		nsUsed: make(map[string]map[string]int64),
-		usages: make(map[string][]*podUsage),
+		usages: make(map[string]map[string]*podUsage),
 	}
 	q.hypoN.Add(1)
 	for _, pod := range pods {
@@ -299,7 +298,7 @@ func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 // Use the scopes and amounts actually charged, not the victim's requests.
 func (h *HypotheticalUsage) Exclude(pod *corev1.Pod) {
 	key := podKey(pod)
-	if _, ok := h.excluded[pod.Namespace][key]; ok {
+	if h.usages[pod.Namespace][key] != nil {
 		return
 	}
 	h.quota.mutex.RLock()
@@ -312,24 +311,24 @@ func (h *HypotheticalUsage) Exclude(pod *corev1.Pod) {
 	for name, used := range entry.usage {
 		delta[name] = -used
 	}
-	if h.excluded == nil {
-		h.excluded = make(map[string]map[string]struct{})
-	}
-	if h.excluded[pod.Namespace] == nil {
-		h.excluded[pod.Namespace] = make(map[string]struct{})
-	}
-	h.excluded[pod.Namespace][key] = struct{}{}
 	h.record(pod, entry.scopes, delta)
 }
 
 func (h *HypotheticalUsage) record(pod *corev1.Pod, scopes podScopes, usage map[string]int64) {
 	if h.nsUsed[pod.Namespace] == nil {
 		h.nsUsed[pod.Namespace] = make(map[string]int64, len(usage))
+		h.usages[pod.Namespace] = make(map[string]*podUsage)
 	}
 	for name, val := range usage {
 		h.nsUsed[pod.Namespace][name] += val
 	}
-	h.usages[pod.Namespace] = append(h.usages[pod.Namespace], &podUsage{scopes: scopes, usage: usage})
+	// A preemptor is excluded first and then placed again, keep the net usage.
+	if prev := h.usages[pod.Namespace][podKey(pod)]; prev != nil {
+		for name, val := range prev.usage {
+			usage[name] += val
+		}
+	}
+	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopes, usage: usage}
 }
 
 func (h *HypotheticalUsage) used(ns, res string) int64 {

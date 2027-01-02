@@ -757,11 +757,11 @@ func applyRemoteFleet(usage *NodeUsage, fleet map[string]remoteFleetUse) {
 }
 
 // openGangQuota opens a quota simulation for private copies of gang members and
-// takes out the preemptor's earlier reservation and the bound victims a Preempt
-// call simulates away.
+// takes out the earlier reservation of the preemptor and the bound victims a
+// Preempt call simulates away.
 func (s *Scheduler) openGangQuota(pods []*corev1.Pod, ignore map[k8stypes.UID]struct{}) *device.HypotheticalUsage {
 	quota := s.quotaManager.OpenHypothetical(pods...)
-	if len(pods) == 0 || len(ignore) == 0 || s.podManager == nil {
+	if len(ignore) == 0 || s.podManager == nil {
 		return quota
 	}
 	for _, pod := range pods {

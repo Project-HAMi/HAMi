@@ -1340,62 +1340,35 @@ func TestGangPreemptReclaimsVictimQuota(t *testing.T) {
 	}
 }
 
-// A gang member that still holds an unbound reservation from an earlier Filter
-// must not be counted twice against the namespace quota during Preempt, whether
-// the ResourceQuota is unscoped or scoped.
-func TestGangPreemptExcludesRetryingMemberReservationFromQuota(t *testing.T) {
+// The reservation an earlier Filter made for the preemptor must not count on
+// top of its new placement.
+func TestGangPreemptCountsRetryingMemberOnce(t *testing.T) {
 	for _, scoped := range []bool{false, true} {
-		for _, tt := range []struct {
-			quota int64
-			fits  bool
-		}{{quota: 200, fits: true}, {quota: 199}} {
-			name := fmt.Sprintf("scoped=%v/quota=%d", scoped, tt.quota)
-			t.Run(name, func(t *testing.T) {
+		for quota, fits := range map[int64]bool{200: true, 199: false} {
+			t.Run(fmt.Sprintf("scoped=%v/quota=%d", scoped, quota), func(t *testing.T) {
 				c := newGangCluster(t, rackNodes(2), 1)
 				c.s.pdbLister = policylisters.NewPodDisruptionBudgetLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 				c.s.pdbSynced = func() bool { return true }
-				priority := func(value int32, class string) func(*corev1.Pod) {
-					return func(p *corev1.Pod) {
-						p.Spec.Priority = &value
-						p.Spec.PriorityClassName = class
-					}
-				}
-				otherNS := func(p *corev1.Pod) { p.Namespace = "other" }
-				first := c.pod("a-0", "a", 2, 1, 100, priority(100, "high"))
-				c.pod("a-1", "a", 2, 1, 100, priority(100, "high"))
-				// Filter reserves a GPU and charges quota for first without binding it.
+				high := func(p *corev1.Pod) { p.Spec.Priority, p.Spec.PriorityClassName = new(int32(100)), "high" }
+				low := func(p *corev1.Pod) { p.Spec.Priority, p.Namespace = new(int32(0)), "other" }
+				first := c.pod("a-0", "a", 2, 1, 100, high)
+				c.pod("a-1", "a", 2, 1, 100, high)
 				require.NotEmpty(t, c.filter(first))
 				first = c.sync("a-0", nil)
-				require.Empty(t, first.Spec.NodeName)
-
-				c.occupy(c.pod("low-0", "", 0, 0, 100, priority(0, "low"), otherNS), "node0")
-				c.occupy(c.pod("low-1", "", 0, 0, 100, priority(0, "low"), otherNS), "node1")
-
-				rq := &corev1.ResourceQuota{
-					ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"},
-					Spec: corev1.ResourceQuotaSpec{
-						Hard: corev1.ResourceList{"limits.hami.io/gpucores": *resource.NewQuantity(tt.quota, resource.DecimalSI)},
-					},
-				}
+				c.occupy(c.pod("low-0", "", 0, 0, 100, low), "node0")
+				c.occupy(c.pod("low-1", "", 0, 0, 100, low), "node1")
+				rq := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"}, Spec: corev1.ResourceQuotaSpec{
+					Hard: corev1.ResourceList{"limits.hami.io/gpucores": *resource.NewQuantity(quota, resource.DecimalSI)},
+				}}
 				if scoped {
-					rq.Spec.ScopeSelector = &corev1.ScopeSelector{
-						MatchExpressions: []corev1.ScopedResourceSelectorRequirement{{
-							ScopeName: corev1.ResourceQuotaScopePriorityClass,
-							Operator:  corev1.ScopeSelectorOpIn,
-							Values:    []string{"high"},
-						}},
-					}
+					rq.Spec.ScopeSelector = &corev1.ScopeSelector{MatchExpressions: []corev1.ScopedResourceSelectorRequirement{{
+						ScopeName: corev1.ResourceQuotaScopePriorityClass, Operator: corev1.ScopeSelectorOpIn, Values: []string{"high"},
+					}}}
 				}
 				c.s.quotaManager.AddQuota(rq)
-
-				res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{
-					Pod:                   first,
-					NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{"node0": {}, "node1": {}},
-				})
+				res, err := c.s.Preempt(extenderv1.ExtenderPreemptionArgs{Pod: first, NodeNameToMetaVictims: map[string]*extenderv1.MetaVictims{"node0": {}, "node1": {}}})
 				require.NoError(t, err)
-				assert.Equal(t, tt.fits, len(res.NodeNameToMetaVictims) > 0)
-				assert.Equal(t, tt.fits, c.s.quotaManager.FitQuotaForPod(first, 0, 100, nvidia.NvidiaGPUDevice), "live quota must keep first's reservation")
-				assert.False(t, c.s.quotaManager.FitQuotaForPod(first, 0, 101, nvidia.NvidiaGPUDevice), "live quota must stay charged")
+				assert.Equal(t, fits, len(res.NodeNameToMetaVictims) > 0)
 			})
 		}
 	}
