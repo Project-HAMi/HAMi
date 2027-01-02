@@ -308,3 +308,27 @@ func Test_refreshNodeAnnotation_LeavesOtherAnnotationsUntouched(t *testing.T) {
 	require.Equal(t, "untouched-value", info.Node.Annotations["some.vendor/other-annotation"],
 		"refreshNodeAnnotation must not let an unrelated annotation change leak into the cache")
 }
+
+// A register pass on an unchanged node must not copy the whole Node for every
+// vendor the node does not have. Each Node copy allocates once per image, so
+// the allocations that 50 images add show how many copies one pass makes.
+func Test_register_DoesNotCopyNodePerVendor(t *testing.T) {
+	const images = 50
+	allocsPerPass := func(n int) float64 {
+		s, indexer := newCordonTestScheduler(t)
+		require.NoError(t, initTestDevices(t, defaultTestDeviceConfig()))
+		node := cordonTestNode("")
+		for range n {
+			node.Status.Images = append(node.Status.Images, corev1.ContainerImage{Names: []string{"image"}})
+		}
+		require.NoError(t, indexer.Add(node))
+		s.register(labels.Everything())
+		_, err := s.GetNode(node.Name)
+		require.NoError(t, err)
+		return testing.AllocsPerRun(10, func() { s.register(labels.Everything()) })
+	}
+
+	copies := (allocsPerPass(images) - allocsPerPass(0)) / images
+	// register calls ListNodes twice, and each call copies every node.
+	require.Less(t, copies, 2.5, "Node copies in one register pass")
+}

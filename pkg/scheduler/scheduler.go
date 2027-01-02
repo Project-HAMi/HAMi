@@ -1710,12 +1710,7 @@ func (s *Scheduler) register(labelSelector labels.Selector) {
 			klog.V(5).InfoS("Device health check result", "nodeName", val.Name, "deviceVendor", devhandsk, "health", health, "needUpdate", needUpdate)
 
 			if !health {
-				existingNode, getNodeErr := s.GetNode(val.Name)
-				if getNodeErr != nil {
-					klog.V(5).InfoS("Skipping device cleanup for node not present in scheduler cache", "nodeName", val.Name, "deviceVendor", devhandsk)
-					continue
-				}
-				if _, ok := existingNode.Devices[devhandsk]; !ok {
+				if !s.hasVendor(val.Name, devhandsk) {
 					klog.V(5).InfoS("Skipping device cleanup for vendor not present in scheduler cache", "nodeName", val.Name, "deviceVendor", devhandsk)
 					continue
 				}
@@ -1735,11 +1730,9 @@ func (s *Scheduler) register(labelSelector labels.Selector) {
 			}
 
 			if len(nodedevices) == 0 {
-				if existingNode, getNodeErr := s.GetNode(val.Name); getNodeErr == nil {
-					if _, ok := existingNode.Devices[devhandsk]; ok {
-						klog.InfoS("Vendor reports zero devices, removing stale cache entry", "nodeName", val.Name, "deviceVendor", devhandsk)
-						s.rmNodeDevices(val.Name, devhandsk)
-					}
+				if s.hasVendor(val.Name, devhandsk) {
+					klog.InfoS("Vendor reports zero devices, removing stale cache entry", "nodeName", val.Name, "deviceVendor", devhandsk)
+					s.rmNodeDevices(val.Name, devhandsk)
 				}
 				continue
 			}
@@ -1808,15 +1801,14 @@ func (s *Scheduler) register(labelSelector labels.Selector) {
 // same register annotation) is silently ignored, because no vendor ever
 // reports needUpdate for a cordon-only change.
 func (s *Scheduler) refreshCordonAnnotation(node *corev1.Node) {
-	cached, err := s.GetNode(node.Name)
-	if err != nil || cached.Node == nil {
+	cachedCordon, cached := s.cachedAnnotation(node.Name, common.DeviceCordonAnnotation)
+	if !cached {
 		// Not yet in the cache (or a cache miss); the addNode path below, on
 		// first registration, will set the cordon value, so there is nothing
 		// to refresh yet.
 		return
 	}
 	liveCordon := node.Annotations[common.DeviceCordonAnnotation]
-	cachedCordon := cached.Node.Annotations[common.DeviceCordonAnnotation]
 	if liveCordon == cachedCordon {
 		return
 	}

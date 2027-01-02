@@ -192,6 +192,31 @@ func (m *nodeManager) GetNode(nodeID string) (*device.NodeInfo, error) {
 	return nodeInfoCopy, nil
 }
 
+// hasVendor reports whether the cached node has devices of a vendor, without
+// the full copy that GetNode makes.
+func (m *nodeManager) hasVendor(nodeID, deviceVendor string) bool {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	nodeInfo := m.nodes[nodeID]
+	if nodeInfo == nil {
+		return false
+	}
+	_, ok := nodeInfo.Devices[deviceVendor]
+	return ok
+}
+
+// cachedAnnotation returns one annotation of the cached node, without the full
+// copy that GetNode makes. It returns false if the node is not cached.
+func (m *nodeManager) cachedAnnotation(nodeID, key string) (string, bool) {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	nodeInfo := m.nodes[nodeID]
+	if nodeInfo == nil || nodeInfo.Node == nil {
+		return "", false
+	}
+	return nodeInfo.Node.Annotations[key], true
+}
+
 // GetNodes returns a point-in-time, deep-copied snapshot of the requested
 // cache entries. Unlike ListNodes, it does not copy entries that the caller
 // did not request. An entry with a nil NodeInfo or NodeInfo.Node is retained
