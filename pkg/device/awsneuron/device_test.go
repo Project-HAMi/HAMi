@@ -1232,3 +1232,39 @@ func TestMutateAdmissionZeroCount(t *testing.T) {
 		})
 	}
 }
+
+func TestPatchAnnotationsWritesEachIDOnce(t *testing.T) {
+	const neuron, neuroncore = "aws.amazon.com/neuron", "aws.amazon.com/neuroncore"
+	ctr := func(name, quantity string) corev1.Container {
+		return corev1.Container{Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceName(name): resource.MustParse(quantity)},
+		}}
+	}
+	alloc := func(idx int) device.ContainerDevices {
+		return device.ContainerDevices{{Idx: idx, UUID: "test", Type: AWSNeuronDevice, Usedcores: 3}}
+	}
+	tests := []struct {
+		name string
+		init []corev1.Container
+		app  []corev1.Container
+		pd   device.PodSingleDevice
+		want string
+	}{
+		{"init and app share a device", []corev1.Container{ctr(neuron, "1")}, []corev1.Container{ctr(neuron, "1")},
+			device.PodSingleDevice{alloc(0), alloc(0)}, "0"},
+		{"init and app share cores", []corev1.Container{ctr(neuroncore, "2")}, []corev1.Container{ctr(neuroncore, "2")},
+			device.PodSingleDevice{alloc(0), alloc(0)}, "0,1"},
+		{"two apps on two devices", nil, []corev1.Container{ctr(neuron, "1"), ctr(neuron, "1")},
+			device.PodSingleDevice{alloc(0), alloc(1)}, "0,1"},
+		{"device ID equal to a core ID", nil, []corev1.Container{ctr(neuron, "1"), ctr(neuroncore, "2")},
+			device.PodSingleDevice{alloc(1), alloc(0)}, "1,0,1"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dev := InitAWSNeuronDevice(AWSNeuronConfig{ResourceCountName: neuron, ResourceCoreName: neuroncore})
+			pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: test.init, Containers: test.app}}
+			got := dev.PatchAnnotations(pod, &map[string]string{}, device.PodDevices{AWSNeuronDevice: test.pd})
+			assert.Equal(t, got[AWSNeuronAssignedIndex], test.want)
+		})
+	}
+}

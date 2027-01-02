@@ -187,6 +187,8 @@ func (dev *AWSNeuronDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 	if ok && len(devlist) > 0 {
 		(*annoinput)[device.SupportDevices[AWSNeuronDevice]] = device.EncodePodSingleDevice(devlist)
 		value := ""
+		seenDevices := map[int]bool{}
+		seenCores := map[int64]bool{}
 		for ctridx, dp := range devlist {
 			if len(dp) > 0 {
 				ctr := getContainerByIndex(pod, ctridx)
@@ -197,7 +199,8 @@ func (dev *AWSNeuronDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 					devValue, ok := ctr.Resources.Limits[corev1.ResourceName(dev.resourceCountName)]
 					if ok {
 						c, _ := devValue.AsInt64()
-						if c > 0 {
+						if c > 0 && !seenDevices[val.Idx] {
+							seenDevices[val.Idx] = true
 							value = value + fmt.Sprint(val.Idx) + ","
 						}
 					} else {
@@ -205,7 +208,10 @@ func (dev *AWSNeuronDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 						coreOffset := int64(val.Idx) * coresPerDevice
 						for core := range min(coresPerDevice, maxCoresPerNeuronDevice) {
 							if (val.Usedcores & (1 << core)) != 0 {
-								value = value + fmt.Sprint(coreOffset+core) + ","
+								if !seenCores[coreOffset+core] {
+									seenCores[coreOffset+core] = true
+									value = value + fmt.Sprint(coreOffset+core) + ","
+								}
 								(*annoinput)[AWSNeuronResourceType] = dev.resourceCoreName
 							}
 						}
