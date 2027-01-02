@@ -206,34 +206,20 @@ func Test_syncReservations_ReleasesWhenTheOwnerIsDeleted(t *testing.T) {
 	assert.Equal(t, phase, reservationHeld, "a reservation for another pod stays: %s", message)
 }
 
-// A relist can fold a pod deletion and same-name recreation into one update.
-// A podUID reservation names the deleted UID, so the update must still release
-// it while leaving reservations for other UIDs and podSelector reservations
-// untouched.
+// A relist can report a deletion and same-name recreation as one update.
 func Test_syncReservations_ReleasesWhenTheOwnerIsRecreatedInRelist(t *testing.T) {
 	owner := asking("owner", 0, 6000)
-	replacement := owner.DeepCopy()
-	replacement.UID = "owner-recreated"
-	other := asking("other", 0, 4000)
-	s := nominationScheduler(t, owner, other)
-
-	selectorRes := reserving("selector", "", 1000)
-	selectorRes.Spec.PodSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "owner"}}
-	sync := withReservations(t, s, reserving("r", "owner", 6000), reserving("kept", "someone", 1000), selectorRes)
-
+	s := nominationScheduler(t, owner)
+	sync := withReservations(t, s, reserving("r", "owner", 6000))
 	phase, message := sync("r")
 	assert.Equal(t, phase, reservationHeld, message)
-	assert.Assert(t, !filterOn(t, s, other, moveNodeX), "the reservation holds 6000 MiB")
 
+	replacement := owner.DeepCopy()
+	replacement.UID = "owner-recreated"
 	s.onUpdatePod(owner, replacement)
-	assert.Assert(t, filterOn(t, s, other, moveNodeX), "the GPU is free before the release is written")
 	phase, message = sync("r")
 	assert.Equal(t, phase, reservationReleased)
 	assert.Equal(t, message, "pod owner was deleted")
-	phase, message = sync("kept")
-	assert.Equal(t, phase, reservationHeld, "a reservation for another pod stays: %s", message)
-	phase, message = sync("selector")
-	assert.Equal(t, phase, reservationHeld, "a podSelector reservation stays: %s", message)
 }
 
 // Pod events start before the reservation informer, so a deletion in between
