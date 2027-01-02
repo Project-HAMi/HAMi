@@ -471,6 +471,16 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 			expectCore: 100,
 		},
 		{
+			name:   "memory size wins over full percentage",
+			config: defaultConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":               resource.MustParse("1"),
+				"nvidia.com/gpumem":            resource.MustParse("4096"),
+				"nvidia.com/gpumem-percentage": resource.MustParse("100"),
+			},
+			wantCore: false,
+		},
+		{
 			name:   "zero percentage is unset and exclusive",
 			config: defaultConfig,
 			limits: corev1.ResourceList{
