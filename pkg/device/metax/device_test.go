@@ -1122,3 +1122,15 @@ func resetResourceNames() {
 	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
 	MetaxTopologyAware = false
 }
+
+func TestScoreNodeCountsReusedGPUOnce(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		MetaxAnnotationLoss:  `{"1":50,"2":100}`,
+		MetaxAnnotationScore: `{"1":50,"2":100}`,
+	}}}
+	// The init container and the app container both use gpu-0.
+	pod := device.PodSingleDevice{{{UUID: "gpu-0"}}, {{UUID: "gpu-0"}, {UUID: "gpu-1"}}}
+	for _, policy := range []string{"binpack", "spread"} {
+		assert.Equal(t, (&MetaxDevices{}).ScoreNode(node, pod, nil, policy), float32(1900), policy)
+	}
+}

@@ -195,10 +195,14 @@ func parseMetaxAnnos(annos string, index int) float32 {
 }
 
 func (dev *MetaxDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
-	sum := 0
-	for _, dev := range podDevices {
-		sum += len(dev)
+	// App containers can reuse the GPUs of init containers, count each GPU once.
+	gpus := map[string]struct{}{}
+	for _, ctr := range podDevices {
+		for _, d := range ctr {
+			gpus[d.UUID] = struct{}{}
+		}
 	}
+	sum := len(gpus)
 
 	res := float32(0)
 	if policy == string(util.NodeSchedulerPolicyBinpack) {
