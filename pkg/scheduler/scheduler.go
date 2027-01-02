@@ -420,6 +420,9 @@ func (s *Scheduler) onUpdatePod(oldObj, newObj any) {
 		s.clearAllocateTimeout(oldPod)
 		s.clearFilterFailure(oldPod)
 		s.forgetReleasedReservation(oldPod.UID)
+		if config.GPUReservations {
+			s.deletedOwners.add(oldPod.UID, time.Now())
+		}
 
 		node, assigned := newPod.Annotations[util.AssignedNodeAnnotations]
 		terminal := util.IsPodInTerminatedState(newPod)

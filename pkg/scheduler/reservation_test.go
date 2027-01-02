@@ -206,6 +206,22 @@ func Test_syncReservations_ReleasesWhenTheOwnerIsDeleted(t *testing.T) {
 	assert.Equal(t, phase, reservationHeld, "a reservation for another pod stays: %s", message)
 }
 
+// A relist can report a deletion and same-name recreation as one update.
+func Test_syncReservations_ReleasesWhenTheOwnerIsRecreatedInRelist(t *testing.T) {
+	owner := asking("owner", 0, 6000)
+	s := nominationScheduler(t, owner)
+	sync := withReservations(t, s, reserving("r", "owner", 6000))
+	phase, message := sync("r")
+	assert.Equal(t, phase, reservationHeld, message)
+
+	replacement := owner.DeepCopy()
+	replacement.UID = "owner-recreated"
+	s.onUpdatePod(owner, replacement)
+	phase, message = sync("r")
+	assert.Equal(t, phase, reservationReleased)
+	assert.Equal(t, message, "pod owner was deleted")
+}
+
 // Pod events start before the reservation informer, so a deletion in between
 // still counts.
 func Test_syncReservations_ReleasesWhenTheOwnerIsDeletedBeforeTheInformer(t *testing.T) {
